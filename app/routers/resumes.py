@@ -24,7 +24,7 @@ from app.schemas.resume import (
 from app.services.resume import ResumeService
 from app.services.folder import FolderService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
-from app.services.usage_tracking import track_resume_upload
+from app.services.usage_tracking import track_resume_upload, track_resume_delete
 from app.services.upload_audit import UploadAuditService
 from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
 from app.services.resume_actions import ResumeActionsService
@@ -156,8 +156,9 @@ async def list_resumes(
     source_type: Optional[str] = Query(None, description="Source type filter"),
     sort_by: Optional[str] = Query("date-desc", description="Sort order: date-desc, date-asc, name-asc, name-desc"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=500),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
+    include_archived: bool = Query(False, description="Include archived resumes in results"),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -215,7 +216,39 @@ async def list_resumes(
             sort_by=sort_by,
             page=page,
             page_size=page_size,
+            include_archived=include_archived,
         )
+
+        # Build filters dict for logging
+        filters = {}
+        if folder_id:
+            filters["folder_id"] = str(folder_id)
+        if skills_list:
+            filters["skills"] = skills_list
+        if experience_min is not None:
+            filters["experience_min"] = experience_min
+        if experience_max is not None:
+            filters["experience_max"] = experience_max
+        if location:
+            filters["location"] = location
+        if education:
+            filters["education"] = education
+        if current_company:
+            filters["current_company"] = current_company
+        if previous_company:
+            filters["previous_company"] = previous_company
+        if notice_period:
+            filters["notice_period"] = notice_period
+        if upload_date_from:
+            filters["upload_date_from"] = upload_date_from
+        if upload_date_to:
+            filters["upload_date_to"] = upload_date_to
+        if source_type:
+            filters["source_type"] = source_type
+        filters["sort_by"] = sort_by
+        filters["page"] = page
+        filters["page_size"] = page_size
+
     except Exception as search_err:
         # Audit log: search failure
         try:
@@ -359,36 +392,6 @@ async def list_resumes(
                 "updated_at": item.updated_at,
             }
             response_items.append(item_dict)
-
-    # Log resume search audit (RESUME_STORAGE_CONTROLS) - only log when search is performed
-    if search or skills or experience_min or experience_max or location or education or current_company or previous_company or notice_period:
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_SEARCHED,
-                entity_type="resume",
-                entity_id=None,
-                details={
-                    "search_query": search,
-                    "source": source,
-                    "filters": {
-                        "skills": skills,
-                        "experience_min": experience_min,
-                        "experience_max": experience_max,
-                        "location": location,
-                        "education": education,
-                        "current_company": current_company,
-                        "previous_company": previous_company,
-                        "notice_period": notice_period,
-                    },
-                    "results_count": total,
-                },
-            )
-        except Exception as e:
-            logger.warning(f"[AUDIT] Failed to log resume search: {e}")
 
     return ResumeListResponse(
         items=response_items,
@@ -1057,6 +1060,17 @@ async def upload_single_resume(
     except Exception as e:
         logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
 
+    # Fetch tenant name for readable MinIO folder naming
+    _single_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn2 = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        _single_company_name = _tn2.scalar_one_or_none()
+    except Exception:
+        pass
+
     # NO DUPLICATE - Process resume synchronously
     try:
         resume_dict, resume_id = await resume_service.upload_resume(
@@ -1069,6 +1083,7 @@ async def upload_single_resume(
             generate_embedding=True,
             database_name=current_user.database_name,
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
+            tenant_name=_single_company_name,
         )
 
         # Track usage (use main_db for usage tracking in landlord database)
@@ -1085,9 +1100,12 @@ async def upload_single_resume(
             from app.services.unit_pool import UnitPoolService
             from app.database import get_db as _get_main_db
             from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
+            from app.middleware.unit_visibility import get_user_team
 
             # FIX: unit_consumption_logs is in landlord DB, so use main_db session
             pool_service = UnitPoolService(main_db)
+            # Team-Level Usage Visibility: Look up user's team
+            _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
             await pool_service._log_consumption(
                 tenant_id=current_user.tenant_id,
                 unit_type="RU",
@@ -1096,6 +1114,8 @@ async def upload_single_resume(
                 user_id=current_user.id,
                 user_email=current_user.email,
                 user_name=current_user.name,
+                team_id=_user_team["team_id"] if _user_team else None,
+                team_name=_user_team["team_name"] if _user_team else None,
                 entity_type="resume",
                 entity_id=resume_id,
                 entity_name=resume_dict.get("candidate_name", file.filename),
@@ -1110,7 +1130,7 @@ async def upload_single_resume(
             except Exception:
                 pass
 
-        # Log activity to control plane (fire-and-forget)
+        # Log activity to control plane (fire-and-forget) with comprehensive details
         log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -1118,6 +1138,12 @@ async def upload_single_resume(
             resume_id=str(resume_id),
             candidate_name=resume_dict.get("candidate_name", file.filename),
             file_name=file.filename,
+            validation_status="Success",
+            duplicate_check_result="No Duplicate",
+            version_decision=None,
+            candidate_email=resume_dict.get("candidate_email"),
+            file_size_kb=len(file_content) // 1024,
+            existing_resume_id=None,
         )
 
         # Log to local audit trail for dashboard
@@ -1285,6 +1311,7 @@ async def upload_bulk_resumes(
     from app.config import settings
     from app.models.resume import ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+    from app.utils.storage_helper import get_storage_helper
 
     # Validate file count FIRST - before reading any files
     count_valid, count_error = validate_file_count_for_bulk(len(files))
@@ -1418,6 +1445,51 @@ async def upload_bulk_resumes(
 
     resume_service = ResumeService(db)
 
+    # Clean up previous completed batches:
+    # 1. Delete S3 files for any failed items from old batches
+    # 2. Delete all old completed batch records
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.resume import ResumeUploadBatch, ResumeUploadItem as UploadItem
+        from app.utils.storage_helper import get_storage_helper as _get_storage_helper
+
+        old_batches_result = await db.execute(
+            sa_select(ResumeUploadBatch).where(
+                ResumeUploadBatch.tenant_id == current_user.tenant_id,
+                ResumeUploadBatch.pending == 0,
+            )
+        )
+        old_batches = old_batches_result.scalars().all()
+        old_batch_ids = [b.id for b in old_batches]
+
+        if old_batch_ids:
+            # Find failed items with stored S3 paths and delete them
+            failed_items_result = await db.execute(
+                sa_select(UploadItem).where(
+                    UploadItem.batch_id.in_(old_batch_ids),
+                    UploadItem.status == "error",
+                    UploadItem.file_path.isnot(None),
+                )
+            )
+            failed_items = failed_items_result.scalars().all()
+            if failed_items:
+                _storage = _get_storage_helper()
+                for item in failed_items:
+                    try:
+                        _storage.delete_file(item.file_path)
+                        print(f"[CLEANUP] Deleted old failed S3 file: {item.file_path}")
+                    except Exception as _e:
+                        print(f"[CLEANUP] Could not delete {item.file_path}: {_e}")
+
+            # Delete old batch items and batch records
+            from sqlalchemy import delete as sa_delete
+            await db.execute(sa_delete(UploadItem).where(UploadItem.batch_id.in_(old_batch_ids)))
+            await db.execute(sa_delete(ResumeUploadBatch).where(ResumeUploadBatch.id.in_(old_batch_ids)))
+            await db.commit()
+            print(f"[CLEANUP] Removed {len(old_batches)} old batch(es) before new upload")
+    except Exception as _cleanup_err:
+        print(f"[CLEANUP] Non-critical cleanup error: {_cleanup_err}")
+
     # Create batch
     batch = await resume_service.create_upload_batch(
         tenant_id=current_user.tenant_id,
@@ -1425,9 +1497,24 @@ async def upload_bulk_resumes(
         file_count=len(valid_files),
     )
 
-    # Ensure upload directory exists
-    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
-    os.makedirs(upload_dir, exist_ok=True)
+    # Initialize storage helper (handles both local and MinIO)
+    storage_helper = get_storage_helper()
+
+    # Fetch tenant name for readable MinIO folder naming
+    tenant_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        tenant_company_name = _tn.scalar_one_or_none()
+    except Exception:
+        pass  # Falls back to tenant_id-only folder
+
+    # Ensure upload directory exists (only needed for local storage)
+    if not settings.USE_MINIO:
+        upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+        os.makedirs(upload_dir, exist_ok=True)
 
     # Queue all files to Celery IMMEDIATELY - no parsing here
     # Celery will handle parsing, duplicate detection, and processing
@@ -1451,23 +1538,21 @@ async def upload_bulk_resumes(
         # This keeps bulk upload fast - files are queued immediately
         # Celery worker validates each file asynchronously
 
-        # Save file to disk immediately
-        file_ext = os.path.splitext(file.filename)[1]
-        unique_name = f"{uuid4()}{file_ext}"
-        file_path = os.path.join(upload_dir, unique_name)
+        # Use storage helper to save file (automatically handles local vs MinIO)
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(current_user.tenant_id),
+            file_name=file.filename,
+            tenant_name=tenant_company_name,
+        )
 
-        # Use synchronous write + fsync to ensure file is fully flushed to disk
-        # before queuing Celery task (avoids race condition on Windows where
-        # aiofiles write may not be visible to other processes immediately)
-        with open(file_path, "wb") as f:
-            f.write(file_content)
-            f.flush()
-            os.fsync(f.fileno())
+        print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
 
         # Create batch item with "pending" status
         batch_item = ResumeUploadItem(
             batch_id=batch.id,
             file_name=file.filename,
+            file_path=file_path,
             status="pending",
         )
         db.add(batch_item)
@@ -1507,13 +1592,15 @@ async def upload_bulk_resumes(
             )
 
     # Log bulk upload batch creation to audit trail
+    # NOTE: No units_consumed here — individual Celery tasks log 1 RU each.
+    # This entry is metadata-only (shows as "—" in the audit trail UI).
     from app.models.audit import AuditAction
     try:
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action=AuditAction.RESUME_UPLOAD,
+            action=AuditAction.RESUME_BULK_UPLOADED,
             entity_type="resume_batch",
             entity_id=batch.id,
             details={
@@ -1525,8 +1612,6 @@ async def upload_bulk_resumes(
                 "batch_name": f"Bulk Upload - {len(valid_files)} files",
             },
             ip_address=get_client_ip(request),
-            units_consumed=len(valid_files),
-            unit_type="RU",
             auto_commit=True,
         )
     except Exception as e:
@@ -1841,6 +1926,18 @@ async def resolve_duplicate_and_upload(
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
+
+        # Activity log: duplicate skipped/discarded to control plane
+        from app.services.activity_logging import log_resume_duplicate_skipped
+        log_resume_duplicate_skipped(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            existing_resume_id=str(existing_resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+        )
+
         return existing
 
     # For overwrite and version, check quota
@@ -1905,6 +2002,17 @@ async def resolve_duplicate_and_upload(
                 }
             )
 
+        # Fetch tenant name for readable MinIO folder naming
+        _version_company_name = None
+        try:
+            from app.models.tenant import Tenant as _T
+            _tn3 = await main_db.execute(
+                select(_T.name).where(_T.id == current_user.tenant_id)
+            )
+            _version_company_name = _tn3.scalar_one_or_none()
+        except Exception:
+            pass
+
         # Upload as new version (linked to existing resume)
         resume_data, resume_id = await resume_service.upload_resume_version(
             tenant_id=current_user.tenant_id,
@@ -1914,6 +2022,7 @@ async def resolve_duplicate_and_upload(
             parent_resume_id=existing_resume_id,
             folder_id=folder_id or existing.folder_id,
             database_name=current_user.database_name,
+            tenant_name=_version_company_name,
         )
 
     # Track usage (already using main_db - correct)
@@ -1949,7 +2058,10 @@ async def resolve_duplicate_and_upload(
     # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
     try:
         from app.services.unit_pool import UnitPoolService
+        from app.middleware.unit_visibility import get_user_team
         pool_service = UnitPoolService(main_db)
+        # Team-Level Usage Visibility: Look up user's team
+        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
         await pool_service._log_consumption(
             tenant_id=current_user.tenant_id,
             unit_type="RU",
@@ -1958,6 +2070,8 @@ async def resolve_duplicate_and_upload(
             user_id=current_user.id,
             user_email=current_user.email,
             user_name=current_user.name,
+            team_id=_user_team["team_id"] if _user_team else None,
+            team_name=_user_team["team_name"] if _user_team else None,
             entity_type="resume",
             entity_id=resume_id,
             entity_name=existing.candidate_name or file.filename,
@@ -1992,6 +2106,30 @@ async def resolve_duplicate_and_upload(
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
+
+    # Activity log: version created or overwritten to control plane
+    from app.services.activity_logging import log_resume_version_created, log_resume_overwritten
+    if action == 'version':
+        log_resume_version_created(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            existing_resume_id=str(existing_resume_id),
+            version_number=resume_data.get("version"),
+        )
+    elif action == 'overwrite':
+        log_resume_overwritten(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            old_file_name=existing.file_name,
+        )
 
     return resume_data
 
@@ -2154,6 +2292,18 @@ async def delete_resume(
             detail="Resume not found or cannot be deleted",
         )
 
+    # Refund 1 RU unit for the deleted resume (fire-and-forget, won't block deletion)
+    try:
+        await track_resume_delete(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            user_id=current_user.id,
+        )
+        print(f"[RESUME-DELETE] Refunded 1 RU unit for resume {resume_id}")
+    except Exception as refund_err:
+        print(f"[RESUME-DELETE] Failed to refund unit for resume {resume_id}: {refund_err}")
+
     # Audit logging for resume deletion
     from app.services.audit import AuditService
     from app.models.audit import AuditAction
@@ -2287,7 +2437,8 @@ async def download_resume(
     Download/preview the resume file.
     Opens inline in browser for preview.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
 
     resume_service = ResumeService(db)
@@ -2303,7 +2454,8 @@ async def download_resume(
         )
 
     # Get filename for content disposition
-    filename = os.path.basename(file_path)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    filename = resume.file_name if resume and resume.file_name else os.path.basename(file_path)
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
@@ -2333,6 +2485,22 @@ async def download_resume(
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
+
+    # For MinIO paths, read the file content and stream it
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type=content_type,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            }
+        )
 
     # Return file with attachment disposition to force download with original extension
     # CORS FIX: Add CORS headers for cross-origin downloads
@@ -2377,7 +2545,8 @@ async def preview_resume(
     """
     Preview resume file - converts DOCX/DOC to PDF for inline viewing.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
     import subprocess
     import tempfile
@@ -2401,11 +2570,34 @@ async def preview_resume(
     if not file_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
+            detail=f"Resume file not found. Stored path: {resume.file_path}",
         )
 
-    filename = os.path.basename(file_path)
+    filename = resume.file_name if resume.file_name else os.path.basename(file_path)
     ext = os.path.splitext(filename)[1].lower()
+
+    # For MinIO paths, download content first then write to temp file for processing
+    storage_helper = get_storage_helper()
+    if file_path.startswith("s3://"):
+        file_content = storage_helper.read_file(file_path)
+        # If already PDF, stream directly
+        if ext == ".pdf":
+            return RawResponse(
+                content=file_content,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"inline; filename=\"{filename}\"",
+                    "Content-Type": "application/pdf",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                }
+            )
+        # For DOCX/DOC, write to temp file so LibreOffice can convert it
+        temp_dir = tempfile.mkdtemp()
+        file_path = os.path.join(temp_dir, filename)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
 
     # If already PDF, return directly
     if ext == ".pdf":
@@ -2641,6 +2833,7 @@ async def semantic_search_resumes(
     query: str = Query(..., description="Job description or search query"),
     num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Search resumes using AI-powered semantic search.
@@ -2660,6 +2853,9 @@ async def semantic_search_resumes(
             tenant_id=str(current_user.tenant_id),
             num_results=num_results,
         )
+
+        results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
+
         return result
     except Exception as e:
         raise HTTPException(

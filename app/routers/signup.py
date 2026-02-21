@@ -622,6 +622,8 @@ async def complete_registration(
             )
 
         # After successful registration, create tables and copy admin user
+        tenant_row = None
+        tenant_uuid = None
         try:
             data = response.json()
             tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
@@ -821,76 +823,48 @@ async def complete_registration(
                                     await tenant_db.commit()
                                     print(f"[SIGNUP] Updated company_settings with selected plan (payment pending)")
 
-                                # Log audit entry for paid signup (payment pending)
-                                try:
-                                    # Get admin user ID for audit log
-                                    user_result = await tenant_db.execute(
-                                        text("SELECT id FROM users WHERE email = :email LIMIT 1"),
-                                        {"email": admin_email}
-                                    )
-                                    user_row = user_result.fetchone()
-
-                                    if user_row:
-                                        user_id = user_row[0]
-                                        from app.services.audit import log_audit
-                                        from app.models.audit import AuditAction
-                                        await log_audit(
-                                            db=tenant_db,
-                                            tenant_id=tenant_uuid,
-                                            user_id=user_id,
-                                            action=AuditAction.TENANT_SIGNUP,
-                                            entity_type="subscription",
-                                            entity_id=tenant_uuid,
-                                            details={
-                                                "event": "tenant_signup",
-                                                "signup_type": "paid",
-                                                "plan_id": selected_plan_id,
-                                                "plan_name": plan_data.get("plan_name", "Unknown"),
-                                                "plan_tier": plan_data.get("plan_tier", "STANDARD"),
-                                                "billing_interval": billing_interval,
-                                                "plan_price": total_amount,
-                                                "currency": plan_data.get("currency", "INR"),
-                                                "payment_status": "pending",
-                                                "admin_email": admin_email,
-                                                "admin_name": admin_name,
-                                                "company_name": actual_company_name,
-                                                "source": "complete_registration",
-                                            },
-                                            auto_commit=True,
+                                    # Log audit entry for paid signup (payment pending)
+                                    try:
+                                        # Get admin user ID for audit log
+                                        user_result = await tenant_db.execute(
+                                            text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                                            {"email": admin_email}
                                         )
-                                        logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
+                                        user_row = user_result.fetchone()
 
-                                        # Create welcome notification for paid signup
-                                        try:
-                                            from app.services.notification import NotificationService
-                                            notification_service = NotificationService(tenant_db)
-                                            notification_id = await notification_service.create_notification(
+                                        if user_row:
+                                            user_id = user_row[0]
+                                            from app.services.audit import log_audit
+                                            from app.models.audit import AuditAction
+                                            await log_audit(
+                                                db=tenant_db,
                                                 tenant_id=tenant_uuid,
                                                 user_id=user_id,
-                                                title="Welcome to TalentFlow!",
-                                                message=f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
-                                                type="info",
-                                                category="billing",
-                                                action_label="Complete Payment",
-                                                action_url="/subscription/current-plan",
+                                                action=AuditAction.TENANT_SIGNUP,
+                                                entity_type="subscription",
+                                                entity_id=tenant_uuid,
+                                                details={
+                                                    "event": "tenant_signup",
+                                                    "signup_type": "paid",
+                                                    "plan_id": selected_plan_id,
+                                                    "plan_name": plan_data.get("plan_name", "Unknown"),
+                                                    "plan_tier": plan_data.get("plan_tier", "STANDARD"),
+                                                    "billing_interval": billing_interval,
+                                                    "plan_price": total_amount,
+                                                    "currency": plan_data.get("currency", "INR"),
+                                                    "payment_status": "pending",
+                                                    "admin_email": admin_email,
+                                                    "admin_name": admin_name,
+                                                    "company_name": actual_company_name,
+                                                    "source": "complete_registration",
+                                                },
+                                                auto_commit=True,
                                             )
-                                            logger.info(f"[SIGNUP] Created paid signup notification for user {user_id}")
+                                            logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
 
-                                            # Broadcast via WebSocket for real-time update
-                                            await ws_manager.broadcast_notification(
-                                                user_id=str(user_id),
-                                                notification_data={
-                                                    "id": str(notification_id),
-                                                    "title": "Welcome to TalentFlow!",
-                                                    "message": f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
-                                                    "type": "info",
-                                                    "category": "billing",
-                                                }
-                                            )
-                                        except Exception as notif_err:
-                                            logger.warning(f"[SIGNUP] Failed to create paid signup notification: {notif_err}")
-                                except Exception as audit_err:
-                                    logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
+                                            # Welcome notification created on first dashboard login (see POST /notifications/welcome)
+                                    except Exception as audit_err:
+                                        logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
 
                                 logger.info(f"Plan selection stored for tenant {tenant_id_str}, awaiting payment")
                                 print(f"[SIGNUP] Plan selection stored, awaiting payment")
@@ -923,8 +897,8 @@ async def complete_registration(
         await db.commit()
         logger.info(f"Cleaned up pending registration for {email_lower}")
 
-        # Send dashboard activation notification for trial signups
-        # (Paid signups will get notification after payment processing)
+        # Welcome notification created on first dashboard login (see POST /notifications/welcome)
+        # Log audit entry for trial signup
         if not is_paid_signup and tenant_row and tenant_row[0]:
             try:
                 from app.tenant_db import TenantDatabaseManager
@@ -944,32 +918,6 @@ async def complete_registration(
 
                     if user_row:
                         user_id = user_row[0]
-                        notification_service = NotificationService(tenant_db)
-                        notification_id = await notification_service.create_notification(
-                            tenant_id=tenant_uuid,
-                            user_id=user_id,
-                            title="Welcome to TalentFlow!",
-                            message="Your free trial account is now active. Start exploring our features!",
-                            type="success",
-                            category="system",
-                            action_label="Get Started",
-                            action_url="/dashboard",
-                        )
-                        logger.info(f"[SIGNUP] Created trial activation notification for user {user_id}")
-
-                        # Broadcast via WebSocket for real-time update
-                        await ws_manager.broadcast_notification(
-                            user_id=str(user_id),
-                            notification_data={
-                                "id": str(notification_id),
-                                "title": "Welcome to TalentFlow!",
-                                "message": "Your free trial account is now active. Start exploring our features!",
-                                "type": "success",
-                                "category": "system",
-                            }
-                        )
-
-                        # Log audit entry for trial signup (Usage & Billing visibility)
                         try:
                             from app.services.audit import log_audit
                             from app.models.audit import AuditAction
@@ -996,10 +944,8 @@ async def complete_registration(
                             logger.info(f"[SIGNUP] Logged tenant_signup audit for trial")
                         except Exception as audit_err:
                             logger.warning(f"[SIGNUP] Audit log failed (non-fatal): {audit_err}")
-
-            except Exception as notif_err:
-                logger.warning(f"[SIGNUP] Failed to create trial activation notification: {notif_err}")
-                # Don't fail signup if notification fails
+            except Exception as audit_setup_err:
+                logger.warning(f"[SIGNUP] Trial audit log setup failed (non-fatal): {audit_setup_err}")
 
         # Return success with tokens and purchase info
         try:
@@ -1040,11 +986,132 @@ async def complete_registration(
         )
 
 
+class CreateOrderRequest(BaseModel):
+    """Request to create a Razorpay order for signup payment"""
+    tenant_id: str
+    plan_id: int
+    billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+
+
+@router.post("/create-order")
+async def create_signup_order(
+    request_body: CreateOrderRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a Razorpay order for signup payment.
+    Returns order_id, amount, currency, and key_id for the frontend to open checkout.
+    """
+    import uuid as uuid_module
+    from sqlalchemy import text
+
+    tenant_id = request_body.tenant_id
+    plan_id = request_body.plan_id
+
+    print(f"[SIGNUP-ORDER] Creating order for tenant {tenant_id}, plan {plan_id}")
+
+    try:
+        # Verify tenant exists
+        from uuid import UUID as PyUUID
+        try:
+            tenant_uuid = PyUUID(tenant_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid tenant ID")
+
+        result = await db.execute(
+            text("SELECT id, status FROM tenants WHERE id = :id"),
+            {"id": tenant_uuid}
+        )
+        tenant_row = result.fetchone()
+        if not tenant_row:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+
+        # Get plan details from Admin API
+        plan_data = None
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
+                plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
+                if plans_response.status_code == 200:
+                    api_data = plans_response.json()
+                    data_obj = api_data.get("data") if api_data else None
+                    if data_obj is None:
+                        data_obj = {}
+                    plans_list = data_obj.get("plans") if isinstance(data_obj, dict) else []
+                    if plans_list is None:
+                        plans_list = []
+
+                    for grouped_plan in plans_list:
+                        if not grouped_plan or not isinstance(grouped_plan, dict):
+                            continue
+                        billing_options = grouped_plan.get("billing_options") or {}
+                        monthly_plan = billing_options.get("monthly") or {}
+                        annual_plan = billing_options.get("annual") or {}
+
+                        if monthly_plan.get("id") == plan_id:
+                            plan_data = dict(monthly_plan)
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            break
+                        elif annual_plan.get("id") == plan_id:
+                            plan_data = dict(annual_plan)
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            break
+        except Exception as e:
+            logger.error(f"Error fetching plans: {e}")
+
+        if not plan_data:
+            raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found")
+
+        total_amount = int(plan_data.get("base_price", 0))
+        if total_amount <= 0:
+            raise HTTPException(status_code=400, detail="Plan has no price set")
+
+        # Convert to paise (INR smallest unit)
+        amount_paise = total_amount * 100
+        currency = plan_data.get("currency", "INR")
+        receipt = f"signup_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
+
+        # Create Razorpay order
+        from app.services.razorpay_service import get_razorpay_service
+        rz = get_razorpay_service()
+        order = rz.create_order(
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt=receipt,
+            notes={
+                "tenant_id": tenant_id,
+                "plan_id": str(plan_id),
+                "billing_interval": request_body.billing_interval,
+                "flow": "signup",
+            },
+        )
+
+        print(f"[SIGNUP-ORDER] Created order {order['id']} for {amount_paise} paise")
+
+        return {
+            "order_id": order["id"],
+            "amount": amount_paise,
+            "currency": currency,
+            "key_id": rz.key_id,
+            "plan_name": plan_data.get("plan_name"),
+            "plan_id": plan_id,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error creating order: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to create payment order: {str(e)}")
+
+
 class SignupPaymentRequest(BaseModel):
     """Payment request during signup flow"""
     tenant_id: str
     plan_id: int
     billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+    # Razorpay payment fields
+    razorpay_payment_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
 
 
 @router.post("/process-payment")
@@ -1174,8 +1241,44 @@ async def process_signup_payment(
         now = datetime.utcnow()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
         invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
-        stripe_payment_intent = f"pi_{uuid_module.uuid4().hex[:24]}"
         total_amount = int(plan_data.get("base_price", 0))
+
+        # Razorpay payment verification
+        razorpay_payment_id = request_body.razorpay_payment_id
+        razorpay_order_id = request_body.razorpay_order_id
+        razorpay_signature = request_body.razorpay_signature
+
+        if razorpay_payment_id and razorpay_order_id and razorpay_signature:
+            # Verify Razorpay signature (CRITICAL security check)
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            is_valid = rz.verify_payment_signature(
+                order_id=razorpay_order_id,
+                payment_id=razorpay_payment_id,
+                signature=razorpay_signature,
+            )
+            if not is_valid:
+                await log_signup_audit(
+                    db=db,
+                    action=AuditAction.PAYMENT_FAILED,
+                    tenant_id=tenant_id,
+                    details={
+                        "error_code": "SIGNATURE_VERIFICATION_FAILED",
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_id": razorpay_payment_id,
+                    },
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment verification failed. Signature is invalid."
+                )
+            payment_ref = razorpay_payment_id
+            print(f"[SIGNUP-PAYMENT] Razorpay signature verified: {razorpay_payment_id}")
+        else:
+            # Fallback for backward compatibility (test/dev mode)
+            payment_ref = f"pay_{uuid_module.uuid4().hex[:24]}"
+            razorpay_order_id = None
+            print(f"[SIGNUP-PAYMENT] No Razorpay fields, using generated ref: {payment_ref}")
 
         # Update tenant's plan in landlord database
         await db.execute(
@@ -1204,7 +1307,7 @@ async def process_signup_payment(
                         "billing_interval": billing_interval,
                         "payment_amount": total_amount,
                         "payment_currency": plan_data.get("currency", "INR"),
-                        "payment_intent_id": stripe_payment_intent,
+                        "payment_intent_id": payment_ref,
                         "invoice_number": invoice_number,
                         "status": "active",
                     },
@@ -1347,7 +1450,7 @@ async def process_signup_payment(
                         "total_amount": total_amount,
                         "currency": plan_data.get("currency", "INR"),
                         "invoice_number": invoice_number,
-                        "payment_intent_id": stripe_payment_intent,
+                        "payment_intent_id": payment_ref,
                         "source": "signup_payment",
                     }
                     await tenant_db.execute(
@@ -1424,7 +1527,8 @@ async def process_signup_payment(
             "total_amount": total_amount,
             "currency": plan_data.get("currency", "INR"),
             "invoice_number": invoice_number,
-            "payment_intent_id": stripe_payment_intent,
+            "razorpay_payment_id": payment_ref,
+            "razorpay_order_id": razorpay_order_id,
         }
 
     except HTTPException:

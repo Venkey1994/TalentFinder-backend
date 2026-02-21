@@ -2,7 +2,7 @@
 Assessment Schemas
 """
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional, List
+from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
@@ -63,7 +63,7 @@ class AssessmentUpdate(BaseModel):
 class AssessmentResponse(BaseModel):
     id: UUID
     tenant_id: UUID
-    jd_id: UUID
+    jd_id: Optional[UUID] = None  # Can be None if the linked JD was deleted (FK uses SET NULL)
     jd_title: str
     jd_short_id: Optional[str] = None  # JD's short ID like "JD-001"
     jd_version: Optional[int] = None  # JD version number when assessment was created
@@ -92,6 +92,12 @@ class AssessmentResponse(BaseModel):
     coding_languages: List[str] = []
 
     proctoring_enabled: bool = True
+
+    # JD-extracted metadata
+    jd_experience_level: Optional[str] = None  # junior, mid, senior, lead, expert
+    jd_complexity: Optional[str] = None         # low, medium, high, expert
+    jd_primary_domain: Optional[str] = None     # Primary industry/domain
+    jd_skill_depth: Optional[List[Any]] = None  # Must-have skills snapshot
 
     status: AssessmentStatus
     published_at: Optional[datetime] = None
@@ -156,6 +162,7 @@ class InvitationResponse(BaseModel):
     candidate_email: str
     candidate_phone: Optional[str] = None  # Phone number
     invite_source: Optional[str] = None  # Source of invitation
+    candidate_display_id: Optional[str] = None  # Per-tenant candidate ID (CID-01, CID-02, ...)
     resume_id: Optional[UUID] = None
 
     invitation_token: UUID
@@ -271,11 +278,14 @@ class AssessmentAttemptResponse(BaseModel):
     candidate_email: str
     candidate_phone: Optional[str] = None
     invite_source: Optional[str] = None
+    candidate_display_id: Optional[str] = None  # Per-tenant candidate ID (CID-01, CID-02, ...)
     assessment_title: str
     jd_title: str
 
+    sent_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
     time_spent_seconds: Optional[int] = None
 
     # Section Scores (Percentages 0-100)

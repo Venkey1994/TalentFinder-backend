@@ -32,6 +32,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_client_ip
 from app.utils.privacy import mask_email, mask_candidate_name
+from app.services.assessment import generate_candidate_display_id
 
 # Import agents
 from app.agents.question_generator import (
@@ -251,6 +252,7 @@ class PreviousAnswer(BaseModel):
     text_response: Optional[str] = None
     selected_options: Optional[List[str]] = None
     code_submission: Optional[str] = None
+    language: Optional[str] = None  # Coding language used (python, java, etc.)
     is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
@@ -1040,6 +1042,20 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             assessment = invitation.assessment
             jd = assessment.job_description if assessment else None
 
+            # Validate candidate name and role query params (anti-tampering)
+            from urllib.parse import unquote
+            param_c = request.query_params.get("c")
+            param_r = request.query_params.get("r")
+            if param_c is not None:
+                decoded_name = unquote(param_c).strip()
+                if decoded_name.lower() != (invitation.candidate_name or "").strip().lower():
+                    raise HTTPException(status_code=403, detail="Access denied: invalid invitation link")
+            if param_r is not None:
+                decoded_role = unquote(param_r).strip()
+                jd_title = jd.title.strip() if jd and jd.title else ""
+                if decoded_role.lower() != jd_title.lower():
+                    raise HTTPException(status_code=403, detail="Access denied: invalid invitation link")
+
             # Check expiration
             is_expired = False
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
@@ -1093,6 +1109,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # If attempt is marked completed but candidate never answered any questions,
             # this was a false completion (e.g., from a bug or error during previous flow).
             # Auto-reset so the candidate can actually take the assessment.
+            #
+            # IMPORTANT: Only reset if questions were NEVER generated (has_questions=False).
+            # If questions were generated but none answered, the candidate opened the
+            # assessment and the timer expired — that is a LEGITIMATE completion and
+            # must NOT be reset.
             if attempt and attempt.completed_at and attempt_status == "completed":
                 answered_check = await db.execute(
                     select(AssessmentQuizAns)
@@ -1108,8 +1129,8 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 )
                 has_any_answer = answered_check.scalar_one_or_none() is not None
 
-                if not has_any_answer:
-                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given, resetting")
+                if not has_any_answer and not has_questions:
+                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given and no questions generated, resetting")
                     # Reset the attempt - clear completion and start markers
                     attempt.completed_at = None
                     attempt.time_spent_seconds = None
@@ -1353,8 +1374,8 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             invitation.consent_accepted_at = datetime.utcnow()
             invitation.consent_ip = ip_address
 
-            # Update status to opened if pending
-            if invitation.status == InvitationStatus.PENDING:
+            # Update status to opened if pending or sent
+            if invitation.status in (InvitationStatus.PENDING, InvitationStatus.SENT):
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 
@@ -1770,12 +1791,20 @@ async def _generate_questions_background(
                     questions_generated_at=datetime.utcnow(),
                     ai_model_version=generated_data.get("ai_model_version"),
                     ai_generation_params={
+                        "jd_id": str(jd.id) if jd else None,
                         "jd_title": jd_input.get("title"),
+                        "experience_level": jd_input.get("job_level") or f"{jd_input.get('experience_min', 0)}-{jd_input.get('experience_max', 0)} years",
                         "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                        "total_questions_generated": stored_count,
                         "rounds_config": [
-                            {"type": r.get("type"), "weightage": r.get("weightage_percent")}
+                            {
+                                "type": r.get("type"),
+                                "weightage": r.get("weightage_percent"),
+                                "topics": r.get("suggested_topics", []),
+                            }
                             for r in assessment_config_input.get("rounds", [])
                         ],
+                        "generation_timestamp": datetime.utcnow().isoformat(),
                     }
                 )
             )
@@ -2291,6 +2320,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 invitation.status = InvitationStatus.STARTED
                 invitation.started_at = datetime.utcnow()
 
+                # Generate candidate display ID (CID-01, CID-02, ...)
+                if not invitation.candidate_display_id:
+                    seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                    invitation.candidate_seq_no = seq_no
+                    invitation.candidate_display_id = display_id
+
                 # AS-27: Log audit trail for assessment start (before commit)
                 # GDPR/DPDP Compliance: Mask candidate PII in audit logs
                 await log_audit(
@@ -2556,6 +2591,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             invitation.status = InvitationStatus.STARTED
             invitation.started_at = datetime.utcnow()
 
+            # Generate candidate display ID (CID-01, CID-02, ...)
+            if not invitation.candidate_display_id:
+                seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                invitation.candidate_seq_no = seq_no
+                invitation.candidate_display_id = display_id
+
             await db.commit()
 
             # Trigger Question Generation Agent
@@ -2675,18 +2716,39 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         db.add(quiz_ans)
                         total_questions += 1
 
-                # Update attempt with total questions using direct SQL to avoid stale data issues
+                # Update attempt with total questions and AI audit trail
                 attempt_id = attempt.id  # Save ID before any operations
                 print(f"[CANDIDATE] Updating attempt {attempt_id} with {total_questions} questions")
 
+                # AS-09/AS-83: Store AI model version and generation params for audit
                 await db.execute(
                     update(AssessmentAttempt)
                     .where(AssessmentAttempt.id == attempt_id)
-                    .values(total_questions=total_questions)
+                    .values(
+                        total_questions=total_questions,
+                        questions_generated_at=datetime.utcnow(),
+                        ai_model_version=generated_data.get("ai_model_version"),
+                        ai_generation_params={
+                            "jd_id": str(jd.id) if jd else None,
+                            "jd_title": jd_input.get("title"),
+                            "experience_level": jd_input.get("job_level") or f"{jd_input.get('experience_min', 0)}-{jd_input.get('experience_max', 0)} years",
+                            "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                            "total_questions_generated": total_questions,
+                            "rounds_config": [
+                                {
+                                    "type": r.get("type"),
+                                    "weightage": r.get("weightage_percent"),
+                                    "topics": r.get("suggested_topics", []),
+                                }
+                                for r in assessment_config_input.get("rounds", [])
+                            ],
+                            "generation_timestamp": datetime.utcnow().isoformat(),
+                        }
+                    )
                 )
                 await db.commit()
 
-                print(f"[CANDIDATE] Successfully stored {total_questions} questions for attempt {attempt_id}")
+                print(f"[CANDIDATE] Successfully stored {total_questions} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
 
             except Exception as agent_error:
                 import traceback
@@ -2856,6 +2918,11 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                 if requested_question_number <= len(all_questions):
                     question = all_questions[requested_question_number - 1]
                     overall_question_number = requested_question_number
+
+                    # Update attempt tracking so page refresh returns to this question
+                    attempt.current_question_index = question.question_order - 1
+                    attempt.current_round = question.round_type
+                    await db.commit()
                 else:
                     raise HTTPException(status_code=404, detail="Question not found")
             else:
@@ -2873,30 +2940,47 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
 
                 if not question:
                     # No more questions in current round or questions not generated yet
-                    # Check if ANY questions exist for this attempt
-                    any_question_result = await db.execute(
+                    # This can happen when auto-save (draft) advanced the tracking index
+                    # past the last question in the round (e.g., last coding question)
+
+                    # First, try to get the LAST question in the current round
+                    # This handles the case where candidate refreshes after auto-save on the last question
+                    last_in_round_result = await db.execute(
                         select(AssessmentQuizAns)
-                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == attempt.current_round,
+                        )
+                        .order_by(AssessmentQuizAns.question_order.desc())
                         .limit(1)
                     )
-                    any_question = any_question_result.scalar_one_or_none()
+                    question = last_in_round_result.scalar_one_or_none()
 
-                    if not any_question:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Questions not yet generated. Please restart the assessment."
-                        )
-                    else:
-                        # Questions exist but current round/index is invalid - reset to first question
-                        first_question_result = await db.execute(
+                    if not question:
+                        # No questions in current round - check if ANY questions exist
+                        any_question_result = await db.execute(
                             select(AssessmentQuizAns)
                             .where(AssessmentQuizAns.attempt_id == attempt.id)
-                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                             .limit(1)
                         )
-                        question = first_question_result.scalar_one_or_none()
-                        if not question:
-                            raise HTTPException(status_code=400, detail="No questions available")
+                        any_question = any_question_result.scalar_one_or_none()
+
+                        if not any_question:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Questions not yet generated. Please restart the assessment."
+                            )
+                        else:
+                            # Questions exist but current round has none - reset to first question
+                            first_question_result = await db.execute(
+                                select(AssessmentQuizAns)
+                                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                                .limit(1)
+                            )
+                            question = first_question_result.scalar_one_or_none()
+                            if not question:
+                                raise HTTPException(status_code=400, detail="No questions available")
 
                 # Get overall question number by counting questions before current one
                 # This ensures the counter doesn't reset between rounds
@@ -2939,6 +3023,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     text_response=question.candidate_answer_text,
                     selected_options=question.candidate_selected_options,
                     code_submission=question.candidate_code_submission,
+                    language=question.candidate_code_language,
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
@@ -3117,8 +3202,10 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             )
             next_question = next_question_result.scalar_one_or_none()
 
-            # Only update current tracking if answering a new question (not editing)
-            if not is_editing_previous:
+            # Only update current tracking if submitting (locking) a new answer, NOT on draft saves
+            # Draft auto-saves should not advance the tracking index, otherwise
+            # refreshing the page would skip to the next question
+            if not is_editing_previous and should_lock:
                 attempt.current_question_index = question.question_order
                 attempt.current_round = question.round_type
 
@@ -3155,8 +3242,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     )
                     next_question = next_question_result.scalar_one_or_none()
 
-                    # Only update tracking if this is a new answer (not editing previous)
-                    if not is_editing_previous:
+                    # Only update tracking if submitting (locking) a new answer, NOT on draft saves
+                    if not is_editing_previous and should_lock:
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
                         round_end_times[question.round_type] = datetime.utcnow().isoformat()
@@ -3172,8 +3259,13 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         round_start_times[next_round] = datetime.utcnow().isoformat()
                         attempt.round_start_times = round_start_times
                 else:
-                    # All rounds completed - only mark as complete if not editing
-                    if not is_editing_previous:
+                    # All rounds completed - only mark as complete if:
+                    # 1. Not editing a previous answer
+                    # 2. Answer is explicitly submitted (locked), NOT a draft/auto-save
+                    # Draft saves (is_draft=True) should never complete the assessment
+                    # This prevents browser refresh from showing "completed" when candidate
+                    # is still working on the last question
+                    if not is_editing_previous and should_lock:
                         assessment_completed = True
 
                         # Mark round end time
@@ -3746,6 +3838,32 @@ async def run_background_scoring(
                     await db.commit()
                     print(f"[BACKGROUND_SCORING] Created fallback error result for attempt {attempt_id}")
 
+                    # Log scoring failure to audit trail
+                    try:
+                        assessment_for_audit = await db.execute(
+                            select(Assessment).where(Assessment.id == assessment_id)
+                        )
+                        assessment_obj = assessment_for_audit.scalar_one_or_none()
+                        if assessment_obj:
+                            await log_audit(
+                                db=db,
+                                tenant_id=assessment_obj.tenant_id,
+                                user_id=assessment_obj.created_by,
+                                action=AuditAction.SCORING_FAILED,
+                                entity_type="assessment_attempt",
+                                entity_id=attempt_id,
+                                details={
+                                    "assessment_id": str(assessment_id),
+                                    "attempt_id": str(attempt_id),
+                                    "error": str(scoring_error)[:500],
+                                    "retries_exhausted": max_task_retries,
+                                    "status": "manual_review_required",
+                                },
+                                auto_commit=True,
+                            )
+                    except Exception as audit_err:
+                        print(f"[BACKGROUND_SCORING] Failed to log scoring failure to audit: {audit_err}")
+
             except Exception as fallback_error:
                 print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
@@ -4192,6 +4310,34 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             print(f"[UNIT-TRACKING] ========================================")
 
             if units_to_deduct > 0:
+                # Look up inviter's team for consumption tracking
+                _cand_team_id = None
+                _cand_team_name = None
+                try:
+                    from app.middleware.unit_visibility import get_user_team
+                    from app.tenant_db import TenantDatabaseManager
+                    from app.models.tenant import Tenant
+                    from sqlalchemy import select as sa_select
+                    tenant_info_result = await db.execute(
+                        sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
+                    )
+                    _tenant_obj = tenant_info_result.scalar_one_or_none()
+                    if _tenant_obj and _tenant_obj.database_name:
+                        _inviter_id = invitation.invited_by or invitation.tenant_id
+                        async with TenantDatabaseManager.get_tenant_session_with_schema(
+                            database_name=_tenant_obj.database_name,
+                            schema_name=_tenant_obj.schema_name,
+                            database_host=_tenant_obj.database_host,
+                            database_port=_tenant_obj.database_port,
+                            isolation_type=_tenant_obj.isolation_type or "DATABASE",
+                        ) as _tenant_session:
+                            _inviter_team = await get_user_team(_tenant_session, invitation.tenant_id, _inviter_id)
+                            if _inviter_team:
+                                _cand_team_id = _inviter_team["team_id"]
+                                _cand_team_name = _inviter_team["team_name"]
+                except Exception as _team_err:
+                    print(f"[UN04] Warning: Could not look up team for assessment inviter: {_team_err}")
+
                 # Use landlord DB for unit consumption (unit pools are in landlord DB)
                 async with AsyncSessionLocal() as landlord_db:
                     try:
@@ -4205,6 +4351,8 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                             candidate_email=invitation.candidate_email,
                             completion_percentage=completion_percentage,
                             units_to_deduct=units_to_deduct,
+                            team_id=_cand_team_id,
+                            team_name=_cand_team_name,
                         )
 
                         if unit_consumed:
@@ -4313,27 +4461,38 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 )
             )
 
-            # AS-27: Log audit trail for assessment completion
+            # AS-27: Log audit trail for assessment submission
             # GDPR/DPDP Compliance: Mask candidate PII in audit logs
-            await log_audit(
-                db=db,
-                tenant_id=invitation.tenant_id,
-                user_id=None,  # Candidate has no user_id
-                action=AuditAction.ASSESSMENT_COMPLETE,
-                entity_type="assessment_attempt",
-                entity_id=attempt.id,
-                details={
-                    "assessment_id": str(invitation.assessment_id),
-                    "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                    "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
-                    "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
-                    "time_spent_seconds": attempt.time_spent_seconds,
-                    "questions_answered": attempt.current_question_index or 0,
-                },
-                ip_address=get_client_ip(request),
-                user_agent=request.headers.get("user-agent"),
-                auto_commit=False,  # Flush only, will be committed when context exits
-            )
+            try:
+                total_units_consumed = float(invitation.units_consumed_amount or 0)
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,  # Candidate has no user_id
+                    action=AuditAction.ASSESSMENT_COMPLETE,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
+                    details={
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": assessment.title if assessment else "Unknown",
+                        "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                        "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
+                        "assessment_status": "completed",
+                        "end_time": attempt.completed_at.isoformat() if attempt.completed_at else None,
+                        "time_spent_seconds": attempt.time_spent_seconds,
+                        "completion_percentage": round(completion_percentage, 2),
+                        "questions_answered": answered_questions,
+                        "total_questions": total_questions,
+                        "units_deducted": total_units_consumed,
+                        "unit_type": "AS",
+                        "scores_captured": False,  # Scoring is async — scores not yet available
+                    },
+                    ip_address=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    auto_commit=True,  # Must commit — no further db.commit() in this block
+                )
+            except Exception as audit_err:
+                print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
 
             print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT FINISHED SUCCESSFULLY ==========")
             print(f"[UNIT-TRACKING] Assessment completion flow finished")
@@ -4843,7 +5002,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 severity = "medium"
             elif event.event_type in ["camera_disabled", "microphone_disabled", "screen_share_stopped"]:
                 severity = "high"
-            elif event.event_type in ["camera_obstructed", "multiple_voices"]:
+            elif event.event_type in ["camera_obstructed", "multiple_voices", "multiple_faces"]:
                 severity = "high"
             elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 severity = "high"
@@ -4905,7 +5064,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             # New proctoring events
-            elif event.event_type in ["voice_detected", "multiple_voices"]:
+            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,

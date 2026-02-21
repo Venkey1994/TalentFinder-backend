@@ -1099,6 +1099,10 @@ async def get_assessment(
         coding_topics=assessment.coding_topics or [],
         coding_languages=assessment.coding_languages or [],
         proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        jd_experience_level=getattr(assessment, 'jd_experience_level', None),
+        jd_complexity=getattr(assessment, 'jd_complexity', None),
+        jd_primary_domain=getattr(assessment, 'jd_primary_domain', None),
+        jd_skill_depth=getattr(assessment, 'jd_skill_depth', None) or [],
         status=assessment.status,
         published_at=assessment.published_at,
         invitations_count=invitations_count,
@@ -2130,6 +2134,7 @@ async def invite_candidate(
             entity_id=invitation.id,
             details={
                 "assessment_id": str(assessment_id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
                 "assessment_title": assessment.title,
                 "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                 "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
@@ -2164,6 +2169,7 @@ async def invite_candidate(
         candidate_email=invitation.candidate_email,
         candidate_phone=invitation.candidate_phone,
         invite_source=invitation.invite_source,
+        candidate_display_id=invitation.candidate_display_id,
         resume_id=invitation.resume_id,
         invitation_token=invitation.invitation_token,
         invitation_link=f"/assessment/take/{invitation.invitation_token}",
@@ -2182,6 +2188,7 @@ async def invite_candidate(
 async def bulk_invite_candidates(
     assessment_id: UUID,
     request: BulkInvitationCreate,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2253,6 +2260,37 @@ async def bulk_invite_candidates(
         expiry_days=request.expiry_days or 7,
     )
 
+    # AS-27: Log audit trail for bulk invitation
+    # GDPR/DPDP Compliance: Mask candidate PII in audit logs
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_INVITE,
+            entity_type="assessment_invitation_bulk",
+            entity_id=assessment_id,
+            details={
+                "assessment_id": str(assessment_id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
+                "assessment_title": assessment.title,
+                "candidate_count": len(invitations),
+                "candidates": [
+                    {
+                        "email": mask_email(inv.candidate_email),
+                        "name": mask_candidate_name(inv.candidate_name),
+                    }
+                    for inv in invitations
+                ],
+                "invited_by": str(current_user.id),
+            },
+            ip_address=get_client_ip(http_request),
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log bulk invite: {e}")
+
     # Build proper responses with assessment_title
     return [
         InvitationResponse(
@@ -2261,6 +2299,7 @@ async def bulk_invite_candidates(
             assessment_title=assessment.title,
             candidate_name=inv.candidate_name,
             candidate_email=inv.candidate_email,
+            candidate_display_id=inv.candidate_display_id,
             resume_id=inv.resume_id,
             invitation_token=inv.invitation_token,
             invitation_link=f"/assessment/take/{inv.invitation_token}",
@@ -2427,6 +2466,7 @@ async def list_invitations(
                 assessment_title=assessment_title,
                 candidate_name=inv.candidate_name,
                 candidate_email=inv.candidate_email,
+                candidate_display_id=inv.candidate_display_id,
                 resume_id=inv.resume_id,
                 invitation_token=inv.invitation_token,
                 invitation_link=f"/assessment/take/{inv.invitation_token}",
@@ -2538,6 +2578,7 @@ async def resend_invitation(
         candidate_email=invitation.candidate_email,
         candidate_phone=invitation.candidate_phone,
         invite_source=invitation.invite_source,
+        candidate_display_id=invitation.candidate_display_id,
         resume_id=invitation.resume_id,
         invitation_token=invitation.invitation_token,
         invitation_link=invitation.invitation_link,
@@ -2827,10 +2868,13 @@ async def list_assessment_results(
                 candidate_email=invitation.candidate_email,
                 candidate_phone=invitation.candidate_phone,
                 invite_source=invitation.invite_source,
+                candidate_display_id=invitation.candidate_display_id,
                 assessment_title=assessment_title,
                 jd_title=jd_title,
+                sent_at=invitation.sent_at if invitation.sent_at else None,
                 started_at=attempt.started_at if attempt else None,
                 completed_at=attempt.completed_at if attempt else None,
+                created_at=invitation.created_at if invitation.created_at else None,
                 time_spent_seconds=attempt.time_spent_seconds if attempt else None,
                 hr_score=hr_score_value,
                 technical_score=technical_score_value,
@@ -2863,6 +2907,7 @@ async def list_assessment_results(
                 "candidate_email": item.candidate_email,
                 "candidate_phone": item.candidate_phone,
                 "invite_source": item.invite_source,
+                "candidate_display_id": item.candidate_display_id,
                 "assessment_title": item.assessment_title,
                 "jd_title": item.jd_title,
                 "started_at": item.started_at.isoformat() if item.started_at else None,
@@ -2940,7 +2985,7 @@ async def export_assessment_results(
     - include_details: Include individual question responses (default: false)
     - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
                If not provided, all columns are exported.
-               Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
+               Available: cid, candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, timeline, completed, duration
 
     Filters:
     - search: Search by candidate name or email
@@ -2958,12 +3003,26 @@ async def export_assessment_results(
         enabled_columns = [col.strip() for col in columns.split(',') if col.strip()]
         logger.info(f"[EXPORT] Enabled columns for assessment {assessment_id}: {enabled_columns}")
 
+    # Fetch tenant name from landlord DB
+    tenant_name = None
+    try:
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"[EXPORT] Could not fetch tenant name: {e}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     try:
         content_type, data = await assessment_service.export_results(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
+            tenant_name=tenant_name,
             format=format.value,
             include_details=include_details,
             enabled_columns=enabled_columns,
@@ -3030,7 +3089,7 @@ async def get_result_details(
     """
     from sqlalchemy.orm import joinedload
 
-    # Get the attempt with invitation
+    # Get the attempt with invitation - try by attempt ID first
     result = await db.execute(
         select(AssessmentAttempt)
         .options(joinedload(AssessmentAttempt.invitation))
@@ -3040,6 +3099,18 @@ async def get_result_details(
         )
     )
     attempt = result.unique().scalar_one_or_none()
+
+    # Fallback: try by invitation_id (for cases where invitation_id was passed instead of attempt_id)
+    if not attempt:
+        result = await db.execute(
+            select(AssessmentAttempt)
+            .options(joinedload(AssessmentAttempt.invitation))
+            .where(
+                AssessmentAttempt.invitation_id == result_id,
+                AssessmentAttempt.assessment_id == assessment_id,
+            )
+        )
+        attempt = result.unique().scalar_one_or_none()
 
     if not attempt:
         raise HTTPException(status_code=404, detail="Result not found")
@@ -3234,6 +3305,7 @@ async def get_result_details(
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
+            "question_status": q.status or "pending",  # pending | answered | skipped | scored
         })
 
     # Build round scores
@@ -3299,6 +3371,7 @@ async def get_result_details(
         "window_blur_count": 0,
         "video_violation_count": 0,
         "voice_violation_count": 0,
+        "multiple_faces_count": 0,
         "fullscreen_exit_count": 0,
         "other_violation_count": 0,
         "total_violations": 0,
@@ -3319,7 +3392,7 @@ async def get_result_details(
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
-        'voice_detected', 'multiple_voices',
+        'voice_detected', 'multiple_voices', 'multiple_faces',
         'screenshot_attempt', 'screen_recording_attempt'
         # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
     ]
@@ -3335,6 +3408,8 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
+                # Face violations: multiple faces detected in camera
+                func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('face_violations'),
                 # Screen capture attempts (screenshot, screen recording)
                 # NOTE: fullscreen_exit removed from this count
                 func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
@@ -3352,6 +3427,7 @@ async def get_result_details(
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
+        proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0
         proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
         proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
@@ -3364,6 +3440,7 @@ async def get_result_details(
             proctoring_stats["window_blur_count"] +
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
+            proctoring_stats["multiple_faces_count"] +
             proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
@@ -3433,6 +3510,12 @@ async def get_result_details(
         "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
         "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
         "proctoring_stats": proctoring_stats,  # Violation counts
+        # AS-09/AS-83: AI Generation Audit Trail
+        "ai_generation_audit": {
+            "ai_model_version": attempt.ai_model_version,
+            "questions_generated_at": attempt.questions_generated_at.isoformat() if attempt.questions_generated_at else None,
+            "generation_params": attempt.ai_generation_params,
+        },
     }
 
 
@@ -4183,6 +4266,32 @@ async def complete_candidate_assessment(
     print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
     print(f"[UN04] Units to deduct: {units_to_deduct} AS")
 
+    # Look up assessment creator's team for consumption tracking
+    _as_team_id = None
+    _as_team_name = None
+    try:
+        from app.middleware.unit_visibility import get_user_team
+        from app.tenant_db import TenantDatabaseManager
+        from app.models.tenant import Tenant
+        tenant_info = await db.execute(
+            select(Tenant).where(Tenant.id == assessment.tenant_id)
+        )
+        tenant_obj = tenant_info.scalar_one_or_none()
+        if tenant_obj and tenant_obj.database_name:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=tenant_obj.database_name,
+                schema_name=tenant_obj.schema_name,
+                database_host=tenant_obj.database_host,
+                database_port=tenant_obj.database_port,
+                isolation_type=tenant_obj.isolation_type or "DATABASE",
+            ) as tenant_session:
+                user_team = await get_user_team(tenant_session, assessment.tenant_id, assessment.created_by)
+                if user_team:
+                    _as_team_id = user_team["team_id"]
+                    _as_team_name = user_team["team_name"]
+    except Exception as e:
+        print(f"[UN04] Warning: Could not look up team for assessment creator: {e}")
+
     # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
     if units_to_deduct > 0:
         unit_consumed, remaining_units = await consume_assessment_units(
@@ -4197,6 +4306,8 @@ async def complete_candidate_assessment(
             units_to_deduct=units_to_deduct,
             overall_score=float(result.overall_score) if result.overall_score else None,
             passed=result.passed,
+            team_id=_as_team_id,
+            team_name=_as_team_name,
         )
     else:
         # UN04 AC4: No deduction on zero completion
@@ -4264,7 +4375,7 @@ async def complete_candidate_assessment(
             entity_id=assessment.id,
             details={
                 "attempt_id": str(attempt_id),
-                "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # ✅ GDPR: Masked
                 "completion_percentage": completion_percentage,
                 "overall_score": float(result.overall_score) if result.overall_score else None,
                 "passed": result.passed,

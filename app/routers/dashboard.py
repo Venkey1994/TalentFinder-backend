@@ -86,6 +86,7 @@ class DashboardResponse(BaseModel):
     # JD02A: Additional fields
     subscription_units: Optional[SubscriptionUnits] = None
     jd_recent_activity: List[JDActivity] = []  # JD-specific activities
+    user_recent_activity: List[RecentActivity] = []  # Current user's own activities
 
 
 def get_time_ago(dt: datetime) -> str:
@@ -411,14 +412,22 @@ async def get_dashboard(
                         max_seats_data.percentage_used = round((active_users / max_seats_data.limit) * 100, 1)
                         max_seats_data.available = max(0, max_seats_data.limit - active_users)
 
+                    # Build RU with ACTUAL resume count instead of quota tracking
+                    # RU is capacity-based (like seats) — 'used' = resumes currently in DB
+                    ru_data = build_unit_from_quota(quotas.get("RU", {}))
+                    ru_data.used = total_resumes
+                    if not ru_data.is_unlimited and ru_data.limit > 0:
+                        ru_data.percentage_used = round((total_resumes / ru_data.limit) * 100, 1)
+                        ru_data.available = max(0, ru_data.limit - total_resumes)
+
                     subscription_units = SubscriptionUnits(
-                        RU=build_unit_from_quota(quotas.get("RU", {})),
+                        RU=ru_data,
                         RS=build_unit_from_quota(quotas.get("RS", {})),
                         AS=build_unit_from_quota(quotas.get("AS", {})),
                         AIU=build_unit_from_quota(quotas.get("AIU", {})),
                         max_seats=max_seats_data,
                     )
-                    print(f"[DASHBOARD] Subscription units built successfully (max_seats uses actual user count: {active_users})")
+                    print(f"[DASHBOARD] Subscription units built successfully (RU uses actual resume count: {total_resumes}, max_seats uses actual user count: {active_users})")
                 else:
                     print(f"[DASHBOARD] /quota-status returned {response.status_code}")
         else:
@@ -509,9 +518,38 @@ async def get_dashboard(
         assessment_average_score=assessment_average_score,
     )
 
+    # Fetch current user's own recent activity (last 10 entries)
+    user_activity_result = await db.execute(
+        text("""
+            SELECT id, tenant_id, user_id, action, entity_type, entity_id, details, created_at
+            FROM audit_logs
+            WHERE user_id = CAST(:user_id AS uuid)
+            ORDER BY created_at DESC
+            LIMIT 10
+        """),
+        {"user_id": str(current_user.id)}
+    )
+    user_activities = user_activity_result.fetchall()
+
+    user_recent_activity = [
+        RecentActivity(
+            id=str(a.id),
+            action=a.action if isinstance(a.action, str) else str(a.action),
+            action_display=get_action_display(a.action if isinstance(a.action, str) else str(a.action)),
+            user_name=user_names.get(str(current_user.id)) or current_user.name or "You",
+            entity_type=a.entity_type,
+            entity_id=str(a.entity_id) if a.entity_id else None,
+            details=a.details or {},
+            time_ago=get_time_ago(a.created_at),
+            created_at=a.created_at,
+        )
+        for a in user_activities
+    ]
+
     return DashboardResponse(
         stats=stats,
         recent_activity=recent_activity,
         subscription_units=subscription_units,  # JD02A: Added
         jd_recent_activity=jd_recent_activity,  # JD02A: Added
+        user_recent_activity=user_recent_activity,
     )

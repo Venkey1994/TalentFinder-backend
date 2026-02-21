@@ -310,7 +310,11 @@ class AuthService:
         return matching_tenants
 
     async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
-        """Detect which password column exists in the users table"""
+        """
+        Detect which password column(s) exist in the users table.
+        Returns a SQL expression (may be a COALESCE if multiple columns exist)
+        so that whichever column has an actual hash value is used.
+        """
         table_schema = schema_name if schema_name else 'public'
         try:
             result = await tenant_db.execute(text("""
@@ -323,13 +327,19 @@ class AuthService:
             cols = [row[0] for row in result.fetchall()]
             print(f"[DEBUG] Login - Found password columns: {cols}")
 
-            # Prefer password_hash, then hashed_password, then password
-            if 'password_hash' in cols:
-                return 'password_hash'
-            elif 'hashed_password' in cols:
-                return 'hashed_password'
-            elif 'password' in cols:
-                return 'password'
+            # Build a COALESCE expression so the first non-NULL hash wins,
+            # regardless of which column was populated during user creation.
+            candidates = []
+            for preferred in ('password_hash', 'hashed_password', 'password'):
+                if preferred in cols:
+                    candidates.append(preferred)
+
+            if len(candidates) > 1:
+                expr = f"COALESCE({', '.join(candidates)})"
+                print(f"[DEBUG] Login - Using COALESCE expression: {expr}")
+                return expr
+            elif len(candidates) == 1:
+                return candidates[0]
         except Exception as e:
             print(f"[DEBUG] Login - Error detecting password column: {e}")
 
@@ -468,7 +478,10 @@ class AuthService:
                                    can_view_billing_granular, can_update_billing,
                                    can_create_invoices, can_view_invoices_granular, can_update_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db
+                                   can_view_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                                   can_export, can_api_access
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -495,7 +508,10 @@ class AuthService:
                                    can_view_billing_granular, can_update_billing,
                                    can_create_invoices, can_view_invoices_granular, can_update_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db
+                                   can_view_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                                   can_export, can_api_access
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -578,6 +594,15 @@ class AuthService:
                     can_view_usage_granular = user_row[37]
                     can_manage_usage = user_row[38]
                     can_view_internal_db = user_row[39]
+                    # Feature permission columns (8 total)
+                    can_view_scoring = user_row[40]
+                    can_run_scoring = user_row[41]
+                    can_run_ai_interviews = user_row[42]
+                    can_view_ai_match = user_row[43]
+                    can_run_ai_match = user_row[44]
+                    can_bulk_operations = user_row[45]
+                    can_export = user_row[46]
+                    can_api_access = user_row[47]
                 else:
                     # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
@@ -622,6 +647,15 @@ class AuthService:
                     can_view_usage_granular = user_row[38]
                     can_manage_usage = user_row[39]
                     can_view_internal_db = user_row[40]
+                    # Feature permission columns (8 total)
+                    can_view_scoring = user_row[41]
+                    can_run_scoring = user_row[42]
+                    can_run_ai_interviews = user_row[43]
+                    can_view_ai_match = user_row[44]
+                    can_run_ai_match = user_row[45]
+                    can_bulk_operations = user_row[46]
+                    can_export = user_row[47]
+                    can_api_access = user_row[48]
 
                 # ✅ NEW: Get permission version for cache invalidation
                 permission_version = await self.get_user_permission_version(tenant_db, user_id)
@@ -657,6 +691,19 @@ class AuthService:
                     await tenant_db.commit()
                 except Exception:
                     pass
+
+                # Check if user must reset password (invite flow)
+                must_reset_password = False
+                try:
+                    mrp_result = await tenant_db.execute(
+                        text("SELECT must_reset_password FROM users WHERE id = :uid"),
+                        {"uid": user_id},
+                    )
+                    mrp_row = mrp_result.fetchone()
+                    if mrp_row and mrp_row[0]:
+                        must_reset_password = True
+                except Exception:
+                    must_reset_password = False  # column may not exist yet on older tenant DBs
 
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
@@ -758,15 +805,19 @@ class AuthService:
                             # Legacy field for backward compatibility
                             can_access_internal_db=can_view_internal_db or False,
 
-                            # Feature flags - default to False (these should be role-based or separate)
-                            can_run_scoring=False,
-                            can_run_ai_interviews=False,
-                            can_run_ai_match=False,
-                            can_bulk_operations=False,
-                            can_export=False,
+                            # Feature permissions - from boolean columns
+                            can_view_scoring=can_view_scoring or False,
+                            can_run_scoring=can_run_scoring or False,
+                            can_run_ai_interviews=can_run_ai_interviews or False,
+                            can_view_ai_match=can_view_ai_match or False,
+                            can_run_ai_match=can_run_ai_match or False,
+                            can_bulk_operations=can_bulk_operations or False,
+                            can_export=can_export or False,
+                            can_api_access=can_api_access or False,
                         ),
                         last_login=user_last_login,
                         created_at=user_created_at,
+                        tenant_subdomain=tenant.subdomain,
                     ),
                     tenant_name=tenant.display_name or tenant.name,
                     tokens=TokenResponse(
@@ -778,6 +829,7 @@ class AuthService:
                     # Check for pending payment - tenant has paid plan but status is PENDING
                     pending_payment=self._check_pending_payment(tenant),
                     pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
+                    must_reset_password=must_reset_password,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")

@@ -59,6 +59,7 @@ class AuditAction(str, enum.Enum):
 
     # Resume
     RESUME_UPLOAD = "resume_upload"
+    RESUME_BULK_UPLOADED = "resume_bulk_uploaded"
     RESUME_UPDATE = "resume_update"
     RESUME_DELETE = "resume_delete"
     RESUME_VERSION = "resume_version"

@@ -348,7 +348,7 @@ class ChatService:
                 "content": request.content,
                 "message_type": request.message_type,
                 "reply_to_id": request.reply_to_id,
-                "metadata": request.metadata,
+                "message_metadata": request.metadata,  # Note: renamed from 'metadata' to avoid SQLAlchemy conflict
             }
         )
         row = result.fetchone()
@@ -363,7 +363,7 @@ class ChatService:
                 SELECT
                     m.id, m.channel_id, m.user_id, m.content, m.message_type,
                     m.reply_to_id, m.is_pinned, m.is_edited, m.is_deleted,
-                    m.metadata, m.created_at, m.updated_at,
+                    m.message_metadata, m.created_at, m.updated_at,
                     u.full_name as user_name
                 FROM chat_messages m
                 LEFT JOIN users u ON m.user_id = u.id
@@ -660,12 +660,13 @@ class ChatService:
         return members
 
     async def _get_unread_count(self, channel_id: UUID, user_id: UUID) -> int:
-        """Get unread message count for user in channel"""
+        """Get unread message count for user in channel (excludes user's own messages)"""
         result = await self.db.execute(
             text("""
                 SELECT
                     (SELECT COUNT(*) FROM chat_messages
                      WHERE channel_id = :channel_id
+                       AND user_id != :user_id
                        AND created_at > COALESCE(
                            (SELECT last_read_at FROM chat_channel_members
                             WHERE channel_id = :channel_id AND user_id = :user_id),

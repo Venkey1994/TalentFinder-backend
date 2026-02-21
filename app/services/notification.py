@@ -1,6 +1,7 @@
 """
 Notification Service - Business logic for notifications
 """
+import json
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
@@ -15,7 +16,19 @@ from app.schemas.notification import (
     NotificationCountResponse,
     NotificationType,
     NotificationCategory,
+    WelcomeNotificationRequest,
+    CheckStatusRequest,
 )
+
+QUOTA_DISPLAY_NAMES = {
+    "RU": "Resume Upload",
+    "RS": "Resume Scoring",
+    "AS": "Assessment",
+    "AIU": "AI Interview",
+    "max_seats": "Team Seat",
+    "max_jobs": "Job Posting",
+    "storage_gb": "Storage",
+}
 
 
 class NotificationService:
@@ -89,7 +102,7 @@ class NotificationService:
                 "action_url": action_url,
                 "entity_type": entity_type,
                 "entity_id": entity_id,
-                "extra_data": extra_data,
+                "extra_data": json.dumps(extra_data) if extra_data is not None else None,
                 "expires_at": expires_at,
             }
         )
@@ -135,13 +148,203 @@ class NotificationService:
                     "action_url": action_url,
                     "entity_type": entity_type,
                     "entity_id": entity_id,
-                    "extra_data": extra_data,
+                    "extra_data": json.dumps(extra_data) if extra_data is not None else None,
                 }
             )
             created_count += 1
 
         await self.db.commit()
         return created_count
+
+    async def ensure_welcome_notification(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        request: WelcomeNotificationRequest,
+    ) -> Optional[UUID]:
+        """Create welcome notification if one doesn't already exist (idempotent).
+        Returns notification ID if created, None if already exists."""
+        # Check if welcome notification already exists
+        existing = await self.db.execute(
+            text("""
+                SELECT id FROM notifications
+                WHERE user_id = :user_id AND category = 'system'
+                AND title = 'Welcome to TalentFlow!'
+                LIMIT 1
+            """),
+            {"user_id": user_id}
+        )
+        if existing.fetchone():
+            return None
+
+        # Build message based on trial vs paid
+        if request.is_trial:
+            days_text = f" ({request.days_remaining} days remaining)" if request.days_remaining else ""
+            message = f"Your free trial is now active{days_text}. Start exploring TalentFlow's features — upload resumes, create job descriptions, and score candidates!"
+            action_label = "Get Started"
+            action_url = "/dashboard"
+            notif_type = "success"
+        else:
+            plan_display = request.plan_name or "your plan"
+            message = f"Welcome! Your {plan_display} plan is active. You're all set to start hiring smarter with TalentFlow."
+            action_label = "Explore Dashboard"
+            action_url = "/dashboard"
+            notif_type = "success"
+
+        notification_id = await self.create_notification(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            title="Welcome to TalentFlow!",
+            message=message,
+            type=notif_type,
+            category="system",
+            action_label=action_label,
+            action_url=action_url,
+            extra_data={
+                "plan_name": request.plan_name,
+                "is_trial": request.is_trial,
+                "plan_tier": request.plan_tier,
+                "billing_period": request.billing_period,
+            },
+        )
+        return notification_id
+
+    async def _notification_exists_recent(
+        self,
+        user_id: UUID,
+        title: str,
+        days: int = 30,
+    ) -> bool:
+        """Check if a notification with this title was created recently."""
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        result = await self.db.execute(
+            text("""
+                SELECT id FROM notifications
+                WHERE user_id = :user_id AND title = :title
+                AND created_at > :cutoff
+                LIMIT 1
+            """),
+            {"user_id": user_id, "title": title, "cutoff": cutoff}
+        )
+        return result.fetchone() is not None
+
+    async def check_status_notifications(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        request: CheckStatusRequest,
+    ) -> List[Dict[str, str]]:
+        """Check subscription/quota status and create notifications as needed.
+        Returns list of created notifications with type and id."""
+        created: List[Dict[str, str]] = []
+        now = datetime.utcnow()
+
+        plan_label = "free trial" if request.is_trial else (request.plan_name or "plan")
+
+        # --- Plan / trial expiry checks ---
+        expiry_str = request.trial_end_date if request.is_trial else request.plan_expiry_date
+        days_until_expiry = None
+
+        if expiry_str:
+            try:
+                expiry_date = datetime.fromisoformat(
+                    expiry_str.replace("Z", "").split("+")[0]
+                )
+                days_until_expiry = (expiry_date - now).days
+            except Exception:
+                pass
+
+        # Use precise datetime comparison (not just integer days)
+        # timedelta.days truncates, so 23 hours left → days=0 which looks "expired"
+        expiry_in_future = expiry_date > now if expiry_str and days_until_expiry is not None else False
+
+        # Pre-expiry: expiry is still in the future but within 3 days
+        if expiry_in_future and days_until_expiry is not None and days_until_expiry <= 3:
+            title = "Plan Expiring Soon"
+            if not await self._notification_exists_recent(user_id, title, days=7):
+                if days_until_expiry == 0:
+                    time_msg = "less than a day"
+                elif days_until_expiry == 1:
+                    time_msg = "1 day"
+                else:
+                    time_msg = f"{days_until_expiry} days"
+                nid = await self.create_notification(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    title=title,
+                    message=f"Your {plan_label} expires in {time_msg}. Renew now to avoid service interruption.",
+                    type="warning",
+                    category="billing",
+                    action_label="Renew Plan",
+                    action_url="/subscription/current-plan",
+                )
+                created.append({"type": "pre_expiry", "id": str(nid)})
+
+        # Expired: expiry is in the past or subscription_status is expired
+        is_expired = (
+            (days_until_expiry is not None and not expiry_in_future)
+            or request.subscription_status == "expired"
+        )
+        if is_expired:
+            title = "Plan Expired"
+            if not await self._notification_exists_recent(user_id, title, days=30):
+                nid = await self.create_notification(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    title=title,
+                    message=f"Your {plan_label} has expired. Renew your subscription to continue using TalentFlow features.",
+                    type="error",
+                    category="billing",
+                    action_label="Renew Now",
+                    action_url="/subscription/current-plan",
+                )
+                created.append({"type": "expired", "id": str(nid)})
+
+        # --- Quota checks (only when subscription is active/trial) ---
+        if request.quotas and request.subscription_status in ("active", "trial"):
+            for quota_type, qs in request.quotas.items():
+                if qs.is_unlimited:
+                    continue
+
+                display_name = QUOTA_DISPLAY_NAMES.get(quota_type, quota_type)
+
+                # Quota exhausted
+                if qs.total_remaining <= 0 and qs.total_limit > 0:
+                    title = f"{display_name} Quota Exhausted"
+                    if not await self._notification_exists_recent(user_id, title, days=30):
+                        nid = await self.create_notification(
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            title=title,
+                            message=f"You've used all your {display_name} credits. Purchase an add-on pack for uninterrupted usage.",
+                            type="error",
+                            category="billing",
+                            action_label="Buy Add-on",
+                            action_url="/subscription/current-plan",
+                            extra_data={"quota_type": quota_type},
+                        )
+                        created.append({"type": f"quota_exhausted_{quota_type}", "id": str(nid)})
+
+                # Quota running low (≤10% remaining)
+                elif qs.total_limit > 0:
+                    pct = (qs.total_remaining / qs.total_limit) * 100
+                    if pct <= 10:
+                        title = f"{display_name} Quota Running Low"
+                        if not await self._notification_exists_recent(user_id, title, days=7):
+                            nid = await self.create_notification(
+                                tenant_id=tenant_id,
+                                user_id=user_id,
+                                title=title,
+                                message=f"Only {qs.total_remaining} {display_name} credits remaining. Consider purchasing an add-on pack.",
+                                type="warning",
+                                category="billing",
+                                action_label="Buy Add-on",
+                                action_url="/subscription/current-plan",
+                                extra_data={"quota_type": quota_type, "remaining": qs.total_remaining},
+                            )
+                            created.append({"type": f"quota_low_{quota_type}", "id": str(nid)})
+
+        return created
 
     async def get_notifications(
         self,
@@ -319,6 +522,31 @@ class NotificationService:
                 AND is_read = false
             """),
             {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        marked_count = result.rowcount
+        await self.db.commit()
+        return marked_count
+
+    async def mark_channel_notifications_read(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        channel_id: UUID,
+    ) -> int:
+        """Mark all unread chat notifications for a specific channel as read."""
+        result = await self.db.execute(
+            text("""
+                UPDATE notifications
+                SET is_read = true, read_at = NOW()
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND category = 'chat' AND is_read = false
+                AND action_url LIKE :channel_url_pattern
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "channel_url_pattern": f"%channel={channel_id}%",
+            }
         )
         marked_count = result.rowcount
         await self.db.commit()

@@ -1169,14 +1169,112 @@ class JDService:
 
         return jd_list, total
 
-    async def delete_jd(self, jd_id: UUID, tenant_id: UUID) -> bool:
+    async def check_assessment_statuses(self, jd_id: UUID) -> Dict[str, Any]:
+        """
+        Check the status of assessments linked to this JD.
+        Returns counts by status to determine if deletion is allowed.
+
+        DELETION RULES:
+        - ACTIVE assessments (DRAFT, PUBLISHED): Block deletion
+        - COMPLETED assessments (CLOSED, ARCHIVED): Allow deletion freely
+        """
+        from app.models.assessment import Assessment, AssessmentStatus
+
+        try:
+            # Count assessments by status
+            result = await self.db.execute(
+                select(
+                    Assessment.status,
+                    func.count(Assessment.id).label('count')
+                )
+                .where(Assessment.jd_id == jd_id)
+                .group_by(Assessment.status)
+            )
+
+            status_counts = {row[0]: row[1] for row in result.fetchall()}
+
+            # Determine active statuses (draft, published) - these BLOCK deletion
+            active_statuses = [AssessmentStatus.DRAFT, AssessmentStatus.PUBLISHED]
+            active_count = sum(status_counts.get(status, 0) for status in active_statuses)
+
+            # Completed assessments (closed, archived) - these ALLOW deletion
+            completed_statuses = [AssessmentStatus.CLOSED, AssessmentStatus.ARCHIVED]
+            completed_count = sum(status_counts.get(status, 0) for status in completed_statuses)
+
+            total_assessments = sum(status_counts.values())
+
+            return {
+                "has_active_assessments": active_count > 0,
+                "has_only_completed": total_assessments > 0 and active_count == 0,
+                "active_count": active_count,
+                "completed_count": completed_count,
+                "total_count": total_assessments,
+                "status_breakdown": status_counts,
+            }
+        except Exception as e:
+            print(f"[JD] Error checking assessment statuses: {e}")
+            return {
+                "has_active_assessments": False,
+                "has_only_completed": False,
+                "active_count": 0,
+                "completed_count": 0,
+                "total_count": 0,
+                "status_breakdown": {},
+            }
+
+    async def delete_jd(self, jd_id: UUID, tenant_id: UUID, force: bool = False) -> Dict[str, Any]:
+        """
+        Delete a job description with assessment protection.
+
+        DELETION RULES:
+        1. BLOCKED: If JD is linked to ACTIVE assessments (draft/published)
+        2. ALLOWED: If JD has only COMPLETED assessments (closed/archived) - delete freely
+        3. ALLOWED: If JD has no assessments - delete freely
+
+        Args:
+            jd_id: JD ID to delete
+            tenant_id: Tenant ID for verification
+            force: Deprecated - kept for backward compatibility
+
+        Returns:
+            Dictionary with deletion result and details
+        """
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
-            return False
+            return {
+                "success": False,
+                "error": "JD not found",
+                "error_code": "NOT_FOUND"
+            }
 
+        # Check assessment statuses
+        assessment_status = await self.check_assessment_statuses(jd_id)
+
+        # RULE 1: BLOCK deletion if linked to ACTIVE assessments (draft/published)
+        if assessment_status["has_active_assessments"]:
+            assessment_word = "assessment" if assessment_status["active_count"] == 1 else "assessments"
+            return {
+    "success": False,
+    "error": "You have assigned the assessment for this JD. So you will not be able to delete this JD.",
+    "error_code": "HAS_ACTIVE_ASSESSMENTS",
+    "details": {
+        "active_count": assessment_status["active_count"],
+        "status_breakdown": assessment_status["status_breakdown"]
+    }
+}
+
+
+        # RULE 2 & 3: ALLOW deletion if:
+        # - JD has only COMPLETED assessments (closed/archived), OR
+        # - JD has NO assessments
+        # No confirmation required - delete freely
         await self.db.delete(jd)
         await self.db.commit()
-        return True
+
+        return {
+            "success": True,
+            "message": "Job Description deleted successfully"
+        }
 
     async def generate_jd(
         self,

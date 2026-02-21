@@ -650,6 +650,74 @@ async def get_quota_status(
                                 # Do NOT override any data locally - sync TO Admin API instead
                                 print(f"[USAGE] Using Admin API as single source of truth for all data")
 
+                            # CAPACITY-BASED OVERRIDES: RU and max_seats use actual DB counts
+                            # Admin API tracks RU/seats as consumption counters that reset on plan change,
+                            # but RU (Resume Storage) and max_seats are capacity-based — "used" = items currently in DB
+                            quotas = api_data.get("quotas", {})
+
+                            # Override RU "used" with actual resume count
+                            try:
+                                ru_count_result = await tenant_db.execute(
+                                    text("SELECT COUNT(*) FROM resumes WHERE is_deleted = false")
+                                )
+                                actual_resume_count = ru_count_result.scalar() or 0
+                                ru_quota = quotas.get("RU")
+                                if ru_quota and isinstance(ru_quota, dict):
+                                    sub = ru_quota.get("subscription", {})
+                                    if sub:
+                                        limit_val = sub.get("limit", 0)
+                                        # Parse limit (could be "unlimited" or number)
+                                        numeric_limit = 0
+                                        if isinstance(limit_val, (int, float)):
+                                            numeric_limit = int(limit_val)
+                                        elif isinstance(limit_val, str) and limit_val.isdigit():
+                                            numeric_limit = int(limit_val)
+
+                                        sub["used"] = actual_resume_count
+                                        if numeric_limit > 0:
+                                            sub["remaining"] = max(0, numeric_limit - actual_resume_count)
+                                            sub["percentage"] = round((actual_resume_count / numeric_limit) * 100, 1)
+                                        elif str(limit_val).lower() == "unlimited":
+                                            sub["remaining"] = "unlimited"
+                                            sub["percentage"] = 0
+                                        ru_quota["total_remaining"] = sub["remaining"]
+                                        if ru_quota.get("addon"):
+                                            addon_remaining = ru_quota["addon"].get("remaining", 0)
+                                            if isinstance(sub["remaining"], (int, float)) and isinstance(addon_remaining, (int, float)):
+                                                ru_quota["total_remaining"] = sub["remaining"] + addon_remaining
+                                        print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}")
+                            except Exception as ru_err:
+                                print(f"[USAGE] RU count override failed: {ru_err}")
+
+                            # Override max_seats "used" with actual active user count
+                            try:
+                                user_count_result = await tenant_db.execute(
+                                    text("SELECT COUNT(*) FROM users WHERE is_active = true")
+                                )
+                                actual_user_count = user_count_result.scalar() or 0
+                                seats_quota = quotas.get("max_seats")
+                                if seats_quota and isinstance(seats_quota, dict):
+                                    sub = seats_quota.get("subscription", {})
+                                    if sub:
+                                        limit_val = sub.get("limit", 0)
+                                        numeric_limit = 0
+                                        if isinstance(limit_val, (int, float)):
+                                            numeric_limit = int(limit_val)
+                                        elif isinstance(limit_val, str) and limit_val.isdigit():
+                                            numeric_limit = int(limit_val)
+
+                                        sub["used"] = actual_user_count
+                                        if numeric_limit > 0:
+                                            sub["remaining"] = max(0, numeric_limit - actual_user_count)
+                                            sub["percentage"] = round((actual_user_count / numeric_limit) * 100, 1)
+                                        elif str(limit_val).lower() == "unlimited":
+                                            sub["remaining"] = "unlimited"
+                                            sub["percentage"] = 0
+                                        seats_quota["total_remaining"] = sub["remaining"]
+                                        print(f"[USAGE] max_seats override: used={actual_user_count}, limit={limit_val}")
+                            except Exception as seats_err:
+                                print(f"[USAGE] max_seats count override failed: {seats_err}")
+
                     except Exception as local_err:
                         import traceback
                         print(f"[USAGE] Could not fetch local data: {local_err}")

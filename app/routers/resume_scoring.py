@@ -15,7 +15,7 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
-from app.services.activity_logging import log_resume_scored
+from app.services.activity_logging import log_resume_scored, log_bulk_scoring_started, log_bulk_scoring_completed
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
@@ -365,6 +365,22 @@ async def score_resume(
                 detail="Resume not found"
             )
 
+        if resume.is_archived:
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="BLOCKED",
+                unit_consumed=False,
+                error_message="Archived resumes cannot be scored",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Archived resumes cannot be scored. Please unarchive the resume first."
+            )
+
         if resume.is_duplicate:
             # Duplicate resumes cannot be scored
             await log_scoring_attempt(
@@ -700,7 +716,10 @@ async def score_resume(
                 if not unit_consumed:
                     try:
                         from app.services.unit_pool import UnitPoolService
+                        from app.middleware.unit_visibility import get_user_team
                         pool_service = UnitPoolService(main_db)
+                        # Team-Level Usage Visibility: Look up user's team (must use tenant db)
+                        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
                         await pool_service._log_consumption(
                             tenant_id=current_user.tenant_id,
                             unit_type="RS",
@@ -709,6 +728,8 @@ async def score_resume(
                             user_id=current_user.id,
                             user_email=current_user.email,
                             user_name=current_user.name,
+                            team_id=_user_team["team_id"] if _user_team else None,
+                            team_name=_user_team["team_name"] if _user_team else None,
                             entity_type="resume_score",
                             entity_id=score_id,
                             entity_name=f"Resume {request.resume_id}",
@@ -825,6 +846,31 @@ async def score_resume(
             match_status = "exact_match"
         else:
             match_status = "partial_match"
+
+    # Persist the computed match_status to DB so /scoring/all returns consistent data
+    try:
+        from sqlalchemy import text as sql_text
+        stored_ms = (score_scoring_details or {}).get("_match_status")
+        if stored_ms != match_status:
+            await db.execute(
+                sql_text("""
+                    UPDATE resume_scores
+                    SET scoring_details = jsonb_set(
+                        COALESCE(scoring_details, '{}'::jsonb),
+                        '{_match_status}',
+                        to_jsonb(:match_status::text)
+                    )
+                    WHERE id = :score_id
+                """),
+                {"match_status": match_status, "score_id": str(score_id)}
+            )
+            await db.commit()
+            # Update local copy for model property consistency
+            if score_scoring_details is not None:
+                score_scoring_details["_match_status"] = match_status
+            print(f"[SCORING-API] Updated _match_status in DB: {stored_ms} -> {match_status}")
+    except Exception as e:
+        print(f"[SCORING-API] Warning: Failed to persist _match_status to DB: {e}")
 
     # Required criteria (dynamic based on what was evaluated)
     essential_criteria = ["must_have_skills", "must_have_comments"]
@@ -1120,6 +1166,16 @@ async def bulk_score_resumes(
         "industry_type": jd.industry_type or "",
     }
 
+    # Log bulk scoring started to control plane
+    log_bulk_scoring_started(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(request.jd_id),
+        jd_title=jd.title,
+        resume_count=len(request.resume_ids),
+    )
+
     scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.bulk_score(
         jd_id=request.jd_id,
@@ -1131,6 +1187,10 @@ async def bulk_score_resumes(
 
     # Track usage for each scored resume in tenant database AND external API
     from app.services.usage_tracking import track_usage_external
+
+    # Team-Level Usage Visibility: Look up user's team once before the loop
+    from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
+    _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
 
     total_units_consumed = 0
     for resume_id in request.resume_ids:
@@ -1174,6 +1234,8 @@ async def bulk_score_resumes(
                         user_id=current_user.id,
                         user_email=current_user.email,
                         user_name=current_user.name,
+                        team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
+                        team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
                         entity_type="resume_score",
                         entity_name=f"Resume {resume_id}",
                         job_description_id=request.jd_id,
@@ -1207,6 +1269,17 @@ async def bulk_score_resumes(
         except Exception as audit_err:
             print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
 
+    # Log bulk scoring completed to control plane
+    log_bulk_scoring_completed(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(request.jd_id),
+        jd_title=jd.title,
+        resume_count=len(request.resume_ids),
+        total_units_consumed=total_units_consumed,
+    )
+
     return result
 
 
@@ -1237,7 +1310,7 @@ async def list_all_scored_resumes(
     date_from: Optional[str] = Query(None, description="Filter by scored date from (YYYY-MM-DD)"),
     date_to: Optional[str] = Query(None, description="Filter by scored date to (YYYY-MM-DD)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=100),
+    page_size: int = Query(50, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
@@ -1283,7 +1356,7 @@ async def list_all_scored_resumes(
         )
         .join(Resume, ResumeScore.resume_id == Resume.id)
         .join(JobDescription, ResumeScore.job_description_id == JobDescription.id)
-        .order_by(ResumeScore.overall_score.desc(), ResumeScore.created_at.desc())
+        .order_by(ResumeScore.created_at.desc(), ResumeScore.overall_score.desc())
     )
 
     # Apply filters
@@ -1497,7 +1570,7 @@ async def list_jd_scored_resumes(
     score_max: Optional[float] = None,
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),

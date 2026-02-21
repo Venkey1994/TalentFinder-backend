@@ -115,6 +115,15 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 3
     ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 
+    # AWS S3 / MinIO Object Storage
+    USE_MINIO: bool = False  # Set to True to use S3/MinIO instead of local filesystem
+    MINIO_ENDPOINT: str = ""  # e.g., "s3.eu-north-1.amazonaws.com" for AWS S3
+    MINIO_ACCESS_KEY: str = ""  # AWS Access Key ID
+    MINIO_SECRET_KEY: str = ""  # AWS Secret Access Key
+    MINIO_BUCKET: str = "talentflow-resumes"  # S3 bucket name
+    MINIO_SECURE: bool = True  # Always True for AWS S3
+    MINIO_REGION: str = "eu-north-1"  # AWS region
+
     @property
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
@@ -127,8 +136,16 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = "TalentFlow"
     SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
 
+    # Razorpay Payment Gateway
+    RAZORPAY_KEY_ID: str = ""  # Required: Set in .env (rzp_test_* or rzp_live_*)
+    RAZORPAY_KEY_SECRET: str = ""  # Required: Set in .env
+    RAZORPAY_WEBHOOK_SECRET: str = ""  # Optional: For webhook signature verification
+
     # Alembic Configuration
     ALEMBIC_VERSION_TABLE: str = ""  # Required: Set in .env (e.g., "alembic_version_dataplane")
+
+    # Subdomain-scoped login: base domain for tenant subdomains
+    BASE_DOMAIN: str = "0sms.com"  # Override in .env: BASE_DOMAIN=0sms.com
 
     # CORS (comma-separated string in .env, converted to list)
     CORS_ORIGINS: str = ""  # Required: Set in .env (e.g., "http://localhost:3000,https://app.example.com")

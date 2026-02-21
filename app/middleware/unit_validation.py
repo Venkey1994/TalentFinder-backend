@@ -157,6 +157,8 @@ async def validate_and_consume_units(
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
     request_id: Optional[str] = None,
+    team_id: Optional[UUID] = None,
+    team_name: Optional[str] = None,
 ) -> tuple[bool, int]:
     """
     UN02: Atomic validation and consumption
@@ -171,6 +173,7 @@ async def validate_and_consume_units(
     service = UnitPoolService(db)
 
     # UN02 AC5: Atomic validation & deduction with row locking
+    # Note: team_id/team_name must be passed by the caller (looked up from tenant DB)
     success, remaining, error_msg = await service.consume_units(
         tenant_id=tenant_id,
         unit_type=unit_type,
@@ -178,6 +181,8 @@ async def validate_and_consume_units(
         user_id=user_id,
         user_email=user_email,
         user_name=user_name,
+        team_id=team_id,
+        team_name=team_name,
         entity_type=entity_type,
         entity_id=entity_id,
         entity_name=entity_name,
@@ -231,6 +236,8 @@ async def consume_unit_on_success(
     scoring_status: str = "SUCCESS",
     score_id: Optional[UUID] = None,
     overall_score: Optional[float] = None,
+    team_id: Optional[UUID] = None,
+    team_name: Optional[str] = None,
 ) -> tuple[bool, int]:
     """
     UN03: Consume units ONLY on successful operation completion
@@ -271,6 +278,7 @@ async def consume_unit_on_success(
 
     try:
         # UN03 AC4: Atomic deduction - consume unit after successful operation
+        # Note: team_id/team_name must be passed by the caller (looked up from tenant DB)
         success, remaining, error_msg = await service.consume_units(
             tenant_id=tenant_id,
             unit_type=unit_type,
@@ -278,6 +286,8 @@ async def consume_unit_on_success(
             user_id=user_id,
             user_email=user_email,
             user_name=user_name,
+            team_id=team_id,
+            team_name=team_name,
             entity_type=entity_type,
             entity_id=entity_id,
             entity_name=entity_name,
@@ -651,6 +661,8 @@ async def consume_assessment_units(
     units_to_deduct: float,
     overall_score: Optional[float] = None,
     passed: Optional[bool] = None,
+    team_id: Optional[UUID] = None,
+    team_name: Optional[str] = None,
 ) -> tuple[bool, float]:
     """
     UN04 AC3 & AC5: Consume AS units based on assessment completion
@@ -670,6 +682,8 @@ async def consume_assessment_units(
         units_to_deduct: Units to consume (0, 0.5, or 1)
         overall_score: Optional overall score
         passed: Optional pass/fail status
+        team_id: User's team ID for team-level usage tracking
+        team_name: User's team name for team-level usage tracking
 
     Returns:
         (success, remaining_units)
@@ -680,12 +694,15 @@ async def consume_assessment_units(
 
     try:
         # UN04 AC5: Atomic deduction & persistence
+        # Note: team_id/team_name must be passed by the caller (looked up from tenant DB)
         # GDPR/DPDP Compliance: Mask candidate email in unit consumption logs
         success, remaining, error_msg = await service.consume_units(
             tenant_id=tenant_id,
             unit_type="AS",
             units=units_to_deduct,
             user_id=user_id,
+            team_id=team_id,
+            team_name=team_name,
             entity_type="assessment_attempt",
             entity_id=attempt_id,
             entity_name=f"Assessment attempt by {mask_email(candidate_email)}",  # ✅ GDPR: Masked

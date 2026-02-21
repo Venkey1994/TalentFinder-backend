@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, and_, or_, case
+from sqlalchemy import select, update, delete, func, and_, or_, case, text
 from sqlalchemy.orm import selectinload, joinedload
 from sqlalchemy.exc import DBAPIError
 import csv
@@ -29,6 +29,21 @@ from app.models.assessment import (
 from app.models.job_description import JobDescription
 from app.models.user import User
 from app.services.jd_analyzer import JDAnalyzerService
+
+
+async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID) -> Tuple[int, str]:
+    """
+    Generate the next candidate display ID (CID-01, CID-02, ...) for a tenant.
+    Uses pg_advisory_xact_lock to prevent race conditions.
+    """
+    lock_key = abs(hash(str(tenant_id))) % (2**31)
+    await db.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
+    result = await db.execute(
+        select(func.coalesce(func.max(AssessmentInvitation.candidate_seq_no), 0))
+        .where(AssessmentInvitation.tenant_id == tenant_id)
+    )
+    next_seq = result.scalar() + 1
+    return next_seq, f"CID-{next_seq:02d}"
 
 
 class AssessmentService:
@@ -246,22 +261,33 @@ class AssessmentService:
                     avg_coding_scores[row[0]] = round(float(row[4]), 1)
 
         # Sync versions with version history for all assessments
+        # CRITICAL FIX: Handle missing assessment_version_history table gracefully
         from app.models.assessment import AssessmentVersionHistory
         version_history_max = {}
         version_history_count = {}
         if assessment_ids:
-            vh_result = await self.db.execute(
-                select(
-                    AssessmentVersionHistory.assessment_id,
-                    func.max(AssessmentVersionHistory.version).label('max_version'),
-                    func.count(AssessmentVersionHistory.id).label('version_count')
+            try:
+                vh_result = await self.db.execute(
+                    select(
+                        AssessmentVersionHistory.assessment_id,
+                        func.max(AssessmentVersionHistory.version).label('max_version'),
+                        func.count(AssessmentVersionHistory.id).label('version_count')
+                    )
+                    .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
+                    .group_by(AssessmentVersionHistory.assessment_id)
                 )
-                .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
-                .group_by(AssessmentVersionHistory.assessment_id)
-            )
-            for row in vh_result.fetchall():
-                version_history_max[row[0]] = row[1]
-                version_history_count[row[0]] = row[2]
+                for row in vh_result.fetchall():
+                    version_history_max[row[0]] = row[1]
+                    version_history_count[row[0]] = row[2]
+            except Exception as e:
+                # Table might not exist in older tenant schemas - this is OK
+                # Version count will default to 1 for all assessments
+                error_msg = str(e).lower()
+                if 'does not exist' in error_msg or 'relation' in error_msg:
+                    print(f"[ASSESSMENT] assessment_version_history table not found - using default version count")
+                else:
+                    # Log unexpected errors but don't fail the entire request
+                    print(f"[ASSESSMENT] Error fetching version history (non-critical): {e}")
 
         # Build response with jd_title and actual counts
         assessment_list = []
@@ -908,11 +934,22 @@ class AssessmentService:
         token = str(uuid4())
         # Use expiry_days parameter (0 means no expiry)
         expires_at = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
-        invitation_link = f"/assessment/take/{token}"
 
         # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
+
+        # Build invitation link with candidate name and role params for validation
+        from urllib.parse import quote
+        jd_title = assessment.job_description.title if assessment and assessment.job_description else ""
+        encoded_name = quote(candidate_name.strip(), safe='')
+        encoded_role = quote(jd_title.strip(), safe='') if jd_title else ""
+        if encoded_name and encoded_role:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}&r={encoded_role}"
+        elif encoded_name:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}"
+        else:
+            invitation_link = f"/assessment/take/{token}"
 
         # Remove "- Version X" from title for email display
         import re
@@ -1088,8 +1125,8 @@ class AssessmentService:
         else:
             print("[SECURITY] ⚠️ Warning: Email verification skipped (legacy support)")
 
-        # Check if already started
-        if invitation.status != InvitationStatus.PENDING:
+        # Check if already started (allow pending, sent, and opened statuses)
+        if invitation.status not in (InvitationStatus.PENDING, InvitationStatus.SENT, InvitationStatus.OPENED):
             print(f"[SECURITY] ❌ Assessment already started - Status: {invitation.status}")
             return None
 
@@ -1101,7 +1138,8 @@ class AssessmentService:
         self.db.add(attempt)
 
         # Update invitation status
-        invitation.status = "started"
+        invitation.status = InvitationStatus.STARTED
+        invitation.started_at = datetime.utcnow()
 
         await self.db.flush()
 
@@ -1320,7 +1358,7 @@ class AssessmentService:
         )
         invitation = invitation_result.scalar_one_or_none()
         if invitation:
-            invitation.status = "completed"
+            invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
 
         await self.db.commit()
@@ -1775,6 +1813,7 @@ class AssessmentService:
         self,
         assessment_id: UUID,
         tenant_id: UUID,
+        tenant_name: Optional[str] = None,
         format: str = "csv",
         include_details: bool = False,
         enabled_columns: Optional[List[str]] = None,
@@ -1794,6 +1833,7 @@ class AssessmentService:
         Args:
             assessment_id: Assessment UUID
             tenant_id: Tenant UUID
+            tenant_name: Tenant display name (fetched from landlord DB by router)
             format: Export format (csv, excel, json)
             include_details: Include detailed question responses
             enabled_columns: List of column IDs to include (e.g., ['candidate', 'email', 'techScore'])
@@ -1809,10 +1849,9 @@ class AssessmentService:
         if not assessment:
             return None, None
 
-        # Get tenant information
-        # Note: Tenant table is in landlord DB, not tenant DB, so we skip this lookup
-        # and use tenant_id as identifier instead
-        tenant_name = str(tenant_id)
+        # Use provided tenant name, fall back to tenant_id if not available
+        if not tenant_name:
+            tenant_name = str(tenant_id)
 
         # Get JD title for the jdTitle column
         jd_title = "N/A"
@@ -1904,11 +1943,58 @@ class AssessmentService:
                 pass
             raise Exception(f"Failed to fetch assessment results from database: {str(e)}")
 
+        # Calculate scores from questions (same method as list_results endpoint)
+        # This is necessary because attempt.technical_score/coding_score may be NULL
+        attempt_ids = [row[0].id for row in rows if row[0] is not None and row[0].completed_at is not None]
+        scores_map = {}  # attempt_id -> {technical_score, coding_score, overall_score}
+
+        if attempt_ids:
+            try:
+                quiz_result = await self.db.execute(
+                    select(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id.in_(attempt_ids))
+                )
+                all_questions = quiz_result.scalars().all()
+
+                # Group questions by attempt_id
+                questions_by_attempt = {}
+                for q in all_questions:
+                    aid = str(q.attempt_id)
+                    if aid not in questions_by_attempt:
+                        questions_by_attempt[aid] = []
+                    questions_by_attempt[aid].append(q)
+
+                # Calculate scores per attempt
+                for attempt_id_str, questions in questions_by_attempt.items():
+                    tech_score = None
+                    coding_score = None
+
+                    if assessment.technical_enabled:
+                        tech_qs = [q for q in questions if q.round_type == "technical"]
+                        if tech_qs:
+                            tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_qs)
+                            tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_qs)
+                            tech_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
+
+                    if assessment.coding_enabled:
+                        coding_qs = [q for q in questions if q.round_type == "coding"]
+                        if coding_qs:
+                            coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_qs)
+                            coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_qs)
+                            coding_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
+
+                    scores_map[attempt_id_str] = {
+                        'technical_score': tech_score,
+                        'coding_score': coding_score,
+                    }
+            except Exception as e:
+                print(f"[EXPORT] Failed to calculate scores from questions: {e}")
+                # Fall back to attempt columns if calculation fails
+
         # Define column mapping (column_id -> (db_field, display_name, formatter))
         def format_score(value):
             """Format score as percentage with % symbol"""
             if value is None:
-                return "-"
+                return "0%"
             return f"{int(float(value))}%"
 
         def format_date(value):
@@ -1923,29 +2009,50 @@ class AssessmentService:
                 return "-"
             return f"{int(seconds / 60)} min"
 
-        def format_status(status_value):
-            """Format status enum to display string"""
-            if not status_value:
-                return "Unknown"
-            status_map = {
-                "completed": "Completed",
-                "started": "In Progress",
-                "pending": "Pending",
-                "expired": "Expired",
-                "failed": "Failed"
-            }
-            return status_map.get(status_value.lower(), status_value.capitalize())
+        def format_status_from_attempt(attempt, inv):
+            """Derive status from attempt state, matching frontend logic"""
+            if attempt is None:
+                return "Pending"
+            if attempt.completed_at is not None:
+                return "Completed"
+            if attempt.started_at is not None:
+                return "In Progress"
+            return "Pending"
+
+        def format_timeline(attempt, inv):
+            """Format timeline showing sent, started, completed dates"""
+            parts = []
+            if inv.sent_at:
+                parts.append(f"Sent: {format_date(inv.sent_at)}")
+            if inv.started_at or (attempt and attempt.started_at):
+                started = inv.started_at or (attempt.started_at if attempt else None)
+                parts.append(f"Started: {format_date(started)}")
+            if inv.completed_at or (attempt and attempt.completed_at):
+                completed = inv.completed_at or (attempt.completed_at if attempt else None)
+                parts.append(f"Completed: {format_date(completed)}")
+            if not parts:
+                if inv.created_at:
+                    parts.append(f"Created: {format_date(inv.created_at)}")
+                else:
+                    return "-"
+            return " | ".join(parts)
 
         # Column mapping with conditional columns
         all_columns = {
+            'cid': ('cid', 'CID', lambda attempt, inv: getattr(inv, 'candidate_display_id', None) or '-'),
             'candidate': ('name', 'Candidate Name', lambda attempt, inv: inv.candidate_name or 'Unknown'),
             'email': ('email', 'Email', lambda attempt, inv: inv.candidate_email or '-'),
             'jdTitle': ('jd_title', 'JD Title', lambda attempt, inv: jd_title),
             'phone': ('phone', 'Phone', lambda attempt, inv: inv.candidate_phone or '-'),
             'inviteSource': ('invite_source', 'Invite Source', lambda attempt, inv: getattr(inv, 'invite_source', None) or 'Manual'),
-            'techScore': ('tech_score', 'Tech Score (%)', lambda attempt, inv: format_score(attempt.technical_score) if attempt else '-'),
-            'codingScore': ('coding_score', 'Coding Score (%)', lambda attempt, inv: format_score(attempt.coding_score) if attempt else '-'),
-            'status': ('status', 'Status', lambda attempt, inv: format_status(inv.status.value if inv.status else None)),
+            'techScore': ('tech_score', 'Tech Score (%)', lambda attempt, inv: format_score(
+                scores_map.get(str(attempt.id), {}).get('technical_score') if attempt else None
+            ) if attempt else '0%'),
+            'codingScore': ('coding_score', 'Coding Score (%)', lambda attempt, inv: format_score(
+                scores_map.get(str(attempt.id), {}).get('coding_score') if attempt else None
+            ) if attempt else '0%'),
+            'status': ('status', 'Status', lambda attempt, inv: format_status_from_attempt(attempt, inv)),
+            'timeline': ('timeline', 'Timeline', lambda attempt, inv: format_timeline(attempt, inv)),
             'completed': ('completed_at', 'Completed At', lambda attempt, inv: format_date(attempt.completed_at) if attempt else '-'),
             'duration': ('duration', 'Duration', lambda attempt, inv: format_duration(attempt.time_spent_seconds) if attempt else '-'),
             'tenantName': ('tenant_name', 'Tenant Name', lambda attempt, inv: tenant_name),
@@ -2031,119 +2138,309 @@ class AssessmentService:
             if not export_data:
                 return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"No results to export"
 
-            # Create Excel workbook with proper formatting
             wb = Workbook()
             ws = wb.active
             ws.title = "Assessment Results"
 
-            # Define styles
-            metadata_font = Font(bold=True, size=11)
-            metadata_fill = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
-            header_font = Font(bold=True, color="FFFFFF")
-            header_fill = PatternFill(start_color="4B5563", end_color="4B5563", fill_type="solid")
-            header_alignment = Alignment(horizontal="center", vertical="center")
-            border = Border(
-                left=Side(style='thin', color='D1D5DB'),
-                right=Side(style='thin', color='D1D5DB'),
-                top=Side(style='thin', color='D1D5DB'),
-                bottom=Side(style='thin', color='D1D5DB')
+            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
+            # +1 for S.No column
+            total_cols = len(fieldnames) + 1
+            last_col_letter = get_column_letter(total_cols)
+
+            # ── Color palette ──
+            BRAND_DARK = "1F2937"
+            BRAND_MID = "374151"
+            BRAND_ACCENT = "4F46E5"
+            WHITE = "FFFFFF"
+            LIGHT_GRAY = "F9FAFB"
+            MID_GRAY = "F3F4F6"
+            BORDER_COLOR = "E5E7EB"
+            GREEN_BG = "ECFDF5"
+            GREEN_TEXT = "065F46"
+            RED_BG = "FEF2F2"
+            RED_TEXT = "991B1B"
+            BLUE_BG = "EFF6FF"
+            BLUE_TEXT = "1E40AF"
+            YELLOW_BG = "FFFBEB"
+            YELLOW_TEXT = "92400E"
+            GRAY_BG = "F3F4F6"
+            GRAY_TEXT = "374151"
+            PURPLE_BG = "F5F3FF"
+            PURPLE_TEXT = "5B21B6"
+
+            thin_border = Border(
+                left=Side(style='thin', color=BORDER_COLOR),
+                right=Side(style='thin', color=BORDER_COLOR),
+                top=Side(style='thin', color=BORDER_COLOR),
+                bottom=Side(style='thin', color=BORDER_COLOR),
             )
 
-            # Add metadata rows at the top
             current_row = 1
 
-            # Title row
-            ws.merge_cells(f'A{current_row}:D{current_row}')
-            title_cell = ws.cell(row=current_row, column=1, value=f"Assessment Results: {assessment.title}")
-            title_cell.font = Font(bold=True, size=14)
-            title_cell.fill = metadata_fill
+            # ═══════════════════════════════════════════
+            # SECTION 1: Title Banner (full width, dark)
+            # ═══════════════════════════════════════════
+            ws.merge_cells(f'A{current_row}:{last_col_letter}{current_row}')
+            title_cell = ws.cell(row=current_row, column=1, value=f"  {assessment.title} — Assessment Results")
+            title_cell.font = Font(bold=True, size=16, color=WHITE)
+            title_cell.fill = PatternFill(start_color=BRAND_DARK, end_color=BRAND_DARK, fill_type="solid")
+            title_cell.alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[current_row].height = 40
             current_row += 1
 
-            # Metadata rows
-            metadata = [
-                ("Tenant:", tenant_name),
-                ("Tenant ID:", str(tenant_id)),
-                ("JD:", jd_title),
-                ("Exported:", export_timestamp),
-                ("Total Records:", str(len(export_data))),
+            # ═══════════════════════════════════════════
+            # SECTION 2: Metadata (2-column key-value)
+            # ═══════════════════════════════════════════
+            meta_label_font = Font(bold=True, size=10, color=BRAND_MID)
+            meta_value_font = Font(size=10, color=BRAND_MID)
+            meta_fill = PatternFill(start_color=LIGHT_GRAY, end_color=LIGHT_GRAY, fill_type="solid")
+
+            # Fill entire metadata area background
+            meta_items_left = [
+                ("Owner", tenant_name or "-"),
+                ("JD Title", jd_title),
+                ("Total Records", str(len(export_data))),
+            ]
+            meta_items_right = [
+                ("Exported On", export_timestamp),
+                ("Tenant ID", str(tenant_id)),
             ]
 
-            # Add filter info if filters were applied
-            filter_info = []
+            # Add filter info
+            active_filters = []
             if search:
-                filter_info.append(f"Search: {search}")
+                active_filters.append(f"Search: {search}")
             if status_filter:
-                filter_info.append(f"Status: {status_filter}")
+                active_filters.append(f"Status: {status_filter}")
             if passed is not None:
-                filter_info.append(f"Pass/Fail: {'Passed' if passed else 'Failed'}")
+                active_filters.append(f"{'Passed' if passed else 'Failed'}")
             if score_min is not None or score_max is not None:
-                score_range = f"Score: {score_min or 0}-{score_max or 100}"
-                filter_info.append(score_range)
+                active_filters.append(f"Score: {score_min or 0}-{score_max or 100}")
+            if active_filters:
+                meta_items_right.append(("Filters", ", ".join(active_filters)))
 
-            if filter_info:
-                metadata.append(("Filters Applied:", ", ".join(filter_info)))
+            max_meta_rows = max(len(meta_items_left), len(meta_items_right))
 
-            for label, value in metadata:
-                ws.merge_cells(f'A{current_row}:B{current_row}')
-                label_cell = ws.cell(row=current_row, column=1, value=label)
-                label_cell.font = metadata_font
-                value_cell = ws.cell(row=current_row, column=3, value=value)
+            for i in range(max_meta_rows):
+                ws.row_dimensions[current_row].height = 20
+                # Fill background across all columns
+                for c in range(1, total_cols + 1):
+                    ws.cell(row=current_row, column=c).fill = meta_fill
+
+                # Left pair (columns A-B for label, C for value)
+                if i < len(meta_items_left):
+                    label, value = meta_items_left[i]
+                    lbl_cell = ws.cell(row=current_row, column=1, value=f"  {label}:")
+                    lbl_cell.font = meta_label_font
+                    lbl_cell.fill = meta_fill
+                    lbl_cell.alignment = Alignment(vertical="center")
+                    val_cell = ws.cell(row=current_row, column=3, value=value)
+                    val_cell.font = meta_value_font
+                    val_cell.fill = meta_fill
+                    val_cell.alignment = Alignment(vertical="center")
+
+                # Right pair (use middle columns)
+                mid_col = max(5, total_cols // 2 + 1)
+                if i < len(meta_items_right):
+                    label, value = meta_items_right[i]
+                    lbl_cell = ws.cell(row=current_row, column=mid_col, value=f"{label}:")
+                    lbl_cell.font = meta_label_font
+                    lbl_cell.fill = meta_fill
+                    lbl_cell.alignment = Alignment(vertical="center")
+                    val_cell = ws.cell(row=current_row, column=mid_col + 2, value=value)
+                    val_cell.font = meta_value_font
+                    val_cell.fill = meta_fill
+                    val_cell.alignment = Alignment(vertical="center")
+
                 current_row += 1
 
-            # Add blank row
+            # Separator row
+            ws.row_dimensions[current_row].height = 6
+            for c in range(1, total_cols + 1):
+                sep_cell = ws.cell(row=current_row, column=c)
+                sep_cell.fill = PatternFill(start_color=BRAND_ACCENT, end_color=BRAND_ACCENT, fill_type="solid")
             current_row += 1
 
-            # Data table starts here
+            # Blank spacer
+            ws.row_dimensions[current_row].height = 8
+            current_row += 1
+
+            # ═══════════════════════════════════════════
+            # SECTION 3: Data Table
+            # ═══════════════════════════════════════════
             data_start_row = current_row
 
-            # Write headers
-            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
-            for col_idx, header in enumerate(fieldnames, start=1):
+            # Table headers
+            header_font = Font(bold=True, size=10, color=WHITE)
+            header_fill = PatternFill(start_color=BRAND_MID, end_color=BRAND_MID, fill_type="solid")
+            header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            ws.row_dimensions[current_row].height = 30
+
+            # S.No header
+            sno_cell = ws.cell(row=current_row, column=1, value="S.No")
+            sno_cell.font = header_font
+            sno_cell.fill = header_fill
+            sno_cell.alignment = header_align
+            sno_cell.border = thin_border
+
+            for col_idx, header in enumerate(fieldnames, start=2):
                 cell = ws.cell(row=current_row, column=col_idx, value=header)
                 cell.font = header_font
                 cell.fill = header_fill
-                cell.alignment = header_alignment
-                cell.border = border
+                cell.alignment = header_align
+                cell.border = thin_border
 
-            # Write data rows
+            # Data rows with alternating colors and conditional formatting
             current_row += 1
-            for row_data in export_data:
-                for col_idx, header in enumerate(fieldnames, start=1):
+            even_fill = PatternFill(start_color=WHITE, end_color=WHITE, fill_type="solid")
+            odd_fill = PatternFill(start_color=LIGHT_GRAY, end_color=LIGHT_GRAY, fill_type="solid")
+
+            for row_idx, row_data in enumerate(export_data):
+                row_fill = odd_fill if row_idx % 2 == 0 else even_fill
+                ws.row_dimensions[current_row].height = 28
+
+                # S.No
+                sno = ws.cell(row=current_row, column=1, value=row_idx + 1)
+                sno.font = Font(size=10, color=GRAY_TEXT)
+                sno.fill = row_fill
+                sno.alignment = Alignment(horizontal="center", vertical="center")
+                sno.border = thin_border
+
+                for col_idx, header in enumerate(fieldnames, start=2):
                     value = row_data.get(header, '-')
                     cell = ws.cell(row=current_row, column=col_idx, value=value)
-                    cell.border = border
+                    cell.border = thin_border
+                    cell.font = Font(size=10)
+                    cell.fill = row_fill
 
-                    # Center-align specific columns
-                    if any(keyword in header for keyword in ['Score', 'Status', 'Duration']):
+                    # ── Conditional formatting per column type ──
+
+                    # CID - purple badge style
+                    if header == 'CID':
+                        cell.font = Font(size=9, bold=True, color=PURPLE_TEXT)
+                        cell.fill = PatternFill(start_color=PURPLE_BG, end_color=PURPLE_BG, fill_type="solid")
                         cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                    # Score columns - color by value
+                    elif 'Score' in header:
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                        score_val = value.replace('%', '').strip() if isinstance(value, str) else str(value)
+                        try:
+                            num = int(score_val)
+                            if num >= 70:
+                                cell.font = Font(size=10, bold=True, color=GREEN_TEXT)
+                                cell.fill = PatternFill(start_color=GREEN_BG, end_color=GREEN_BG, fill_type="solid")
+                            elif num >= 50:
+                                cell.font = Font(size=10, bold=True, color=YELLOW_TEXT)
+                                cell.fill = PatternFill(start_color=YELLOW_BG, end_color=YELLOW_BG, fill_type="solid")
+                            else:
+                                cell.font = Font(size=10, bold=True, color=RED_TEXT)
+                                cell.fill = PatternFill(start_color=RED_BG, end_color=RED_BG, fill_type="solid")
+                        except (ValueError, TypeError):
+                            cell.font = Font(size=10, color=GRAY_TEXT)
+
+                    # Status column - colored badges
+                    elif header == 'Status':
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                        if value == 'Completed':
+                            cell.font = Font(size=10, bold=True, color=GREEN_TEXT)
+                            cell.fill = PatternFill(start_color=GREEN_BG, end_color=GREEN_BG, fill_type="solid")
+                        elif value == 'In Progress':
+                            cell.font = Font(size=10, bold=True, color=BLUE_TEXT)
+                            cell.fill = PatternFill(start_color=BLUE_BG, end_color=BLUE_BG, fill_type="solid")
+                        elif value == 'Pending':
+                            cell.font = Font(size=10, color=GRAY_TEXT)
+                            cell.fill = PatternFill(start_color=GRAY_BG, end_color=GRAY_BG, fill_type="solid")
+
+                    # Duration - center
+                    elif header == 'Duration':
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                    # Completed At - center
+                    elif header == 'Completed At':
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                    # Email - left
+                    elif header == 'Email':
+                        cell.font = Font(size=10, color="6B7280")
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+
+                    # Candidate Name - left, bold
+                    elif header == 'Candidate Name':
+                        cell.font = Font(size=10, bold=True, color=BRAND_DARK)
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+
+                    # Timeline - left, wrap
+                    elif header == 'Timeline':
+                        cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        cell.font = Font(size=9, color="6B7280")
+
+                    # Default
                     else:
                         cell.alignment = Alignment(horizontal="left", vertical="center")
+
                 current_row += 1
 
-            # Auto-adjust column widths
+            # ═══════════════════════════════════════════
+            # SECTION 4: Summary footer
+            # ═══════════════════════════════════════════
+            current_row += 1
+            ws.merge_cells(f'A{current_row}:{last_col_letter}{current_row}')
+            summary_parts = [f"Total: {len(export_data)} candidates"]
+            completed_n = sum(1 for r in export_data if r.get('Status') == 'Completed')
+            in_progress_n = sum(1 for r in export_data if r.get('Status') == 'In Progress')
+            pending_n = sum(1 for r in export_data if r.get('Status') == 'Pending')
+            if completed_n:
+                summary_parts.append(f"Completed: {completed_n}")
+            if in_progress_n:
+                summary_parts.append(f"In Progress: {in_progress_n}")
+            if pending_n:
+                summary_parts.append(f"Pending: {pending_n}")
+            summary_cell = ws.cell(row=current_row, column=1, value="  " + "  |  ".join(summary_parts))
+            summary_cell.font = Font(bold=True, size=10, color=BRAND_MID)
+            summary_cell.fill = PatternFill(start_color=MID_GRAY, end_color=MID_GRAY, fill_type="solid")
+            summary_cell.alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[current_row].height = 28
+            for c in range(1, total_cols + 1):
+                ws.cell(row=current_row, column=c).fill = PatternFill(start_color=MID_GRAY, end_color=MID_GRAY, fill_type="solid")
+                ws.cell(row=current_row, column=c).border = Border(top=Side(style='thin', color=BORDER_COLOR))
+
+            # ═══════════════════════════════════════════
+            # Column widths
+            # ═══════════════════════════════════════════
+            ws.column_dimensions['A'].width = 6  # S.No
             column_widths = {
+                'CID': 12,
                 'Candidate Name': 25,
                 'Email': 30,
-                'JD Title': 30,
-                'Phone': 15,
-                'Invite Source': 15,
-                'Tech Score (%)': 12,
-                'Coding Score (%)': 12,
-                'Status': 12,
+                'JD Title': 25,
+                'Phone': 16,
+                'Invite Source': 14,
+                'Tech Score (%)': 14,
+                'Coding Score (%)': 15,
+                'Status': 14,
+                'Timeline': 45,
                 'Completed At': 20,
                 'Duration': 12,
                 'Tenant Name': 25,
-                'Tenant ID': 40,
-                'Export Timestamp': 25,
+                'Tenant ID': 38,
+                'Export Timestamp': 22,
             }
-            for col_idx, header in enumerate(fieldnames, start=1):
+            for col_idx, header in enumerate(fieldnames, start=2):
                 width = column_widths.get(header, 15)
                 ws.column_dimensions[get_column_letter(col_idx)].width = width
 
-            # Freeze header row (after metadata)
+            # Freeze header row
             ws.freeze_panes = f"A{data_start_row + 1}"
 
-            # Save to BytesIO
+            # Auto-filter on data table
+            ws.auto_filter.ref = f"A{data_start_row}:{last_col_letter}{data_start_row + len(export_data)}"
+
+            # Print settings
+            ws.sheet_properties.pageSetUpPr = None
+            ws.print_title_rows = f'{data_start_row}:{data_start_row}'
+
+            # Save
             try:
                 output = io.BytesIO()
                 wb.save(output)

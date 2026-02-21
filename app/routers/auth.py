@@ -17,6 +17,7 @@ from app.schemas.auth import (
     UserResponse,
     RefreshTokenRequest,
     ChangePasswordRequest,
+    SetPasswordRequest,
     PermissionsResponse,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
@@ -35,6 +36,7 @@ from app.models.audit import AuditAction
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
 from app.services.activity_logging import log_login, log_logout, log_activity_async
 from app.tenant_db import TenantDatabaseManager
+from app.config import settings
 
 
 def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
@@ -136,6 +138,28 @@ async def create_user_session(
     except Exception as table_error:
         print(f"[SESSION] Table creation note: {table_error}")
         # Table might already exist, continue
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
+    # Ensure all expected columns exist (handles tables created before migrations added new columns)
+    expected_columns = [
+        ("refresh_token", "VARCHAR(512)"),
+        ("is_valid", "BOOLEAN DEFAULT true"),
+        ("device_info", "VARCHAR(255)"),
+        ("ip_address", "VARCHAR(50)"),
+        ("location", "VARCHAR(255)"),
+        ("user_agent", "TEXT"),
+        ("is_current", "BOOLEAN DEFAULT false"),
+        ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ("expires_at", "TIMESTAMP"),
+    ]
+    try:
+        for col_name, col_def in expected_columns:
+            await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+        await tenant_db.commit()
+    except Exception:
         try:
             await tenant_db.rollback()
         except:
@@ -368,6 +392,35 @@ async def check_user_2fa_status(tenant, user_id) -> tuple:
         return (False, None)
 
 
+@router.get("/validate-subdomain/{subdomain}")
+async def validate_subdomain(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public endpoint: verify that a subdomain exists in the tenants table.
+    Called by Next.js middleware on every subdomain request to gate access.
+    Returns 200 if the org exists, 404 if not found. No status check.
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+
+    if not subdomain or len(subdomain) < 1:
+        raise HTTPException(status_code=400, detail="Invalid subdomain")
+
+    result = await db.execute(
+        select(Tenant.id, Tenant.name, Tenant.subdomain).where(
+            Tenant.subdomain == subdomain.lower()
+        )
+    )
+    row = result.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    return {"valid": True, "tenant_name": row.name, "subdomain": row.subdomain}
+
+
 @router.post("/login")
 async def login(
     request: LoginRequest,
@@ -378,9 +431,20 @@ async def login(
     Login with email and password.
     Returns user info, tenant info, and JWT tokens.
     Optional subdomain parameter to specify which tenant to login to (required if user exists in multiple tenants).
+    Subdomain is also auto-detected from the Host header (e.g. acme.talentflow.io → 'acme').
     """
+    # Resolve subdomain: body takes priority, then fall back to Host header
+    subdomain = request.subdomain
+    if not subdomain:
+        host = req.headers.get("host", "")
+        hostname = host.split(":")[0]  # strip port
+        base = settings.BASE_DOMAIN
+        # Match: acme.talentflow.io but NOT talentflow.io or www.talentflow.io
+        if hostname and hostname not in (base, f"www.{base}") and hostname.endswith(f".{base}"):
+            subdomain = hostname[: -(len(base) + 1)]  # strip ".talentflow.io"
+
     auth_service = AuthService(db)
-    result = await auth_service.login(request.email, request.password, subdomain=request.subdomain)
+    result = await auth_service.login(request.email, request.password, subdomain=subdomain)
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):
@@ -887,11 +951,12 @@ async def get_current_user_info(
     suspension_reason = None
     suspension_notes = None
     suspended_at = None
+    tenant_subdomain = None
 
     try:
         result = await db.execute(
             text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain
                 FROM tenants WHERE id = :tenant_id
             """),
             {"tenant_id": current_user.tenant_id}
@@ -904,6 +969,7 @@ async def get_current_user_info(
             db_suspension_reason = row[2]
             suspension_notes = row[3]
             suspended_at = row[4]
+            tenant_subdomain = row[5]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1055,6 +1121,7 @@ async def get_current_user_info(
         suspension_reason=suspension_reason,
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
+        tenant_subdomain=tenant_subdomain,
     )
 
 
@@ -1111,6 +1178,98 @@ async def change_password(
         pass
 
     return {"message": "Password changed successfully"}
+
+
+@router.post("/set-password")
+async def set_password(
+    request: SetPasswordRequest,
+    req: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Set a new password for invited users (must_reset_password flow).
+    Requires a valid Bearer token (user is already authenticated with temp password).
+    Clears the must_reset_password flag after successfully updating the password.
+    """
+    if request.new_password != request.confirm_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Passwords do not match",
+        )
+
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Not a tenant user",
+        )
+
+    from app.tenant_db import TenantDatabaseManager
+    from sqlalchemy import text
+    from app.services.auth import AuthService
+
+    auth_service = AuthService(db)
+    new_hash = auth_service.hash_password(request.new_password)
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            if current_user.schema_name:
+                await tenant_db.execute(
+                    text(f'SET search_path TO "{current_user.schema_name}", public')
+                )
+
+            # Ensure column exists
+            await tenant_db.execute(text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE"
+            ))
+
+            # Detect password column
+            pwd_col_result = await tenant_db.execute(text("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'users'
+                AND column_name IN ('password', 'password_hash', 'hashed_password')
+                LIMIT 1
+            """))
+            pwd_col_row = pwd_col_result.fetchone()
+            pwd_col = pwd_col_row[0] if pwd_col_row else "password"
+
+            # Update password and clear flag
+            await tenant_db.execute(
+                text(f"UPDATE users SET {pwd_col} = :hash, must_reset_password = false WHERE id = :uid"),
+                {"hash": new_hash, "uid": current_user.id},
+            )
+            # Also update the other password column if it exists
+            try:
+                await tenant_db.execute(
+                    text("UPDATE users SET password_hash = :hash WHERE id = :uid"),
+                    {"hash": new_hash, "uid": current_user.id},
+                )
+            except Exception:
+                pass
+            try:
+                await tenant_db.execute(
+                    text("UPDATE users SET password = :hash WHERE id = :uid"),
+                    {"hash": new_hash, "uid": current_user.id},
+                )
+            except Exception:
+                pass
+
+            await tenant_db.commit()
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SET-PASSWORD] Error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update password. Please try again.",
+        )
+
+    return {"message": "Password updated successfully"}
 
 
 # ============================================

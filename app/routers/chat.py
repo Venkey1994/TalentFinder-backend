@@ -73,6 +73,12 @@ class ConnectionManager:
             except Exception as e:
                 logger.error(f"Error sending to user {user_id}: {e}")
 
+    def is_user_connected_to_channel(self, user_id: str, channel_id: str) -> bool:
+        """Check if a user is currently connected to a channel via WebSocket"""
+        if channel_id not in self.channel_connections:
+            return False
+        return any(uid == user_id for uid, _ in self.channel_connections[channel_id])
+
 
 manager = ConnectionManager()
 
@@ -208,6 +214,15 @@ async def list_messages(
     # Mark as read
     await service.mark_as_read(channel_id, current_user.id)
 
+    # Also mark in-app chat notifications for this channel as read
+    try:
+        notification_service = NotificationService(db)
+        await notification_service.mark_channel_notifications_read(
+            current_user.tenant_id, current_user.id, channel_id
+        )
+    except Exception:
+        pass  # Non-critical
+
     return await service.list_messages(channel_id, limit, before)
 
 
@@ -235,6 +250,15 @@ async def create_message(
 
     message = await service.create_message(channel_id, current_user.id, request)
 
+    # Mark sender's chat notifications for this channel as read (they're actively viewing it)
+    try:
+        notification_service_for_sender = NotificationService(db)
+        await notification_service_for_sender.mark_channel_notifications_read(
+            current_user.tenant_id, current_user.id, channel_id
+        )
+    except Exception:
+        pass  # Non-critical
+
     # Broadcast message to channel
     await manager.broadcast_to_channel(
         str(channel_id),
@@ -258,9 +282,9 @@ async def create_message(
             else:
                 title = f"New message in #{channel.name}"
 
-            # Create notification for each member except sender
+            # Create notification for each member except sender and users actively viewing the channel
             for member in channel.members:
-                if member.user_id != current_user.id:
+                if member.user_id != current_user.id and not manager.is_user_connected_to_channel(str(member.user_id), str(channel_id)):
                     notification_id = await notification_service.create_notification(
                         tenant_id=current_user.tenant_id,
                         user_id=member.user_id,
@@ -573,6 +597,15 @@ async def mark_channel_read(
     service = ChatService(db)
     await service.mark_as_read(channel_id, current_user.id)
 
+    # Also mark any unread chat notifications for this channel as read
+    try:
+        notification_service = NotificationService(db)
+        await notification_service.mark_channel_notifications_read(
+            current_user.tenant_id, current_user.id, channel_id
+        )
+    except Exception as e:
+        logger.error(f"Failed to mark channel notifications as read: {e}")
+
 
 # ============================================================================
 # WebSocket Endpoint
@@ -583,7 +616,6 @@ async def websocket_endpoint(
     websocket: WebSocket,
     channel_id: str,
     token: str = Query(...),
-    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     WebSocket endpoint for real-time chat.

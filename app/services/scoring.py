@@ -111,6 +111,7 @@ class ScoringService:
             and_(
                 Resume.id.in_(resume_ids),
                 Resume.is_active == True,
+                Resume.is_archived == False,  # Exclude archived resumes
             )
         )
         if not self.skip_tenant_filter:

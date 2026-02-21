@@ -2,7 +2,7 @@
 Job Description Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -1211,7 +1211,42 @@ async def check_jd_usage(
     }
 
 
-@router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.get("/{jd_id}/assessment-status")
+async def check_jd_assessment_status(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check assessment status for a JD to determine if deletion is allowed.
+
+    Returns:
+    - has_active_assessments: True if JD is linked to draft/published assessments
+    - has_only_completed: True if JD only has closed/archived assessments
+    - can_delete: True if deletion is allowed (no active assessments)
+    - active_count: Number of active (draft/published) assessments
+    - completed_count: Number of completed (closed/archived) assessments
+    - total_count: Total number of assessments
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # Verify JD exists
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    assessment_status = await jd_service.check_assessment_statuses(jd_id)
+    return {
+        "jd_id": jd_id,
+        "can_delete": not assessment_status["has_active_assessments"],
+        **assessment_status,
+    }
+
+
+@router.delete("/{jd_id}")
 async def delete_job_description(
     jd_id: UUID,
     http_request: Request,
@@ -1221,17 +1256,38 @@ async def delete_job_description(
     _viewer: CurrentUser = Depends(block_viewer_operation("jd_deletion", "delete")),  # RBAC05: Block Viewer
 ):
     """
-    Delete a job description (only drafts can be deleted).
+    Delete a job description with assessment protection.
+
+    DELETION RULES:
+    1. BLOCKED: If JD is linked to ACTIVE assessments (draft/published) - returns 400 error
+    2. ALLOWED: If JD has only COMPLETED assessments (closed/archived) - deletes successfully
+    3. ALLOWED: If no assessments - deletes successfully
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-    success = await jd_service.delete_jd(jd_id, current_user.tenant_id)
+    result = await jd_service.delete_jd(jd_id, current_user.tenant_id)
 
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot delete published job descriptions",
-        )
+    if not result["success"]:
+        error_code = result.get("error_code")
 
+        # Active assessments - cannot delete
+        if error_code == "HAS_ACTIVE_ASSESSMENTS":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": result["error"],
+                    "error_code": error_code,
+                    "details": result.get("details", {})
+                }
+            )
+
+        # Not found or other error
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND if error_code == "NOT_FOUND" else status.HTTP_400_BAD_REQUEST,
+                detail=result["error"]
+            )
+
+    # Success - deletion completed
     # Log to local audit trail
     try:
         await log_audit(
@@ -1256,6 +1312,9 @@ async def delete_job_description(
         user_email=current_user.email,
         jd_id=str(jd_id),
     )
+
+    # Return 204 No Content on success
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{jd_id}/scored-resumes")
