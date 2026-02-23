@@ -20,104 +20,137 @@ branch_labels = None
 depends_on = None
 
 
+def _constraint_exists(conn, constraint_name, table_name):
+    """Check if a constraint exists on a table."""
+    result = conn.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.table_constraints
+            WHERE constraint_name = :cname
+            AND table_name = :tname
+        )
+    """), {"cname": constraint_name, "tname": table_name})
+    return result.scalar()
+
+
+def _table_exists(conn, table_name):
+    """Check if a table exists."""
+    result = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = :tname)"
+    ), {"tname": table_name})
+    return result.scalar()
+
+
 def upgrade() -> None:
     """
     Update foreign key constraints to preserve historical data.
     Change from CASCADE deletes to SET NULL to comply with data retention policies.
     """
+    conn = op.get_bind()
 
     # 1. Assessment.jd_id: Change from CASCADE to SET NULL
-    # Make jd_id nullable first
-    op.alter_column('assessments', 'jd_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+    if _table_exists(conn, 'assessments'):
+        # Make jd_id nullable first
+        op.alter_column('assessments', 'jd_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    # Drop old FK constraint and create new one with SET NULL
-    op.drop_constraint('assessments_jd_id_fkey', 'assessments', type_='foreignkey')
-    op.create_foreign_key(
-        'assessments_jd_id_fkey',
-        'assessments', 'job_descriptions',
-        ['jd_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        # Drop old FK constraint and create new one with SET NULL
+        if _constraint_exists(conn, 'assessments_jd_id_fkey', 'assessments'):
+            op.drop_constraint('assessments_jd_id_fkey', 'assessments', type_='foreignkey')
+        op.create_foreign_key(
+            'assessments_jd_id_fkey',
+            'assessments', 'job_descriptions',
+            ['jd_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
     # 2. AssessmentInvitation.assessment_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_invitations', 'assessment_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+    if _table_exists(conn, 'assessment_invitations'):
+        op.alter_column('assessment_invitations', 'assessment_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_invitations_assessment_id_fkey', 'assessment_invitations', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_invitations_assessment_id_fkey',
-        'assessment_invitations', 'assessments',
-        ['assessment_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_invitations_assessment_id_fkey', 'assessment_invitations'):
+            op.drop_constraint('assessment_invitations_assessment_id_fkey', 'assessment_invitations', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_invitations_assessment_id_fkey',
+            'assessment_invitations', 'assessments',
+            ['assessment_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
     # 3. AssessmentAttempt.invitation_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_attempts', 'invitation_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+    if _table_exists(conn, 'assessment_attempts'):
+        op.alter_column('assessment_attempts', 'invitation_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_attempts_invitation_id_fkey', 'assessment_attempts', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_attempts_invitation_id_fkey',
-        'assessment_attempts', 'assessment_invitations',
-        ['invitation_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_attempts_invitation_id_fkey', 'assessment_attempts'):
+            op.drop_constraint('assessment_attempts_invitation_id_fkey', 'assessment_attempts', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_attempts_invitation_id_fkey',
+            'assessment_attempts', 'assessment_invitations',
+            ['invitation_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
-    # 4. AssessmentAttempt.assessment_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_attempts', 'assessment_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+        # 4. AssessmentAttempt.assessment_id: Change from CASCADE to SET NULL
+        op.alter_column('assessment_attempts', 'assessment_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_attempts_assessment_id_fkey', 'assessment_attempts', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_attempts_assessment_id_fkey',
-        'assessment_attempts', 'assessments',
-        ['assessment_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_attempts_assessment_id_fkey', 'assessment_attempts'):
+            op.drop_constraint('assessment_attempts_assessment_id_fkey', 'assessment_attempts', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_attempts_assessment_id_fkey',
+            'assessment_attempts', 'assessments',
+            ['assessment_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
     # 5. AssessmentQuizAns.assessment_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_quiz_ans', 'assessment_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+    if _table_exists(conn, 'assessment_quiz_ans'):
+        op.alter_column('assessment_quiz_ans', 'assessment_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_quiz_ans_assessment_id_fkey', 'assessment_quiz_ans', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_quiz_ans_assessment_id_fkey',
-        'assessment_quiz_ans', 'assessments',
-        ['assessment_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_quiz_ans_assessment_id_fkey', 'assessment_quiz_ans'):
+            op.drop_constraint('assessment_quiz_ans_assessment_id_fkey', 'assessment_quiz_ans', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_quiz_ans_assessment_id_fkey',
+            'assessment_quiz_ans', 'assessments',
+            ['assessment_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
-    # 6. AssessmentQuizAns.attempt_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_quiz_ans', 'attempt_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+        # 6. AssessmentQuizAns.attempt_id: Change from CASCADE to SET NULL
+        op.alter_column('assessment_quiz_ans', 'attempt_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_quiz_ans_attempt_id_fkey', 'assessment_quiz_ans', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_quiz_ans_attempt_id_fkey',
-        'assessment_quiz_ans', 'assessment_attempts',
-        ['attempt_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_quiz_ans_attempt_id_fkey', 'assessment_quiz_ans'):
+            op.drop_constraint('assessment_quiz_ans_attempt_id_fkey', 'assessment_quiz_ans', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_quiz_ans_attempt_id_fkey',
+            'assessment_quiz_ans', 'assessment_attempts',
+            ['attempt_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
     # 7. AssessmentResult.attempt_id: Change from CASCADE to SET NULL
-    op.alter_column('assessment_results', 'attempt_id',
-                    existing_type=postgresql.UUID(),
-                    nullable=True)
+    if _table_exists(conn, 'assessment_results'):
+        op.alter_column('assessment_results', 'attempt_id',
+                        existing_type=postgresql.UUID(),
+                        nullable=True)
 
-    op.drop_constraint('assessment_results_attempt_id_fkey', 'assessment_results', type_='foreignkey')
-    op.create_foreign_key(
-        'assessment_results_attempt_id_fkey',
-        'assessment_results', 'assessment_attempts',
-        ['attempt_id'], ['id'],
-        ondelete='SET NULL'
-    )
+        if _constraint_exists(conn, 'assessment_results_attempt_id_fkey', 'assessment_results'):
+            op.drop_constraint('assessment_results_attempt_id_fkey', 'assessment_results', type_='foreignkey')
+        op.create_foreign_key(
+            'assessment_results_attempt_id_fkey',
+            'assessment_results', 'assessment_attempts',
+            ['attempt_id'], ['id'],
+            ondelete='SET NULL'
+        )
 
 
 def downgrade() -> None:

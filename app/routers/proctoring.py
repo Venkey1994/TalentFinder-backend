@@ -4,7 +4,7 @@ API endpoints for managing proctoring settings and viewing proctoring events.
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, distinct
 from typing import Optional
 from uuid import UUID
 from datetime import datetime
@@ -252,8 +252,8 @@ async def get_proctoring_events(
     if date_to:
         query = query.where(ProctoringEvent.timestamp <= date_to)
 
-    # Count total
-    count_query = select(func.count()).select_from(query.subquery())
+    # Count total — use distinct on ProctoringEvent.id to avoid duplicates from JOINs
+    count_query = select(func.count(distinct(ProctoringEvent.id))).select_from(query.subquery())
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
@@ -262,6 +262,17 @@ async def get_proctoring_events(
     query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
     rows = result.all()
+
+    # Deduplicate rows by ProctoringEvent.id — JOINs (e.g. one-to-many invitation/assessment)
+    # can produce multiple rows for the same event; keep only the first occurrence.
+    seen_ids: set = set()
+    unique_rows = []
+    for row in rows:
+        event_id = row[0].id
+        if event_id not in seen_ids:
+            seen_ids.add(event_id)
+            unique_rows.append(row)
+    rows = unique_rows
 
     # Build response items
     items = []

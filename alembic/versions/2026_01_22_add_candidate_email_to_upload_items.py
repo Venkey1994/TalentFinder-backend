@@ -18,16 +18,21 @@ depends_on = None
 
 def upgrade():
     """Add candidate_email column to resume_upload_items table for batch-level duplicate detection"""
-    # Add candidate_email column (nullable for existing records)
-    op.add_column('resume_upload_items', sa.Column('candidate_email', sa.String(length=255), nullable=True))
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'resume_upload_items')")).scalar():
+        return
+
+    op.execute("ALTER TABLE resume_upload_items ADD COLUMN IF NOT EXISTS candidate_email VARCHAR(255)")
 
     # Create index for faster batch-level duplicate lookups
-    op.create_index(
-        'idx_resume_upload_items_batch_email',
-        'resume_upload_items',
-        ['batch_id', 'candidate_email'],
-        unique=False
-    )
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_resume_upload_items_batch_email')")).scalar():
+        op.create_index(
+            'idx_resume_upload_items_batch_email',
+            'resume_upload_items',
+            ['batch_id', 'candidate_email'],
+            unique=False
+        )
 
 
 def downgrade():

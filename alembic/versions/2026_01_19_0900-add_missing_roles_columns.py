@@ -21,6 +21,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+
+    # Check if roles table exists; if not, nothing to do
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')"
+    )).scalar():
+        return
+
     # Add is_default column if it doesn't exist
     op.execute("""
         DO $$

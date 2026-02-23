@@ -18,20 +18,23 @@ depends_on = None
 
 def upgrade() -> None:
     """Add marks breakdown columns to assessment_attempts table"""
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessment_attempts')")).scalar():
+        return
 
     # Add marks columns for each section
-    op.add_column('assessment_attempts', sa.Column('hr_marks_earned', sa.DECIMAL(precision=10, scale=2), nullable=True))
-    op.add_column('assessment_attempts', sa.Column('hr_total_marks', sa.DECIMAL(precision=10, scale=2), nullable=True))
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS hr_marks_earned NUMERIC(10,2)")
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS hr_total_marks NUMERIC(10,2)")
 
-    op.add_column('assessment_attempts', sa.Column('technical_marks_earned', sa.DECIMAL(precision=10, scale=2), nullable=True))
-    op.add_column('assessment_attempts', sa.Column('technical_total_marks', sa.DECIMAL(precision=10, scale=2), nullable=True))
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS technical_marks_earned NUMERIC(10,2)")
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS technical_total_marks NUMERIC(10,2)")
 
-    op.add_column('assessment_attempts', sa.Column('coding_marks_earned', sa.DECIMAL(precision=10, scale=2), nullable=True))
-    op.add_column('assessment_attempts', sa.Column('coding_total_marks', sa.DECIMAL(precision=10, scale=2), nullable=True))
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS coding_marks_earned NUMERIC(10,2)")
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS coding_total_marks NUMERIC(10,2)")
 
     # Add overall marks columns
-    op.add_column('assessment_attempts', sa.Column('total_marks_earned', sa.DECIMAL(precision=10, scale=2), nullable=True))
-    op.add_column('assessment_attempts', sa.Column('total_possible_marks', sa.DECIMAL(precision=10, scale=2), nullable=True))
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS total_marks_earned NUMERIC(10,2)")
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS total_possible_marks NUMERIC(10,2)")
 
 
 def downgrade() -> None:

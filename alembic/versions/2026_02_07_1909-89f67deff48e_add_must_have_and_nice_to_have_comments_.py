@@ -23,8 +23,14 @@ def upgrade() -> None:
     # Add must_have_comments and nice_to_have_comments columns to job_descriptions table
     # Use try/except to make migration idempotent (columns may already exist in some schemas)
 
-    # Get connection to check if columns exist
+    # Get connection to check if table and columns exist
     conn = op.get_bind()
+
+    # Check if job_descriptions table exists
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'job_descriptions')"
+    )).scalar():
+        return
 
     # Check if must_have_comments exists
     result = conn.execute(sa.text("""

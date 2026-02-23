@@ -121,42 +121,60 @@ def upgrade() -> None:
     # =========================================================================
     # PART 1: Ensure auditaction enum values exist
     # (handles case where add_auth_audit_enums migration was recorded but values are missing)
+    # Skip entirely if the auditaction type does not exist (this DB uses String columns).
     # =========================================================================
-    for value in AUDIT_ACTION_VALUES:
-        op.execute(f"""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_enum
-                    WHERE enumlabel = '{value}'
-                    AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditaction')
-                ) THEN
-                    ALTER TYPE auditaction ADD VALUE '{value}';
-                END IF;
-            END
-            $$;
-        """)
+    auditaction_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditaction')"
+    )).scalar()
+
+    if auditaction_exists:
+        for value in AUDIT_ACTION_VALUES:
+            op.execute(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_enum
+                        WHERE enumlabel = '{value}'
+                        AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditaction')
+                    ) THEN
+                        ALTER TYPE auditaction ADD VALUE '{value}';
+                    END IF;
+                END
+                $$;
+            """)
 
     # Ensure audit category enum values exist
-    for value in AUDIT_CATEGORY_VALUES:
-        op.execute(f"""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_enum
-                    WHERE enumlabel = '{value}'
-                    AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditcategory')
-                ) THEN
-                    ALTER TYPE auditcategory ADD VALUE '{value}';
-                END IF;
-            END
-            $$;
-        """)
+    auditcategory_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditcategory')"
+    )).scalar()
+
+    if auditcategory_exists:
+        for value in AUDIT_CATEGORY_VALUES:
+            op.execute(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_enum
+                        WHERE enumlabel = '{value}'
+                        AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditcategory')
+                    ) THEN
+                        ALTER TYPE auditcategory ADD VALUE '{value}';
+                    END IF;
+                END
+                $$;
+            """)
 
     # =========================================================================
-    # PART 2: Check if the sequence_number column exists; if not, add it first
-    # (handles case where add_seq_num_assessments migration was recorded but column is missing)
+    # PART 2: Assessments sequence_number fix (skip if table doesn't exist)
     # =========================================================================
+    assessments_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessments')"
+    )).scalar()
+
+    if not assessments_exists:
+        return
+
+    # Check if the sequence_number column exists; if not, add it first
     result = conn.execute(sa.text("""
         SELECT column_name FROM information_schema.columns
         WHERE table_name = 'assessments' AND column_name = 'sequence_number'
@@ -181,10 +199,8 @@ def upgrade() -> None:
         """)
 
     # Step 1: Fix any existing duplicates by reassigning sequence numbers
-    # Find all duplicates and reassign them new sequence numbers
     op.execute("""
         WITH duplicates AS (
-            -- Find all assessments with duplicate sequence_number per tenant
             SELECT id, tenant_id, sequence_number, created_at,
                    ROW_NUMBER() OVER (
                        PARTITION BY tenant_id, sequence_number
@@ -194,13 +210,11 @@ def upgrade() -> None:
             WHERE sequence_number IS NOT NULL
         ),
         needs_fix AS (
-            -- Only the duplicates (not the first occurrence)
             SELECT id, tenant_id, sequence_number
             FROM duplicates
             WHERE dup_rank > 1
         ),
         new_sequences AS (
-            -- Calculate new sequence numbers for duplicates
             SELECT
                 nf.id,
                 nf.tenant_id,
@@ -218,7 +232,7 @@ def upgrade() -> None:
         WHERE id IN (SELECT id FROM needs_fix)
     """)
 
-    # Step 2: More robust fix - reassign all sequence numbers per tenant to ensure no gaps or duplicates
+    # Step 2: Reassign all sequence numbers per tenant to ensure no gaps or duplicates
     op.execute("""
         WITH renumbered AS (
             SELECT id, tenant_id,
@@ -232,16 +246,23 @@ def upgrade() -> None:
     """)
 
     # Step 3: Drop the old non-unique index if it exists
-    op.execute("""
-        DROP INDEX IF EXISTS ix_assessments_tenant_sequence
-    """)
+    op.execute("DROP INDEX IF EXISTS ix_assessments_tenant_sequence")
 
-    # Step 4: Create a unique constraint to prevent future duplicates
-    op.create_unique_constraint(
-        'uq_assessments_tenant_sequence',
-        'assessments',
-        ['tenant_id', 'sequence_number']
-    )
+    # Step 4: Create a unique constraint only if it doesn't already exist
+    constraint_exists = conn.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.table_constraints
+            WHERE constraint_name = 'uq_assessments_tenant_sequence'
+            AND table_name = 'assessments'
+        )
+    """)).scalar()
+
+    if not constraint_exists:
+        op.create_unique_constraint(
+            'uq_assessments_tenant_sequence',
+            'assessments',
+            ['tenant_id', 'sequence_number']
+        )
 
 
 def downgrade() -> None:

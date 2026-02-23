@@ -9,6 +9,7 @@ This migration adds:
 2. Category values to the 'auditcategory' PostgreSQL ENUM
 """
 from alembic import op
+import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
@@ -20,6 +21,12 @@ depends_on = None
 
 def upgrade() -> None:
     """Add AuditAction and AuditCategory enum values."""
+
+    conn = op.get_bind()
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditaction')"
+    )).scalar():
+        return
 
     # List of authentication enum values to add to auditaction
     auth_values = [

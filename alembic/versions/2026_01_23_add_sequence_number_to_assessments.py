@@ -19,22 +19,24 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessments')")).scalar():
+        return
+
     # Add sequence_number column to assessments table
     # This is used to generate persistent Assessment IDs like AS-001, AS-002, etc.
-    op.add_column(
-        'assessments',
-        sa.Column('sequence_number', sa.Integer(), nullable=True)
-    )
+    op.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS sequence_number INTEGER")
 
     # Create an index for faster lookups when generating new sequence numbers
-    op.create_index(
-        'ix_assessments_tenant_sequence',
-        'assessments',
-        ['tenant_id', 'sequence_number']
-    )
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'ix_assessments_tenant_sequence')")).scalar():
+        op.create_index(
+            'ix_assessments_tenant_sequence',
+            'assessments',
+            ['tenant_id', 'sequence_number']
+        )
 
     # Backfill existing assessments with sequence numbers based on creation order
-    # This is done in raw SQL for efficiency
+    # Only updates rows where sequence_number is NULL
     op.execute("""
         WITH numbered AS (
             SELECT id, tenant_id,

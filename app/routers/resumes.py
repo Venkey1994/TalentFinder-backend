@@ -1516,8 +1516,13 @@ async def upload_bulk_resumes(
         upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
         os.makedirs(upload_dir, exist_ok=True)
 
-    # Queue all files to Celery IMMEDIATELY - no parsing here
-    # Celery will handle parsing, duplicate detection, and processing
+    # Create all batch items first, then dispatch Celery tasks after commit.
+    # Dispatching inside the loop (before commit) causes a race condition where
+    # fast Celery workers run update_batch_item before the rows are visible in
+    # the DB (READ COMMITTED), resulting in 0-row updates and items stuck as
+    # "pending" forever.
+    pending_celery_tasks = []  # collect task kwargs; dispatch after db.commit()
+
     for file in valid_files:
         # Read file content
         file_content = await file.read()
@@ -1558,8 +1563,8 @@ async def upload_bulk_resumes(
         db.add(batch_item)
         await db.flush()
 
-        # Queue Celery task immediately - Celery does all the heavy work
-        process_resume_task.delay(
+        # Collect task kwargs — will be dispatched after db.commit() below
+        pending_celery_tasks.append(dict(
             batch_id=str(batch.id),
             batch_item_id=str(batch_item.id),
             tenant_id=str(current_user.tenant_id),
@@ -1570,9 +1575,9 @@ async def upload_bulk_resumes(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             store_in_internal_db=True,
-        )
+        ))
 
-        print(f"[BULK-UPLOAD] Queued: {file.filename}")
+        print(f"[BULK-UPLOAD] Staged: {file.filename}")
 
     # All files queued - batch.pending is set from total_files
 
@@ -1618,6 +1623,11 @@ async def upload_bulk_resumes(
         print(f"[AUDIT] Failed to log bulk upload: {e}")
 
     await db.commit()
+
+    # Dispatch Celery tasks NOW — all batch_item rows are committed and visible
+    for task_kwargs in pending_celery_tasks:
+        process_resume_task.delay(**task_kwargs)
+    print(f"[BULK-UPLOAD] Dispatched {len(pending_celery_tasks)} Celery tasks after commit")
 
     print(f"[BULK-UPLOAD] Batch {batch.id} created: {len(valid_files)} files queued to Celery")
     print(f"[BULK-UPLOAD] Validation: {len(valid_files)} valid, {len(validation_errors)} rejected")
