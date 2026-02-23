@@ -278,13 +278,15 @@ async def export_assessment_report(
             entity_type="assessment_report",
             entity_id=assessment_id,
             details={
-                "assessment_id": str(assessment_id),
                 "candidate_name": pdf_result.get("candidate_name"),
+                "candidate_id": pdf_result.get("candidate_id"),
+                "assessment_id": str(assessment_id),
                 "jd_title": pdf_result.get("jd_title"),
-                "format": format,
+                "jd_id": pdf_result.get("jd_id"),
                 "export_type": "individual",
                 "generated_by": current_user.email,
                 "filename": filename,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -382,6 +384,9 @@ async def export_assessment_results_bulk(
         zip_buffer = io.BytesIO()
         successful_pdfs = 0
         failed_results = []
+        zip_jd_title = None   # Capture JD title from first successful PDF for ZIP filename
+        zip_jd_id = None      # Capture JD ID from first successful PDF
+        candidate_names_generated: list = []  # Track candidate names for audit log
 
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             # Generate PDF for each selected attempt
@@ -408,6 +413,11 @@ async def export_assessment_results_bulk(
                         filename = pdf_result.get("filename", f"Result_{actual_result_id}.pdf")
                         zip_file.writestr(filename, pdf_result["pdf_bytes"])
                         successful_pdfs += 1
+                        if zip_jd_title is None:
+                            zip_jd_title = pdf_result.get("jd_title")
+                            zip_jd_id = pdf_result.get("jd_id")
+                        if pdf_result.get("candidate_name"):
+                            candidate_names_generated.append(pdf_result["candidate_name"])
                         print(f"[BULK PDF] ✓ Generated PDF for attempt {attempt_id} (result {actual_result_id}): {filename}")
                     else:
                         failed_results.append(str(attempt_id))
@@ -436,10 +446,15 @@ async def export_assessment_results_bulk(
             entity_id=assessment_id,
             details={
                 "assessment_id": str(assessment_id),
-                "result_ids_requested": len(result_ids),
+                "jd_title": zip_jd_title,
+                "jd_id": zip_jd_id,
+                "export_type": "bulk_results",
+                "candidates_requested": len(result_ids),
                 "pdfs_generated": successful_pdfs,
                 "failed_count": len(failed_results),
-                "export_type": "bulk_results",
+                "candidate_names": ", ".join(candidate_names_generated) if candidate_names_generated else None,
+                "generated_by": current_user.email,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -447,12 +462,15 @@ async def export_assessment_results_bulk(
         )
 
         # Return ZIP file
+        import re as _re
         timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        jd_safe = _re.sub(r'[^a-zA-Z0-9_]', '_', zip_jd_title or 'Assessment')
+        zip_filename = f"{jd_safe}_Reports_{timestamp}.zip"
         return StreamingResponse(
             BytesIO(zip_bytes),
             media_type="application/zip",
             headers={
-                "Content-Disposition": f'attachment; filename="Assessment_Results_{timestamp}.zip"'
+                "Content-Disposition": f'attachment; filename="{zip_filename}"'
             }
         )
 
