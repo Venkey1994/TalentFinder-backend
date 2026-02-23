@@ -767,11 +767,13 @@ class AIInterviewService:
 
     async def _next_display_id(self, tenant_id: UUID) -> str:
         """Generate the next sequential display ID (AI-001, AI-002, ...) for a tenant."""
+        # Count published configs (those that have or will have a display_id)
         result = await self.db.execute(
             select(func.count()).where(
                 and_(
                     AIInterviewSession.tenant_id == tenant_id,
-                    AIInterviewSession.display_id.isnot(None),
+                    AIInterviewSession.config_id.is_(None),
+                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
                 )
             )
         )
@@ -879,7 +881,47 @@ class AIInterviewService:
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
-        configs = result.scalars().all()
+        configs = list(result.scalars().all())
+
+        # Backfill: assign display_id to published configs that don't have one
+        # Must process oldest-first so IDs follow creation order (AI-001 = oldest)
+        needs_commit = False
+        unassigned = [c for c in configs if c.status == AIInterviewStatus.PUBLISHED and not getattr(c, 'display_id', None)]
+        if unassigned:
+            # Fetch ALL published configs ordered by created_at ASC, reassign sequentially
+            all_published_result = await self.db.execute(
+                select(AIInterviewSession).where(
+                    and_(
+                        AIInterviewSession.tenant_id == tenant_id,
+                        AIInterviewSession.config_id.is_(None),
+                        AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                    )
+                ).order_by(AIInterviewSession.created_at.asc())  # oldest first
+            )
+            all_published = list(all_published_result.scalars().all())
+            for idx, config in enumerate(all_published):
+                correct_id = f"AI-{idx + 1:03d}"
+                if getattr(config, 'display_id', None) != correct_id:
+                    config.display_id = correct_id
+                    needs_commit = True
+
+        # Backfill jd_version if missing
+        for config in configs:
+            if config.jd_id and not getattr(config, 'jd_version', None):
+                try:
+                    from app.models.job_description import JobDescription
+                    jd_result = await self.db.execute(
+                        select(JobDescription.current_version).where(JobDescription.id == config.jd_id)
+                    )
+                    jd_ver = jd_result.scalar_one_or_none()
+                    if jd_ver:
+                        config.jd_version = jd_ver
+                        needs_commit = True
+                except Exception:
+                    pass
+        if needs_commit:
+            await self.db.commit()
+
         return configs, total
 
     async def get_config_stats(self, tenant_id: UUID) -> Dict[str, Any]:

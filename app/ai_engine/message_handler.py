@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
-from app.ai_engine.models.agno_agent import AgnoInterviewAgent
+from app.ai_engine.models.deep_agent import DeepInterviewAgent
 from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ class MessageHandler:
         websocket: WebSocket,
         session: InterviewSession,
         asr: Any,
-        llm: AgnoInterviewAgent,
+        llm: DeepInterviewAgent,
         tts: Any,
         system_prompt: str = "",
         min_sentence_length: int = 20,

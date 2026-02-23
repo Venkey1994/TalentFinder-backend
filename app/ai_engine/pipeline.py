@@ -2,7 +2,7 @@
 
 from typing import Optional, Any
 
-from app.ai_engine.models.agno_agent import AgnoInterviewAgent
+from app.ai_engine.models.deep_agent import DeepInterviewAgent
 
 
 class StreamingPipeline:
@@ -16,7 +16,7 @@ class StreamingPipeline:
     def __init__(self, settings):
         self.settings = settings
         self.asr: Optional[Any] = None
-        self.llm: Optional[AgnoInterviewAgent] = None
+        self.llm: Optional[DeepInterviewAgent] = None
         self.tts: Optional[Any] = None
         self._initialized = False
 
@@ -50,9 +50,9 @@ class StreamingPipeline:
         )
         await self.tts.load()
 
-        # Initialize LLM client (Agno Agent)
-        print(f"Initializing Agno Agent: {self.settings.AI_LLM_MODEL_GROQ}")
-        self.llm = AgnoInterviewAgent(
+        # Initialize LLM client (DeepAgent)
+        print(f"Initializing DeepAgent: {self.settings.AI_LLM_MODEL_GROQ}")
+        self.llm = DeepInterviewAgent(
             groq_api_key=self.settings.GROQ_API_KEY,
             model_id=self.settings.AI_LLM_MODEL_GROQ,
             max_tokens=self.settings.AI_LLM_MAX_TOKENS,
