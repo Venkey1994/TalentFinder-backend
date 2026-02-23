@@ -34,6 +34,13 @@ def upgrade() -> None:
     """Add ALL granular permission columns to users table"""
     connection = op.get_bind()
 
+    # Check if users table exists
+    table_exists = connection.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users')"
+    )).scalar()
+    if not table_exists:
+        return
+
     # List of all columns to add
     columns_to_add = [
         # Job Descriptions
@@ -104,7 +111,7 @@ def upgrade() -> None:
 
     # Note: We do NOT update tenant admins here because the role column no longer exists
     # Permissions should be managed through the RBAC system instead
-    print("[MIGRATION] ✓ All granular permission columns added/verified")
+    print("[MIGRATION] All granular permission columns added/verified")
 
 
 def downgrade() -> None:

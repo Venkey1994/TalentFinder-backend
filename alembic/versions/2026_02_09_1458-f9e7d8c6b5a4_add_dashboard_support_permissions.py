@@ -30,6 +30,12 @@ def upgrade() -> None:
     """Add can_view_dashboard and can_view_support columns"""
     connection = op.get_bind()
 
+    # Check if users table exists
+    if not connection.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users')"
+    )).scalar():
+        return
+
     # Columns to add with their default values
     columns_to_add = [
         ('can_view_dashboard', 'Dashboard access - default TRUE for all users'),
@@ -54,9 +60,9 @@ def upgrade() -> None:
                 server_default='true',  # Default TRUE - everyone gets these permissions
                 nullable=False
             ))
-            print(f"[MIGRATION] ✓ Added column: {col_name} (default: TRUE)")
+            print(f"[MIGRATION] Added column: {col_name} (default: TRUE)")
         else:
-            print(f"[MIGRATION] ℹ Column already exists: {col_name}")
+            print(f"[MIGRATION] Column already exists: {col_name}")
 
     # Update existing users to have these permissions enabled
     connection.execute(text("""
@@ -65,8 +71,8 @@ def upgrade() -> None:
         WHERE can_view_dashboard IS NULL OR can_view_support IS NULL
     """))
 
-    print("[MIGRATION] ✓ Dashboard and Support permissions added to all users")
-    print("[MIGRATION] ✓ All users now have 4 minimum default permissions:")
+    print("[MIGRATION] Dashboard and Support permissions added to all users")
+    print("[MIGRATION] All users now have 4 minimum default permissions:")
     print("[MIGRATION]   1. can_view_jd")
     print("[MIGRATION]   2. can_view_resumes")
     print("[MIGRATION]   3. can_view_dashboard")
@@ -77,4 +83,4 @@ def downgrade() -> None:
     """Remove can_view_dashboard and can_view_support columns"""
     op.drop_column('users', 'can_view_support')
     op.drop_column('users', 'can_view_dashboard')
-    print("[MIGRATION] ✓ Removed dashboard and support permission columns")
+    print("[MIGRATION] Removed dashboard and support permission columns")

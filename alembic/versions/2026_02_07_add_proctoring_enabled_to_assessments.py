@@ -21,14 +21,15 @@ def upgrade():
     Add proctoring_enabled column to assessments table.
     This column controls whether proctoring is enabled for this specific assessment.
     """
-    # Add proctoring_enabled column with default value True
-    op.add_column('assessments', sa.Column('proctoring_enabled', sa.Boolean(), nullable=True))
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessments')")).scalar():
+        return
 
-    # Set default value for existing rows
+    # Add proctoring_enabled column with default value True using IF NOT EXISTS
+    op.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE")
+
+    # Set default value for existing rows that have NULL
     op.execute("UPDATE assessments SET proctoring_enabled = true WHERE proctoring_enabled IS NULL")
-
-    # Make the column non-nullable after setting defaults
-    op.alter_column('assessments', 'proctoring_enabled', nullable=False, server_default=sa.text('true'))
 
 
 def downgrade():

@@ -22,11 +22,16 @@ def upgrade() -> None:
     Seeded roles will have created_by=NULL (visible to all owners)
     Custom roles will have created_by=owner_id (visible only to that owner)
     """
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')")).scalar():
+        return
+
     # Add created_by column to roles table
-    op.add_column('roles', sa.Column('created_by', postgresql.UUID(as_uuid=True), nullable=True))
+    op.execute("ALTER TABLE roles ADD COLUMN IF NOT EXISTS created_by UUID")
 
     # Add index for faster queries
-    op.create_index(op.f('ix_roles_created_by'), 'roles', ['created_by'], unique=False)
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'ix_roles_created_by')")).scalar():
+        op.create_index(op.f('ix_roles_created_by'), 'roles', ['created_by'], unique=False)
 
 
 def downgrade() -> None:

@@ -19,8 +19,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'user_roles')")).scalar():
+        return
+
     # Add is_active column to user_roles table with default value True
-    op.add_column('user_roles', sa.Column('is_active', sa.Boolean(), nullable=False, server_default='true'))
+    op.execute("ALTER TABLE user_roles ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE")
 
 
 def downgrade() -> None:

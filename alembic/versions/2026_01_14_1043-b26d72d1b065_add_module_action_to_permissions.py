@@ -21,6 +21,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+
+    # Check if permissions table exists; if not, nothing to do
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'permissions')"
+    )).scalar():
+        return
+
     # Add module and action columns to permissions table if they don't exist
     op.execute("""
         DO $$
