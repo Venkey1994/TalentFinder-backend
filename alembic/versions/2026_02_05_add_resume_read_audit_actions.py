@@ -14,6 +14,7 @@ They track read operations on resumes to meet GDPR/DPDP requirements for
 data access auditing.
 """
 from alembic import op
+import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
@@ -25,6 +26,12 @@ depends_on = None
 
 def upgrade() -> None:
     """Add resume read operation audit action enum values."""
+
+    conn = op.get_bind()
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditaction')"
+    )).scalar():
+        return
 
     # PostgreSQL allows adding values to an ENUM type using ALTER TYPE
     # Note: In PostgreSQL, you cannot add enum values inside a transaction with

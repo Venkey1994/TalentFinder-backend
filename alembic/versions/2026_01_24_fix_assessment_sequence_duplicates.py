@@ -121,37 +121,48 @@ def upgrade() -> None:
     # =========================================================================
     # PART 1: Ensure auditaction enum values exist
     # (handles case where add_auth_audit_enums migration was recorded but values are missing)
+    # Skip entirely if the auditaction type does not exist (this DB uses String columns).
     # =========================================================================
-    for value in AUDIT_ACTION_VALUES:
-        op.execute(f"""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_enum
-                    WHERE enumlabel = '{value}'
-                    AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditaction')
-                ) THEN
-                    ALTER TYPE auditaction ADD VALUE '{value}';
-                END IF;
-            END
-            $$;
-        """)
+    auditaction_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditaction')"
+    )).scalar()
+
+    if auditaction_exists:
+        for value in AUDIT_ACTION_VALUES:
+            op.execute(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_enum
+                        WHERE enumlabel = '{value}'
+                        AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditaction')
+                    ) THEN
+                        ALTER TYPE auditaction ADD VALUE '{value}';
+                    END IF;
+                END
+                $$;
+            """)
 
     # Ensure audit category enum values exist
-    for value in AUDIT_CATEGORY_VALUES:
-        op.execute(f"""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_enum
-                    WHERE enumlabel = '{value}'
-                    AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditcategory')
-                ) THEN
-                    ALTER TYPE auditcategory ADD VALUE '{value}';
-                END IF;
-            END
-            $$;
-        """)
+    auditcategory_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditcategory')"
+    )).scalar()
+
+    if auditcategory_exists:
+        for value in AUDIT_CATEGORY_VALUES:
+            op.execute(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_enum
+                        WHERE enumlabel = '{value}'
+                        AND enumtypid = (SELECT oid FROM pg_type WHERE typname = 'auditcategory')
+                    ) THEN
+                        ALTER TYPE auditcategory ADD VALUE '{value}';
+                    END IF;
+                END
+                $$;
+            """)
 
     # =========================================================================
     # PART 2: Check if the sequence_number column exists; if not, add it first
