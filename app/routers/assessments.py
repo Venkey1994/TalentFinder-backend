@@ -3393,8 +3393,7 @@ async def get_result_details(
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
         'voice_detected', 'multiple_voices', 'multiple_faces',
-        'screenshot_attempt', 'screen_recording_attempt'
-        # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
+        'screenshot_attempt', 'screen_recording_attempt', 'fullscreen_exit',
     ]
 
     try:
@@ -3411,9 +3410,10 @@ async def get_result_details(
                 # Face violations: multiple faces detected in camera
                 func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('face_violations'),
                 # Screen capture attempts (screenshot, screen recording)
-                # NOTE: fullscreen_exit removed from this count
                 func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
-                # Other uncategorized events (helps debug missing event types)
+                # Fullscreen exit events
+                func.count().filter(ProctoringEvent.event_type == 'fullscreen_exit').label('fullscreen_exits'),
+                # Other uncategorized events (not in known_event_types)
                 func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
             )
@@ -3421,18 +3421,18 @@ async def get_result_details(
         )
         v_counts = violation_counts.one()
 
-        proctoring_stats["tab_switch_count"] = v_counts.tab_switches or attempt.tab_switch_count or 0
+        proctoring_stats["tab_switch_count"] = v_counts.tab_switches or 0
         proctoring_stats["copy_count"] = v_counts.copy_attempts or 0
         proctoring_stats["paste_count"] = v_counts.paste_attempts or 0
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
         proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0
-        proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
+        proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
         proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
 
-        # Calculate total violations (excluding fullscreen_exit)
+        # Total = sum of every individual bucket (no double-counting, no hardcoded zeros)
         proctoring_stats["total_violations"] = (
             proctoring_stats["tab_switch_count"] +
             proctoring_stats["copy_count"] +
@@ -3441,6 +3441,7 @@ async def get_result_details(
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
             proctoring_stats["multiple_faces_count"] +
+            proctoring_stats["fullscreen_exit_count"] +
             proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
