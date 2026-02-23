@@ -20,10 +20,18 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        'ai_interview_sessions',
-        sa.Column('jd_nice_to_have_skills', JSONB, nullable=True),
-    )
+    conn = op.get_bind()
+    result = conn.execute(sa.text(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_name='ai_interview_sessions' AND column_name='jd_nice_to_have_skills'"
+    ))
+    if result.fetchone() is None:
+        op.add_column(
+            'ai_interview_sessions',
+            sa.Column('jd_nice_to_have_skills', JSONB, nullable=True),
+        )
+    else:
+        print("[SKIP] Column 'jd_nice_to_have_skills' already exists in ai_interview_sessions")
 
 
 def downgrade() -> None:
