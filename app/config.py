@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     AI_TTS_CHUNK_MS: int = 250                            # Audio chunk duration for streaming
 
     # Voice Activity Detection (sent to frontend microphone)
-    AI_SILENCE_THRESHOLD: float = 0.03                    # Min audio level to count as speech
+    AI_SILENCE_THRESHOLD: float = 0.008                   # Min audio level to count as speech
     AI_SILENCE_DURATION_MS: int = 2000                    # Silence ms before auto end-turn
 
     # LLM → TTS Sentence Batching

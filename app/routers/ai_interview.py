@@ -371,6 +371,7 @@ async def invite_candidate_from_config(
             candidate_email=data.candidate_email,
             scheduled_at=scheduled_at,
             custom_message=data.custom_message,
+            base_url=data.base_url,
         )
         return session
     except ValueError as e:

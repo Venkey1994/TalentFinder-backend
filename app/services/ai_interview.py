@@ -902,6 +902,7 @@ class AIInterviewService:
         candidate_email: str,
         scheduled_at: Optional[datetime] = None,
         custom_message: Optional[str] = None,
+        base_url: Optional[str] = None,
     ) -> AIInterviewSession:
         """Create a new interview session for a candidate from a published config."""
         config = await self.get_by_id(config_id, tenant_id)
@@ -961,6 +962,7 @@ class AIInterviewService:
                 interview_link=session.interview_link or "",
                 company_name="TalentFlow",
                 custom_message=custom_message,
+                frontend_url=base_url,
             )
         except Exception as e:
             logger.error(f"Failed to send AI interview invite email to {candidate_email}: {e}")

@@ -193,7 +193,7 @@ async def create_user_session(
     try:
         result = await tenant_db.execute(insert_sql, {
             "id": session_id,
-            "user_id": user_id,
+            "user_id": uuid.UUID(user_id) if isinstance(user_id, str) else user_id,
             "refresh_token": refresh_token[:100] if refresh_token else None,
             "device_info": device_info,
             "ip_address": ip_address,

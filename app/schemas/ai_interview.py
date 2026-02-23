@@ -79,6 +79,7 @@ class AIInterviewInviteRequest(BaseModel):
     scheduled_at: Optional[datetime] = None
     expiry_days: int = Field(default=7, ge=0, le=365)
     custom_message: Optional[str] = None
+    base_url: Optional[str] = None
 
 
 class AIInterviewUpdate(BaseModel):
