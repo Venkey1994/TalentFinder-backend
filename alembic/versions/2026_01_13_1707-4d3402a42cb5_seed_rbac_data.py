@@ -31,6 +31,19 @@ def upgrade() -> None:
 
     conn = op.get_bind()
 
+    # Check if permissions/roles tables exist; if not, skip seeding
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'permissions')"
+    )).scalar():
+        print("[MIGRATION] Permissions table does not exist yet, skipping RBAC seed")
+        return
+
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')"
+    )).scalar():
+        print("[MIGRATION] Roles table does not exist yet, skipping RBAC seed")
+        return
+
     print("[MIGRATION] Seeding RBAC data...")
 
     # Ensure unique constraint exists on role_permissions
@@ -146,7 +159,7 @@ def upgrade() -> None:
             action = EXCLUDED.action,
             is_system = EXCLUDED.is_system
     """))
-    print("[MIGRATION] ✓ Seeded 60 permissions (32 new permissions added)")
+    print("[MIGRATION] Seeded 60 permissions (32 new permissions added)")
 
     # 2. Seed Roles
     print("[MIGRATION] Seeding roles...")
@@ -192,7 +205,7 @@ def upgrade() -> None:
         WHERE r.code = 'recruiter'
           AND NOT EXISTS (SELECT 1 FROM roles WHERE code = 'admin' OR name = 'Admin')
     """))
-    print("[MIGRATION] ✓ Seeded 5 roles: admin, recruiter, viewer, billing_manager, standard_user (skipped any that already exist)")
+    print("[MIGRATION] Seeded 5 roles: admin, recruiter, viewer, billing_manager, standard_user (skipped any that already exist)")
 
     # 3. Assign Permissions to Roles
     print("[MIGRATION] Assigning permissions to roles...")
@@ -232,9 +245,9 @@ def upgrade() -> None:
 
     # RBAC04: standard_user gets ZERO permissions by default (explicit grant required)
     # No permissions assigned - users must be explicitly granted permissions
-    print("[MIGRATION] ✓ Assigned permissions to roles (standard_user: 0 by design)")
+    print("[MIGRATION] Assigned permissions to roles (standard_user: 0 by design)")
 
-    print("[MIGRATION] ✅ RBAC data seeding complete!")
+    print("[MIGRATION] RBAC data seeding complete!")
 
 
 def downgrade() -> None:

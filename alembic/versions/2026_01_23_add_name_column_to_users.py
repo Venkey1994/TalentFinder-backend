@@ -25,6 +25,17 @@ def upgrade() -> None:
     """Add name column to users table if it doesn't exist"""
     connection = op.get_bind()
 
+    # Check if users table exists
+    table_exists = connection.execute(text("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_name = 'users'
+        )
+    """)).scalar()
+
+    if not table_exists:
+        return
+
     # Check if the column already exists
     column_exists = connection.execute(text("""
         SELECT EXISTS (

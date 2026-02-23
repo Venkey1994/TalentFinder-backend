@@ -27,6 +27,18 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def table_exists(table_name: str) -> bool:
+    """Check if a table exists"""
+    conn = op.get_bind()
+    result = conn.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_name = :table
+        )
+    """), {"table": table_name})
+    return result.scalar()
+
+
 def column_exists(table_name: str, column_name: str) -> bool:
     """Check if a column exists in a table (schema-aware)"""
     conn = op.get_bind()
@@ -52,45 +64,47 @@ def upgrade() -> None:
     # ============================================================
     # USERS TABLE
     # ============================================================
-    if not column_exists('users', 'tenant_id'):
-        op.add_column('users', sa.Column('tenant_id', UUID(as_uuid=True), nullable=True))
-        op.create_index('ix_users_tenant_id', 'users', ['tenant_id'])
-        print("[MIGRATION] Added users.tenant_id column with index")
+    if table_exists('users'):
+        if not column_exists('users', 'tenant_id'):
+            op.add_column('users', sa.Column('tenant_id', UUID(as_uuid=True), nullable=True))
+            op.create_index('ix_users_tenant_id', 'users', ['tenant_id'])
+            print("[MIGRATION] Added users.tenant_id column with index")
 
-    if not column_exists('users', 'name'):
-        op.add_column('users', sa.Column('name', sa.String(255), nullable=True))
-        print("[MIGRATION] Added users.name column")
+        if not column_exists('users', 'name'):
+            op.add_column('users', sa.Column('name', sa.String(255), nullable=True))
+            print("[MIGRATION] Added users.name column")
 
     # ============================================================
     # RESUMES TABLE
     # ============================================================
-    resume_jsonb_columns = [
-        'references', 'projects', 'publications', 'awards',
-        'hobbies', 'volunteer_experience', 'achievements'
-    ]
+    if table_exists('resumes'):
+        resume_jsonb_columns = [
+            'references', 'projects', 'publications', 'awards',
+            'hobbies', 'volunteer_experience', 'achievements'
+        ]
 
-    for col_name in resume_jsonb_columns:
-        if not column_exists('resumes', col_name):
-            op.add_column('resumes', sa.Column(col_name, JSONB, nullable=True, server_default='[]'))
-            print(f"[MIGRATION] Added resumes.{col_name} column")
+        for col_name in resume_jsonb_columns:
+            if not column_exists('resumes', col_name):
+                op.add_column('resumes', sa.Column(col_name, JSONB, nullable=True, server_default='[]'))
+                print(f"[MIGRATION] Added resumes.{col_name} column")
 
-    resume_string_columns = [
-        ('linkedin_url', 500),
-        ('github_url', 500),
-        ('portfolio_url', 500),
-    ]
+        resume_string_columns = [
+            ('linkedin_url', 500),
+            ('github_url', 500),
+            ('portfolio_url', 500),
+        ]
 
-    for col_name, length in resume_string_columns:
-        if not column_exists('resumes', col_name):
-            op.add_column('resumes', sa.Column(col_name, sa.String(length), nullable=True))
-            print(f"[MIGRATION] Added resumes.{col_name} column")
+        for col_name, length in resume_string_columns:
+            if not column_exists('resumes', col_name):
+                op.add_column('resumes', sa.Column(col_name, sa.String(length), nullable=True))
+                print(f"[MIGRATION] Added resumes.{col_name} column")
 
-    resume_text_columns = ['objective', 'additional_info']
+        resume_text_columns = ['objective', 'additional_info']
 
-    for col_name in resume_text_columns:
-        if not column_exists('resumes', col_name):
-            op.add_column('resumes', sa.Column(col_name, sa.Text, nullable=True))
-            print(f"[MIGRATION] Added resumes.{col_name} column")
+        for col_name in resume_text_columns:
+            if not column_exists('resumes', col_name):
+                op.add_column('resumes', sa.Column(col_name, sa.Text, nullable=True))
+                print(f"[MIGRATION] Added resumes.{col_name} column")
 
 
 def downgrade() -> None:

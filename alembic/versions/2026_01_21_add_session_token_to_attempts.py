@@ -17,12 +17,13 @@ depends_on = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessment_attempts')")).scalar():
+        return
+
     # Add session_token column to assessment_attempts table
     # This column stores a unique token to enforce single-session access
-    op.add_column(
-        'assessment_attempts',
-        sa.Column('session_token', sa.String(64), nullable=True)
-    )
+    op.execute("ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS session_token VARCHAR(64)")
 
 
 def downgrade() -> None:
