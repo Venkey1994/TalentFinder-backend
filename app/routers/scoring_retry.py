@@ -13,6 +13,8 @@ from app.database import get_db as get_main_db
 from app.dependencies import get_tenant_db, require_permission, require_rbac_permission, get_current_user, CurrentUser
 from app.models.user import User
 from app.models.resume_score import ResumeScore
+from app.models.audit import AuditAction
+from app.services.audit import log_audit
 from app.utils.scoring_errors import (
     ScoringErrorCode,
     ScoringError,
@@ -204,6 +206,28 @@ async def retry_single_failed_scoring(
             match_result=new_score.match_status,
         )
 
+        # Log to tenant audit trail
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_COMPLETE,
+                entity_type="resume_score",
+                entity_id=new_score.id,
+                details={
+                    "resume_id": str(score.resume_id),
+                    "jd_id": str(score.job_description_id),
+                    "overall_score": float(new_score.overall_score) if new_score.overall_score else 0,
+                    "scoring_type": "retry" if not request.force else "rescore",
+                },
+                units_consumed=1 if unit_consumed else 0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[AUDIT] Failed to log retry scoring: {audit_err}")
+
         return RetryResponse(
             score_id=new_score.id,
             resume_id=score.resume_id,
@@ -227,6 +251,26 @@ async def retry_single_failed_scoring(
             unit_consumed=False,
             error_message=f"Retry timeout: Scoring took longer than {SCORING_TIMEOUT_SECONDS}s",
         )
+        # Log to tenant audit trail
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_FAILED,
+                entity_type="resume_score",
+                details={
+                    "resume_id": str(score.resume_id),
+                    "jd_id": str(score.job_description_id),
+                    "error": f"Retry timeout: {SCORING_TIMEOUT_SECONDS}s exceeded",
+                    "scoring_type": "retry",
+                },
+                units_consumed=0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise create_timeout_error(SCORING_TIMEOUT_SECONDS)
 
     except Exception as e:
@@ -241,6 +285,26 @@ async def retry_single_failed_scoring(
             unit_consumed=False,
             error_message=f"Retry failed: {str(e)}",
         )
+        # Log to tenant audit trail
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_FAILED,
+                entity_type="resume_score",
+                details={
+                    "resume_id": str(score.resume_id),
+                    "jd_id": str(score.job_description_id),
+                    "error": str(e)[:500],
+                    "scoring_type": "retry",
+                },
+                units_consumed=0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise categorize_exception(e)
 
 
@@ -401,6 +465,28 @@ async def bulk_retry_failed_scoring(
                 match_result=new_score.match_status,
             )
 
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_COMPLETE,
+                    entity_type="resume_score",
+                    entity_id=new_score.id,
+                    details={
+                        "resume_id": str(score.resume_id),
+                        "jd_id": str(score.job_description_id),
+                        "overall_score": float(new_score.overall_score) if new_score.overall_score else 0,
+                        "scoring_type": "bulk_retry",
+                    },
+                    units_consumed=1 if unit_consumed else 0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[AUDIT] Failed to log bulk retry scoring: {audit_err}")
+
             results.append(RetryResponse(
                 score_id=new_score.id,
                 resume_id=score.resume_id,
@@ -426,6 +512,26 @@ async def bulk_retry_failed_scoring(
                 unit_consumed=False,
                 error_message=f"Timeout: {SCORING_TIMEOUT_SECONDS}s exceeded",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "resume_id": str(score.resume_id),
+                        "jd_id": str(score.job_description_id),
+                        "error": f"Timeout: {SCORING_TIMEOUT_SECONDS}s exceeded",
+                        "scoring_type": "bulk_retry",
+                    },
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             results.append(RetryResponse(
                 score_id=score.id,
                 resume_id=score.resume_id,
@@ -447,6 +553,26 @@ async def bulk_retry_failed_scoring(
                 unit_consumed=False,
                 error_message=str(e),
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "resume_id": str(score.resume_id),
+                        "jd_id": str(score.job_description_id),
+                        "error": str(e)[:500],
+                        "scoring_type": "bulk_retry",
+                    },
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             results.append(RetryResponse(
                 score_id=score.id,
                 resume_id=score.resume_id,

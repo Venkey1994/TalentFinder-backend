@@ -257,13 +257,13 @@ async def get_resource_limits(
         row = result.fetchone()
         if row:
             limits = {
-                "max_seats": row[0] or 5,
-                "max_jobs": row[1] or 5,
-                "max_resume_uploads": row[2] or 100,
-                "max_resume_searches": row[3] or 100,
-                "max_assessments": row[4] or 10,
-                "max_ai_interviews": row[5] or 10,
-                "storage_limit_gb": row[6] or 5,
+                "max_seats": row[0] or "5",
+                "max_jobs": row[1] or "5",
+                "max_resume_uploads": row[2] or "100",
+                "max_resume_searches": row[3] or "100",
+                "max_assessments": row[4] or "10",
+                "max_ai_interviews": row[5] or "10",
+                "storage_limit_gb": row[6] or "5",
             }
     except Exception as e:
         print(f"[DEBUG] Error getting resource limits: {e}")
@@ -436,19 +436,22 @@ async def get_usage_summary(
         )
         row = result.fetchone()
         if row:
-            def calc_usage(used, limit):
+            from app.utils.quota_helpers import parse_quota_limit
+
+            def calc_usage(used, limit_raw):
+                limit = parse_quota_limit(limit_raw, 0)
                 if limit == -1:  # Unlimited
                     return {"used": used, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
                 remaining = max(0, limit - used) if limit else 0
                 percentage = int((used / limit) * 100) if limit and limit > 0 else 0
                 return {"used": used, "limit": limit, "remaining": remaining, "percentage": percentage}
 
-            usage["resume_uploads"] = calc_usage(row[6] or 0, row[0] or 100)
-            usage["resume_scoring"] = calc_usage(0, row[1] or 100)  # Need actual usage tracking
-            usage["assessments"] = calc_usage(0, row[2] or 10)
-            usage["ai_interviews"] = calc_usage(0, row[3] or 10)
-            usage["storage_gb"] = calc_usage(float(row[8] or 0), row[4] or 5)
-            usage["seats"] = calc_usage(row[7] or 0, row[5] or 5)
+            usage["resume_uploads"] = calc_usage(row[6] or 0, row[0] or "100")
+            usage["resume_scoring"] = calc_usage(0, row[1] or "100")  # Need actual usage tracking
+            usage["assessments"] = calc_usage(0, row[2] or "10")
+            usage["ai_interviews"] = calc_usage(0, row[3] or "10")
+            usage["storage_gb"] = calc_usage(float(row[8] or 0), row[4] or "5")
+            usage["seats"] = calc_usage(row[7] or 0, row[5] or "5")
 
             if row[9] and row[10]:
                 usage["billing_period"] = f"{row[9].strftime('%Y-%m-%d')} to {row[10].strftime('%Y-%m-%d')}"

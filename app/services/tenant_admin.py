@@ -398,65 +398,36 @@ class TenantAdminService:
             )
             row = result.fetchone()
             if row:
-                # Resume uploads
-                limit = row[0] or 0
-                used = row[6] or 0
-                if limit == -1:
-                    metrics["resume_uploads"] = {"used": used, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["resume_uploads"] = {
+                from app.utils.quota_helpers import parse_quota_limit
+
+                def _build_metric(used, limit_raw, default_limit=0):
+                    limit = parse_quota_limit(limit_raw, default_limit)
+                    if limit == -1:
+                        return {"used": used, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
+                    return {
                         "used": used,
                         "limit": limit,
                         "remaining": max(0, limit - used),
                         "percentage": int((used / limit) * 100) if limit > 0 else 0,
                     }
+
+                # Resume uploads
+                metrics["resume_uploads"] = _build_metric(row[6] or 0, row[0], 0)
 
                 # Resume scoring
-                limit = row[1] or 0
-                if limit == -1:
-                    metrics["resume_scoring"] = {"used": 0, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["resume_scoring"] = {"used": 0, "limit": limit, "remaining": limit, "percentage": 0}
+                metrics["resume_scoring"] = _build_metric(0, row[1], 0)
 
                 # Assessments
-                limit = row[2] or 0
-                if limit == -1:
-                    metrics["assessments"] = {"used": 0, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["assessments"] = {"used": 0, "limit": limit, "remaining": limit, "percentage": 0}
+                metrics["assessments"] = _build_metric(0, row[2], 0)
 
                 # AI Interviews
-                limit = row[3] or 0
-                if limit == -1:
-                    metrics["ai_interviews"] = {"used": 0, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["ai_interviews"] = {"used": 0, "limit": limit, "remaining": limit, "percentage": 0}
+                metrics["ai_interviews"] = _build_metric(0, row[3], 0)
 
                 # Storage
-                limit = row[4] or 0
-                used = float(row[8] or 0)
-                if limit == -1:
-                    metrics["storage_gb"] = {"used": used, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["storage_gb"] = {
-                        "used": used,
-                        "limit": limit,
-                        "remaining": max(0, limit - used),
-                        "percentage": int((used / limit) * 100) if limit > 0 else 0,
-                    }
+                metrics["storage_gb"] = _build_metric(float(row[8] or 0), row[4], 0)
 
                 # Seats
-                limit = row[5] or 5
-                used = row[7] or 0
-                if limit == -1:
-                    metrics["seats"] = {"used": used, "limit": "Unlimited", "remaining": "Unlimited", "percentage": 0}
-                else:
-                    metrics["seats"] = {
-                        "used": used,
-                        "limit": limit,
-                        "remaining": max(0, limit - used),
-                        "percentage": int((used / limit) * 100) if limit > 0 else 0,
-                    }
+                metrics["seats"] = _build_metric(row[7] or 0, row[5], 5)
 
         except Exception as e:
             logger.error(f"Error getting consumption metrics: {e}")
@@ -501,13 +472,13 @@ class TenantAdminService:
                     "trial_end_date": row[6].isoformat() if row[6] else None,
                     "payment_status": row[7] or "none",
                     "resource_limits": {
-                        "max_seats": row[8] or 5,
-                        "max_jobs": row[9] or 5,
-                        "max_resume_uploads": row[10] or 100,
-                        "max_resume_searches": row[11] or 100,
-                        "max_assessments": row[12] or 10,
-                        "max_ai_interviews": row[13] or 10,
-                        "storage_limit_gb": row[14] or 5,
+                        "max_seats": row[8] or "5",
+                        "max_jobs": row[9] or "5",
+                        "max_resume_uploads": row[10] or "100",
+                        "max_resume_searches": row[11] or "100",
+                        "max_assessments": row[12] or "10",
+                        "max_ai_interviews": row[13] or "10",
+                        "storage_limit_gb": row[14] or "5",
                     },
                 }
         except Exception as e:

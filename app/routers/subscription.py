@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 ADMIN_API_URL = settings.ADMIN_API_URL
 
 
+from app.utils.quota_helpers import sanitize_quota_value, parse_quota_limit, is_unlimited  # noqa: E402
+
+
 router = APIRouter()
 
 
@@ -1210,13 +1213,13 @@ async def select_plan(
                             "plan_end": plan_end,
                             "payment_ref": payment_ref,
                             "now": now,
-                            "max_seats": plan_data["quotas"]["max_seats"],
-                            "max_jobs": plan_data["quotas"]["max_jobs"],
-                            "max_ru": plan_data["quotas"]["RU"],
-                            "max_rs": plan_data["quotas"]["RS"],
-                            "max_as": plan_data["quotas"]["AS"],
-                            "max_aiu": plan_data["quotas"]["AIU"],
-                            "storage_gb": plan_data["quotas"]["storage_gb"],
+                            "max_seats": sanitize_quota_value(plan_data["quotas"]["max_seats"], "5"),
+                            "max_jobs": sanitize_quota_value(plan_data["quotas"]["max_jobs"], "10"),
+                            "max_ru": sanitize_quota_value(plan_data["quotas"]["RU"], "0"),
+                            "max_rs": sanitize_quota_value(plan_data["quotas"]["RS"], "0"),
+                            "max_as": sanitize_quota_value(plan_data["quotas"]["AS"], "0"),
+                            "max_aiu": sanitize_quota_value(plan_data["quotas"]["AIU"], "0"),
+                            "storage_gb": sanitize_quota_value(plan_data["quotas"]["storage_gb"], "10"),
                             "id": existing[0],
                         }
                     )
@@ -1266,13 +1269,13 @@ async def select_plan(
                             "plan_end": plan_end,
                             "payment_ref": payment_ref,
                             "now": now,
-                            "max_seats": plan_data["quotas"]["max_seats"],
-                            "max_jobs": plan_data["quotas"]["max_jobs"],
-                            "max_ru": plan_data["quotas"]["RU"],
-                            "max_rs": plan_data["quotas"]["RS"],
-                            "max_as": plan_data["quotas"]["AS"],
-                            "max_aiu": plan_data["quotas"]["AIU"],
-                            "storage_gb": plan_data["quotas"]["storage_gb"],
+                            "max_seats": sanitize_quota_value(plan_data["quotas"]["max_seats"], "5"),
+                            "max_jobs": sanitize_quota_value(plan_data["quotas"]["max_jobs"], "10"),
+                            "max_ru": sanitize_quota_value(plan_data["quotas"]["RU"], "0"),
+                            "max_rs": sanitize_quota_value(plan_data["quotas"]["RS"], "0"),
+                            "max_as": sanitize_quota_value(plan_data["quotas"]["AS"], "0"),
+                            "max_aiu": sanitize_quota_value(plan_data["quotas"]["AIU"], "0"),
+                            "storage_gb": sanitize_quota_value(plan_data["quotas"]["storage_gb"], "10"),
                         }
                     )
                 await tenant_db.commit()
@@ -1982,13 +1985,13 @@ async def apply_queued_upgrade(
                         "plan_name": new_plan_name,
                         "plan_start": now,
                         "plan_end": plan_end,
-                        "max_seats": plan_quotas.get("max_seats", 5),
-                        "max_jobs": plan_quotas.get("max_jobs", 10),
-                        "max_ru": plan_quotas.get("RU", 100),
-                        "max_rs": plan_quotas.get("RS", 100),
-                        "max_as": plan_quotas.get("AS", 10),
-                        "max_aiu": plan_quotas.get("AIU", 10),
-                        "storage_gb": plan_quotas.get("storage_gb", 10),
+                        "max_seats": sanitize_quota_value(plan_quotas.get("max_seats"), "5"),
+                        "max_jobs": sanitize_quota_value(plan_quotas.get("max_jobs"), "10"),
+                        "max_ru": sanitize_quota_value(plan_quotas.get("RU"), "100"),
+                        "max_rs": sanitize_quota_value(plan_quotas.get("RS"), "100"),
+                        "max_as": sanitize_quota_value(plan_quotas.get("AS"), "10"),
+                        "max_aiu": sanitize_quota_value(plan_quotas.get("AIU"), "10"),
+                        "storage_gb": sanitize_quota_value(plan_quotas.get("storage_gb"), "10"),
                         "now": now,
                         "cs_id": cs_row[0],
                     }
@@ -2806,8 +2809,9 @@ async def downgrade_plan(
             )
 
         # Validate user count before downgrade - prevent downgrade if too many active users
-        new_max_seats = plan_data.get("max_seats", 5)
-        if new_max_seats > 0:  # Skip check for unlimited plans
+        new_max_seats_raw = plan_data.get("max_seats", 5)
+        new_max_seats = parse_quota_limit(new_max_seats_raw, 5)
+        if new_max_seats > 0 and not is_unlimited(new_max_seats_raw):  # Skip check for unlimited plans
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 current_user.database_name,
                 current_user.schema_name,

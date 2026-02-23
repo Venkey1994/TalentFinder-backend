@@ -254,16 +254,25 @@ class NotificationService:
             except Exception:
                 pass
 
-        # Pre-expiry: 1-3 days before
-        if days_until_expiry is not None and 0 < days_until_expiry <= 3:
+        # Use precise datetime comparison (not just integer days)
+        # timedelta.days truncates, so 23 hours left → days=0 which looks "expired"
+        expiry_in_future = expiry_date > now if expiry_str and days_until_expiry is not None else False
+
+        # Pre-expiry: expiry is still in the future but within 3 days
+        if expiry_in_future and days_until_expiry is not None and days_until_expiry <= 3:
             title = "Plan Expiring Soon"
             if not await self._notification_exists_recent(user_id, title, days=7):
-                day_word = "day" if days_until_expiry == 1 else "days"
+                if days_until_expiry == 0:
+                    time_msg = "less than a day"
+                elif days_until_expiry == 1:
+                    time_msg = "1 day"
+                else:
+                    time_msg = f"{days_until_expiry} days"
                 nid = await self.create_notification(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     title=title,
-                    message=f"Your {plan_label} expires in {days_until_expiry} {day_word}. Renew now to avoid service interruption.",
+                    message=f"Your {plan_label} expires in {time_msg}. Renew now to avoid service interruption.",
                     type="warning",
                     category="billing",
                     action_label="Renew Plan",
@@ -271,9 +280,9 @@ class NotificationService:
                 )
                 created.append({"type": "pre_expiry", "id": str(nid)})
 
-        # Expired: days <= 0 or subscription_status is expired
+        # Expired: expiry is in the past or subscription_status is expired
         is_expired = (
-            (days_until_expiry is not None and days_until_expiry <= 0)
+            (days_until_expiry is not None and not expiry_in_future)
             or request.subscription_status == "expired"
         )
         if is_expired:

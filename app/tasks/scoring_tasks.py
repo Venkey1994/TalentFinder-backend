@@ -17,6 +17,76 @@ from app.models.resume_score import ResumeScore
 from app.models.job_description import JobDescription
 
 
+def log_audit_sync(
+    db: Session,
+    tenant_id: str,
+    user_id: str,
+    action: str,
+    entity_type: str = None,
+    entity_id: str = None,
+    details: dict = None,
+    units_consumed: int = 0,
+    unit_type: str = None,
+):
+    """
+    Synchronous audit log insertion for Celery tasks.
+    Writes directly to the audit_logs table in the tenant database.
+    """
+    import json
+    import uuid as uuid_module
+
+    audit_id = str(uuid_module.uuid4())
+    details_json = json.dumps(details or {})
+
+    # Determine category
+    if "usage" in action or unit_type:
+        category = "SYSTEM_OPERATIONS"
+    else:
+        category = "DATA_ACCESS"
+
+    try:
+        db.execute(
+            text("""
+                INSERT INTO audit_logs (
+                    id, tenant_id, user_id, action, entity_type, entity_id,
+                    details, units_consumed, unit_type, category, created_at
+                ) VALUES (
+                    CAST(:audit_id AS uuid),
+                    CAST(:tenant_id AS uuid),
+                    CAST(:user_id AS uuid),
+                    :action,
+                    :entity_type,
+                    CAST(:entity_id AS uuid),
+                    CAST(:details AS jsonb),
+                    :units_consumed,
+                    :unit_type,
+                    :category,
+                    CURRENT_TIMESTAMP
+                )
+            """),
+            {
+                "audit_id": audit_id,
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "action": action,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "details": details_json,
+                "units_consumed": units_consumed or 0,
+                "unit_type": unit_type,
+                "category": category,
+            }
+        )
+        db.commit()
+        print(f"[CELERY-AUDIT] Logged audit: action={action}, entity_id={entity_id}")
+    except Exception as e:
+        print(f"[CELERY-AUDIT] Failed to log audit: {e}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def get_sync_session(database_name: str, schema_name: str = None) -> Session:
     """Create a synchronous database session for Celery tasks.
 
@@ -147,6 +217,29 @@ def score_resume_task(
             except Exception as e:
                 print(f"[CELERY-SCORING] Usage tracking error: {e}")
 
+            # Log audit to tenant database
+            try:
+                log_audit_sync(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action="scoring_complete",
+                    entity_type="resume_score",
+                    entity_id=str(score_result.id),
+                    details={
+                        "resume_id": resume_id,
+                        "jd_id": jd_id,
+                        "overall_score": float(score_result.overall_score) if score_result.overall_score else 0,
+                        "candidate_name": resume.candidate_name,
+                        "scoring_type": "bulk_async",
+                        "batch_id": batch_id,
+                    },
+                    units_consumed=1,
+                    unit_type="RS",
+                )
+            except Exception as e:
+                print(f"[CELERY-SCORING] Audit logging error: {e}")
+
             return {
                 "status": "success",
                 "score_id": str(score_result.id),
@@ -165,6 +258,28 @@ def score_resume_task(
                 update_batch_item(db, batch_item_id, "failed", error_message=str(e)[:500])
                 update_batch_counts(db, batch_id)
             except:
+                pass
+
+            # Log failure to tenant audit logs
+            try:
+                log_audit_sync(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action="scoring_failed",
+                    entity_type="resume_score",
+                    details={
+                        "resume_id": resume_id,
+                        "jd_id": jd_id,
+                        "batch_id": batch_id,
+                        "error": str(e)[:500],
+                        "scoring_type": "bulk_async",
+                        "retry_attempt": self.request.retries,
+                    },
+                    units_consumed=0,
+                    unit_type="RS",
+                )
+            except Exception:
                 pass
 
         # Retry on failure

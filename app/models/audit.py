@@ -110,6 +110,16 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
 
+    # AI Interview
+    AI_INTERVIEW_CREATE = "ai_interview_create"
+    AI_INTERVIEW_UPDATE = "ai_interview_update"
+    AI_INTERVIEW_DELETE = "ai_interview_delete"
+    AI_INTERVIEW_PUBLISH = "ai_interview_publish"
+    AI_INTERVIEW_ARCHIVE = "ai_interview_archive"
+    AI_INTERVIEW_UNARCHIVE = "ai_interview_unarchive"
+    AI_INTERVIEW_CLONE = "ai_interview_clone"
+    AI_INTERVIEW_INVITE = "ai_interview_invite"
+
     # Master Data
     MASTER_CREATE = "master_create"
     MASTER_UPDATE = "master_update"

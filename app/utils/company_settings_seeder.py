@@ -57,7 +57,7 @@ async def seed_company_settings(
             ) VALUES (
                 :tenant_id, 'Free Trial', 'trial', 'trial',
                 :trial_start, :trial_start, :trial_end,
-                5, 1, 10, 10, 5, 2, 5,
+                '5', '1', '10', '10', '5', '2', '5',
                 'none', :trial_start, :trial_start, :trial_start
             )
             ON CONFLICT (tenant_id) DO NOTHING

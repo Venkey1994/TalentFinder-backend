@@ -1,0 +1,331 @@
+"""
+WebSocket endpoint for AI Interview sessions.
+
+Connects the candidate's browser to the ASR -> LLM -> TTS pipeline
+for real-time voice interviewing.
+"""
+import asyncio
+import json
+import logging
+from uuid import UUID
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import select, text
+
+from app.routers.candidate_ai_interview import find_ai_interview_tenant
+from app.tenant_db import TenantDatabaseManager
+from app.services.ai_interview import AIInterviewService
+from app.ai_engine.prompts import build_agent_prompt
+from app.ai_engine.connection_manager import ConnectionManager
+from app.ai_engine.message_handler import MessageHandler
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+# Shared connection manager instance
+manager = ConnectionManager()
+
+
+async def _load_jd_data(db, jd_id) -> dict:
+    """Load full JD data from DB for the agent prompt."""
+    if not jd_id:
+        return {}
+
+    try:
+        from app.models.job_description import JobDescription
+        result = await db.execute(
+            select(JobDescription).where(JobDescription.id == jd_id)
+        )
+        jd = result.scalar_one_or_none()
+        if not jd:
+            return {}
+
+        return {
+            "title": jd.title or "",
+            "description": jd.description or "",
+            "department": getattr(jd, "department", "") or "",
+            "employment_type": getattr(jd, "employment_type", "") or "",
+            "remote_type": getattr(jd, "remote_type", "") or "",
+            "job_level": getattr(jd, "job_level", "") or "",
+            "experience_min": getattr(jd, "experience_min", None),
+            "experience_max": getattr(jd, "experience_max", None),
+            "must_have_skills": jd.must_have_skills or [],
+            "nice_to_have_skills": getattr(jd, "nice_to_have_skills", []) or [],
+            "education_requirements": getattr(jd, "education_requirements", None),
+        }
+    except Exception as e:
+        logger.warning(f"[AI-WS] Error loading JD data: {e}")
+        return {}
+
+
+async def _load_candidate_data(db, interview) -> dict:
+    """Load candidate resume data from DB for the agent prompt.
+
+    Looks up by resume_id first, then falls back to email match.
+    """
+    candidate_data = {
+        "candidate_name": interview.candidate_name or "",
+        "candidate_email": interview.candidate_email or "",
+    }
+
+    try:
+        from app.models.resume import Resume
+
+        resume = None
+
+        # Try resume_id first
+        resume_id = getattr(interview, "resume_id", None)
+        if resume_id:
+            result = await db.execute(
+                select(Resume).where(Resume.id == resume_id)
+            )
+            resume = result.scalar_one_or_none()
+
+        # Fall back to email lookup
+        if not resume and interview.candidate_email:
+            result = await db.execute(
+                select(Resume).where(
+                    Resume.candidate_email == interview.candidate_email,
+                    Resume.tenant_id == interview.tenant_id,
+                ).order_by(Resume.created_at.desc()).limit(1)
+            )
+            resume = result.scalar_one_or_none()
+
+        if not resume:
+            return candidate_data
+
+        # Extract all relevant fields from resume
+        candidate_data.update({
+            "candidate_name": resume.candidate_name or interview.candidate_name or "",
+            "candidate_email": resume.candidate_email or interview.candidate_email or "",
+            "current_title": resume.current_title or "",
+            "current_company": resume.current_company or "",
+            "experience_years": float(resume.experience_years) if resume.experience_years else None,
+            "skills": resume.skills or [],
+            "technical_skills": resume.technical_skills or [],
+            "soft_skills": resume.soft_skills or [],
+            "education": resume.education or [],
+            "experience": resume.experience or [],
+            "certifications": resume.certifications or [],
+            "projects": resume.projects or [],
+            "professional_summary": resume.professional_summary or "",
+        })
+
+    except Exception as e:
+        logger.warning(f"[AI-WS] Error loading candidate resume: {e}")
+
+    return candidate_data
+
+
+@router.websocket("/ws/ai-interview/{token}")
+async def ai_interview_websocket(websocket: WebSocket, token: str):
+    """
+    WebSocket endpoint for live AI interview.
+
+    1. Validates token via cross-tenant lookup
+    2. Loads interview details from DB
+    3. Verifies status == IN_PROGRESS
+    4. Loads JD + candidate resume data
+    5. Builds autonomous agent prompt
+    6. Creates session and runs the ASR->LLM->TTS loop
+    """
+    # Step 1: Validate token
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        await websocket.close(code=4004, reason="Interview not found")
+        return
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    # Step 2: Load interview details + JD + resume from DB
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            db_name, schema_name, db_host, db_port,
+            "SCHEMA" if schema_name else "DATABASE",
+        ) as db:
+            service = AIInterviewService(db)
+            interview = await service.get_by_token(UUID(token))
+            if not interview:
+                await websocket.close(code=4004, reason="Interview not found")
+                return
+
+            # Step 3: Verify status
+            status_val = interview.status.value if hasattr(interview.status, 'value') else str(interview.status)
+            if status_val != "in_progress":
+                await websocket.close(code=4003, reason=f"Interview not in progress (status: {status_val})")
+                return
+
+            # Extract interview context
+            interview_id = str(interview.id)
+            tenant_id = str(interview.tenant_id)
+            position = interview.position or "General"
+            duration_minutes = interview.duration_minutes or 30
+            total_questions = interview.total_questions or 15
+            special_instructions = interview.special_instructions or ""
+            rounds_config = interview.rounds_config or []
+            experience_level = getattr(interview, 'jd_experience_level', '') or ""
+            jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
+            jd_id = getattr(interview, 'jd_id', None)
+
+            # Step 4: Load full JD data and candidate resume data
+            jd_data = await _load_jd_data(db, jd_id)
+            candidate_data = await _load_candidate_data(db, interview)
+
+            # If no full JD data loaded, build from snapshots
+            if not jd_data:
+                jd_data = {
+                    "title": position,
+                    "must_have_skills": jd_skills,
+                    "job_level": experience_level,
+                }
+
+    except Exception as e:
+        logger.error(f"[AI-WS] Error loading interview: {e}")
+        await websocket.close(code=4500, reason="Server error")
+        return
+
+    # Step 5: Get pipeline from app state
+    pipeline = websocket.app.state.ai_pipeline
+    if not pipeline or not pipeline.is_ready():
+        await websocket.close(code=4503, reason="AI engine not available")
+        return
+
+    # Step 6: Accept WebSocket connection
+    await websocket.accept()
+
+    # Step 7: Build autonomous agent prompt
+    # Filter enabled rounds for the config
+    enabled_rounds = sorted(
+        [r for r in rounds_config if r.get("enabled", True)],
+        key=lambda r: r.get("order", 0),
+    ) if rounds_config else []
+
+    interview_config = {
+        "rounds": enabled_rounds,
+        "total_duration_minutes": duration_minutes,
+        "special_instructions": special_instructions,
+    }
+
+    system_prompt = build_agent_prompt(
+        jd_data=jd_data,
+        candidate_data=candidate_data,
+        interview_config=interview_config,
+    )
+
+    # Step 8: Create session with interview context
+    session_id = f"ai-{token[:8]}"
+    # Extract candidate info for session (used by evaluator/summarizer)
+    candidate_name = candidate_data.get("candidate_name", "")
+    candidate_email = candidate_data.get("candidate_email", "")
+    candidate_skills = (
+        candidate_data.get("technical_skills")
+        or candidate_data.get("skills")
+        or []
+    )
+
+    session = await manager.create_session(
+        session_id=session_id,
+        max_questions=min(total_questions, settings.AI_MAX_QUESTIONS),
+        max_duration_minutes=min(duration_minutes, settings.AI_MAX_DURATION_MINUTES),
+        interview_id=interview_id,
+        tenant_id=tenant_id,
+        db_name=db_name,
+        schema_name=schema_name,
+        db_host=db_host,
+        db_port=db_port,
+        rounds_config=rounds_config,
+        position=position,
+        experience_level=experience_level,
+        jd_skills=jd_skills,
+        special_instructions=special_instructions,
+        candidate_name=candidate_name,
+        candidate_email=candidate_email,
+        candidate_skills=candidate_skills,
+    )
+
+    # Step 9: Create message handler
+    handler = MessageHandler(
+        websocket=websocket,
+        session=session,
+        asr=pipeline.asr,
+        llm=pipeline.llm,
+        tts=pipeline.tts,
+        system_prompt=system_prompt,
+        min_sentence_length=settings.AI_MIN_SENTENCE_LENGTH,
+        min_tts_length=settings.AI_MIN_TTS_LENGTH,
+    )
+
+    try:
+        # Step 10: Send connected message with config
+        await handler.send_json({
+            "type": "connected",
+            "session_id": session_id,
+            "audio_config": pipeline.get_audio_config(),
+            "vad_config": {
+                "silence_threshold": settings.AI_SILENCE_THRESHOLD,
+                "silence_duration_ms": settings.AI_SILENCE_DURATION_MS,
+            },
+        })
+
+        # Step 11: Send agent-generated greeting (via LLM + TTS)
+        await handler.send_greeting()
+
+        # Step 12: Enter receive-and-process loop
+        while True:
+            try:
+                message = await websocket.receive()
+            except WebSocketDisconnect:
+                print(f"[AI-WS] Client disconnected: {session_id}")
+                break
+
+            if message.get("type") == "websocket.disconnect":
+                break
+
+            # Binary = audio data
+            if "bytes" in message and message["bytes"]:
+                await handler.handle_audio_chunk(message["bytes"])
+                continue
+
+            # Text = JSON command
+            if "text" in message and message["text"]:
+                try:
+                    data = json.loads(message["text"])
+                except json.JSONDecodeError:
+                    continue
+
+                msg_type = data.get("type", "")
+
+                if msg_type == "end_turn":
+                    await handler.handle_end_turn()
+                    # Run the pipeline for this turn
+                    await handler.run_pipeline()
+
+                    # If interview ended, break out
+                    if session.closing_initiated:
+                        # Give client time to receive the final messages
+                        await asyncio.sleep(2)
+                        break
+
+                elif msg_type == "end_interview":
+                    if not session.closing_initiated:
+                        await handler.handle_end_interview()
+                        await asyncio.sleep(2)
+                        break
+
+                elif msg_type == "interrupt":
+                    await handler.handle_interrupt()
+
+                elif msg_type == "ping":
+                    await handler.send_json({"type": "pong"})
+
+    except WebSocketDisconnect:
+        print(f"[AI-WS] WebSocket disconnected: {session_id}")
+    except Exception as e:
+        logger.error(f"[AI-WS] Error in session {session_id}: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        await manager.remove_session(session_id)
+        print(f"[AI-WS] Session cleaned up: {session_id}")

@@ -3543,92 +3543,115 @@ async def delete_assessment_result(
     """
     from sqlalchemy import delete as sql_delete
 
-    # First, try to find an attempt with this ID
-    result = await db.execute(
-        select(AssessmentAttempt)
-        .where(
-            AssessmentAttempt.id == result_id,
-            AssessmentAttempt.assessment_id == assessment_id,
+    try:
+        # First, try to find an attempt with this ID
+        # Join through invitation to verify assessment ownership
+        # (assessment_id column may not exist or be NULL on attempts table in some tenant schemas)
+        result = await db.execute(
+            select(AssessmentAttempt)
+            .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+            .where(
+                AssessmentAttempt.id == result_id,
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
         )
-    )
-    attempt = result.scalar_one_or_none()
+        attempt = result.scalar_one_or_none()
 
-    if attempt:
-        # Check if attempt is in progress (actively being taken by candidate)
-        # Block deletion only for active in-progress attempts
-        is_in_progress = (
-            attempt.status == "in_progress" or
-            (attempt.started_at and not attempt.completed_at and attempt.status not in ["abandoned", "completed"])
-        )
-        if is_in_progress:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot delete in-progress assessment. Wait for the candidate to complete or abandon the assessment.",
+        if attempt:
+            # Check if attempt is truly in progress (actively being taken by candidate)
+            # An attempt is considered completed if completed_at is set (same logic as list endpoint)
+            # Only block deletion for attempts that are genuinely in progress
+            is_in_progress = (
+                not attempt.completed_at and
+                attempt.started_at is not None and
+                attempt.status not in ["abandoned", "completed"]
+            )
+            if is_in_progress:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot delete in-progress assessment. Wait for the candidate to complete or abandon the assessment.",
+                )
+
+            # Found a completed/under-review/abandoned attempt - delete it and all associated data
+            # Delete associated quiz answers
+            await db.execute(
+                sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
             )
 
-        # Found a completed/under-review/abandoned attempt - delete it and all associated data
-        # Delete associated quiz answers
-        await db.execute(
-            sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
-        )
-
-        # Delete associated result record
-        await db.execute(
-            sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
-        )
-
-        # Delete proctoring events
-        await db.execute(
-            sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
-        )
-
-        # Delete the attempt itself
-        await db.execute(
-            sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
-        )
-
-        await db.commit()
-        return None
-
-    # Not an attempt_id - check if it's an invitation_id (for pending invitations)
-    inv_result = await db.execute(
-        select(AssessmentInvitation)
-        .where(
-            AssessmentInvitation.id == result_id,
-            AssessmentInvitation.assessment_id == assessment_id,
-        )
-    )
-    invitation = inv_result.scalar_one_or_none()
-
-    if invitation:
-        # Check if this invitation has any attempts
-        attempt_check = await db.execute(
-            select(AssessmentAttempt.id)
-            .where(AssessmentAttempt.invitation_id == result_id)
-            .limit(1)
-        )
-        has_attempts = attempt_check.scalar_one_or_none()
-
-        if has_attempts:
-            # Invitation has attempts - should delete via attempt_id instead
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This invitation has attempts. Delete using the attempt ID instead.",
+            # Delete associated result record
+            await db.execute(
+                sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
             )
 
-        # No attempts - safe to delete the pending invitation
-        await db.execute(
-            sql_delete(AssessmentInvitation).where(AssessmentInvitation.id == result_id)
+            # Delete proctoring events
+            await db.execute(
+                sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
+            )
+
+            # Delete assessment_questions (table created via raw SQL, CASCADE handles it but be explicit)
+            try:
+                async with db.begin_nested():
+                    await db.execute(text("DELETE FROM assessment_questions WHERE attempt_id = :attempt_id"), {"attempt_id": result_id})
+            except Exception:
+                pass  # Table may not exist in all schemas, savepoint auto-rolled-back
+
+            # Delete the attempt itself
+            await db.execute(
+                sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
+            )
+
+            await db.commit()
+            return None
+
+        # Not an attempt_id - check if it's an invitation_id (for pending invitations)
+        inv_result = await db.execute(
+            select(AssessmentInvitation)
+            .where(
+                AssessmentInvitation.id == result_id,
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
+        )
+        invitation = inv_result.scalar_one_or_none()
+
+        if invitation:
+            # Check if this invitation has any attempts
+            attempt_check = await db.execute(
+                select(AssessmentAttempt.id)
+                .where(AssessmentAttempt.invitation_id == result_id)
+                .limit(1)
+            )
+            has_attempts = attempt_check.scalar_one_or_none()
+
+            if has_attempts:
+                # Invitation has attempts - should delete via attempt_id instead
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This invitation has attempts. Delete using the attempt ID instead.",
+                )
+
+            # No attempts - safe to delete the pending invitation
+            await db.execute(
+                sql_delete(AssessmentInvitation).where(AssessmentInvitation.id == result_id)
+            )
+
+            await db.commit()
+            return None
+
+        # Neither attempt nor invitation found
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Result not found",
         )
 
-        await db.commit()
-        return None
-
-    # Neither attempt nor invitation found
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Result not found",
-    )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[DELETE_RESULT_ERROR] Failed to delete result {result_id}: {type(e).__name__}: {e}")
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete result: {str(e)}",
+        )
 
 
 # RE-SCORE: Retry scoring for a failed attempt
