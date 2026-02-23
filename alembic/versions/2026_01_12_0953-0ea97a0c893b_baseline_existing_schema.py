@@ -25,6 +25,21 @@ def upgrade() -> None:
     import app.models  # noqa: F401 - registers all models with Base.metadata
 
     conn = op.get_bind()
+
+    # Some PostgreSQL ENUM types are declared with create_type=False in the models,
+    # meaning SQLAlchemy will never auto-create them. Create them explicitly here.
+    conn.execute(sa.text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'user_role') THEN
+                CREATE TYPE user_role AS ENUM (
+                    'tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user'
+                );
+            END IF;
+        END $$;
+    """))
+
+    # Create all remaining tables (checkfirst=True skips tables that already exist).
     Base.metadata.create_all(bind=conn, checkfirst=True)
 
 
