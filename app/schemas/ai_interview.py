@@ -21,10 +21,12 @@ _VALID_ROUND_TYPES = {
 class AIInterviewRoundConfig(BaseModel):
     type: str = Field(..., description="Round type: hr, technical, behavioral, culture_fit, leadership, problem_solving")
     percentage: int = Field(ge=0, le=100)
-    duration_minutes: int = Field(ge=5, le=60)
+    duration_minutes: int = Field(ge=0, le=60)
     topics: List[str] = []
     enabled: bool = True
     order: int = 1
+    must_have_percentage: Optional[int] = Field(None, ge=0, le=100)
+    nice_to_have_percentage: Optional[int] = Field(None, ge=0, le=100)
 
     @field_validator("type")
     @classmethod
@@ -70,6 +72,7 @@ class AIInterviewCreate(BaseModel):
     jd_id: Optional[UUID] = None
     rounds_config: Optional[List[AIInterviewRoundConfig]] = None
     title: Optional[str] = None  # defaults to "{JD title} - AI Interview"
+    save_as_draft: bool = False  # skip strict validation when saving as draft
 
 
 class AIInterviewInviteRequest(BaseModel):
@@ -117,11 +120,14 @@ class AIInterviewResponse(BaseModel):
     duration_minutes: int
     total_questions: int
     status: str
+    display_id: Optional[str] = None
     # JD link + rounds config
     jd_id: Optional[UUID] = None
     jd_title: Optional[str] = None
+    jd_version: Optional[int] = None
     jd_experience_level: Optional[str] = None
     jd_must_have_skills: Optional[list] = None
+    jd_nice_to_have_skills: Optional[list] = None
     rounds_config: Optional[list] = None
     interview_token: Optional[UUID] = None
     interview_link: Optional[str] = None
@@ -146,6 +152,7 @@ class AIInterviewResponse(BaseModel):
     recording_duration_seconds: Optional[int] = None
     invitation_sent: bool = False
     created_by: UUID
+    created_by_name: Optional[str] = None
     scheduled_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

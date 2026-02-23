@@ -356,6 +356,15 @@ def _format_config(interview_config: Dict[str, Any]) -> str:
             line = f"  {i}. {r_type} ({r_pct}% weightage) — approximately {r_duration} minutes"
             parts.append(line)
 
+            # Skill-category breakdown for technical round
+            mh_pct = r.get("must_have_percentage")
+            nth_pct = r.get("nice_to_have_percentage")
+            if r.get("type") == "technical" and mh_pct is not None and nth_pct is not None:
+                mh_min = round(mh_pct * total_duration / 100) if total_duration else 0
+                nth_min = round(nth_pct * total_duration / 100) if total_duration else 0
+                parts.append(f"     - Must-Have Skills: {mh_pct}% ({mh_min} min) — prioritize depth on core requirements")
+                parts.append(f"     - Nice-to-Have Skills: {nth_pct}% ({nth_min} min) — lighter exploration of bonus skills")
+
             if r_topics:
                 topics_str = ", ".join(r_topics)
                 parts.append(f"     Topics to cover: {topics_str}")

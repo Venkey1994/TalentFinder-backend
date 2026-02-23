@@ -167,6 +167,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             rounds_config = interview.rounds_config or []
             experience_level = getattr(interview, 'jd_experience_level', '') or ""
             jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
+            jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
             jd_id = getattr(interview, 'jd_id', None)
 
             # Step 4: Load full JD data and candidate resume data
@@ -178,6 +179,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 jd_data = {
                     "title": position,
                     "must_have_skills": jd_skills,
+                    "nice_to_have_skills": jd_nice_to_have_skills,
                     "job_level": experience_level,
                 }
 

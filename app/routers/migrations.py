@@ -3040,6 +3040,18 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 """
                 await conn.execute(text(alter_assessment_attempts_sql))
 
+                # Combined ALTER statements for ai_interview_sessions table
+                alter_ai_interview_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS display_id VARCHAR(20);
+                        ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_version INTEGER;
+                        CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_display_id ON ai_interview_sessions(display_id);
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_ai_interview_sql))
+
                 # Combined ALTER statements for company_settings table
                 alter_company_settings_sql = """
                     DO $$

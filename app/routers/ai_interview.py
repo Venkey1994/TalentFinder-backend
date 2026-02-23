@@ -37,6 +37,30 @@ from app.dependencies import require_rbac_permission, get_tenant_db, CurrentUser
 router = APIRouter()
 
 
+async def _resolve_user_names(db: AsyncSession, user_ids: list) -> dict:
+    """Resolve user UUIDs to full_name for created_by_name display."""
+    if not user_ids:
+        return {}
+    try:
+        from sqlalchemy import text
+        result = await db.execute(
+            text("SELECT id, full_name FROM users WHERE id = ANY(:user_ids)"),
+            {"user_ids": [str(uid) for uid in user_ids]},
+        )
+        return {str(row[0]): row[1] for row in result.fetchall()}
+    except Exception as e:
+        logger.warning(f"[AI Interview] Failed to resolve user names: {e}")
+        return {}
+
+
+def _enrich_config(config, user_names: dict) -> dict:
+    """Convert an ORM config to a dict with created_by_name injected."""
+    data = AIInterviewResponse.model_validate(config).model_dump()
+    cby = config.created_by
+    data["created_by_name"] = user_names.get(str(cby)) if cby else None
+    return data
+
+
 # ==========================================
 # STATIC ROUTES (must be before /{interview_id})
 # ==========================================
@@ -135,8 +159,12 @@ async def list_configs(
             page=page,
             page_size=page_size,
         )
+        # Resolve created_by_name for all configs
+        user_ids = list({c.created_by for c in configs if c.created_by})
+        user_names = await _resolve_user_names(db, user_ids)
+        enriched = [_enrich_config(c, user_names) for c in configs]
         return AIInterviewListResponse(
-            items=configs,
+            items=enriched,
             total=total,
             page=page,
             page_size=page_size,
@@ -262,7 +290,8 @@ async def get_interview(
     interview = await service.get_by_id(interview_id, current_user.tenant_id)
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
-    return interview
+    user_names = await _resolve_user_names(db, [interview.created_by] if interview.created_by else [])
+    return _enrich_config(interview, user_names)
 
 
 @router.put("/{interview_id}", response_model=AIInterviewResponse)

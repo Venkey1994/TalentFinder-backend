@@ -146,6 +146,7 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
             # Proctoring columns
@@ -313,6 +314,8 @@ class AIInterviewService:
         jd_title = None
         jd_experience_level = None
         jd_must_have_skills = None
+        jd_nice_to_have_skills = None
+        jd_version = None
         rounds_config = data.get("rounds_config")
         position = data.get("position", "")
         duration_minutes = data.get("duration_minutes", 30)
@@ -337,12 +340,15 @@ class AIInterviewService:
             jd_title = jd.title
             jd_experience_level = jd.job_level
             jd_must_have_skills = jd.must_have_skills
+            jd_nice_to_have_skills = jd.nice_to_have_skills
+            jd_version = getattr(jd, 'current_version', 1) or 1
 
             # Default position from JD title if not provided
             if not position:
                 position = jd.title
 
         # Validate rounds_config if provided
+        save_as_draft = data.get("save_as_draft", False)
         if rounds_config:
             # Serialize round config objects to dicts if needed
             serialized_rounds = []
@@ -355,14 +361,29 @@ class AIInterviewService:
                     serialized_rounds.append(dict(rc))
             rounds_config = serialized_rounds
 
-            # Validate enabled round percentages sum to 100
             enabled_rounds = [r for r in rounds_config if r.get("enabled", True)]
-            if enabled_rounds:
-                total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
-                if total_pct != 100:
-                    raise ValueError(
-                        f"Enabled round percentages must total 100%. Current total: {total_pct}%"
-                    )
+
+            # Only validate percentages/sub-percentages when not saving as draft
+            if not save_as_draft:
+                # Validate enabled round percentages sum to 100
+                if enabled_rounds:
+                    total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
+                    if total_pct != 100:
+                        raise ValueError(
+                            f"Enabled round percentages must total 100%. Current total: {total_pct}%"
+                        )
+
+                # Validate technical round sub-percentages
+                for r in enabled_rounds:
+                    if r.get("type") == "technical":
+                        mh = r.get("must_have_percentage")
+                        nth = r.get("nice_to_have_percentage")
+                        if mh is not None and nth is not None:
+                            if mh + nth != r.get("percentage", 0):
+                                raise ValueError(
+                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
+                                    f"the round total ({r.get('percentage', 0)}%)"
+                                )
 
             # Calculate totals from rounds
             duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
@@ -383,8 +404,10 @@ class AIInterviewService:
             created_by=user_id,
             jd_id=jd_id,
             jd_title=jd_title,
+            jd_version=jd_version,
             jd_experience_level=jd_experience_level,
             jd_must_have_skills=jd_must_have_skills,
+            jd_nice_to_have_skills=jd_nice_to_have_skills,
             rounds_config=rounds_config,
             candidate_name=data.get("candidate_name") or "",
             candidate_email=data.get("candidate_email") or "",
@@ -742,6 +765,19 @@ class AIInterviewService:
             "source": source,
         }
 
+    async def _next_display_id(self, tenant_id: UUID) -> str:
+        """Generate the next sequential display ID (AI-001, AI-002, ...) for a tenant."""
+        result = await self.db.execute(
+            select(func.count()).where(
+                and_(
+                    AIInterviewSession.tenant_id == tenant_id,
+                    AIInterviewSession.display_id.isnot(None),
+                )
+            )
+        )
+        count = result.scalar() or 0
+        return f"AI-{count + 1:03d}"
+
     async def publish_config(
         self,
         interview_id: UUID,
@@ -755,6 +791,25 @@ class AIInterviewService:
         if interview.status not in (AIInterviewStatus.DRAFT,):
             raise ValueError(f"Cannot publish: interview is in '{interview.status.value}' state")
 
+        # Prevent duplicate: check if a published config already exists for this JD
+        if interview.jd_id:
+            existing = await self.db.execute(
+                select(AIInterviewSession).where(
+                    and_(
+                        AIInterviewSession.tenant_id == tenant_id,
+                        AIInterviewSession.jd_id == interview.jd_id,
+                        AIInterviewSession.config_id.is_(None),  # parent configs only
+                        AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                        AIInterviewSession.id != interview_id,  # exclude self
+                    )
+                )
+            )
+            if existing.scalar_one_or_none():
+                raise ValueError(
+                    f"A published AI interview config already exists for JD '{interview.jd_title}'. "
+                    f"Each JD can only have one published config."
+                )
+
         # Validate rounds config
         if interview.rounds_config:
             enabled_rounds = [r for r in interview.rounds_config if r.get("enabled", True)]
@@ -762,6 +817,22 @@ class AIInterviewService:
                 total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
                 if total_pct != 100:
                     raise ValueError(f"Enabled round percentages must total 100%. Current: {total_pct}%")
+
+                # Validate technical round sub-percentages
+                for r in enabled_rounds:
+                    if r.get("type") == "technical":
+                        mh = r.get("must_have_percentage")
+                        nth = r.get("nice_to_have_percentage")
+                        if mh is not None and nth is not None:
+                            if mh + nth != r.get("percentage", 0):
+                                raise ValueError(
+                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
+                                    f"the round total ({r.get('percentage', 0)}%)"
+                                )
+
+        # Assign sequential display_id if not already set
+        if not interview.display_id:
+            interview.display_id = await self._next_display_id(tenant_id)
 
         interview.status = AIInterviewStatus.PUBLISHED
         interview.version = (interview.version or 1) + 1
@@ -928,6 +999,7 @@ class AIInterviewService:
             jd_title=config.jd_title,
             jd_experience_level=config.jd_experience_level,
             jd_must_have_skills=config.jd_must_have_skills,
+            jd_nice_to_have_skills=config.jd_nice_to_have_skills,
             rounds_config=config.rounds_config,
             candidate_name=candidate_name,
             candidate_email=candidate_email,
@@ -998,18 +1070,52 @@ class AIInterviewService:
             ).order_by(JobDescription.created_at.desc())
         )
         jds = result.scalars().all()
+
+        # Find JD IDs that already have a published AI interview config
+        published_configs_result = await self.db.execute(
+            select(AIInterviewSession.jd_id).where(
+                and_(
+                    AIInterviewSession.tenant_id == tenant_id,
+                    AIInterviewSession.config_id.is_(None),
+                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                    AIInterviewSession.jd_id.isnot(None),
+                )
+            )
+        )
+        used_jd_ids = {str(row[0]) for row in published_configs_result.fetchall()}
+
+        # Resolve created_by user names
+        user_ids = list({str(jd.created_by) for jd in jds if jd.created_by})
+        user_names: Dict[str, str] = {}
+        if user_ids:
+            try:
+                name_result = await self.db.execute(
+                    text("SELECT id, full_name FROM users WHERE id = ANY(:user_ids)"),
+                    {"user_ids": user_ids},
+                )
+                user_names = {str(row[0]): row[1] for row in name_result.fetchall()}
+            except Exception:
+                pass
+
         return [
             {
                 "id": str(jd.id),
+                "job_id": getattr(jd, 'job_id', None),
                 "title": jd.title,
                 "department": jd.department,
                 "location": jd.location,
+                "employment_type": getattr(jd, 'employment_type', None),
                 "job_level": jd.job_level,
                 "must_have_skills": jd.must_have_skills or [],
                 "nice_to_have_skills": jd.nice_to_have_skills or [],
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
+                "coding_required": getattr(jd, 'coding_required', False) or False,
                 "created_at": jd.created_at.isoformat() if jd.created_at else None,
+                "published_at": jd.published_at.isoformat() if getattr(jd, 'published_at', None) else None,
+                "current_version": getattr(jd, 'current_version', 1) or 1,
+                "created_by_name": user_names.get(str(jd.created_by)) if jd.created_by else None,
+                "has_published_config": str(jd.id) in used_jd_ids,
             }
             for jd in jds
         ]
@@ -1147,6 +1253,7 @@ class AIInterviewService:
             jd_title=title,
             jd_experience_level=config.jd_experience_level,
             jd_must_have_skills=config.jd_must_have_skills,
+            jd_nice_to_have_skills=config.jd_nice_to_have_skills,
             rounds_config=config.rounds_config,
             candidate_name="",
             candidate_email="",
