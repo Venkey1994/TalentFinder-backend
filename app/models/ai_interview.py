@@ -47,10 +47,15 @@ class AIInterviewSession(Base):
     # Candidate resume link (optional — lookup by email if not set)
     resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
 
+    # Human-readable sequential ID (e.g., "AI-001", "AI-002") — assigned on publish
+    display_id = Column(String(20), nullable=True, index=True)
+
     # JD metadata snapshot (captured at creation time)
     jd_title = Column(String(255), nullable=True)
     jd_experience_level = Column(String(50), nullable=True)
     jd_must_have_skills = Column(JSONB, nullable=True)
+    jd_nice_to_have_skills = Column(JSONB, nullable=True)
+    jd_version = Column(Integer, nullable=True)  # JD version at time of config creation
 
     # Multi-round configuration (JSONB list of round definitions)
     rounds_config = Column(JSONB, nullable=True)
