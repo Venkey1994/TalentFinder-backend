@@ -5,7 +5,7 @@ Public endpoints for candidates taking assessments.
 Authentication is token-based (invitation_token), not JWT.
 """
 from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
@@ -287,6 +287,14 @@ class QuestionResponse(BaseModel):
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
     starter_code: Optional[Dict[str, str]] = None
+
+    @field_validator('starter_code', mode='before')
+    @classmethod
+    def normalize_starter_code(cls, v):
+        """Convert string starter_code to dict — LLM sometimes generates a plain string."""
+        if isinstance(v, str) and v:
+            return {"default": v}
+        return v
 
     # Compiler configuration (for language filtering)
     coding_enabled: Optional[bool] = None  # True if compiler is configured for this assessment
@@ -873,9 +881,11 @@ async def find_invitation_tenant(token: str):
     from sqlalchemy import select, text
 
     async with AsyncSessionLocal() as db:
-        # Get all active tenants with their database info
+        # Get all tenants that have database info (regardless of status)
+        # Filtering by ACTIVE only would silently skip PROVISIONING/SUSPENDED tenants
+        # and make the /complete endpoint return 404, leaving the candidate in "In Progress"
         result = await db.execute(
-            select(Tenant).where(Tenant.status == "ACTIVE")
+            select(Tenant).where(Tenant.database_name.isnot(None))
         )
         tenants = result.scalars().all()
 
@@ -1754,7 +1764,7 @@ async def _generate_questions_background(
                         test_cases=test_cases,
                         expected_time_complexity=question.get("expected_time_complexity"),
                         expected_space_complexity=question.get("expected_space_complexity"),
-                        starter_code=question.get("starter_code"),
+                        starter_code=question.get("starter_code") if isinstance(question.get("starter_code"), dict) else ({"default": question.get("starter_code")} if question.get("starter_code") else None),
                         tags=question.get("tags", []),
                         status="pending",
                     )
@@ -2709,7 +2719,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                             test_cases=test_cases,
                             expected_time_complexity=question.get("expected_time_complexity"),
                             expected_space_complexity=question.get("expected_space_complexity"),
-                            starter_code=question.get("starter_code"),
+                            starter_code=question.get("starter_code") if isinstance(question.get("starter_code"), dict) else ({"default": question.get("starter_code")} if question.get("starter_code") else None),
                             tags=question.get("tags", []),
                             status="pending",
                         )
@@ -4232,45 +4242,54 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 select(Assessment).where(Assessment.id == invitation.assessment_id)
             )
             assessment = assessment_result.scalar_one_or_none()
-            duration_minutes = assessment.duration_minutes if assessment else 30  # Default 30 minutes
+            _raw_duration = assessment.duration_minutes if assessment else None
+            duration_minutes = int(_raw_duration) if _raw_duration and int(_raw_duration) > 0 else 30  # Always a valid positive int
 
-            # Mark as completed
-            attempt.completed_at = datetime.utcnow()
+            # ── STEP 1: Commit completion status IMMEDIATELY ──────────────────────
+            # This is the most critical write. We do it FIRST, in its own commit,
+            # before any secondary queries (counting, unit deduction, etc.) that
+            # could abort the transaction and prevent the status from being saved.
+            now = datetime.utcnow()
+            attempt.completed_at = now
             if attempt.started_at:
-                attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+                attempt.time_spent_seconds = int((now - attempt.started_at).total_seconds())
                 print(f"[UNIT-TRACKING] Time calculation:")
                 print(f"  - Started at: {attempt.started_at}")
-                print(f"  - Completed at: {attempt.completed_at}")
+                print(f"  - Completed at: {now}")
                 print(f"  - Time spent: {attempt.time_spent_seconds} seconds ({attempt.time_spent_seconds / 60:.1f} minutes)")
                 print(f"  - Assessment duration: {duration_minutes} minutes ({duration_minutes * 60} seconds)")
             else:
                 print(f"[UNIT-TRACKING] WARNING: No start time found - cannot calculate time spent")
 
             invitation.status = InvitationStatus.COMPLETED
-            invitation.completed_at = datetime.utcnow()
+            invitation.completed_at = now
 
-            # Calculate completion percentage for unit deduction
+            # Commit status NOW — everything else is secondary
+            await db.commit()
+            print(f"[CANDIDATE] ✓ Completion status committed (attempt.completed_at saved)")
+
+            # ── STEP 2: Count answered questions for unit deduction ───────────────
             total_questions = attempt.total_questions or 0
-
-            # Count answered questions (questions that have any answer)
-            answered_result = await db.execute(
-                select(AssessmentQuizAns).where(
-                    AssessmentQuizAns.attempt_id == attempt.id,
-                    or_(
-                        AssessmentQuizAns.candidate_answer_text.isnot(None),
-                        AssessmentQuizAns.candidate_selected_options.isnot(None),
-                        AssessmentQuizAns.candidate_code_submission.isnot(None),
+            answered_questions = 0
+            try:
+                answered_result = await db.execute(
+                    select(AssessmentQuizAns).where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        or_(
+                            AssessmentQuizAns.candidate_answer_text.isnot(None),
+                            AssessmentQuizAns.candidate_selected_options.isnot(None),
+                            AssessmentQuizAns.candidate_code_submission.isnot(None),
+                        )
                     )
                 )
-            )
-            answered_questions = len(answered_result.scalars().all())
+                answered_questions = len(answered_result.scalars().all())
+            except Exception as count_err:
+                print(f"[CANDIDATE] Warning: Could not count answered questions: {count_err}")
 
             # Calculate completion percentage
             completion_percentage = (answered_questions / total_questions * 100) if total_questions > 0 else 0
 
             print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
-
-            await db.commit()
 
             # UN04: Consume units from tenant's pool (landlord DB)
             # Time-based unit deduction: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
@@ -4315,21 +4334,30 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 _cand_team_name = None
                 try:
                     from app.middleware.unit_visibility import get_user_team
-                    from app.tenant_db import TenantDatabaseManager
                     from app.models.tenant import Tenant
                     from sqlalchemy import select as sa_select
-                    tenant_info_result = await db.execute(
-                        sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
-                    )
-                    _tenant_obj = tenant_info_result.scalar_one_or_none()
-                    if _tenant_obj and _tenant_obj.database_name:
+                    # Query Tenant from landlord DB (Tenant is a landlord model, not tenant-schema model)
+                    _t_db_name = _t_schema = _t_host = _t_port = _t_isolation = None
+                    async with AsyncSessionLocal() as _landlord_lookup:
+                        tenant_info_result = await _landlord_lookup.execute(
+                            sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
+                        )
+                        _tenant_obj = tenant_info_result.scalar_one_or_none()
+                        if _tenant_obj:
+                            # Extract values inside session to avoid DetachedInstanceError
+                            _t_db_name = _tenant_obj.database_name
+                            _t_schema = _tenant_obj.schema_name
+                            _t_host = _tenant_obj.database_host
+                            _t_port = _tenant_obj.database_port
+                            _t_isolation = _tenant_obj.isolation_type
+                    if _t_db_name:
                         _inviter_id = invitation.invited_by or invitation.tenant_id
                         async with TenantDatabaseManager.get_tenant_session_with_schema(
-                            database_name=_tenant_obj.database_name,
-                            schema_name=_tenant_obj.schema_name,
-                            database_host=_tenant_obj.database_host,
-                            database_port=_tenant_obj.database_port,
-                            isolation_type=_tenant_obj.isolation_type or "DATABASE",
+                            database_name=_t_db_name,
+                            schema_name=_t_schema,
+                            database_host=_t_host,
+                            database_port=_t_port,
+                            isolation_type=_t_isolation or "DATABASE",
                         ) as _tenant_session:
                             _inviter_team = await get_user_team(_tenant_session, invitation.tenant_id, _inviter_id)
                             if _inviter_team:
@@ -5093,16 +5121,29 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
 
             await db.commit()
 
-            # Count total violations for warning
-            total_violations = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
-            warning_issued = total_violations >= 3  # Issue warning after 3 violations
+            # Count all violation types from the JSONB log
+            all_violations = attempt.proctoring_violations or []
+            face_violation_count = sum(
+                1 for v in all_violations if v.get("type") == "multiple_faces"
+            )
+            voice_violation_count = sum(
+                1 for v in all_violations
+                if v.get("type") in ("voice_detected", "multiple_voices")
+            )
+            tab_copy_count = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
+            total_violations = tab_copy_count + face_violation_count + voice_violation_count
+
+            warning_issued = total_violations >= 3
 
             return {
                 "success": True,
                 "event_logged": event.event_type,
                 "violation_count": total_violations,
+                "face_violation_count": face_violation_count,
+                "voice_violation_count": voice_violation_count,
+                "tab_copy_count": tab_copy_count,
                 "warning_issued": warning_issued,
-                "message": "Warning: Multiple violations detected" if warning_issued else "Event logged"
+                "message": "Warning: Multiple violations detected" if warning_issued else "Event logged",
             }
 
     except HTTPException:
@@ -5215,6 +5256,121 @@ async def filter_available_languages(request: Request):
         "total_assigned": len(assigned_languages),
         "total_available": len(available_languages)
     }
+
+
+@router.get("/assessment/{attempt_id}/available-languages")
+async def get_available_languages_for_attempt(attempt_id: str, request: Request):
+    """
+    Return the available (compiler-supported) and unavailable languages for a
+    given assessment attempt.  Called by the MultiLanguageCodeEditor to filter
+    the language selector to only show languages that can actually execute.
+
+    Path: GET /candidate/assessment/{attempt_id}/available-languages
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    # Resolve tenant connection from the attempt's invitation token stored in
+    # query params, or fall back to finding by attempt_id.
+    if not tenant_db_name:
+        # Try to resolve tenant via the attempt record using a broad search
+        from app.database import AsyncSessionLocal
+        try:
+            async with AsyncSessionLocal() as landlord_db:
+                from app.models.assessment import AssessmentAttempt as _Attempt
+                _res = await landlord_db.execute(
+                    select(_Attempt).where(_Attempt.id == attempt_id)
+                )
+                _attempt = _res.scalar_one_or_none()
+        except Exception:
+            _attempt = None
+
+        if not _attempt:
+            # No tenant context and attempt not found in landlord DB —
+            # return empty lists so the UI falls back to showing all languages.
+            return {
+                "available_languages": [],
+                "unavailable_languages": [],
+                "total_assigned": 0,
+                "total_available": 0,
+            }
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            from app.models.assessment import AssessmentAttempt, AssessmentInvitation, Assessment
+
+            attempt_result = await db.execute(
+                select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=404, detail="Attempt not found")
+
+            invitation_result = await db.execute(
+                select(AssessmentInvitation).where(
+                    AssessmentInvitation.id == attempt.invitation_id
+                )
+            )
+            invitation = invitation_result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invitation not found")
+
+            assessment_result = await db.execute(
+                select(Assessment).where(Assessment.id == invitation.assessment_id)
+            )
+            assessment = assessment_result.scalar_one_or_none()
+
+            assigned_languages = (assessment.coding_languages or []) if assessment else []
+
+            available_languages = []
+            unavailable_languages = []
+
+            for lang in assigned_languages:
+                lang_lower = lang.lower().strip()
+                if lang_lower in LANGUAGE_VERSIONS:
+                    available_languages.append({
+                        "code": lang,
+                        "display_name": lang.capitalize(),
+                        "compiler_info": LANGUAGE_VERSIONS[lang_lower],
+                        "available": True,
+                    })
+                else:
+                    unavailable_languages.append({
+                        "code": lang,
+                        "display_name": lang.capitalize(),
+                        "available": False,
+                        "reason": "No compiler available",
+                    })
+
+            return {
+                "available_languages": available_languages,
+                "unavailable_languages": unavailable_languages,
+                "total_assigned": len(assigned_languages),
+                "total_available": len(available_languages),
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error fetching available languages for attempt {attempt_id}: {e}")
+        # Graceful fallback — let the UI show all languages rather than breaking
+        return {
+            "available_languages": [],
+            "unavailable_languages": [],
+            "total_assigned": 0,
+            "total_available": 0,
+        }
 
 
 @router.post("/code/run")
