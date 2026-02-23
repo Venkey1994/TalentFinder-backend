@@ -102,6 +102,8 @@ class CurrentUser:
     can_view_jd: bool = False
     can_update_jd: bool = False
     can_delete_jd: bool = False
+    can_archive_jd: bool = False
+    can_disable_jd: bool = False
     # Granular permissions - Resumes
     can_view_resumes_granular: bool = False
     can_create_resumes: bool = False
@@ -723,6 +725,8 @@ async def get_current_user(
             can_view_jd=True,
             can_update_jd=True,
             can_delete_jd=True,
+            can_archive_jd=True,
+            can_disable_jd=True,
             # Granular permissions - Resumes
             can_view_resumes_granular=True,
             can_create_resumes=True,
@@ -910,6 +914,8 @@ async def get_current_user(
             can_view_jd=get_permission('can_view_jd'),
             can_update_jd=get_permission('can_update_jd'),
             can_delete_jd=get_permission('can_delete_jd'),
+            can_archive_jd=get_permission('can_archive_jd'),
+            can_disable_jd=get_permission('can_disable_jd'),
             # Granular permissions - Resumes - tenant_admin gets ALL
             can_view_resumes_granular=get_permission('can_view_resumes_granular'),
             can_create_resumes=get_permission('can_create_resumes'),
@@ -1886,6 +1892,8 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
         "jd:read": ["can_view_jd", "can_manage_jd"],
         "jd:update": ["can_update_jd", "can_manage_jd"],
         "jd:delete": ["can_delete_jd", "can_manage_jd"],
+        "jd:archive": ["can_archive_jd"],
+        "jd:disable": ["can_disable_jd"],
         # Resumes - Check granular first, then legacy
         "resumes:create": ["can_create_resumes", "can_upload_resumes"],
         "resumes:read": ["can_view_resumes_granular", "can_view_resumes"],

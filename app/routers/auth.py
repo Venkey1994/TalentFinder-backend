@@ -1059,6 +1059,8 @@ async def get_current_user_info(
             can_view_jd=getattr(current_user, 'can_view_jd', False),
             can_update_jd=getattr(current_user, 'can_update_jd', False),
             can_delete_jd=getattr(current_user, 'can_delete_jd', False),
+            can_archive_jd=getattr(current_user, 'can_archive_jd', False),
+            can_disable_jd=getattr(current_user, 'can_disable_jd', False),
             # Granular permissions - Resumes
             can_view_resumes_granular=getattr(current_user, 'can_view_resumes_granular', False),
             can_create_resumes=getattr(current_user, 'can_create_resumes', False),
