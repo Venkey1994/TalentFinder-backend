@@ -482,7 +482,8 @@ class AuditService:
                     await asyncio.sleep(0.1 * attempt_num)  # Brief backoff before retry
 
         if last_error is not None:
-            print(f"[AUDIT-ERROR] All {max_retries} retry attempts failed - audit log dropped for action={action_str}")
+            print(f"[AUDIT-ALERT] ⚠️ AUDIT LOGGING FAILURE — all {max_retries} retry attempts exhausted for action={action_str}. "
+                  f"Audit record DROPPED. Review database connectivity and schema availability. Last error: {last_error}")
             # Don't raise - let the main operation succeed even if audit fails
             return None
 
@@ -516,6 +517,8 @@ class AuditService:
         end_date: Optional[datetime] = None,
         ip_address: Optional[str] = None,
         search: Optional[str] = None,
+        candidate_email: Optional[str] = None,
+        jd_id: Optional[str] = None,
         page: int = 1,
         page_size: int = 50,
     ) -> tuple[List[Dict[str, Any]], int]:
@@ -572,6 +575,14 @@ class AuditService:
                 "(a.action ILIKE :search OR a.entity_type ILIKE :search OR a.details::text ILIKE :search)"
             )
             params["search"] = f"%{search}%"
+
+        if candidate_email:
+            conditions.append("a.details->>'candidate_email' ILIKE :candidate_email")
+            params["candidate_email"] = f"%{candidate_email}%"
+
+        if jd_id:
+            conditions.append("a.details->>'jd_id' = :jd_id")
+            params["jd_id"] = str(jd_id)
 
         where_clause = " AND ".join(conditions)
         # Create a version without table alias for count query
@@ -877,6 +888,7 @@ class AuditService:
             AuditAction.ASSESSMENT_INVITE: "Assessment invitation sent",
             AuditAction.ASSESSMENT_START: "Assessment started",
             AuditAction.ASSESSMENT_COMPLETE: "Assessment completed",
+            AuditAction.ASSESSMENT_ERROR: "Assessment error",
             AuditAction.MASTER_CREATE: "Master data created",
             AuditAction.MASTER_UPDATE: "Master data updated",
             AuditAction.MASTER_DELETE: "Master data deleted",
@@ -946,6 +958,7 @@ class AuditService:
             "assessment_invite": "Assessment invitation sent",
             "assessment_start": "Assessment started",
             "assessment_complete": "Assessment completed",
+            "assessment_error": "Assessment error",
             "master_create": "Master data created",
             "master_update": "Master data updated",
             "master_delete": "Master data deleted",

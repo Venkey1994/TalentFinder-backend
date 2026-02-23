@@ -36,6 +36,8 @@ async def list_audit_logs(
     end_date: Optional[datetime] = Query(None, description="Filter by end date"),
     ip_address: Optional[str] = Query(None, description="Filter by IP address"),
     search: Optional[str] = Query(None, description="Search in details"),
+    candidate_email: Optional[str] = Query(None, description="Filter by candidate email (partial match, searches details JSONB)"),
+    jd_id: Optional[str] = Query(None, description="Filter by JD ID (searches details JSONB)"),
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
     current_user: CurrentUser = Depends(require_tenant_admin),
@@ -86,6 +88,8 @@ async def list_audit_logs(
             end_date=end_date,
             ip_address=ip_address,
             search=search,
+            candidate_email=candidate_email,
+            jd_id=jd_id,
             page=page,
             page_size=page_size,
         )
@@ -350,6 +354,8 @@ async def export_audit_logs(
     end_date: Optional[datetime] = Query(None, description="Filter by end date"),
     ip_address: Optional[str] = Query(None, description="Filter by IP address"),
     search: Optional[str] = Query(None, description="Search in details"),
+    candidate_email: Optional[str] = Query(None, description="Filter by candidate email (partial match, searches details JSONB)"),
+    jd_id: Optional[str] = Query(None, description="Filter by JD ID (searches details JSONB)"),
     current_user: CurrentUser = Depends(require_tenant_admin),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -377,6 +383,8 @@ async def export_audit_logs(
             end_date=end_date,
             ip_address=ip_address,
             search=search,
+            candidate_email=candidate_email,
+            jd_id=jd_id,
             page=1,
             page_size=10000,
         )
@@ -388,13 +396,15 @@ async def export_audit_logs(
         # Header row
         writer.writerow([
             "ID", "Timestamp", "User Name", "User Email", "Action", "Action Label",
-            "Entity Type", "Entity ID", "IP Address", "Units Consumed", "Unit Type", "Details",
+            "Entity Type", "Entity ID", "Candidate Email", "JD ID", "Assessment ID",
+            "IP Address", "Units Consumed", "Unit Type", "Details",
         ])
 
         # Data rows
         for log in logs:
             import json
-            details_str = json.dumps(log.get("details") or {})
+            details = log.get("details") or {}
+            details_str = json.dumps(details)
             writer.writerow([
                 log.get("id", ""),
                 log.get("created_at", ""),
@@ -404,6 +414,9 @@ async def export_audit_logs(
                 log.get("action_label", ""),
                 log.get("entity_type", ""),
                 log.get("entity_id", ""),
+                details.get("candidate_email", ""),
+                details.get("jd_id", ""),
+                details.get("assessment_id", ""),
                 log.get("ip_address", ""),
                 log.get("units_consumed", 0),
                 log.get("unit_type", ""),

@@ -109,6 +109,7 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_START = "assessment_start"
     ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
+    ASSESSMENT_ERROR = "assessment_error"  # Error during assessment (start/submit/complete)
 
     # AI Interview
     AI_INTERVIEW_CREATE = "ai_interview_create"

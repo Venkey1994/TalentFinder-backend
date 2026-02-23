@@ -1823,6 +1823,7 @@ class AssessmentService:
         passed: Optional[bool] = None,
         score_min: Optional[float] = None,
         score_max: Optional[float] = None,
+        result_ids: Optional[List[UUID]] = None,
         # Sorting
         sort_by: Optional[str] = None,
         sort_order: str = "desc",
@@ -1915,6 +1916,15 @@ class AssessmentService:
             query = query.where(AssessmentAttempt.overall_score >= score_min)
         if score_max is not None:
             query = query.where(AssessmentAttempt.overall_score <= score_max)
+
+        # Filter to specific attempt/invitation IDs (used when exporting selected candidates)
+        if result_ids:
+            query = query.where(
+                or_(
+                    AssessmentAttempt.id.in_(result_ids),
+                    and_(AssessmentAttempt.id.is_(None), AssessmentInvitation.id.in_(result_ids))
+                )
+            )
 
         # Apply sorting
         if sort_by == 'name':

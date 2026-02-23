@@ -2136,9 +2136,12 @@ async def invite_candidate(
                 "assessment_id": str(assessment_id),
                 "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
                 "assessment_title": assessment.title,
-                "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
-                "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
+                "candidate_email": mask_email(invitation.candidate_email),  # GDPR: Masked
+                "candidate_name": mask_candidate_name(invitation.candidate_name),  # GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
+                "invited_by": str(current_user.id),
+                "invited_by_email": current_user.email,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2283,6 +2286,8 @@ async def bulk_invite_candidates(
                     for inv in invitations
                 ],
                 "invited_by": str(current_user.id),
+                "invited_by_email": current_user.email,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2967,6 +2972,7 @@ async def export_assessment_results(
     passed: Optional[bool] = Query(None, description="Filter by pass/fail status"),
     score_min: Optional[float] = Query(None, description="Minimum score filter"),
     score_max: Optional[float] = Query(None, description="Maximum score filter"),
+    result_ids: Optional[str] = Query(None, description="Comma-separated attempt/invitation IDs to export; if not provided, exports all results"),
     # Sorting
     sort_by: Optional[str] = Query(None, description="Sort field: name, score, status, date"),
     sort_order: Optional[str] = Query('desc', description="Sort order: asc or desc"),
@@ -3032,6 +3038,7 @@ async def export_assessment_results(
             passed=passed,
             score_min=score_min,
             score_max=score_max,
+            result_ids=[UUID(id.strip()) for id in result_ids.split(',') if id.strip()] if result_ids else None,
             sort_by=sort_by,
             sort_order=sort_order,
         )
@@ -3977,6 +3984,7 @@ class StartAssessmentRequest(BaseModel):
 async def start_candidate_assessment(
     token: UUID,
     request_body: StartAssessmentRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -4020,6 +4028,40 @@ async def start_candidate_assessment(
                 ]
             }
         )
+
+    # Log audit trail for assessment start
+    try:
+        from sqlalchemy.orm import selectinload as _sl
+        inv_result = await db.execute(
+            select(AssessmentInvitation)
+            .options(_sl(AssessmentInvitation.assessment))
+            .where(AssessmentInvitation.invitation_token == str(token))
+        )
+        inv = inv_result.scalar_one_or_none()
+        if inv and inv.assessment:
+            await log_audit(
+                db=db,
+                tenant_id=inv.assessment.tenant_id,
+                user_id=None,  # Public endpoint — no authenticated user
+                action=AuditAction.ASSESSMENT_START,
+                entity_type="assessment_attempt",
+                entity_id=progress.id,
+                details={
+                    "attempt_id": str(progress.id),
+                    "assessment_id": str(inv.assessment_id),
+                    "jd_id": str(inv.assessment.jd_id) if inv.assessment.jd_id else None,
+                    "invitation_id": str(inv.id),
+                    "candidate_email": mask_email(inv.candidate_email or ''),  # GDPR: Masked
+                    "candidate_name": mask_candidate_name(inv.candidate_name or ''),  # GDPR: Masked
+                    "consent_accepted": request_body.consent_accepted,
+                    "start_time": progress.started_at.strftime('%Y-%m-%d %H:%M:%S UTC') if progress.started_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment start: {e}")
 
     return progress
 
@@ -4395,14 +4437,21 @@ async def complete_candidate_assessment(
             tenant_id=assessment.tenant_id,
             user_id=assessment.created_by,
             action=AuditAction.ASSESSMENT_COMPLETE,
-            entity_type="assessment",
-            entity_id=assessment.id,
+            entity_type="assessment_attempt",
+            entity_id=attempt_id,
             details={
                 "attempt_id": str(attempt_id),
-                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # ✅ GDPR: Masked
+                "assessment_id": str(assessment.id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
+                "invitation_id": str(attempt.invitation_id) if attempt.invitation_id else None,
+                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # GDPR: Masked
                 "completion_percentage": completion_percentage,
                 "overall_score": float(result.overall_score) if result.overall_score else None,
+                "hr_score": float(result.hr_score) if result.hr_score else None,
+                "technical_score": float(result.technical_score) if result.technical_score else None,
+                "coding_score": float(result.coding_score) if result.coding_score else None,
                 "passed": result.passed,
+                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 "answered_questions": answered_questions,
                 "total_questions": total_questions,
                 "units_consumed_actual": float(units_to_deduct),
