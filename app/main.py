@@ -67,6 +67,9 @@ from app.routers import (
     integrations,
     webhooks,
     disputes,
+    ai_interview,
+    candidate_ai_interview,
+    ai_interview_ws,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -309,10 +312,31 @@ async def lifespan(app: FastAPI):
         # This ensures all users have correct role tags without manual intervention
         # TEMP DISABLED: await sync_role_tags_for_all_tenants()
 
-        print("[STARTUP] Step 5: About to yield (start serving requests)...")
+        # Step 5.5: Initialize AI Interview Pipeline
+        if settings.AI_INTERVIEW_ENABLED:
+            print("[STARTUP] Step 5.5: Initializing AI Interview Pipeline...")
+            try:
+                from app.ai_engine.pipeline import StreamingPipeline
+                app.state.ai_pipeline = StreamingPipeline(settings)
+                await app.state.ai_pipeline.initialize()
+                print("[STARTUP] Step 5.5 complete: AI Interview pipeline ready")
+            except Exception as e:
+                print(f"[STARTUP] Warning: AI Interview pipeline failed to initialize: {e}")
+                app.state.ai_pipeline = None
+                import traceback
+                traceback.print_exc()
+        else:
+            print("[STARTUP] Step 5.5: AI Interview disabled (AI_INTERVIEW_ENABLED=false)")
+            app.state.ai_pipeline = None
+
+        print("[STARTUP] Step 6: About to yield (start serving requests)...")
         print("[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!")
         yield
         print("[STARTUP] Shutdown: Application shutting down...")
+
+        # Shutdown AI Interview Pipeline
+        if hasattr(app.state, 'ai_pipeline') and app.state.ai_pipeline:
+            await app.state.ai_pipeline.shutdown()
     except Exception as e:
         print(f"[STARTUP] ❌ FATAL ERROR during startup: {e}")
         import traceback
@@ -530,6 +554,9 @@ app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"]
 app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])
 app.include_router(webhooks.router, prefix="/api/v1", tags=["Webhooks"])
 app.include_router(disputes.router, prefix="/api/v1", tags=["Disputes"])
+app.include_router(ai_interview.router,            prefix="/api/v1/ai-interview",          tags=["AI Interview"])
+app.include_router(candidate_ai_interview.router,  prefix="/api/v1/candidate",              tags=["Candidate AI Interview (Public)"])
+app.include_router(ai_interview_ws.router,         prefix="/api/v1",                        tags=["AI Interview WebSocket"])
 
 
 # ---------------------------

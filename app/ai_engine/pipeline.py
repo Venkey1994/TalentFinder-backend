@@ -1,0 +1,96 @@
+"""High-level streaming pipeline orchestration."""
+
+from typing import Optional, Any
+
+from app.ai_engine.models.agno_agent import AgnoInterviewAgent
+
+
+class StreamingPipeline:
+    """
+    High-level orchestrator for the ASR -> LLM -> TTS streaming pipeline.
+
+    Manages model lifecycle and provides utility methods.
+    Stored on app.state.ai_pipeline at startup.
+    """
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.asr: Optional[Any] = None
+        self.llm: Optional[AgnoInterviewAgent] = None
+        self.tts: Optional[Any] = None
+        self._initialized = False
+
+    async def initialize(self) -> None:
+        """Initialize and preload all models."""
+        if self._initialized:
+            return
+
+        print("Initializing AI Interview streaming pipeline...")
+
+        # Initialize ASR (OpenAI Whisper)
+        from app.ai_engine.models.asr_openai import OpenAIASR
+        print(f"Using OpenAI ASR: {self.settings.AI_ASR_MODEL}")
+        self.asr = OpenAIASR(
+            api_key=self.settings.OPENAI_API_KEY,
+            model=self.settings.AI_ASR_MODEL,
+            sample_rate=self.settings.AI_ASR_SAMPLE_RATE,
+            language="en",
+        )
+        await self.asr.load()
+
+        # Initialize TTS (OpenAI)
+        from app.ai_engine.models.tts_openai import OpenAITTS
+        print(f"Using OpenAI TTS: {self.settings.AI_TTS_MODEL}")
+        self.tts = OpenAITTS(
+            api_key=self.settings.OPENAI_API_KEY,
+            model=self.settings.AI_TTS_MODEL,
+            voice=self.settings.AI_TTS_VOICE,
+            sample_rate=self.settings.AI_TTS_SAMPLE_RATE,
+            chunk_duration_ms=self.settings.AI_TTS_CHUNK_MS,
+        )
+        await self.tts.load()
+
+        # Initialize LLM client (Agno Agent)
+        print(f"Initializing Agno Agent: {self.settings.AI_LLM_MODEL_GROQ}")
+        self.llm = AgnoInterviewAgent(
+            groq_api_key=self.settings.GROQ_API_KEY,
+            model_id=self.settings.AI_LLM_MODEL_GROQ,
+            max_tokens=self.settings.AI_LLM_MAX_TOKENS,
+            temperature=self.settings.AI_LLM_TEMPERATURE,
+        )
+
+        self._initialized = True
+        print("AI Interview pipeline ready!")
+
+    async def shutdown(self) -> None:
+        """Cleanup and release resources."""
+        print("Shutting down AI Interview pipeline...")
+
+        if self.asr:
+            await self.asr.unload()
+        if self.tts:
+            await self.tts.unload()
+
+        self._initialized = False
+        print("AI Interview pipeline shutdown complete")
+
+    def is_ready(self) -> bool:
+        """Check if pipeline is ready for processing."""
+        return self._initialized and self.asr and self.llm and self.tts
+
+    def get_audio_config(self) -> dict:
+        """Get audio configuration for client."""
+        return {
+            "asr": {
+                "sample_rate": self.settings.AI_ASR_SAMPLE_RATE,
+                "chunk_ms": self.settings.AI_ASR_CHUNK_MS,
+                "format": "pcm_s16le",
+                "channels": 1,
+            },
+            "tts": {
+                "sample_rate": self.settings.AI_TTS_SAMPLE_RATE,
+                "chunk_ms": self.settings.AI_TTS_CHUNK_MS,
+                "format": "pcm_s16le",
+                "channels": 1,
+            },
+        }

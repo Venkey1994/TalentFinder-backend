@@ -165,6 +165,18 @@ async def create_user_session(
         except:
             pass
 
+    # Ensure location column exists (may be missing on tables created before this column was added)
+    try:
+        await tenant_db.execute(text(
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)"
+        ))
+        await tenant_db.commit()
+    except Exception:
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
     # Create session record
     session_id = uuid.uuid4()
     insert_sql = text("""
@@ -181,7 +193,7 @@ async def create_user_session(
     try:
         result = await tenant_db.execute(insert_sql, {
             "id": session_id,
-            "user_id": user_id,
+            "user_id": uuid.UUID(user_id) if isinstance(user_id, str) else user_id,
             "refresh_token": refresh_token[:100] if refresh_token else None,
             "device_info": device_info,
             "ip_address": ip_address,
@@ -233,6 +245,19 @@ async def ensure_sessions_table_exists(tenant_db):
         import traceback
         traceback.print_exc()
         # Try to rollback and continue
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
+    # Ensure location column exists (may be missing on tables created before this column was added)
+    try:
+        alter_sql = text(
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)"
+        )
+        await tenant_db.execute(alter_sql)
+        await tenant_db.commit()
+    except Exception:
         try:
             await tenant_db.rollback()
         except:
@@ -373,9 +398,9 @@ async def validate_subdomain(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Public endpoint: verify that a subdomain belongs to an active tenant.
+    Public endpoint: verify that a subdomain exists in the tenants table.
     Called by Next.js middleware on every subdomain request to gate access.
-    Returns 200 if valid and active, 404 if not found, 403 if inactive.
+    Returns 200 if the org exists, 404 if not found. No status check.
     """
     from app.models.tenant import Tenant
     from sqlalchemy import select
@@ -384,7 +409,7 @@ async def validate_subdomain(
         raise HTTPException(status_code=400, detail="Invalid subdomain")
 
     result = await db.execute(
-        select(Tenant.id, Tenant.name, Tenant.subdomain, Tenant.status).where(
+        select(Tenant.id, Tenant.name, Tenant.subdomain).where(
             Tenant.subdomain == subdomain.lower()
         )
     )
@@ -392,9 +417,6 @@ async def validate_subdomain(
 
     if not row:
         raise HTTPException(status_code=404, detail="Organization not found")
-
-    if row.status not in ("ACTIVE", "PROVISIONING"):
-        raise HTTPException(status_code=403, detail="Organization is not active")
 
     return {"valid": True, "tenant_name": row.name, "subdomain": row.subdomain}
 
@@ -925,6 +947,7 @@ async def get_current_user_info(
     # Get plan_id and tenant status info from tenant record
     plan_id = None
     is_trial = None
+    tenant_name = None
     tenant_status = None
     suspension_reason = None
     suspension_notes = None
@@ -934,7 +957,7 @@ async def get_current_user_info(
     try:
         result = await db.execute(
             text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
                 FROM tenants WHERE id = :tenant_id
             """),
             {"tenant_id": current_user.tenant_id}
@@ -948,6 +971,7 @@ async def get_current_user_info(
             suspension_notes = row[3]
             suspended_at = row[4]
             tenant_subdomain = row[5]
+            tenant_name = row[6]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1095,6 +1119,7 @@ async def get_current_user_info(
         can_upgrade_plan=can_upgrade_plan,
         can_manage_billing=can_manage_billing_flag,
         # Tenant status info for frontend display
+        tenant_name=tenant_name,
         tenant_status=tenant_status,
         suspension_reason=suspension_reason,
         suspension_notes=suspension_notes,

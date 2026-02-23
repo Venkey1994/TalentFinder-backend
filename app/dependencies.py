@@ -1930,6 +1930,12 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
         # Usage - Check granular first, then legacy
         "usage:read": ["can_view_usage_granular", "can_view_usage"],
         "usage:manage": ["can_manage_usage", "can_view_usage"],
+        # AI Interviews
+        "ai_interviews:run": ["can_run_ai_interviews"],
+        # Scoring
+        "scoring:run": ["can_run_scoring"],
+        # AI Talent Match
+        "ai_match:run": ["can_run_ai_match"],
     }
     return mapping.get(permission_code)
 

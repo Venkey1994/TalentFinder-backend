@@ -23,17 +23,19 @@ from app.services.unit_pool import UnitPoolService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.notification import notify_plan_upgrade
+from app.utils.quota_helpers import sanitize_quota_value, parse_quota_limit, is_unlimited
 
 logger = logging.getLogger(__name__)
 
 
 # Plan quotas mapping (fallback if external API unavailable)
+# Use "unlimited" string for unlimited values (stored as String(20) in company_settings)
 PLAN_QUOTAS = {
     1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5},
     2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25},
     3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100},
     4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500},
-    5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1},
+    5: {"plan_name": "Custom", "RU": "unlimited", "RS": "unlimited", "AS": "unlimited", "AIU": "unlimited", "max_jobs": "unlimited", "max_seats": 100, "storage_gb": "unlimited"},
 }
 
 
@@ -140,9 +142,13 @@ class PlanUpgradeService:
             try:
                 unit_pool_service = UnitPoolService(self.db)
 
-                new_rs = new_limits.get("max_resume_searches", 0)
-                new_as = new_limits.get("max_assessments", 0)
-                new_aiu = new_limits.get("max_ai_interviews", 0)
+                # Parse quota limits for unit pool allocation (unlimited → large number for pool)
+                raw_rs = new_limits.get("max_resume_searches", 0)
+                raw_as = new_limits.get("max_assessments", 0)
+                raw_aiu = new_limits.get("max_ai_interviews", 0)
+                new_rs = 999999 if is_unlimited(raw_rs) else parse_quota_limit(raw_rs, 0)
+                new_as = 999999 if is_unlimited(raw_as) else parse_quota_limit(raw_as, 0)
+                new_aiu = 999999 if is_unlimited(raw_aiu) else parse_quota_limit(raw_aiu, 0)
                 upgrade_reason = f"Plan upgrade: {previous_plan_name} -> {new_plan_name}"
 
                 # Reset Resume Scoring pool to new plan allocation
@@ -391,13 +397,13 @@ class PlanUpgradeService:
                     "plan_start": plan_start,
                     "plan_end": plan_end,
                     "payment_ref": payment_intent_id,
-                    "max_seats": new_limits["max_seats"],
-                    "max_jobs": new_limits["max_jobs"],
-                    "max_ru": new_limits["max_resume_uploads"],
-                    "max_rs": new_limits["max_resume_searches"],
-                    "max_as": new_limits["max_assessments"],
-                    "max_aiu": new_limits["max_ai_interviews"],
-                    "storage_gb": new_limits["storage_gb"],
+                    "max_seats": sanitize_quota_value(new_limits["max_seats"], "5"),
+                    "max_jobs": sanitize_quota_value(new_limits["max_jobs"], "10"),
+                    "max_ru": sanitize_quota_value(new_limits["max_resume_uploads"], "100"),
+                    "max_rs": sanitize_quota_value(new_limits["max_resume_searches"], "100"),
+                    "max_as": sanitize_quota_value(new_limits["max_assessments"], "10"),
+                    "max_aiu": sanitize_quota_value(new_limits["max_ai_interviews"], "10"),
+                    "storage_gb": sanitize_quota_value(new_limits["storage_gb"], "10"),
                     "now": now,
                     "id": existing[0],
                 }
@@ -445,13 +451,13 @@ class PlanUpgradeService:
                     "plan_start": plan_start,
                     "plan_end": plan_end,
                     "payment_ref": payment_intent_id,
-                    "max_seats": new_limits["max_seats"],
-                    "max_jobs": new_limits["max_jobs"],
-                    "max_ru": new_limits["max_resume_uploads"],
-                    "max_rs": new_limits["max_resume_searches"],
-                    "max_as": new_limits["max_assessments"],
-                    "max_aiu": new_limits["max_ai_interviews"],
-                    "storage_gb": new_limits["storage_gb"],
+                    "max_seats": sanitize_quota_value(new_limits["max_seats"], "5"),
+                    "max_jobs": sanitize_quota_value(new_limits["max_jobs"], "10"),
+                    "max_ru": sanitize_quota_value(new_limits["max_resume_uploads"], "100"),
+                    "max_rs": sanitize_quota_value(new_limits["max_resume_searches"], "100"),
+                    "max_as": sanitize_quota_value(new_limits["max_assessments"], "10"),
+                    "max_aiu": sanitize_quota_value(new_limits["max_ai_interviews"], "10"),
+                    "storage_gb": sanitize_quota_value(new_limits["storage_gb"], "10"),
                     "now": now,
                 }
             )
@@ -521,17 +527,18 @@ class PlanUpgradeService:
         Log resource limits increase audit (PS05 Requirement).
         """
         try:
-            # Calculate increases
+            # Calculate increases (handle "unlimited" string values)
             increases = {}
             for key in new_limits:
                 old_val = previous_limits.get(key, 0)
                 new_val = new_limits.get(key, 0)
-                if new_val > old_val:
-                    increases[key] = {
-                        "previous": old_val,
-                        "new": new_val,
-                        "increase": new_val - old_val,
-                    }
+                old_num = parse_quota_limit(old_val, 0)
+                new_num = parse_quota_limit(new_val, 0)
+                # Upgrading to unlimited is always an increase
+                if is_unlimited(new_val) and not is_unlimited(old_val):
+                    increases[key] = {"previous": old_val, "new": "unlimited", "increase": "unlimited"}
+                elif not is_unlimited(new_val) and not is_unlimited(old_val) and new_num > old_num:
+                    increases[key] = {"previous": old_num, "new": new_num, "increase": new_num - old_num}
 
             audit_details = {
                 "event": "resource_limits_increased",
