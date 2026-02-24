@@ -47,6 +47,13 @@ def column_exists(table_name: str, column_name: str) -> bool:
 
 def upgrade() -> None:
     """Add embedding metadata columns to resumes table."""
+    conn = op.get_bind()
+
+    # Check if resumes table exists
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'resumes')"
+    )).scalar():
+        return
 
     # ============================================================
     # EMBEDDING METADATA COLUMNS
@@ -96,7 +103,6 @@ def upgrade() -> None:
     # BACKFILL EXISTING EMBEDDINGS
     # Set metadata for any resumes that already have embeddings
     # ============================================================
-    conn = op.get_bind()
     conn.execute(sa.text("""
         UPDATE resumes
         SET embedding_model_name = 'bge-small-en-v1.5',

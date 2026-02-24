@@ -36,11 +36,17 @@ def upgrade() -> None:
     ]
 
     for value in new_values:
-        # Check if value already exists before adding
-        # Using IF NOT EXISTS (PostgreSQL 9.3+)
+        # Check if value already exists before adding, and skip entirely if the
+        # type doesn't exist (this DB uses String columns for audit actions).
         op.execute(f"""
             DO $$
             BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_type WHERE typname = 'auditaction'
+                ) THEN
+                    -- Type does not exist; nothing to do.
+                    RETURN;
+                END IF;
                 IF NOT EXISTS (
                     SELECT 1 FROM pg_enum
                     WHERE enumlabel = '{value}'

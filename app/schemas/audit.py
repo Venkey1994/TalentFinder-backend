@@ -66,6 +66,7 @@ class AuditActionFilter(str, Enum):
     ASSESSMENT_INVITE = "assessment_invite"
     ASSESSMENT_START = "assessment_start"
     ASSESSMENT_COMPLETE = "assessment_complete"
+    ASSESSMENT_ERROR = "assessment_error"
 
     # Master Data
     MASTER_CREATE = "master_create"

@@ -18,15 +18,32 @@ depends_on = None
 
 def upgrade():
     """Add can_view_scoring and can_view_ai_match columns to users table"""
-    from sqlalchemy import inspect
+    from sqlalchemy import inspect, text
+
+    conn = op.get_bind()
+
+    # Check if users table exists
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users')"
+    )).scalar():
+        return
 
     # Add columns to users table (works for both landlord and tenant databases)
-    op.add_column('users', sa.Column('can_view_scoring', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_view_ai_match', sa.Boolean(), server_default='false', nullable=False))
+    # Check each column before adding
+    col_exists_scoring = conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'can_view_scoring')"
+    )).scalar()
+    if not col_exists_scoring:
+        op.add_column('users', sa.Column('can_view_scoring', sa.Boolean(), server_default='false', nullable=False))
 
-    # ✅ MIGRATION STRATEGY FOR EXISTING USERS:
+    col_exists_ai_match = conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'can_view_ai_match')"
+    )).scalar()
+    if not col_exists_ai_match:
+        op.add_column('users', sa.Column('can_view_ai_match', sa.Boolean(), server_default='false', nullable=False))
+
+    # MIGRATION STRATEGY FOR EXISTING USERS:
     # Check if 'role' column exists (only in tenant databases, not landlord)
-    conn = op.get_bind()
     inspector = inspect(conn)
     columns = [col['name'] for col in inspector.get_columns('users')]
     has_role_column = 'role' in columns
@@ -35,7 +52,7 @@ def upgrade():
 
     if has_role_column:
         # Tenant database: has role column
-        print("  → Detected tenant database (has 'role' column)")
+        print("  -> Detected tenant database (has 'role' column)")
 
         # 1. Set VIEW permissions to TRUE for all tenant_admin users
         op.execute("""
@@ -43,7 +60,7 @@ def upgrade():
             SET can_view_scoring = true, can_view_ai_match = true
             WHERE role = 'tenant_admin'
         """)
-        print("  ✓ Granted VIEW permissions to tenant_admin users")
+        print("  Granted VIEW permissions to tenant_admin users")
 
         # 2. Set VIEW permissions for users who already have RUN permissions
         if has_run_scoring:
@@ -52,7 +69,7 @@ def upgrade():
                 SET can_view_scoring = true
                 WHERE can_run_scoring = true
             """)
-            print("  ✓ Granted can_view_scoring to users with can_run_scoring")
+            print("  Granted can_view_scoring to users with can_run_scoring")
 
         if has_run_ai_match:
             op.execute("""
@@ -60,7 +77,7 @@ def upgrade():
                 SET can_view_ai_match = true
                 WHERE can_run_ai_match = true
             """)
-            print("  ✓ Granted can_view_ai_match to users with can_run_ai_match")
+            print("  Granted can_view_ai_match to users with can_run_ai_match")
 
         # 3. Sync boolean columns to JSONB permissions column
         has_permissions_jsonb = 'permissions' in columns
@@ -74,13 +91,13 @@ def upgrade():
                     )
                 WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
             """)
-            print("  ✓ Synced boolean columns to JSONB permissions column")
+            print("  Synced boolean columns to JSONB permissions column")
     else:
         # Landlord database: no role column, no RUN permissions
-        print("  → Detected landlord database (no 'role' column)")
-        print("  ✓ Columns added successfully (no permissions to grant in landlord DB)")
+        print("  -> Detected landlord database (no 'role' column)")
+        print("  Columns added successfully (no permissions to grant in landlord DB)")
 
-    print("✅ Migration completed successfully")
+    print("Migration completed successfully")
 
 
 def downgrade():
@@ -89,4 +106,4 @@ def downgrade():
     op.drop_column('users', 'can_view_ai_match')
     op.drop_column('users', 'can_view_scoring')
 
-    print("✅ Removed view permissions for scoring and AI match")
+    print("Removed view permissions for scoring and AI match")

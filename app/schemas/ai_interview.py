@@ -1,0 +1,297 @@
+"""
+AI Interview Schemas
+"""
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from typing import Optional, List
+from uuid import UUID
+from datetime import datetime
+from decimal import Decimal
+
+_VALID_STATUSES = {
+    "draft", "published", "scheduled", "invited", "consent_pending",
+    "system_check", "in_progress", "completed", "cancelled", "expired",
+    "archived",
+}
+
+_VALID_ROUND_TYPES = {
+    "hr", "technical", "behavioral", "culture_fit", "leadership", "problem_solving",
+}
+
+
+class AIInterviewRoundConfig(BaseModel):
+    type: str = Field(..., description="Round type: hr, technical, behavioral, culture_fit, leadership, problem_solving")
+    percentage: int = Field(ge=0, le=100)
+    duration_minutes: int = Field(ge=0, le=60)
+    topics: List[str] = []
+    enabled: bool = True
+    order: int = 1
+    must_have_percentage: Optional[int] = Field(None, ge=0, le=100)
+    nice_to_have_percentage: Optional[int] = Field(None, ge=0, le=100)
+
+    @field_validator("type")
+    @classmethod
+    def validate_round_type(cls, v: str) -> str:
+        if v not in _VALID_ROUND_TYPES:
+            raise ValueError(f"Invalid round type '{v}'. Must be one of: {', '.join(sorted(_VALID_ROUND_TYPES))}")
+        return v
+
+
+class TopicSuggestionRequest(BaseModel):
+    jd_id: UUID
+    round_type: str
+
+    @field_validator("round_type")
+    @classmethod
+    def validate_round_type(cls, v: str) -> str:
+        if v not in _VALID_ROUND_TYPES:
+            raise ValueError(f"Invalid round type '{v}'. Must be one of: {', '.join(sorted(_VALID_ROUND_TYPES))}")
+        return v
+
+
+class TopicSuggestionResponse(BaseModel):
+    round_type: str
+    suggested_topics: List[str]
+    source: str  # "jd_skills", "jd_description", "generic"
+
+
+class AIInterviewCreate(BaseModel):
+    candidate_name: Optional[str] = Field(default="", max_length=255)
+    candidate_email: Optional[EmailStr] = None
+    position: str = Field(default="", max_length=255)  # Optional when jd_id is provided
+    interview_type: str = Field(default="technical")
+    duration_minutes: int = Field(default=30, ge=10, le=120)
+    total_questions: int = Field(default=15, ge=1, le=50)
+    scheduled_at: Optional[datetime] = None
+    recording_enabled: bool = True
+    send_email_reminder: bool = True
+    enable_ai_analysis: bool = True
+    ai_voice_language: str = Field(default="English (US)")
+    custom_questions: Optional[List[str]] = None
+    special_instructions: Optional[str] = None
+    # New fields for JD-linked round-based interviews
+    jd_id: Optional[UUID] = None
+    rounds_config: Optional[List[AIInterviewRoundConfig]] = None
+    title: Optional[str] = None  # defaults to "{JD title} - AI Interview"
+    save_as_draft: bool = False  # skip strict validation when saving as draft
+
+
+class AIInterviewInviteRequest(BaseModel):
+    """Request to invite a candidate to a published AI interview config."""
+    candidate_name: str = Field(..., min_length=1, max_length=255)
+    candidate_email: EmailStr
+    scheduled_at: Optional[datetime] = None
+    expiry_days: int = Field(default=7, ge=0, le=365)
+    custom_message: Optional[str] = None
+    base_url: Optional[str] = None
+
+
+class AIInterviewUpdate(BaseModel):
+    candidate_name: Optional[str] = Field(None, min_length=1, max_length=255)
+    candidate_email: Optional[EmailStr] = None
+    position: Optional[str] = Field(None, min_length=1, max_length=255)
+    interview_type: Optional[str] = None
+    duration_minutes: Optional[int] = Field(None, ge=10, le=120)
+    total_questions: Optional[int] = Field(None, ge=1, le=50)
+    scheduled_at: Optional[datetime] = None
+    recording_enabled: Optional[bool] = None
+    send_email_reminder: Optional[bool] = None
+    enable_ai_analysis: Optional[bool] = None
+    ai_voice_language: Optional[str] = None
+    custom_questions: Optional[List[str]] = None
+    special_instructions: Optional[str] = None
+    status: Optional[str] = None
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and v not in _VALID_STATUSES:
+            raise ValueError(f"Invalid status '{v}'. Must be one of: {', '.join(sorted(_VALID_STATUSES))}")
+        return v
+
+
+class AIInterviewResponse(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    config_id: Optional[UUID] = None
+    candidate_name: Optional[str] = ""
+    candidate_email: Optional[str] = ""
+    position: Optional[str] = ""
+    interview_type: str
+    duration_minutes: int
+    total_questions: int
+    status: str
+    display_id: Optional[str] = None
+    # JD link + rounds config
+    jd_id: Optional[UUID] = None
+    jd_title: Optional[str] = None
+    jd_version: Optional[int] = None
+    jd_experience_level: Optional[str] = None
+    jd_must_have_skills: Optional[list] = None
+    jd_nice_to_have_skills: Optional[list] = None
+    rounds_config: Optional[list] = None
+    interview_token: Optional[UUID] = None
+    interview_link: Optional[str] = None
+    consent_video: bool = False
+    consent_audio: bool = False
+    consent_biometric: bool = False
+    consent_ai_analysis: bool = False
+    consent_terms: bool = False
+    consent_accepted_at: Optional[datetime] = None
+    system_check_passed: bool = False
+    system_check_results: Optional[dict] = None
+    recording_enabled: bool = True
+    send_email_reminder: bool = True
+    enable_ai_analysis: bool = True
+    ai_voice_language: str = "English (US)"
+    custom_questions: Optional[list] = None
+    special_instructions: Optional[str] = None
+    score: Optional[Decimal] = None
+    ai_evaluation: Optional[dict] = None
+    conversation_transcript: Optional[list] = None
+    recording_file_path: Optional[str] = None
+    recording_duration_seconds: Optional[int] = None
+    invitation_sent: bool = False
+    created_by: UUID
+    created_by_name: Optional[str] = None
+    scheduled_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AIInterviewListResponse(BaseModel):
+    items: List[AIInterviewResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class AIInterviewStatsResponse(BaseModel):
+    total_interviews: int = 0
+    total_configs: int = 0
+    published_configs: int = 0
+    draft_configs: int = 0
+    archived_configs: int = 0
+    scheduled: int = 0
+    completed: int = 0
+    in_progress: int = 0
+    cancelled: int = 0
+    average_score: Optional[float] = None
+    candidates_invited: int = 0
+
+
+class SendInviteRequest(BaseModel):
+    candidates: List[dict] = Field(..., min_length=1)
+    message: Optional[str] = None
+
+
+class ConsentRequest(BaseModel):
+    consent_video: bool
+    consent_audio: bool
+    consent_biometric: bool
+    consent_ai_analysis: bool
+    consent_terms: bool
+    consent_ip: Optional[str] = None
+
+
+class SystemCheckRequest(BaseModel):
+    camera: str
+    microphone: str
+    network: str
+    ai_engine: str
+    lighting: Optional[str] = None
+    noise: Optional[str] = None
+
+
+class CompleteInterviewRequest(BaseModel):
+    score: Optional[float] = None
+    ai_evaluation: Optional[dict] = None
+
+
+class AIInterviewSettingsResponse(BaseModel):
+    id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+    default_duration: int = 30
+    ai_voice_language: str = "English (US)"
+    auto_record: bool = True
+    send_reminders: bool = True
+    ai_sentiment_analysis: bool = True
+
+    class Config:
+        from_attributes = True
+
+
+class AIInterviewSettingsUpdate(BaseModel):
+    default_duration: Optional[int] = Field(None, ge=10, le=120)
+    ai_voice_language: Optional[str] = None
+    auto_record: Optional[bool] = None
+    send_reminders: Optional[bool] = None
+    ai_sentiment_analysis: Optional[bool] = None
+
+
+class AIInterviewVersionHistoryResponse(BaseModel):
+    id: UUID
+    config_id: UUID
+    version: int
+    jd_id: Optional[UUID] = None
+    jd_title: Optional[str] = None
+    position: Optional[str] = None
+    interview_type: Optional[str] = None
+    duration_minutes: Optional[int] = None
+    total_questions: Optional[int] = None
+    rounds_config: Optional[list] = None
+    recording_enabled: Optional[bool] = None
+    ai_voice_language: Optional[str] = None
+    custom_questions: Optional[list] = None
+    special_instructions: Optional[str] = None
+    status: Optional[str] = None
+    changed_by: Optional[UUID] = None
+    changed_by_name: Optional[str] = None
+    change_summary: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AIInterviewVersionHistoryListResponse(BaseModel):
+    items: List[AIInterviewVersionHistoryResponse]
+    total: int
+
+
+class AIInterviewCloneResponse(BaseModel):
+    original_id: UUID
+    cloned_id: UUID
+    cloned_title: str
+    message: str
+
+
+class AIInterviewCombinedAuditActivity(BaseModel):
+    id: str
+    category: str  # "config_lifecycle" or "candidate_activity"
+    activity_type: str
+    title: str
+    description: str
+    config_id: Optional[UUID] = None
+    config_title: Optional[str] = None
+    jd_title: Optional[str] = None
+    actor_name: Optional[str] = None
+    candidate_name: Optional[str] = None
+    candidate_email: Optional[str] = None
+    score: Optional[float] = None
+    timestamp: datetime
+    details: Optional[dict] = None
+
+
+class AIInterviewCombinedAuditTrailResponse(BaseModel):
+    items: List[AIInterviewCombinedAuditActivity]
+    total: int
+    page: int
+    page_size: int
+    total_lifecycle_events: int = 0
+    total_candidate_events: int = 0

@@ -8,6 +8,7 @@ Adds missing LOGIN enum value and ensures all authentication-related
 values exist in the auditaction PostgreSQL enum.
 """
 from alembic import op
+import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
@@ -19,6 +20,12 @@ depends_on = None
 
 def upgrade() -> None:
     """Add missing enum values to auditaction."""
+
+    conn = op.get_bind()
+    if not conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'auditaction')"
+    )).scalar():
+        return
 
     # Values that might be missing - include both lowercase and uppercase variants
     # to handle any code paths that might use either

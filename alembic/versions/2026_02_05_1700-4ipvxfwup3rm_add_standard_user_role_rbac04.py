@@ -33,6 +33,13 @@ def upgrade() -> None:
 
     conn = op.get_bind()
 
+    # Check if roles table exists
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')"
+    )).scalar():
+        print("[RBAC04-MIGRATION] Roles table does not exist yet, skipping")
+        return
+
     print("[RBAC04-MIGRATION] Adding standard_user role...")
 
     # Step 1: Add standard_user role (if not exists)
@@ -47,7 +54,7 @@ def upgrade() -> None:
             description = EXCLUDED.description
     """))
 
-    print("[RBAC04-MIGRATION] ✓ Added standard_user role with is_default=TRUE, priority=20")
+    print("[RBAC04-MIGRATION] Added standard_user role with is_default=TRUE, priority=20")
 
     # Step 2: Update recruiter to NOT be default anymore
     conn.execute(text("""
@@ -56,7 +63,7 @@ def upgrade() -> None:
         WHERE code = 'recruiter'
     """))
 
-    print("[RBAC04-MIGRATION] ✓ Updated recruiter role to is_default=FALSE")
+    print("[RBAC04-MIGRATION] Updated recruiter role to is_default=FALSE")
 
     # Step 3: Verify standard_user has ZERO role_permissions (should be none by design)
     result = conn.execute(text("""
@@ -67,15 +74,15 @@ def upgrade() -> None:
     permission_count = result.scalar()
 
     if permission_count > 0:
-        print(f"[RBAC04-MIGRATION] ⚠️ Warning: standard_user has {permission_count} permissions (should be 0)")
+        print(f"[RBAC04-MIGRATION] Warning: standard_user has {permission_count} permissions (should be 0)")
         # Clean up any accidentally assigned permissions
         conn.execute(text("""
             DELETE FROM role_permissions
             WHERE role_id = (SELECT id FROM roles WHERE code = 'standard_user')
         """))
-        print(f"[RBAC04-MIGRATION] ✓ Removed {permission_count} permissions from standard_user")
+        print(f"[RBAC04-MIGRATION] Removed {permission_count} permissions from standard_user")
     else:
-        print("[RBAC04-MIGRATION] ✓ Verified standard_user has 0 permissions (by design)")
+        print("[RBAC04-MIGRATION] Verified standard_user has 0 permissions (by design)")
 
     # Step 4: Show summary
     result = conn.execute(text("""
@@ -86,11 +93,11 @@ def upgrade() -> None:
 
     print("\n[RBAC04-MIGRATION] ===== Current Roles =====")
     for row in result:
-        default_marker = " ← DEFAULT" if row[2] else ""
+        default_marker = " <- DEFAULT" if row[2] else ""
         print(f"  {row[0]:20} | {row[1]:20} | Priority: {row[3]:3}{default_marker}")
     print("[RBAC04-MIGRATION] ===========================\n")
 
-    print("[RBAC04-MIGRATION] ✅ Standard User role successfully added!")
+    print("[RBAC04-MIGRATION] Standard User role successfully added!")
     print("[RBAC04-MIGRATION] New users will now default to 'standard_user' with zero permissions")
 
 
@@ -115,4 +122,4 @@ def downgrade() -> None:
         AND id NOT IN (SELECT DISTINCT role_id FROM user_roles WHERE role_id IS NOT NULL)
     """))
 
-    print("[RBAC04-MIGRATION] ✓ Rolled back to recruiter as default role")
+    print("[RBAC04-MIGRATION] Rolled back to recruiter as default role")

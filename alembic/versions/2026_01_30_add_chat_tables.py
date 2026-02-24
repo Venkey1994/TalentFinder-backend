@@ -24,6 +24,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    conn = op.get_bind()
+
+    # If chat_channels already exists (created by baseline), all chat tables exist - skip
+    if conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'chat_channels')")).scalar():
+        return
+
     # Create chat_channels table
     op.create_table(
         'chat_channels',

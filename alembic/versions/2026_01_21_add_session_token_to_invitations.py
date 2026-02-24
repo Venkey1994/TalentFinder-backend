@@ -17,15 +17,12 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Add session_token and session_user_agent columns to assessment_invitations
-    op.add_column(
-        'assessment_invitations',
-        sa.Column('session_token', sa.String(64), nullable=True)
-    )
-    op.add_column(
-        'assessment_invitations',
-        sa.Column('session_user_agent', sa.String(500), nullable=True)
-    )
+    conn = op.get_bind()
+    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'assessment_invitations')")).scalar():
+        return
+
+    op.execute("ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS session_token VARCHAR(64)")
+    op.execute("ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS session_user_agent VARCHAR(500)")
 
 
 def downgrade() -> None:

@@ -31,6 +31,13 @@ def upgrade() -> None:
 
     conn = op.get_bind()
 
+    # Check if permissions table exists
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'permissions')"
+    )).scalar():
+        print("[MIGRATION] Permissions table does not exist yet, skipping")
+        return
+
     print("[MIGRATION] Adding missing assessment permissions...")
 
     # Add the new assessment permissions
@@ -47,7 +54,7 @@ def upgrade() -> None:
             action = EXCLUDED.action,
             is_system = EXCLUDED.is_system
     """))
-    print("[MIGRATION] ✓ Added 4 new assessment permissions")
+    print("[MIGRATION] Added 4 new assessment permissions")
 
     # Assign to Admin and Recruiter roles
     conn.execute(text("""
@@ -57,9 +64,9 @@ def upgrade() -> None:
         AND p.code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
-    print("[MIGRATION] ✓ Assigned new permissions to Admin and Recruiter roles")
+    print("[MIGRATION] Assigned new permissions to Admin and Recruiter roles")
 
-    print("[MIGRATION] ✅ Assessment permissions migration complete!")
+    print("[MIGRATION] Assessment permissions migration complete!")
 
 
 def downgrade() -> None:
@@ -84,4 +91,4 @@ def downgrade() -> None:
         WHERE code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
     """))
 
-    print("[MIGRATION] ✓ Removed assessment permissions")
+    print("[MIGRATION] Removed assessment permissions")

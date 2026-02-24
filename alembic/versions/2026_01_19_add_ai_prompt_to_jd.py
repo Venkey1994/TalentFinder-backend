@@ -21,19 +21,20 @@ depends_on = None
 
 def upgrade() -> None:
     """Add ai_prompt column to job_descriptions table."""
-    # Add column if it doesn't exist
+    # Add column if it doesn't exist, also check table existence
     op.execute("""
         DO $$
         BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'job_descriptions') THEN
+                RETURN;
+            END IF;
             IF NOT EXISTS (
                 SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'job_descriptions'
-                AND column_name = 'ai_prompt'
+                WHERE table_name = 'job_descriptions' AND column_name = 'ai_prompt'
             ) THEN
                 ALTER TABLE job_descriptions ADD COLUMN ai_prompt TEXT;
             END IF;
-        END
-        $$;
+        END $$;
     """)
 
 

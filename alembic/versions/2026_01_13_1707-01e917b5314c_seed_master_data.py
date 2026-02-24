@@ -30,6 +30,13 @@ def upgrade() -> None:
 
     conn = op.get_bind()
 
+    # Check if master tables exist; if not, skip seeding
+    if not conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'master_experience_levels')"
+    )).scalar():
+        print("[MIGRATION] Master tables do not exist yet, skipping seed")
+        return
+
     print("[MIGRATION] Seeding master data...")
 
     # 1. Experience Levels
@@ -49,7 +56,7 @@ def upgrade() -> None:
             sort_order = EXCLUDED.sort_order,
             is_active = EXCLUDED.is_active
     """))
-    print("[MIGRATION] ✓ Seeded 6 experience levels")
+    print("[MIGRATION] Seeded 6 experience levels")
 
     # 2. Education Levels
     print("[MIGRATION] Seeding master_education_levels...")
@@ -68,7 +75,7 @@ def upgrade() -> None:
             sort_order = EXCLUDED.sort_order,
             is_active = EXCLUDED.is_active
     """))
-    print("[MIGRATION] ✓ Seeded 7 education levels")
+    print("[MIGRATION] Seeded 7 education levels")
 
     # 3. Industry Types
     print("[MIGRATION] Seeding master_industry_types...")
@@ -87,9 +94,9 @@ def upgrade() -> None:
             sort_order = EXCLUDED.sort_order,
             is_active = EXCLUDED.is_active
     """))
-    print("[MIGRATION] ✓ Seeded 8 industry types")
+    print("[MIGRATION] Seeded 8 industry types")
 
-    print("[MIGRATION] ✅ Master data seeding complete!")
+    print("[MIGRATION] Master data seeding complete!")
 
 
 def downgrade() -> None:

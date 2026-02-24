@@ -1395,55 +1395,135 @@ async def upload_bulk_resumes(
     # If some files were invalid, continue with valid ones but inform user
     # This will be included in the batch response below
 
-    # Check quota before bulk upload
-    from app.services.usage_tracking import check_quota_external
+    # Check quota before bulk upload — atomically reserve all N units under an advisory lock
+    # to prevent concurrent requests from over-consuming the shared quota (TOCTOU race condition fix).
+    # The advisory lock is held on the main DB (not the tenant DB) using a stable hash of tenant_id:RU.
+    from sqlalchemy import text as _sql_text
+    from app.services.usage_tracking import check_quota_external, track_usage_external as _track_usage_external
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RU",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
+    _ru_lock_id = int(hashlib.md5(f"{current_user.tenant_id}:RU".encode()).hexdigest()[:15], 16)
+    await main_db.execute(_sql_text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _ru_lock_id})
+    _bulk_pre_consumed = False
+    try:
+        quota_check = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
         )
 
-    # Check if remaining quota is enough for valid files
-    remaining = quota_check.get("remaining", 0)
-    if remaining < len(valid_files):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_INSUFFICIENT",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": remaining,
-                "required": len(valid_files),
-                "rejected_count": len(validation_errors),
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
+        if not quota_check.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": 0,
+                    "action_required": "upgrade_or_addon",
+                    "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                    "upgrade_url": "/subscription/current-plan",
+                    "addon_url": "/subscription/addons"
+                }
+            )
+
+        _is_unlimited = quota_check.get("is_unlimited", False) or quota_check.get("remaining", 0) == -1
+        remaining = quota_check.get("remaining", 0)
+        if not _is_unlimited and remaining < len(valid_files):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_INSUFFICIENT",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": remaining,
+                    "required": len(valid_files),
+                    "rejected_count": len(validation_errors),
+                    "action_required": "upgrade_or_addon",
+                    "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
+                    "upgrade_url": "/subscription/current-plan",
+                    "addon_url": "/subscription/addons"
+                }
+            )
+
+        # Pre-consume all N units atomically while holding the advisory lock.
+        # Celery tasks will refund units for files that do not create a new unique resume
+        # (duplicates, versioned holds, parse errors).
+        if not _is_unlimited:
+            _pre_consume_result = await _track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RU",
+                amount=len(valid_files),
+                operation_type="bulk_upload_reservation",
+                tenant_id=str(current_user.tenant_id),
+            )
+            if _pre_consume_result.get("status") != "success":
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail={
+                        "error": "QUOTA_RESERVATION_FAILED",
+                        "quota_type": "RU",
+                        "message": "Failed to reserve upload quota. Please try again.",
+                        "required": len(valid_files),
+                    }
+                )
+            _bulk_pre_consumed = True
+    finally:
+        try:
+            await main_db.execute(_sql_text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _ru_lock_id})
+        except Exception:
+            pass
 
     resume_service = ResumeService(db)
+
+    # Clean up previous completed batches:
+    # 1. Delete S3 files for any failed items from old batches
+    # 2. Delete all old completed batch records
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.resume import ResumeUploadBatch, ResumeUploadItem as UploadItem
+        from app.utils.storage_helper import get_storage_helper as _get_storage_helper
+
+        old_batches_result = await db.execute(
+            sa_select(ResumeUploadBatch).where(
+                ResumeUploadBatch.tenant_id == current_user.tenant_id,
+                ResumeUploadBatch.pending == 0,
+            )
+        )
+        old_batches = old_batches_result.scalars().all()
+        old_batch_ids = [b.id for b in old_batches]
+
+        if old_batch_ids:
+            # Find failed items with stored S3 paths and delete them
+            failed_items_result = await db.execute(
+                sa_select(UploadItem).where(
+                    UploadItem.batch_id.in_(old_batch_ids),
+                    UploadItem.status == "error",
+                    UploadItem.file_path.isnot(None),
+                )
+            )
+            failed_items = failed_items_result.scalars().all()
+            if failed_items:
+                _storage = _get_storage_helper()
+                for item in failed_items:
+                    try:
+                        _storage.delete_file(item.file_path)
+                        print(f"[CLEANUP] Deleted old failed S3 file: {item.file_path}")
+                    except Exception as _e:
+                        print(f"[CLEANUP] Could not delete {item.file_path}: {_e}")
+
+            # Delete old batch items and batch records
+            from sqlalchemy import delete as sa_delete
+            await db.execute(sa_delete(UploadItem).where(UploadItem.batch_id.in_(old_batch_ids)))
+            await db.execute(sa_delete(ResumeUploadBatch).where(ResumeUploadBatch.id.in_(old_batch_ids)))
+            await db.commit()
+            print(f"[CLEANUP] Removed {len(old_batches)} old batch(es) before new upload")
+    except Exception as _cleanup_err:
+        print(f"[CLEANUP] Non-critical cleanup error: {_cleanup_err}")
 
     # Create batch
     batch = await resume_service.create_upload_batch(
@@ -1471,8 +1551,13 @@ async def upload_bulk_resumes(
         upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
         os.makedirs(upload_dir, exist_ok=True)
 
-    # Queue all files to Celery IMMEDIATELY - no parsing here
-    # Celery will handle parsing, duplicate detection, and processing
+    # Create all batch items first, then dispatch Celery tasks after commit.
+    # Dispatching inside the loop (before commit) causes a race condition where
+    # fast Celery workers run update_batch_item before the rows are visible in
+    # the DB (READ COMMITTED), resulting in 0-row updates and items stuck as
+    # "pending" forever.
+    pending_celery_tasks = []  # collect task kwargs; dispatch after db.commit()
+
     for file in valid_files:
         # Read file content
         file_content = await file.read()
@@ -1507,13 +1592,14 @@ async def upload_bulk_resumes(
         batch_item = ResumeUploadItem(
             batch_id=batch.id,
             file_name=file.filename,
+            file_path=file_path,
             status="pending",
         )
         db.add(batch_item)
         await db.flush()
 
-        # Queue Celery task immediately - Celery does all the heavy work
-        process_resume_task.delay(
+        # Collect task kwargs — will be dispatched after db.commit() below
+        pending_celery_tasks.append(dict(
             batch_id=str(batch.id),
             batch_item_id=str(batch_item.id),
             tenant_id=str(current_user.tenant_id),
@@ -1524,9 +1610,10 @@ async def upload_bulk_resumes(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             store_in_internal_db=True,
-        )
+            pre_consumed=_bulk_pre_consumed,
+        ))
 
-        print(f"[BULK-UPLOAD] Queued: {file.filename}")
+        print(f"[BULK-UPLOAD] Staged: {file.filename}")
 
     # All files queued - batch.pending is set from total_files
 
@@ -1546,8 +1633,8 @@ async def upload_bulk_resumes(
             )
 
     # Log bulk upload batch creation to audit trail
-    # NOTE: units_consumed=0 here because individual Celery tasks log 1 RU each
-    # Setting units here too would cause double-counting in the audit trail UI
+    # NOTE: No units_consumed here — individual Celery tasks log 1 RU each.
+    # This entry is metadata-only (shows as "—" in the audit trail UI).
     from app.models.audit import AuditAction
     try:
         await log_audit(
@@ -1566,14 +1653,17 @@ async def upload_bulk_resumes(
                 "batch_name": f"Bulk Upload - {len(valid_files)} files",
             },
             ip_address=get_client_ip(request),
-            units_consumed=0,
-            unit_type=None,
             auto_commit=True,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log bulk upload: {e}")
 
     await db.commit()
+
+    # Dispatch Celery tasks NOW — all batch_item rows are committed and visible
+    for task_kwargs in pending_celery_tasks:
+        process_resume_task.delay(**task_kwargs)
+    print(f"[BULK-UPLOAD] Dispatched {len(pending_celery_tasks)} Celery tasks after commit")
 
     print(f"[BULK-UPLOAD] Batch {batch.id} created: {len(valid_files)} files queued to Celery")
     print(f"[BULK-UPLOAD] Validation: {len(valid_files)} valid, {len(validation_errors)} rejected")

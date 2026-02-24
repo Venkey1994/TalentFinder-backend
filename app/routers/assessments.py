@@ -2136,9 +2136,12 @@ async def invite_candidate(
                 "assessment_id": str(assessment_id),
                 "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
                 "assessment_title": assessment.title,
-                "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
-                "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
+                "candidate_email": mask_email(invitation.candidate_email),  # GDPR: Masked
+                "candidate_name": mask_candidate_name(invitation.candidate_name),  # GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
+                "invited_by": str(current_user.id),
+                "invited_by_email": current_user.email,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2283,6 +2286,8 @@ async def bulk_invite_candidates(
                     for inv in invitations
                 ],
                 "invited_by": str(current_user.id),
+                "invited_by_email": current_user.email,
+                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2967,6 +2972,7 @@ async def export_assessment_results(
     passed: Optional[bool] = Query(None, description="Filter by pass/fail status"),
     score_min: Optional[float] = Query(None, description="Minimum score filter"),
     score_max: Optional[float] = Query(None, description="Maximum score filter"),
+    result_ids: Optional[str] = Query(None, description="Comma-separated attempt/invitation IDs to export; if not provided, exports all results"),
     # Sorting
     sort_by: Optional[str] = Query(None, description="Sort field: name, score, status, date"),
     sort_order: Optional[str] = Query('desc', description="Sort order: asc or desc"),
@@ -3032,6 +3038,7 @@ async def export_assessment_results(
             passed=passed,
             score_min=score_min,
             score_max=score_max,
+            result_ids=[UUID(id.strip()) for id in result_ids.split(',') if id.strip()] if result_ids else None,
             sort_by=sort_by,
             sort_order=sort_order,
         )
@@ -3305,6 +3312,7 @@ async def get_result_details(
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
+            "question_status": q.status or "pending",  # pending | answered | skipped | scored
         })
 
     # Build round scores
@@ -3370,6 +3378,7 @@ async def get_result_details(
         "window_blur_count": 0,
         "video_violation_count": 0,
         "voice_violation_count": 0,
+        "multiple_faces_count": 0,
         "fullscreen_exit_count": 0,
         "other_violation_count": 0,
         "total_violations": 0,
@@ -3390,9 +3399,8 @@ async def get_result_details(
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
-        'voice_detected', 'multiple_voices',
-        'screenshot_attempt', 'screen_recording_attempt'
-        # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
+        'voice_detected', 'multiple_voices', 'multiple_faces',
+        'screenshot_attempt', 'screen_recording_attempt', 'fullscreen_exit',
     ]
 
     try:
@@ -3406,10 +3414,13 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
+                # Face violations: multiple faces detected in camera
+                func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('face_violations'),
                 # Screen capture attempts (screenshot, screen recording)
-                # NOTE: fullscreen_exit removed from this count
                 func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
-                # Other uncategorized events (helps debug missing event types)
+                # Fullscreen exit events
+                func.count().filter(ProctoringEvent.event_type == 'fullscreen_exit').label('fullscreen_exits'),
+                # Other uncategorized events (not in known_event_types)
                 func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
             )
@@ -3417,17 +3428,18 @@ async def get_result_details(
         )
         v_counts = violation_counts.one()
 
-        proctoring_stats["tab_switch_count"] = v_counts.tab_switches or attempt.tab_switch_count or 0
+        proctoring_stats["tab_switch_count"] = v_counts.tab_switches or 0
         proctoring_stats["copy_count"] = v_counts.copy_attempts or 0
         proctoring_stats["paste_count"] = v_counts.paste_attempts or 0
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
-        proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
+        proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0
+        proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
         proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
 
-        # Calculate total violations (excluding fullscreen_exit)
+        # Total = sum of every individual bucket (no double-counting, no hardcoded zeros)
         proctoring_stats["total_violations"] = (
             proctoring_stats["tab_switch_count"] +
             proctoring_stats["copy_count"] +
@@ -3435,6 +3447,8 @@ async def get_result_details(
             proctoring_stats["window_blur_count"] +
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
+            proctoring_stats["multiple_faces_count"] +
+            proctoring_stats["fullscreen_exit_count"] +
             proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
@@ -3536,92 +3550,115 @@ async def delete_assessment_result(
     """
     from sqlalchemy import delete as sql_delete
 
-    # First, try to find an attempt with this ID
-    result = await db.execute(
-        select(AssessmentAttempt)
-        .where(
-            AssessmentAttempt.id == result_id,
-            AssessmentAttempt.assessment_id == assessment_id,
+    try:
+        # First, try to find an attempt with this ID
+        # Join through invitation to verify assessment ownership
+        # (assessment_id column may not exist or be NULL on attempts table in some tenant schemas)
+        result = await db.execute(
+            select(AssessmentAttempt)
+            .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+            .where(
+                AssessmentAttempt.id == result_id,
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
         )
-    )
-    attempt = result.scalar_one_or_none()
+        attempt = result.scalar_one_or_none()
 
-    if attempt:
-        # Check if attempt is in progress (actively being taken by candidate)
-        # Block deletion only for active in-progress attempts
-        is_in_progress = (
-            attempt.status == "in_progress" or
-            (attempt.started_at and not attempt.completed_at and attempt.status not in ["abandoned", "completed"])
-        )
-        if is_in_progress:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot delete in-progress assessment. Wait for the candidate to complete or abandon the assessment.",
+        if attempt:
+            # Check if attempt is truly in progress (actively being taken by candidate)
+            # An attempt is considered completed if completed_at is set (same logic as list endpoint)
+            # Only block deletion for attempts that are genuinely in progress
+            is_in_progress = (
+                not attempt.completed_at and
+                attempt.started_at is not None and
+                attempt.status not in ["abandoned", "completed"]
+            )
+            if is_in_progress:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot delete in-progress assessment. Wait for the candidate to complete or abandon the assessment.",
+                )
+
+            # Found a completed/under-review/abandoned attempt - delete it and all associated data
+            # Delete associated quiz answers
+            await db.execute(
+                sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
             )
 
-        # Found a completed/under-review/abandoned attempt - delete it and all associated data
-        # Delete associated quiz answers
-        await db.execute(
-            sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
-        )
-
-        # Delete associated result record
-        await db.execute(
-            sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
-        )
-
-        # Delete proctoring events
-        await db.execute(
-            sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
-        )
-
-        # Delete the attempt itself
-        await db.execute(
-            sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
-        )
-
-        await db.commit()
-        return None
-
-    # Not an attempt_id - check if it's an invitation_id (for pending invitations)
-    inv_result = await db.execute(
-        select(AssessmentInvitation)
-        .where(
-            AssessmentInvitation.id == result_id,
-            AssessmentInvitation.assessment_id == assessment_id,
-        )
-    )
-    invitation = inv_result.scalar_one_or_none()
-
-    if invitation:
-        # Check if this invitation has any attempts
-        attempt_check = await db.execute(
-            select(AssessmentAttempt.id)
-            .where(AssessmentAttempt.invitation_id == result_id)
-            .limit(1)
-        )
-        has_attempts = attempt_check.scalar_one_or_none()
-
-        if has_attempts:
-            # Invitation has attempts - should delete via attempt_id instead
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This invitation has attempts. Delete using the attempt ID instead.",
+            # Delete associated result record
+            await db.execute(
+                sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
             )
 
-        # No attempts - safe to delete the pending invitation
-        await db.execute(
-            sql_delete(AssessmentInvitation).where(AssessmentInvitation.id == result_id)
+            # Delete proctoring events
+            await db.execute(
+                sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
+            )
+
+            # Delete assessment_questions (table created via raw SQL, CASCADE handles it but be explicit)
+            try:
+                async with db.begin_nested():
+                    await db.execute(text("DELETE FROM assessment_questions WHERE attempt_id = :attempt_id"), {"attempt_id": result_id})
+            except Exception:
+                pass  # Table may not exist in all schemas, savepoint auto-rolled-back
+
+            # Delete the attempt itself
+            await db.execute(
+                sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
+            )
+
+            await db.commit()
+            return None
+
+        # Not an attempt_id - check if it's an invitation_id (for pending invitations)
+        inv_result = await db.execute(
+            select(AssessmentInvitation)
+            .where(
+                AssessmentInvitation.id == result_id,
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
+        )
+        invitation = inv_result.scalar_one_or_none()
+
+        if invitation:
+            # Check if this invitation has any attempts
+            attempt_check = await db.execute(
+                select(AssessmentAttempt.id)
+                .where(AssessmentAttempt.invitation_id == result_id)
+                .limit(1)
+            )
+            has_attempts = attempt_check.scalar_one_or_none()
+
+            if has_attempts:
+                # Invitation has attempts - should delete via attempt_id instead
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This invitation has attempts. Delete using the attempt ID instead.",
+                )
+
+            # No attempts - safe to delete the pending invitation
+            await db.execute(
+                sql_delete(AssessmentInvitation).where(AssessmentInvitation.id == result_id)
+            )
+
+            await db.commit()
+            return None
+
+        # Neither attempt nor invitation found
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Result not found",
         )
 
-        await db.commit()
-        return None
-
-    # Neither attempt nor invitation found
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Result not found",
-    )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[DELETE_RESULT_ERROR] Failed to delete result {result_id}: {type(e).__name__}: {e}")
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete result: {str(e)}",
+        )
 
 
 # RE-SCORE: Retry scoring for a failed attempt
@@ -3947,6 +3984,7 @@ class StartAssessmentRequest(BaseModel):
 async def start_candidate_assessment(
     token: UUID,
     request_body: StartAssessmentRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -3990,6 +4028,40 @@ async def start_candidate_assessment(
                 ]
             }
         )
+
+    # Log audit trail for assessment start
+    try:
+        from sqlalchemy.orm import selectinload as _sl
+        inv_result = await db.execute(
+            select(AssessmentInvitation)
+            .options(_sl(AssessmentInvitation.assessment))
+            .where(AssessmentInvitation.invitation_token == str(token))
+        )
+        inv = inv_result.scalar_one_or_none()
+        if inv and inv.assessment:
+            await log_audit(
+                db=db,
+                tenant_id=inv.assessment.tenant_id,
+                user_id=None,  # Public endpoint — no authenticated user
+                action=AuditAction.ASSESSMENT_START,
+                entity_type="assessment_attempt",
+                entity_id=progress.id,
+                details={
+                    "attempt_id": str(progress.id),
+                    "assessment_id": str(inv.assessment_id),
+                    "jd_id": str(inv.assessment.jd_id) if inv.assessment.jd_id else None,
+                    "invitation_id": str(inv.id),
+                    "candidate_email": mask_email(inv.candidate_email or ''),  # GDPR: Masked
+                    "candidate_name": mask_candidate_name(inv.candidate_name or ''),  # GDPR: Masked
+                    "consent_accepted": request_body.consent_accepted,
+                    "start_time": progress.started_at.strftime('%Y-%m-%d %H:%M:%S UTC') if progress.started_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment start: {e}")
 
     return progress
 
@@ -4365,14 +4437,21 @@ async def complete_candidate_assessment(
             tenant_id=assessment.tenant_id,
             user_id=assessment.created_by,
             action=AuditAction.ASSESSMENT_COMPLETE,
-            entity_type="assessment",
-            entity_id=assessment.id,
+            entity_type="assessment_attempt",
+            entity_id=attempt_id,
             details={
                 "attempt_id": str(attempt_id),
-                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # ✅ GDPR: Masked
+                "assessment_id": str(assessment.id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
+                "invitation_id": str(attempt.invitation_id) if attempt.invitation_id else None,
+                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # GDPR: Masked
                 "completion_percentage": completion_percentage,
                 "overall_score": float(result.overall_score) if result.overall_score else None,
+                "hr_score": float(result.hr_score) if result.hr_score else None,
+                "technical_score": float(result.technical_score) if result.technical_score else None,
+                "coding_score": float(result.coding_score) if result.coding_score else None,
                 "passed": result.passed,
+                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 "answered_questions": answered_questions,
                 "total_questions": total_questions,
                 "units_consumed_actual": float(units_to_deduct),

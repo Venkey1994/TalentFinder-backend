@@ -36,6 +36,12 @@ def upgrade() -> None:
     """Add feature flag and billing permission columns to users table"""
     connection = op.get_bind()
 
+    # Check if users table exists
+    if not connection.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users')"
+    )).scalar():
+        return
+
     # List of all columns to add
     columns_to_add = [
         # RBAC06: Feature flag permissions
@@ -66,7 +72,7 @@ def upgrade() -> None:
         else:
             print(f"[MIGRATION] Column already exists: {col_name}")
 
-    print("[MIGRATION] ✓ All feature flag and billing permission columns added/verified")
+    print("[MIGRATION] All feature flag and billing permission columns added/verified")
 
 
 def downgrade() -> None:
@@ -85,4 +91,4 @@ def downgrade() -> None:
     op.drop_column('users', 'can_run_ai_interviews')
     op.drop_column('users', 'can_run_scoring')
 
-    print("[MIGRATION] ✓ All feature flag and billing permission columns removed")
+    print("[MIGRATION] All feature flag and billing permission columns removed")
