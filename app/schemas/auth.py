@@ -69,6 +69,8 @@ class PermissionsResponse(BaseModel):
     can_view_jd: Optional[bool] = False
     can_update_jd: Optional[bool] = False
     can_delete_jd: Optional[bool] = False
+    can_archive_jd: Optional[bool] = False
+    can_disable_jd: Optional[bool] = False
 
     # Granular permissions - Resumes
     can_view_resumes_granular: Optional[bool] = False

@@ -727,7 +727,7 @@ async def upload_single_resume(
             }
         )
 
-    from app.services.usage_tracking import check_quota_external, track_resume_upload
+    from app.services.usage_tracking import track_usage_external, track_resume_upload
 
     # AC4: Pre-processing validation
     validation_result = await validate_single_upload(file)
@@ -784,16 +784,23 @@ async def upload_single_resume(
             }
         )
 
-    # Check quota before upload
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
+    # ATOMIC QUOTA DEDUCTION — deduct-first pattern prevents race conditions.
+    # Reserve the unit BEFORE upload so concurrent requests cannot both pass a
+    # read-only check and then both upload, exceeding the quota.
+    _ru_deduction = await track_usage_external(
+        api_key=str(current_user.tenant_id),
         quota_type="RU",
+        amount=1,
+        operation_type="resume_upload",
+        tenant_id=str(current_user.tenant_id),
+        metadata={"file_name": file.filename},
     )
 
-    if not quota_check.get("allowed"):
+    if _ru_deduction.get("error") == "QUOTA_EXHAUSTED":
         # Log quota exhausted to audit trail
         from app.models.audit import AuditAction
         try:
+            _detail = _ru_deduction.get("detail", {})
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
@@ -805,10 +812,8 @@ async def upload_single_resume(
                     "quota_type": "RU",
                     "quota_name": "Resume Upload",
                     "file_name": file.filename,
-                    "used": quota_check.get('used', 0),
-                    "limit": quota_check.get('limit', 0),
-                    "balance_before": quota_check.get('remaining', 0),
-                    "balance_after": quota_check.get('remaining', 0),
+                    "used": _detail.get('used', 0),
+                    "limit": _detail.get('limit', 0),
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
@@ -817,18 +822,23 @@ async def upload_single_resume(
             )
         except Exception:
             pass
+        _detail = _ru_deduction.get("detail", {})
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "error": "QUOTA_EXHAUSTED",
                 "quota_type": "RU",
                 "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
+                "message": f"Resume upload quota exhausted. You have used {_detail.get('used', 0)} out of {_detail.get('limit', 0)} available uploads.",
+                "used": _detail.get('used', 0),
+                "limit": _detail.get('limit', 0),
                 "remaining": 0,
             }
         )
+
+    # Capture consumption_id for local audit linkage; None if external call failed
+    _ru_consumption_id = _ru_deduction.get("consumption_id")
+    _ru_remaining = _ru_deduction.get("remaining_units")
 
     # Read file content
     file_content = await file.read()
@@ -1053,6 +1063,7 @@ async def upload_single_resume(
         pass
 
     # NO DUPLICATE - Process resume synchronously
+    # Unit already deducted above. If upload fails, we refund it.
     try:
         resume_dict, resume_id = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
@@ -1066,50 +1077,68 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
         )
-
-        # Track usage (use main_db for usage tracking in landlord database)
-        await track_resume_upload(
-            db=main_db,  # FIX: Use main_db instead of db (tenant db)
-            tenant_id=current_user.tenant_id,
-            resume_id=str(resume_id),
-            user_id=current_user.id,
-            file_size_kb=len(file_content) // 1024,
-        )
-
-        # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
-        try:
-            from app.services.unit_pool import UnitPoolService
-            from app.database import get_db as _get_main_db
-            from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
-            from app.middleware.unit_visibility import get_user_team
-
-            # FIX: unit_consumption_logs is in landlord DB, so use main_db session
-            pool_service = UnitPoolService(main_db)
-            # Team-Level Usage Visibility: Look up user's team
-            _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
-            await pool_service._log_consumption(
-                tenant_id=current_user.tenant_id,
-                unit_type="RU",
-                units_consumed=1,
-                status="SUCCESS",
-                user_id=current_user.id,
-                user_email=current_user.email,
-                user_name=current_user.name,
-                team_id=_user_team["team_id"] if _user_team else None,
-                team_name=_user_team["team_name"] if _user_team else None,
-                entity_type="resume",
-                entity_id=resume_id,
-                entity_name=resume_dict.get("candidate_name", file.filename),
-                balance_before=quota_check.get("remaining", None),
-                balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
-                ip_address=get_client_ip(request),
-            )
-        except Exception as consumption_err:
-            print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
+    except Exception as _upload_err:
+        # REFUND: upload failed — return the unit we deducted before upload
+        if _ru_deduction.get("status") != "error":
             try:
-                await db.rollback()
-            except Exception:
-                pass
+                await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RU",
+                    amount=-1,
+                    operation_type="resume_upload_refund",
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={"reason": "upload_failed", "file_name": file.filename},
+                )
+                print(f"[RU-REFUND] Refunded 1 RU unit for tenant={current_user.tenant_id} after upload failure")
+            except Exception as _refund_err:
+                print(f"[RU-REFUND] WARNING: Refund call failed: {_refund_err}")
+        raise _upload_err
+
+    # Track local usage record (skip_external=True — unit already deducted above)
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume_id),
+        user_id=current_user.id,
+        file_size_kb=len(file_content) // 1024,
+        skip_external=True,
+        pre_deducted_consumption_id=_ru_consumption_id,
+    )
+
+    # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+    try:
+        from app.services.unit_pool import UnitPoolService
+        from app.middleware.unit_visibility import get_user_team
+
+        pool_service = UnitPoolService(main_db)
+        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
+        # Extract remaining balance from deduction response (dict keyed by quota type or plain value)
+        _remaining_raw = _ru_remaining.get("RU", _ru_remaining) if isinstance(_ru_remaining, dict) else _ru_remaining
+        _balance_after = int(_remaining_raw) if _remaining_raw is not None else None
+        _balance_before = (_balance_after + 1) if _balance_after is not None else None
+        await pool_service._log_consumption(
+            tenant_id=current_user.tenant_id,
+            unit_type="RU",
+            units_consumed=1,
+            status="SUCCESS",
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=current_user.name,
+            team_id=_user_team["team_id"] if _user_team else None,
+            team_name=_user_team["team_name"] if _user_team else None,
+            entity_type="resume",
+            entity_id=resume_id,
+            entity_name=resume_dict.get("candidate_name", file.filename),
+            balance_before=_balance_before,
+            balance_after=_balance_after,
+            ip_address=get_client_ip(request),
+        )
+    except Exception as consumption_err:
+        print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
 
         # Log activity to control plane (fire-and-forget) with comprehensive details
         log_resume_uploaded(
@@ -1968,55 +1997,19 @@ async def resolve_duplicate_and_upload(
 
         return existing
 
-    # For overwrite and version, check quota
-    from app.services.usage_tracking import check_quota_external
+    from app.services.usage_tracking import track_usage_external
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RU",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
-    # Read file content
+    # Read file content first so we can check version limits BEFORE deducting
     file_content = await file.read()
     file_size_kb = len(file_content) // 1024
 
-    if action == 'overwrite':
-        # Update existing resume in-place (same row, new content, incremented version)
-        resume_data, resume_id = await resume_service.update_resume_content(
-            resume_id=existing_resume_id,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            file_name=file.filename,
-            file_content=file_content,
-            folder_id=folder_id or existing.folder_id,
-            database_name=current_user.database_name,
-        )
-
-    elif action == 'version':
-        # Check version limit before uploading new version
+    # For 'version': enforce version limit BEFORE deducting a unit so we never
+    # have to refund a limit-exceeded rejection.
+    if action == 'version':
         existing_versions = await resume_service.get_resume_versions(
             resume_id=existing_resume_id,
             tenant_id=current_user.tenant_id,
         )
-
         version_count = len(existing_versions)
         if version_count >= MAX_VERSIONS_PER_RESUME:
             raise HTTPException(
@@ -2030,58 +2023,102 @@ async def resolve_duplicate_and_upload(
                 }
             )
 
-        # Fetch tenant name for readable MinIO folder naming
-        _version_company_name = None
-        try:
-            from app.models.tenant import Tenant as _T
-            _tn3 = await main_db.execute(
-                select(_T.name).where(_T.id == current_user.tenant_id)
-            )
-            _version_company_name = _tn3.scalar_one_or_none()
-        except Exception:
-            pass
+    # ATOMIC QUOTA DEDUCTION — deduct-first pattern (same as single upload).
+    # Unit is reserved NOW; if the upload fails we refund it immediately.
+    _rv_deduction = await track_usage_external(
+        api_key=str(current_user.tenant_id),
+        quota_type="RU",
+        amount=1,
+        operation_type=f"resume_upload_{action}",
+        tenant_id=str(current_user.tenant_id),
+        metadata={"file_name": file.filename, "action": action},
+    )
 
-        # Upload as new version (linked to existing resume)
-        resume_data, resume_id = await resume_service.upload_resume_version(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            file_name=file.filename,
-            file_content=file_content,
-            parent_resume_id=existing_resume_id,
-            folder_id=folder_id or existing.folder_id,
-            database_name=current_user.database_name,
-            tenant_name=_version_company_name,
+    if _rv_deduction.get("error") == "QUOTA_EXHAUSTED":
+        _rv_detail = _rv_deduction.get("detail", {})
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Resume upload quota exhausted. You have used {_rv_detail.get('used', 0)} out of {_rv_detail.get('limit', 0)} available uploads.",
+                "used": _rv_detail.get('used', 0),
+                "limit": _rv_detail.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons",
+            }
         )
 
-    # Track usage (already using main_db - correct)
+    _rv_consumption_id = _rv_deduction.get("consumption_id")
+    _rv_remaining = _rv_deduction.get("remaining_units")
+
+    # Upload — wrapped so a failure triggers an immediate refund of the reserved unit
+    try:
+        if action == 'overwrite':
+            resume_data, resume_id = await resume_service.update_resume_content(
+                resume_id=existing_resume_id,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                file_name=file.filename,
+                file_content=file_content,
+                folder_id=folder_id or existing.folder_id,
+                database_name=current_user.database_name,
+            )
+        elif action == 'version':
+            # Fetch tenant name for readable MinIO folder naming
+            _version_company_name = None
+            try:
+                from app.models.tenant import Tenant as _T
+                _tn3 = await main_db.execute(
+                    select(_T.name).where(_T.id == current_user.tenant_id)
+                )
+                _version_company_name = _tn3.scalar_one_or_none()
+            except Exception:
+                pass
+
+            resume_data, resume_id = await resume_service.upload_resume_version(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                file_name=file.filename,
+                file_content=file_content,
+                parent_resume_id=existing_resume_id,
+                folder_id=folder_id or existing.folder_id,
+                database_name=current_user.database_name,
+                tenant_name=_version_company_name,
+            )
+    except Exception as _rv_upload_err:
+        # REFUND: upload failed — return the unit we deducted before upload
+        if _rv_deduction.get("status") != "error":
+            try:
+                await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RU",
+                    amount=-1,
+                    operation_type=f"resume_upload_{action}_refund",
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={"reason": "upload_failed", "file_name": file.filename},
+                )
+                print(f"[RU-REFUND] Refunded 1 RU for tenant={current_user.tenant_id} after {action} upload failure")
+            except Exception as _rv_refund_err:
+                print(f"[RU-REFUND] WARNING: Refund call failed: {_rv_refund_err}")
+        raise _rv_upload_err
+
+    # Track local usage record (skip_external=True — unit already deducted above).
+    # Note: the previous code called track_resume_upload() AND track_usage_external()
+    # which caused a double deduction. The deduct-first pattern fixes both bugs at once.
     await track_resume_upload(
         db=main_db,
         tenant_id=current_user.tenant_id,
         resume_id=str(resume_id),
         user_id=current_user.id,
         file_size_kb=file_size_kb,
+        skip_external=True,
+        pre_deducted_consumption_id=_rv_consumption_id,
     )
-
-    # Track usage via external API
-    try:
-        from app.services.usage_tracking import track_usage_external
-
-        await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="RU",
-            amount=1,
-            operation_type=f"resume_upload_{action}",
-            resource_id=str(resume_id),
-            tenant_id=str(current_user.tenant_id),
-            metadata={
-                "file_name": file.filename,
-                "file_size_kb": file_size_kb,
-                "action": action,
-                "existing_resume_id": str(existing_resume_id),
-            }
-        )
-    except Exception as e:
-        print(f"[USAGE-RESUME] Usage tracking error: {e}")
 
     # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
     try:
