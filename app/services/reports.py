@@ -907,7 +907,9 @@ class ReportService:
             'pdf_bytes': pdf_bytes,
             'filename': filename,
             'candidate_name': invitation.candidate_name,
+            'candidate_id': str(primary_result.attempt.id),
             'jd_title': jd_title,
+            'jd_id': str(assessment.jd_id) if assessment.jd_id else None,
         }
 
     async def export_assessment_reports_bulk(

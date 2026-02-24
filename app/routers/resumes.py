@@ -1395,53 +1395,88 @@ async def upload_bulk_resumes(
     # If some files were invalid, continue with valid ones but inform user
     # This will be included in the batch response below
 
-    # Check quota before bulk upload
-    from app.services.usage_tracking import check_quota_external
+    # Check quota before bulk upload — atomically reserve all N units under an advisory lock
+    # to prevent concurrent requests from over-consuming the shared quota (TOCTOU race condition fix).
+    # The advisory lock is held on the main DB (not the tenant DB) using a stable hash of tenant_id:RU.
+    from sqlalchemy import text as _sql_text
+    from app.services.usage_tracking import check_quota_external, track_usage_external as _track_usage_external
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RU",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
+    _ru_lock_id = int(hashlib.md5(f"{current_user.tenant_id}:RU".encode()).hexdigest()[:15], 16)
+    await main_db.execute(_sql_text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _ru_lock_id})
+    _bulk_pre_consumed = False
+    try:
+        quota_check = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
         )
 
-    # Check if remaining quota is enough for valid files
-    remaining = quota_check.get("remaining", 0)
-    if remaining < len(valid_files):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_INSUFFICIENT",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": remaining,
-                "required": len(valid_files),
-                "rejected_count": len(validation_errors),
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
+        if not quota_check.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": 0,
+                    "action_required": "upgrade_or_addon",
+                    "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                    "upgrade_url": "/subscription/current-plan",
+                    "addon_url": "/subscription/addons"
+                }
+            )
+
+        _is_unlimited = quota_check.get("is_unlimited", False) or quota_check.get("remaining", 0) == -1
+        remaining = quota_check.get("remaining", 0)
+        if not _is_unlimited and remaining < len(valid_files):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_INSUFFICIENT",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": remaining,
+                    "required": len(valid_files),
+                    "rejected_count": len(validation_errors),
+                    "action_required": "upgrade_or_addon",
+                    "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
+                    "upgrade_url": "/subscription/current-plan",
+                    "addon_url": "/subscription/addons"
+                }
+            )
+
+        # Pre-consume all N units atomically while holding the advisory lock.
+        # Celery tasks will refund units for files that do not create a new unique resume
+        # (duplicates, versioned holds, parse errors).
+        if not _is_unlimited:
+            _pre_consume_result = await _track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RU",
+                amount=len(valid_files),
+                operation_type="bulk_upload_reservation",
+                tenant_id=str(current_user.tenant_id),
+            )
+            if _pre_consume_result.get("status") != "success":
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail={
+                        "error": "QUOTA_RESERVATION_FAILED",
+                        "quota_type": "RU",
+                        "message": "Failed to reserve upload quota. Please try again.",
+                        "required": len(valid_files),
+                    }
+                )
+            _bulk_pre_consumed = True
+    finally:
+        try:
+            await main_db.execute(_sql_text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _ru_lock_id})
+        except Exception:
+            pass
 
     resume_service = ResumeService(db)
 
@@ -1575,6 +1610,7 @@ async def upload_bulk_resumes(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             store_in_internal_db=True,
+            pre_consumed=_bulk_pre_consumed,
         ))
 
         print(f"[BULK-UPLOAD] Staged: {file.filename}")

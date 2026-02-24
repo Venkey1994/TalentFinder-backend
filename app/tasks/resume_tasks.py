@@ -85,6 +85,7 @@ def process_resume_task(
     database_name: str,
     schema_name: str = None,
     store_in_internal_db: bool = True,
+    pre_consumed: bool = False,
 ):
     """
     Process a single resume file asynchronously.
@@ -102,6 +103,8 @@ def process_resume_task(
     """
     db = None
     advisory_lock_id = None  # Initialize early to prevent UnboundLocalError in error handling
+    _pre_consumed_unit_used = False  # Set to True only when a new unique resume is successfully created
+    _is_retrying = False             # Set to True before raise self.retry() to prevent premature refund
     try:
         db = get_sync_session(database_name, schema_name)
 
@@ -794,70 +797,77 @@ def process_resume_task(
                           candidate_name=resume.candidate_name)
         update_batch_counts(db, batch_id)
 
-        # Track usage via external API
-        try:
-            from app.services.usage_tracking import track_usage_external_sync
-            usage_result = track_usage_external_sync(
-                api_key=tenant_id,
-                quota_type="RU",
-                amount=1,
-                operation_type="resume_upload_bulk",
-                resource_id=str(resume_id),
-                tenant_id=tenant_id,
-                metadata={
-                    "file_name": file_name,
-                    "file_size_kb": len(file_content) // 1024,
-                    "batch_id": batch_id,
-                    "is_new_version": False,
-                    "version": 1,
-                }
-            )
-            print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
-
-            # Save consumption_id to usage_records so delete refund can look it up
+        # Track usage via external API — skip if units were pre-consumed at batch creation.
+        # When pre_consumed=True, the bulk upload endpoint already debited all N units atomically
+        # under an advisory lock; Celery tasks refund units for non-consumed files in the finally block.
+        if not pre_consumed:
             try:
-                cp_consumption_id = None
-                if usage_result.get("status") == "success":
-                    cp_consumption_id = str(usage_result.get("data", {}).get("consumption_id", ""))  or None
-                main_db_ur = get_sync_session(settings.DATABASE_NAME)
-                try:
-                    main_db_ur.execute(
-                        text("""
-                            INSERT INTO usage_records
-                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, control_plane_consumption_id, created_at)
-                            VALUES (CAST(:tenant_id AS uuid), 'RU', 1, 'resume_upload', :resource_id, CAST(:user_id AS uuid), :consumption_id, CURRENT_TIMESTAMP)
-                        """),
-                        {
-                            "tenant_id": tenant_id,
-                            "resource_id": str(resume_id),
-                            "user_id": user_id,
-                            "consumption_id": cp_consumption_id,
-                        }
-                    )
-                    main_db_ur.commit()
-                    print(f"[CELERY-QUOTA] Saved consumption_id={cp_consumption_id} to usage_records for resume {resume_id}")
-                except Exception as ur_err:
-                    print(f"[CELERY-QUOTA] Failed to save to usage_records: {ur_err}")
-                    main_db_ur.rollback()
-                finally:
-                    main_db_ur.close()
-            except Exception as ur_outer:
-                print(f"[CELERY-QUOTA] usage_records save outer error: {ur_outer}")
+                from app.services.usage_tracking import track_usage_external_sync
+                usage_result = track_usage_external_sync(
+                    api_key=tenant_id,
+                    quota_type="RU",
+                    amount=1,
+                    operation_type="resume_upload_bulk",
+                    resource_id=str(resume_id),
+                    tenant_id=tenant_id,
+                    metadata={
+                        "file_name": file_name,
+                        "file_size_kb": len(file_content) // 1024,
+                        "batch_id": batch_id,
+                        "is_new_version": False,
+                        "version": 1,
+                    }
+                )
+                print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
 
-            # Write consumption record to unit_consumption_logs (main DB)
-            # so it appears in the dispute/billing page
-            log_consumption_sync(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                unit_type="RU",
-                units_consumed=1,
-                status="SUCCESS",
-                entity_type="resume",
-                entity_id=str(resume_id),
-                entity_name=file_name,
-            )
-        except Exception as e:
-            print(f"[CELERY-RESUME] Usage tracking error: {e}")
+                # Save consumption_id to usage_records so delete refund can look it up
+                try:
+                    cp_consumption_id = None
+                    if usage_result.get("status") == "success":
+                        cp_consumption_id = str(usage_result.get("data", {}).get("consumption_id", ""))  or None
+                    main_db_ur = get_sync_session(settings.DATABASE_NAME)
+                    try:
+                        main_db_ur.execute(
+                            text("""
+                                INSERT INTO usage_records
+                                (tenant_id, quota_type, amount, operation_type, resource_id, user_id, control_plane_consumption_id, created_at)
+                                VALUES (CAST(:tenant_id AS uuid), 'RU', 1, 'resume_upload', :resource_id, CAST(:user_id AS uuid), :consumption_id, CURRENT_TIMESTAMP)
+                            """),
+                            {
+                                "tenant_id": tenant_id,
+                                "resource_id": str(resume_id),
+                                "user_id": user_id,
+                                "consumption_id": cp_consumption_id,
+                            }
+                        )
+                        main_db_ur.commit()
+                        print(f"[CELERY-QUOTA] Saved consumption_id={cp_consumption_id} to usage_records for resume {resume_id}")
+                    except Exception as ur_err:
+                        print(f"[CELERY-QUOTA] Failed to save to usage_records: {ur_err}")
+                        main_db_ur.rollback()
+                    finally:
+                        main_db_ur.close()
+                except Exception as ur_outer:
+                    print(f"[CELERY-QUOTA] usage_records save outer error: {ur_outer}")
+
+                # Write consumption record to unit_consumption_logs (main DB)
+                # so it appears in the dispute/billing page
+                log_consumption_sync(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    unit_type="RU",
+                    units_consumed=1,
+                    status="SUCCESS",
+                    entity_type="resume",
+                    entity_id=str(resume_id),
+                    entity_name=file_name,
+                )
+            except Exception as e:
+                print(f"[CELERY-RESUME] Usage tracking error: {e}")
+
+        # Mark the pre-consumed unit as justified — a new unique resume was created.
+        # This prevents the finally block from issuing an unnecessary refund.
+        _pre_consumed_unit_used = True
 
         print(f"[CELERY-RESUME] Completed: {file_name} (new, resume_id: {resume_id})")
 
@@ -890,6 +900,7 @@ def process_resume_task(
             raise  # No more retries
         else:
             # Still has retries left - mark as pending (not error)
+            _is_retrying = True  # Prevent finally block from issuing a premature refund
             if db:
                 try:
                     update_batch_item(db, batch_item_id, "pending", None,
@@ -899,6 +910,26 @@ def process_resume_task(
             raise self.retry(exc=e)
 
     finally:
+        # Refund the pre-consumed RU unit when it was not used by this task.
+        # Scenarios that trigger a refund: duplicate, versioned, parse error, invalid resume,
+        # no email found, or final retry failure.
+        # Scenarios that do NOT trigger a refund: successful new resume (_pre_consumed_unit_used=True)
+        # or a retriable error (_is_retrying=True, the next attempt may still succeed).
+        if pre_consumed and not _pre_consumed_unit_used and not _is_retrying:
+            try:
+                from app.services.usage_tracking import track_usage_external_sync as _track_refund
+                _refund_result = _track_refund(
+                    api_key=tenant_id,
+                    quota_type="RU",
+                    amount=-1,
+                    operation_type="bulk_upload_refund",
+                    tenant_id=tenant_id,
+                    metadata={"file_name": file_name, "reason": "not_consumed"},
+                )
+                print(f"[CELERY-REFUND] Refunded 1 RU for '{file_name}': {_refund_result.get('status')}")
+            except Exception as _refund_err:
+                print(f"[CELERY-REFUND-ERROR] Failed to refund 1 RU for '{file_name}': {_refund_err}")
+
         # Release advisory lock if it was acquired
         if db and advisory_lock_id:
             try:

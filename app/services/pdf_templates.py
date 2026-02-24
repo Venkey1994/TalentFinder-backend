@@ -515,14 +515,12 @@ class AssessmentPDFTemplate:
 
         status_text = "PASSED" if passed else "FAILED"
 
-        # Score line — show all scores including 0%
+        # Score line — show round scores (HR, Technical, Coding) and threshold; overall is omitted
         parts = []
         for label, key in [("HR", 'hr_score'), ("Technical", 'technical_score'), ("Coding", 'coding_score')]:
             if key in stats:
                 v = _f(stats.get(key))
                 parts.append(f"{label}: {v:.1f}%")
-        ov = _f(outcome.get('overall_score'))
-        parts.insert(0, f"Overall: {ov:.1f}%")
         parts.append(f"Threshold: {threshold:.0f}%")
         score_line = "  |  ".join(parts)
 
