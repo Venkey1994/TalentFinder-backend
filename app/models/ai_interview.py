@@ -32,6 +32,8 @@ class AIInterviewType(str, enum.Enum):
     CULTURE_FIT = "culture_fit"
     LEADERSHIP = "leadership"
     PROBLEM_SOLVING = "problem_solving"
+    MUST_HAVE_SKILLS = "must_have_skills"
+    NICE_TO_HAVE_SKILLS = "nice_to_have_skills"
     CUSTOM = "custom"
 
 

@@ -327,6 +327,14 @@ def _format_candidate(candidate_data: Dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+ROUND_DISPLAY_NAMES = {
+    "must_have_skills": "Must-Have Skills",
+    "nice_to_have_skills": "Nice-to-Have Skills",
+    "culture_fit": "Culture Fit",
+    "problem_solving": "Problem Solving",
+}
+
+
 def _format_config(interview_config: Dict[str, Any]) -> str:
     """Format interview config into readable text for the agent."""
     if not interview_config:
@@ -348,7 +356,8 @@ def _format_config(interview_config: Dict[str, Any]) -> str:
         parts.append("")
         parts.append("Rounds:")
         for i, r in enumerate(enabled_rounds, 1):
-            r_type = r.get("type", "general").replace("_", " ").title()
+            raw_type = r.get("type", "general")
+            r_type = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
             r_pct = r.get("percentage", 0)
             r_duration = r.get("duration_minutes", 0)
             r_topics = r.get("topics") or []

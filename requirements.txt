@@ -29,6 +29,8 @@ google-genai>=1.0.0
 #sentence-transformers==2.7.0
 #numpy==1.26.3
 agno>=2.0.0
+langchain-groq>=0.3.0
+langgraph>=0.2.0
 pypdf>=4.0.0
 
 # File Processing
@@ -91,6 +93,8 @@ numpy>=1.26.3
 sentence-transformers==2.7.0
 numpy==1.26.3
 agno>=2.0.0
+langchain-groq>=0.3.0
+langgraph>=0.2.0
 pypdf>=4.0.0
 
 # File Processing
