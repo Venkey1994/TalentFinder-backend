@@ -2346,6 +2346,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     entity_type="assessment_attempt",
                     entity_id=attempt.id,
                     details={
+                        "status": "completed",
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
@@ -3863,11 +3864,12 @@ async def run_background_scoring(
                                 entity_type="assessment_attempt",
                                 entity_id=attempt_id,
                                 details={
+                                    "status": "failed",
                                     "assessment_id": str(assessment_id),
                                     "attempt_id": str(attempt_id),
                                     "error": str(scoring_error)[:500],
                                     "retries_exhausted": max_task_retries,
-                                    "status": "manual_review_required",
+                                    "scoring_status": "manual_review_required",
                                 },
                                 auto_commit=True,
                             )
@@ -4309,6 +4311,7 @@ async def exit_assessment(
     # -------------------------------------------------------------------------
     async with get_tenant_db_context_manager() as db_audit:
         exit_details = {
+            "status": "abandoned",
             "assessment_id": str(invitation.assessment_id),
             "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
             "candidate_email": invitation.candidate_email,
@@ -4336,6 +4339,18 @@ async def exit_assessment(
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
+        # Log to consumption logs as ABANDONED
+        try:
+            from app.middleware.unit_validation import log_abandoned_action
+            await log_abandoned_action(
+                db=db_audit, tenant_id=invitation.tenant_id, user_id=None,
+                unit_type="AS", entity_type="assessment_attempt",
+                entity_id=attempt.id,
+                reason=exit_reason or "Candidate exited assessment",
+                candidate_id=getattr(invitation, 'candidate_id', None),
+            )
+        except Exception:
+            pass
 
     return ExitAssessmentResponse(
         success=True,
@@ -4666,6 +4681,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     entity_type="assessment_attempt",
                     entity_id=attempt.id,
                     details={
+                        "status": "completed",
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": assessment.title if assessment else "Unknown",
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked

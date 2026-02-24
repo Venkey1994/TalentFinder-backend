@@ -4047,6 +4047,7 @@ async def start_candidate_assessment(
                 entity_type="assessment_attempt",
                 entity_id=progress.id,
                 details={
+                    "status": "completed",
                     "attempt_id": str(progress.id),
                     "assessment_id": str(inv.assessment_id),
                     "jd_id": str(inv.assessment.jd_id) if inv.assessment.jd_id else None,
@@ -4094,6 +4095,18 @@ async def save_candidate_answer_draft(
     is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
 
     if not is_valid:
+        # Log assessment time expiration
+        try:
+            await log_audit(
+                db=db, tenant_id=None, user_id=None,
+                action=AuditAction.ASSESSMENT_ERROR,
+                entity_type="assessment_attempt",
+                entity_id=question.attempt_id,
+                details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         # Return specific error for time expiration
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -4157,6 +4170,18 @@ async def submit_candidate_answer(
     is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
 
     if not is_valid:
+        # Log assessment time expiration
+        try:
+            await log_audit(
+                db=db, tenant_id=None, user_id=None,
+                action=AuditAction.ASSESSMENT_ERROR,
+                entity_type="assessment_attempt",
+                entity_id=question.attempt_id,
+                details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -4440,6 +4465,7 @@ async def complete_candidate_assessment(
             entity_type="assessment_attempt",
             entity_id=attempt_id,
             details={
+                "status": "completed",
                 "attempt_id": str(attempt_id),
                 "assessment_id": str(assessment.id),
                 "jd_id": str(assessment.jd_id) if assessment.jd_id else None,

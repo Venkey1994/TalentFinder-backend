@@ -717,6 +717,7 @@ async def select_plan(
 
         # Get plan details from Admin API only - no fallback
         plan_data = None
+        current_plan_price = None  # Will be looked up from API for upgrade/downgrade comparison
 
         if not ADMIN_API_URL:
             raise HTTPException(
@@ -775,6 +776,20 @@ async def select_plan(
                             }
                             print(f"[SELECT-PLAN] Found plan: {plan_data['plan_name']} (ID: {plan_data['id']}, Period: {plan_data.get('billing_period')})")
                             break
+
+                    # Look up current plan's price from the same plans list for upgrade/downgrade comparison
+                    if current_plan_id and plan_data:
+                        for gp in plans_list:
+                            if not isinstance(gp, dict):
+                                continue
+                            bo = gp.get("billing_options", {})
+                            for variant in [bo.get("monthly"), bo.get("annual"), gp]:
+                                if variant and isinstance(variant, dict) and variant.get("id") == current_plan_id:
+                                    current_plan_price = int(variant.get("base_price") or variant.get("monthly_price") or 0)
+                                    print(f"[SELECT-PLAN] Current plan price: {current_plan_price} (ID: {current_plan_id})")
+                                    break
+                            if current_plan_price is not None:
+                                break
                 else:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1328,7 +1343,40 @@ async def select_plan(
 
         # PS02: Send dashboard activation notification EARLY (before external API calls)
         # This must happen before admin API sync which can raise HTTPException on 400
-        print(f"[SELECT-PLAN] Creating activation notification for tenant {tenant_id}...")
+        # Determine notification context based on price comparison
+        new_plan_name = plan_data['plan_name']
+        new_plan_price = total_amount  # Price of the new plan from Admin API
+
+        if not current_plan_name or not current_plan_id:
+            # Truly first activation (no prior plan record at all)
+            notif_title = "Subscription Activated"
+            notif_message = f"Your {new_plan_name} plan is now active. Welcome to TalentFlow!"
+        elif not has_active_paid_plan and not request.force_immediate:
+            # Trial or expired user selecting a paid plan - always an upgrade
+            notif_title = "Plan Upgraded"
+            notif_message = f"Successfully upgraded to {new_plan_name}. Enjoy your new plan features!"
+        elif current_plan_id == request.plan_id:
+            # Renewing the exact same plan
+            notif_title = "Subscription Renewed"
+            notif_message = f"Your {new_plan_name} plan has been successfully renewed."
+        elif current_plan_price is not None and new_plan_price > current_plan_price:
+            # New plan costs more = Upgrade
+            notif_title = "Plan Upgraded"
+            notif_message = f"Successfully upgraded from {current_plan_name} to {new_plan_name}. Enjoy your enhanced features!"
+        elif current_plan_price is not None and new_plan_price < current_plan_price:
+            # New plan costs less = Downgrade
+            notif_title = "Plan Downgraded"
+            notif_message = (
+                f"Your plan has been downgraded from {current_plan_name} to {new_plan_name}. "
+                f"Some features may enter read-only mode based on your new plan limits, "
+                f"as per the terms accepted during the downgrade."
+            )
+        else:
+            # Same price different plan, or price unavailable - generic change
+            notif_title = "Plan Changed"
+            notif_message = f"Your plan has been changed from {current_plan_name} to {new_plan_name}."
+
+        print(f"[SELECT-PLAN] Creating notification '{notif_title}' for tenant {tenant_id}...")
         try:
             from app.tenant_db import TenantDatabaseManager as _NotifTDB
 
@@ -1343,23 +1391,23 @@ async def select_plan(
                 activation_notification_id = await notification_service.create_notification(
                     tenant_id=UUID(tenant_id),
                     user_id=current_user.id,
-                    title="Subscription Activated",
-                    message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    title=notif_title,
+                    message=notif_message,
                     type="success",
                     category="billing",
                     action_label="View Subscription",
                     action_url="/subscription/current-plan",
                 )
-                logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
-                print(f"[PS02] Created activation notification {activation_notification_id} in {current_user.database_name}.{current_user.schema_name}")
+                logger.info(f"[PS02] Created '{notif_title}' notification for tenant {tenant_id}")
+                print(f"[PS02] Created notification {activation_notification_id} in {current_user.database_name}.{current_user.schema_name}")
 
             # Broadcast via WebSocket for real-time update
             await ws_manager.broadcast_notification(
                 user_id=str(current_user.id),
                 notification_data={
                     "id": str(activation_notification_id),
-                    "title": "Subscription Activated",
-                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    "title": notif_title,
+                    "message": notif_message,
                     "type": "success",
                     "category": "billing",
                 }

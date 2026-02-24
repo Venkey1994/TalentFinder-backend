@@ -646,13 +646,46 @@ async def create_job_description(
     safe_print(f"[DEBUG] JD CREATE - must_have_comments: {request.must_have_comments}")
     safe_print(f"[DEBUG] JD CREATE - nice_to_have_comments: {request.nice_to_have_comments}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-    jd_data = await jd_service.create_jd(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        data=request,
-    )
+    try:
+        jd_data = await jd_service.create_jd(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            data=request,
+        )
+    except Exception as e:
+        # Log JD creation failure
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.JD_CREATE_FAILED,
+                entity_type="job_description",
+                details={"status": "failed", "error": str(e)[:500], "title": getattr(request, "title", None)},
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise
 
     if not jd_data:
+        # Log JD creation failure (returned None)
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.JD_CREATE_FAILED,
+                entity_type="job_description",
+                details={"status": "failed", "error": "Service returned no data", "title": getattr(request, "title", None)},
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create job description"
@@ -670,7 +703,7 @@ async def create_job_description(
             action=AuditAction.JD_CREATE,
             entity_type="job_description",
             entity_id=jd_id_val,
-            details={"title": jd_title_str, "jd_number": jd_number_str},
+            details={"status": "completed", "title": jd_title_str, "jd_number": jd_number_str},
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
@@ -965,6 +998,22 @@ async def publish_job_description(
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 
     if not jd:
+        # Log publish failure
+        try:
+            await log_audit(
+                db=tenant_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.JD_PUBLISH_FAILED,
+                entity_type="job_description",
+                entity_id=jd_id,
+                details={"status": "failed", "reason": "not_found"},
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
@@ -1007,7 +1056,7 @@ async def publish_job_description(
             action=AuditAction.JD_PUBLISH,
             entity_type="job_description",
             entity_id=jd_id,
-            details={"title": jd_title_str, "jd_number": jd_number_str},
+            details={"status": "completed", "title": jd_title_str, "jd_number": jd_number_str},
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
@@ -1157,7 +1206,7 @@ async def republish_job_description(
             action=AuditAction.JD_PUBLISH,  # Using JD_PUBLISH for republish as well
             entity_type="job_description",
             entity_id=jd_id,
-            details={"title": jd_title_str, "jd_number": jd_number_str, "version": jd_version, "action_type": "republish"},
+            details={"status": "completed", "title": jd_title_str, "jd_number": jd_number_str, "version": jd_version, "action_type": "republish"},
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,

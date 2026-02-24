@@ -758,6 +758,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "validation_failed",
                     "file_name": validation_result.file_name,
                     "error": validation_result.error.error_message if validation_result.error else "Validation failed",
@@ -854,6 +855,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "empty_file",
                     "file_name": file.filename,
                     "error": "Empty file - no content to process",
@@ -901,6 +903,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "invalid_resume",
                         "file_name": file.filename,
                         "error": "The uploaded file does not appear to be a valid resume",
@@ -941,6 +944,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "missing_email",
                         "file_name": file.filename,
                         "candidate_name": parsed_data.candidate_name,
@@ -1012,28 +1016,9 @@ async def upload_single_resume(
                 except Exception as version_err:
                     print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
 
-                # Audit log: duplicate detected
-                try:
-                    await log_audit(
-                        db=db,
-                        tenant_id=current_user.tenant_id,
-                        user_id=current_user.id,
-                        action=AuditAction.DUPLICATE_DETECTED,
-                        entity_type="resume",
-                        entity_id=existing.id,
-                        details={
-                            "candidate_name": existing.candidate_name,
-                            "candidate_email": candidate_email,
-                            "existing_resume_id": str(existing.id),
-                            "new_file_name": file.filename,
-                            "existing_file_name": existing.file_name,
-                            "is_exact_duplicate": is_exact_duplicate,
-                        },
-                        ip_address=get_client_ip(request),
-                        auto_commit=True,
-                    )
-                except Exception as audit_err:
-                    logger.warning(f"[AUDIT] Failed to log duplicate detected: {audit_err}")
+                # NOTE: Duplicate detection is NOT logged to audit trail here.
+                # Only the resolution (discard/overwrite/version) is logged as DUPLICATE_RESOLVED
+                # to avoid cluttering audit logs with detection-only entries.
 
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
@@ -1186,6 +1171,7 @@ async def upload_single_resume(
                 entity_type="resume",
                 entity_id=resume_id,
                 details={
+                    "status": "completed",
                     "candidate_name": resume_dict.get("candidate_name", file.filename),
                     "file_name": file.filename,
                     "file_size_kb": len(file_content) // 1024,
@@ -1220,28 +1206,8 @@ async def upload_single_resume(
 
     except ValueError as e:
         error_msg = str(e)
-        # Log upload failure to audit trail
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
-                details={
-                    "reason": "duplicate" if error_msg.startswith("DUPLICATE:") else "validation_error",
-                    "file_name": file.filename,
-                    "error": error_msg[:500],
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=0,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception:
-            pass
-        # Check if it's a duplicate error from service
+        # Check if it's a duplicate error from service - don't log to audit
+        # Duplicate resolution (discard/overwrite/version) is logged separately
         if error_msg.startswith("DUPLICATE:"):
             parts = error_msg.split("|")
             raise HTTPException(
@@ -1253,6 +1219,28 @@ async def upload_single_resume(
                     "candidate_name": parts[2] if len(parts) > 2 else None,
                 }
             )
+        # Log non-duplicate validation errors to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "status": "failed",
+                    "reason": "validation_error",
+                    "file_name": file.filename,
+                    "error": error_msg[:500],
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": "UPLOAD_FAILED", "message": error_msg}
@@ -1273,6 +1261,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "system_error",
                     "file_name": file.filename,
                     "error": str(e)[:500],
@@ -1394,6 +1383,7 @@ async def upload_bulk_resumes(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "file_name": result.file_name,
                         "error_type": result.error.error_type if result.error else "unknown",
                         "error_message": result.error.error_message if result.error else "Validation failed",

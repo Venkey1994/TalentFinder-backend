@@ -1504,16 +1504,37 @@ def send_expiry_warning_email(
 
     try:
         msg = MIMEMultipart('alternative')
-        msg['Subject'] = f'Your {plan_name} Plan Expires in {days_remaining} Days - {company_name}'
+
+        # Build subject and display text based on days remaining
+        if days_remaining <= 0:
+            subject = f'Your {plan_name} Trial Expiring Today - {company_name}'
+            heading = "Trial Expiring Today"
+            days_display = "Today"
+            days_subtitle = "Your trial expires today"
+            body_text = f"Your {plan_name} subscription for {company_name} expires today ({expiry_str})."
+        elif days_remaining == 1:
+            subject = f'Your {plan_name} Plan Expires Tomorrow - {company_name}'
+            heading = "Plan Expiring Tomorrow"
+            days_display = "1"
+            days_subtitle = "day remaining"
+            body_text = f"Your {plan_name} subscription for {company_name} will expire tomorrow ({expiry_str})."
+        else:
+            subject = f'Your {plan_name} Plan Expires in {days_remaining} Days - {company_name}'
+            heading = "Plan Expiring Soon"
+            days_display = str(days_remaining)
+            days_subtitle = "days remaining"
+            body_text = f"Your {plan_name} subscription for {company_name} will expire on {expiry_str}."
+
+        msg['Subject'] = subject
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
 
         text_content = f"""
 Hi {admin_name},
 
-Your {plan_name} subscription for {company_name} will expire on {expiry_str}.
+{body_text}
 
-Days remaining: {days_remaining}
+Days remaining: {days_display}
 
 To avoid any interruption to your service, please renew your subscription:
 {renew_link}
@@ -1527,6 +1548,20 @@ Best regards,
 The TalentFlow Team
 """
 
+        # Build the countdown box content based on days
+        if days_remaining <= 0:
+            countdown_html = f"""
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 24px; font-weight: bold; color: #991B1B;">Expiring Today</p>
+                    <p style="margin: 4px 0 0; color: #B91C1C;">Renew now to avoid interruption</p>
+                </div>"""
+        else:
+            countdown_html = f"""
+                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 32px; font-weight: bold; color: #92400E;">{days_display}</p>
+                    <p style="margin: 4px 0 0; color: #B45309;">{days_subtitle}</p>
+                </div>"""
+
         html_content = f"""
 <!DOCTYPE html>
 <html>
@@ -1534,18 +1569,15 @@ The TalentFlow Team
 <body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
     <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
         <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
-            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
-                <div style="font-size: 48px; margin-bottom: 16px;">⏰</div>
-                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Plan Expiring Soon</h1>
-                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{days_remaining} days remaining</p>
+            <div style="background: linear-gradient(135deg, {'#EF4444' if days_remaining <= 0 else '#F59E0B'} 0%, {'#DC2626' if days_remaining <= 0 else '#D97706'} 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">{'🔴' if days_remaining <= 0 else '⏰'}</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">{heading}</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{days_subtitle}</p>
             </div>
             <div style="padding: 40px 32px;">
                 <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
-                <p style="color: #374151;">Your <strong>{plan_name}</strong> subscription will expire on <strong>{expiry_str}</strong>.</p>
-                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
-                    <p style="margin: 0; font-size: 32px; font-weight: bold; color: #92400E;">{days_remaining}</p>
-                    <p style="margin: 4px 0 0; color: #B45309;">days remaining</p>
-                </div>
+                <p style="color: #374151;">{body_text}</p>
+                {countdown_html}
                 <div style="text-align: center;">
                     <a href="{renew_link}" style="display: inline-block; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Renew Now</a>
                 </div>

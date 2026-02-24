@@ -56,6 +56,8 @@ class AuditAction(str, enum.Enum):
     JD_DELETE = "jd_delete"
     JD_PUBLISH = "jd_publish"
     JD_ARCHIVE = "jd_archive"
+    JD_CREATE_FAILED = "jd_create_failed"
+    JD_PUBLISH_FAILED = "jd_publish_failed"
 
     # Resume
     RESUME_UPLOAD = "resume_upload"
@@ -120,6 +122,10 @@ class AuditAction(str, enum.Enum):
     AI_INTERVIEW_UNARCHIVE = "ai_interview_unarchive"
     AI_INTERVIEW_CLONE = "ai_interview_clone"
     AI_INTERVIEW_INVITE = "ai_interview_invite"
+    AI_INTERVIEW_START = "ai_interview_start"
+    AI_INTERVIEW_COMPLETE = "ai_interview_complete"
+    AI_INTERVIEW_EXIT = "ai_interview_exit"
+    AI_INTERVIEW_ERROR = "ai_interview_error"
 
     # Master Data
     MASTER_CREATE = "master_create"
