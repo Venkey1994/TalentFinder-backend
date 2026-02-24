@@ -216,6 +216,7 @@ async def retry_single_failed_scoring(
                 entity_type="resume_score",
                 entity_id=new_score.id,
                 details={
+                    "status": "completed",
                     "resume_id": str(score.resume_id),
                     "jd_id": str(score.job_description_id),
                     "overall_score": float(new_score.overall_score) if new_score.overall_score else 0,
@@ -260,6 +261,7 @@ async def retry_single_failed_scoring(
                 action=AuditAction.SCORING_FAILED,
                 entity_type="resume_score",
                 details={
+                    "status": "interrupted",
                     "resume_id": str(score.resume_id),
                     "jd_id": str(score.job_description_id),
                     "error": f"Retry timeout: {SCORING_TIMEOUT_SECONDS}s exceeded",
@@ -294,6 +296,7 @@ async def retry_single_failed_scoring(
                 action=AuditAction.SCORING_FAILED,
                 entity_type="resume_score",
                 details={
+                    "status": "failed",
                     "resume_id": str(score.resume_id),
                     "jd_id": str(score.job_description_id),
                     "error": str(e)[:500],
@@ -475,6 +478,7 @@ async def bulk_retry_failed_scoring(
                     entity_type="resume_score",
                     entity_id=new_score.id,
                     details={
+                        "status": "completed",
                         "resume_id": str(score.resume_id),
                         "jd_id": str(score.job_description_id),
                         "overall_score": float(new_score.overall_score) if new_score.overall_score else 0,
@@ -521,6 +525,7 @@ async def bulk_retry_failed_scoring(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "interrupted",
                         "resume_id": str(score.resume_id),
                         "jd_id": str(score.job_description_id),
                         "error": f"Timeout: {SCORING_TIMEOUT_SECONDS}s exceeded",
@@ -562,6 +567,7 @@ async def bulk_retry_failed_scoring(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "resume_id": str(score.resume_id),
                         "jd_id": str(score.job_description_id),
                         "error": str(e)[:500],

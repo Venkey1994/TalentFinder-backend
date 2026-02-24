@@ -758,6 +758,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "validation_failed",
                     "file_name": validation_result.file_name,
                     "error": validation_result.error.error_message if validation_result.error else "Validation failed",
@@ -854,6 +855,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "empty_file",
                     "file_name": file.filename,
                     "error": "Empty file - no content to process",
@@ -901,6 +903,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "invalid_resume",
                         "file_name": file.filename,
                         "error": "The uploaded file does not appear to be a valid resume",
@@ -941,6 +944,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "missing_email",
                         "file_name": file.filename,
                         "candidate_name": parsed_data.candidate_name,
@@ -1167,6 +1171,7 @@ async def upload_single_resume(
                 entity_type="resume",
                 entity_id=resume_id,
                 details={
+                    "status": "completed",
                     "candidate_name": resume_dict.get("candidate_name", file.filename),
                     "file_name": file.filename,
                     "file_size_kb": len(file_content) // 1024,
@@ -1224,6 +1229,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "validation_error",
                     "file_name": file.filename,
                     "error": error_msg[:500],
@@ -1255,6 +1261,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "system_error",
                     "file_name": file.filename,
                     "error": str(e)[:500],
@@ -1376,6 +1383,7 @@ async def upload_bulk_resumes(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "file_name": result.file_name,
                         "error_type": result.error.error_type if result.error else "unknown",
                         "error_message": result.error.error_message if result.error else "Validation failed",

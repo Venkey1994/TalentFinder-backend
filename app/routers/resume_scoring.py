@@ -244,6 +244,7 @@ async def score_resume(
                 action=AuditAction.SCORING_FAILED,
                 entity_type="resume_score",
                 details={
+                    "status": "failed",
                     "reason": "blocked",
                     "resume_id": str(request.resume_id),
                     "jd_id": str(request.jd_id),
@@ -324,6 +325,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "jd_not_found",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -402,6 +404,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "duplicate_resume",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -527,6 +530,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "interrupted",
                         "reason": "timeout",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -536,6 +540,18 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                )
+            except Exception:
+                pass
+            # Log to consumption logs as INTERRUPTED
+            try:
+                from app.middleware.unit_validation import log_interrupted_action
+                await log_interrupted_action(
+                    db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                    unit_type="RS", entity_type="resume_score",
+                    entity_id=request.resume_id,
+                    reason=f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
+                    job_description_id=request.jd_id,
                 )
             except Exception:
                 pass
@@ -565,6 +581,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "validation_error",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -623,6 +640,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "system_error",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -785,6 +803,7 @@ async def score_resume(
             entity_type="resume_score",
             entity_id=score_id,
             details={
+                "status": "completed",
                 "resume_id": str(request.resume_id),
                 "jd_id": str(request.jd_id),
                 "overall_score": score_overall_score,
@@ -1285,6 +1304,7 @@ async def bulk_score_resumes(
                 action=AuditAction.SCORING_COMPLETE,
                 entity_type="resume_score",
                 details={
+                    "status": "completed",
                     "resume_id": str(resume_id),
                     "jd_id": str(request.jd_id),
                     "jd_title": jd.title,
@@ -2070,6 +2090,7 @@ async def score_resume_enhanced(
                     entity_type="resume_score",
                     entity_id=score.id,
                     details={
+                        "status": "completed",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
                         "overall_score": float(score.overall_score) if score.overall_score else 0,
@@ -2106,6 +2127,7 @@ async def score_resume_enhanced(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:200],

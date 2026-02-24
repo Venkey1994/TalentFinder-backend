@@ -644,9 +644,31 @@ async def complete_interview(
         )
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_COMPLETE,
+                entity_type="ai_interview_session", entity_id=interview_id,
+                details={"status": "completed", "score": data.score},
+            )
+        except Exception:
+            pass
         return interview
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_ERROR,
+                entity_type="ai_interview_session", entity_id=interview_id,
+                details={"status": "failed", "error": str(e)[:500], "phase": "complete"},
+            )
+        except Exception:
+            pass
+        raise
 
 
 @router.post("/{interview_id}/cancel", response_model=AIInterviewResponse)
@@ -663,6 +685,28 @@ async def cancel_interview(
         )
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_EXIT,
+                entity_type="ai_interview_session", entity_id=interview_id,
+                details={"status": "abandoned", "reason": "cancelled_by_user"},
+            )
+        except Exception:
+            pass
         return interview
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_ERROR,
+                entity_type="ai_interview_session", entity_id=interview_id,
+                details={"status": "failed", "error": str(e)[:500], "phase": "cancel"},
+            )
+        except Exception:
+            pass
+        raise
