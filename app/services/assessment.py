@@ -968,6 +968,9 @@ class AssessmentService:
             question_count=None,  # Will be calculated by email function from assessment
         )
 
+        # Generate candidate display ID (sequential per tenant, e.g. CID-01, CID-02, ...)
+        seq_no, display_id = await generate_candidate_display_id(self.db, tenant_id)
+
         # Create invitation with all fields set at once
         # Normalize email to lowercase for consistent duplicate checking
         invitation = AssessmentInvitation(
@@ -984,6 +987,8 @@ class AssessmentService:
             expires_at=expires_at,
             status=InvitationStatus.SENT if success else InvitationStatus.PENDING,
             sent_at=datetime.utcnow() if success else None,
+            candidate_seq_no=seq_no,
+            candidate_display_id=display_id,
         )
         self.db.add(invitation)
         await self.db.flush()
