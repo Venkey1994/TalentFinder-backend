@@ -431,33 +431,45 @@ async def track_resume_upload(
     resume_id: str,
     user_id: Optional[UUID] = None,
     file_size_kb: Optional[int] = None,
+    skip_external: bool = False,
+    pre_deducted_consumption_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Track resume upload usage (RU quota) - records to both local DB and external API"""
+    """Track resume upload usage (RU quota).
+
+    skip_external=True: external deduction already happened (deduct-first pattern).
+        Only records locally; uses pre_deducted_consumption_id for audit linkage.
+    skip_external=False (default): original behaviour — calls external API then records locally.
+    """
     service = UsageTrackingService(db)
     metadata = {}
     if file_size_kb:
         metadata["file_size_kb"] = file_size_kb
 
-    # Call external API first to get consumption_id
-    consumption_id = None
-    try:
-        print(f"[USAGE] Calling track_usage_external for tenant={tenant_id}, resume={resume_id}")
-        external_result = await track_usage_external(
-            api_key=str(tenant_id),
-            quota_type="RU",
-            amount=1,
-            operation_type="resume_upload",
-            resource_id=resume_id,
-            tenant_id=str(tenant_id),
-            metadata=metadata if metadata else None,
-        )
-        print(f"[USAGE] Resume upload tracked externally: {external_result}")
-        consumption_id = external_result.get("consumption_id")
-        print(f"[USAGE] Consumption ID from external API: {consumption_id}")
-    except Exception as e:
-        print(f"[USAGE] EXCEPTION - Failed to track resume upload externally: {e}")
-        import traceback
-        print(f"[USAGE] TRACEBACK: {traceback.format_exc()}")
+    if skip_external:
+        # External unit already deducted before upload; just record locally.
+        consumption_id = pre_deducted_consumption_id
+        print(f"[USAGE] Skipping external call (already deducted). consumption_id={consumption_id}")
+    else:
+        # Call external API first to get consumption_id (original / legacy path)
+        consumption_id = None
+        try:
+            print(f"[USAGE] Calling track_usage_external for tenant={tenant_id}, resume={resume_id}")
+            external_result = await track_usage_external(
+                api_key=str(tenant_id),
+                quota_type="RU",
+                amount=1,
+                operation_type="resume_upload",
+                resource_id=resume_id,
+                tenant_id=str(tenant_id),
+                metadata=metadata if metadata else None,
+            )
+            print(f"[USAGE] Resume upload tracked externally: {external_result}")
+            consumption_id = external_result.get("consumption_id")
+            print(f"[USAGE] Consumption ID from external API: {consumption_id}")
+        except Exception as e:
+            print(f"[USAGE] EXCEPTION - Failed to track resume upload externally: {e}")
+            import traceback
+            print(f"[USAGE] TRACEBACK: {traceback.format_exc()}")
 
     # Record locally with consumption_id from CP
     local_result = await service.record_usage(

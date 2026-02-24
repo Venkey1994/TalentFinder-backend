@@ -427,7 +427,10 @@ async def score_resume(
             from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
             from app.utils.scoring_errors import create_timeout_error
 
-            score = await asyncio.wait_for(
+            # score_resume() returns (score, was_freshly_scored).
+            # was_freshly_scored=False means a concurrent request already scored+paid;
+            # this request must NOT deduct another unit.
+            score, was_freshly_scored = await asyncio.wait_for(
                 scoring_service.score_resume(
                     tenant_id=current_user.tenant_id,
                     jd_id=request.jd_id,
@@ -452,22 +455,42 @@ async def score_resume(
             score_weaknesses = score.weaknesses
             score_created_at = score.created_at
 
-            # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
-            unit_consumed, remaining_units = await consume_unit_on_success(
-                db=main_db,
-                tenant_id=current_user.tenant_id,
-                unit_type="RS",
-                user_id=current_user.id,
-                user_email=current_user.email,
-                user_name=current_user.name,
-                entity_type="resume_score",
-                entity_id=score_id,
-                entity_name=f"Resume {request.resume_id}",
-                job_description_id=request.jd_id,
-                scoring_status="SUCCESS",
-                score_id=score_id,
-                overall_score=score_overall_score,
-            )
+            # UN03 AC1 & AC4: Consume unit ONLY after successful scoring, and ONLY if this
+            # request actually ran the LLM (not a race-condition cache hit).
+            if was_freshly_scored:
+                unit_consumed, remaining_units = await consume_unit_on_success(
+                    db=main_db,
+                    tenant_id=current_user.tenant_id,
+                    unit_type="RS",
+                    user_id=current_user.id,
+                    user_email=current_user.email,
+                    user_name=current_user.name,
+                    entity_type="resume_score",
+                    entity_id=score_id,
+                    entity_name=f"Resume {request.resume_id}",
+                    job_description_id=request.jd_id,
+                    scoring_status="SUCCESS",
+                    score_id=score_id,
+                    overall_score=score_overall_score,
+                )
+                if not unit_consumed:
+                    # Deduction failed AFTER scoring succeeded — billing inconsistency.
+                    # The score is valid; raise so the caller retries rather than getting a free score.
+                    print(f"[UN03-CRITICAL] Unit deduction failed after successful scoring. "
+                          f"score_id={score_id} tenant={current_user.tenant_id}")
+                    raise HTTPException(
+                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                        detail={
+                            "error": "UNIT_DEDUCTION_FAILED",
+                            "message": "Scoring completed but unit deduction failed (insufficient quota). "
+                                       "Please check your RS unit balance.",
+                        }
+                    )
+            else:
+                # Race-condition path: concurrent request already scored and paid.
+                unit_consumed = False
+                remaining_units = available_units
+                print(f"[UN03] Race-condition hit for score_id={score_id}: returning existing score, no unit deducted.")
 
             # UN03 AC6: Log successful scoring attempt with match_result
             await log_scoring_attempt(
@@ -574,7 +597,12 @@ async def score_resume(
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
             from app.utils.scoring_errors import categorize_exception
             import json
+            import traceback
             from pydantic import ValidationError
+
+            # Print full traceback so we can diagnose 500 errors
+            print(f"[SCORING-ERROR] Exception type: {type(e).__name__}: {str(e)}")
+            traceback.print_exc()
 
             await log_scoring_attempt(
                 db=main_db,
