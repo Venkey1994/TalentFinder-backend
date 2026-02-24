@@ -3012,9 +3012,49 @@ class AssessmentService:
             invitation.refund_status = RefundStatus.APPROVED
             invitation.refund_processed_by = user_id
             invitation.refund_processed_at = datetime.utcnow()
-            invitation.unit_consumed = False  # Restore the unit
+            invitation.unit_consumed = False
+            units_to_refund = float(invitation.units_consumed_amount or 1)
+            invitation.units_consumed_amount = 0
             units_restored = 1
-            # TODO: Update tenant quota (add 1 unit back)
+
+            # Restore unit to the landlord pool
+            try:
+                from app.database import AsyncSessionLocal
+                from app.services.unit_pool import UnitPoolService
+                from app.services.usage_tracking import track_usage_external
+
+                async with AsyncSessionLocal() as landlord_db:
+                    pool_service = UnitPoolService(landlord_db)
+                    await pool_service.refund_units(
+                        tenant_id=invitation.tenant_id,
+                        unit_type="AS",
+                        units=units_to_refund,
+                        user_id=user_id,
+                        reason="Manual refund approved",
+                        entity_type="assessment_invitation",
+                        entity_id=invitation.id,
+                    )
+
+                # Sync refund with external quota API
+                try:
+                    await track_usage_external(
+                        api_key=str(invitation.tenant_id),
+                        quota_type="AS",
+                        amount=-units_to_refund,
+                        operation_type="assessment_manual_refund_approved",
+                        resource_id=str(invitation.id),
+                        tenant_id=str(invitation.tenant_id),
+                        metadata={
+                            "invitation_id": str(invitation.id),
+                            "processed_by": str(user_id),
+                            "units_refunded": units_to_refund,
+                        },
+                    )
+                except Exception as ext_err:
+                    print(f"[REFUND] External quota sync failed (manual approval): {ext_err}")
+
+            except Exception as pool_err:
+                print(f"[REFUND] ERROR restoring unit to pool (manual approval): {pool_err}")
 
         elif action == "reject":
             if not rejection_reason:

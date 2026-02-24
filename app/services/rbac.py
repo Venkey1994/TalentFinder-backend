@@ -649,6 +649,8 @@ class RBACService:
             "jd:read": "can_view_jd",
             "jd:update": "can_update_jd",
             "jd:delete": "can_delete_jd",
+            "jd:archive": "can_archive_jd",
+            "jd:disable": "can_disable_jd",
 
             # Resumes - GRANULAR columns only (all resumes in system)
             "resumes:create": "can_create_resumes",

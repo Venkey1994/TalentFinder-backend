@@ -64,6 +64,8 @@ class TenantUser(TenantBase):
     can_view_jd = Column(Boolean, default=False)
     can_update_jd = Column(Boolean, default=False)
     can_delete_jd = Column(Boolean, default=False)
+    can_archive_jd = Column(Boolean, default=False)
+    can_disable_jd = Column(Boolean, default=False)
 
     # Granular permissions - Resumes
     can_view_resumes_granular = Column(Boolean, default=False)

@@ -40,11 +40,17 @@ class ScoringService:
 
     async def score_resume(
         self, tenant_id: UUID, jd_id: UUID, resume_id: UUID, user_id: UUID = None
-    ) -> ResumeScore:
+    ) -> tuple:
         """
         Score a single resume against a JD using LLM with multi-criteria evaluation.
         Consumes 1 Resume Scoring unit.
         If a score already exists, it will be updated (re-scored).
+
+        Returns:
+            tuple[ResumeScore, bool] — (score, was_freshly_scored)
+            was_freshly_scored=True  → LLM was called, caller must deduct 1 RS unit
+            was_freshly_scored=False → race-condition recovery; score already paid for
+                                       by the winning concurrent request, do NOT deduct
         """
         # Check if a score already exists for this resume + JD combination
         existing_score = await self.get_existing_score(jd_id, resume_id, tenant_id)
@@ -177,7 +183,7 @@ class ScoringService:
         criteria_scores["_match_reasoning"] = ai_match_reasoning
 
         if existing_score:
-            # Update existing score record
+            # Re-score: LLM was called above, update and deduct a unit
             existing_score.scored_by = user_id
             existing_score.overall_score = overall_score
             existing_score.skills_score = skills_score
@@ -194,7 +200,8 @@ class ScoringService:
             existing_score.scoring_model = "openai"
 
             await self.db.commit()
-            return existing_score
+            # LLM was called → unit must be deducted
+            return existing_score, True
         else:
             # Create new score record matching database schema
             score = ResumeScore(
@@ -217,9 +224,25 @@ class ScoringService:
             )
 
             self.db.add(score)
-            await self.db.commit()
+            try:
+                await self.db.commit()
+            except Exception as commit_err:
+                # Handle concurrent scoring race condition: another request may have already
+                # committed a score for the same resume+JD (UniqueViolationError).
+                await self.db.rollback()
+                err_str = str(commit_err).lower()
+                if "unique" in err_str or "duplicate" in err_str:
+                    # Return the winning request's score.
+                    # was_freshly_scored=False → the winning request already paid; do NOT deduct again.
+                    existing = await self.get_existing_score(jd_id, resume_id, tenant_id)
+                    if existing:
+                        print(f"[SCORING-RACE] Concurrent scoring detected for resume={resume_id} jd={jd_id}. "
+                              f"Returning existing score without unit deduction.")
+                        return existing, False
+                raise commit_err
 
-            return score
+            # Fresh score, LLM was called → unit must be deducted
+            return score, True
 
     async def create_bulk_job(
         self, tenant_id: UUID, jd_id: UUID, resume_ids: List[UUID]

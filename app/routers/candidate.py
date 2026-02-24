@@ -4072,6 +4072,7 @@ async def exit_assessment(
     token: str,
     request: Request,
     exit_reason: Optional[str] = None,
+    termination_code: Optional[str] = None,
     _: None = Depends(block_authenticated_admin_recruiter)
 ):
     """
@@ -4083,13 +4084,38 @@ async def exit_assessment(
     - Candidate navigates away
     - Connection is lost (via beforeunload event)
     - Session times out
+    - A system failure occurs
+
+    termination_code: one of the Section 6 billing codes:
+      TENANT_* (browser closed, network disconnect, manual termination, session timeout,
+                device failure) → charge 1 AS unit, no refund
+      SYSTEM_* (server error, database failure, queue failure, provider API error,
+                evaluation failure, unexpected exception) → 0 units / immediate refund
 
     AS-20: This endpoint is for candidates only.
     """
-    from app.models.assessment import AssessmentInvitation, AssessmentAttempt, InvitationStatus
+    from app.models.assessment import (
+        AssessmentInvitation, AssessmentAttempt, InvitationStatus,
+        TerminationCode, TENANT_SIDE_CODES, SYSTEM_SIDE_CODES,
+    )
     from app.services.audit import log_audit
     from app.models.audit import AuditAction
     from datetime import datetime
+
+    # Validate termination_code if provided
+    parsed_code: Optional[TerminationCode] = None
+    if termination_code:
+        try:
+            parsed_code = TerminationCode(termination_code.upper())
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid termination_code '{termination_code}'. "
+                       f"Valid codes: {[c.value for c in TerminationCode]}"
+            )
+
+    is_tenant_side = parsed_code in TENANT_SIDE_CODES if parsed_code else None
+    is_system_side = parsed_code in SYSTEM_SIDE_CODES if parsed_code else None
 
     async with get_tenant_db_context_manager() as db:
         # Get invitation
@@ -4109,21 +4135,18 @@ async def exit_assessment(
         # Get the active attempt
         attempt = None
         if invitation.attempts:
-            # Find the most recent attempt that has started but not completed
             for att in sorted(invitation.attempts, key=lambda x: x.created_at, reverse=True):
                 if att.started_at and not att.completed_at:
                     attempt = att
                     break
 
         if not attempt:
-            # No active attempt - candidate hasn't started or already completed
             return ExitAssessmentResponse(
                 success=True,
                 message="No active assessment session to exit",
                 already_completed=invitation.status == InvitationStatus.COMPLETED
             )
 
-        # Check if already completed
         if attempt.completed_at:
             return ExitAssessmentResponse(
                 success=True,
@@ -4131,21 +4154,160 @@ async def exit_assessment(
                 already_completed=True
             )
 
-        # Record exit time if not already set
+        # Record exit time
         if not attempt.exited_at:
             attempt.exited_at = datetime.utcnow()
-
-            # Calculate time spent up to exit
             if attempt.started_at:
                 time_spent = (attempt.exited_at - attempt.started_at).total_seconds()
                 attempt.time_spent_seconds = int(time_spent)
 
-            # Update invitation status to ABANDONED if appropriate
-            # Only mark as abandoned if not yet completed and exit was early
-            if invitation.status == InvitationStatus.STARTED:
+        # Record termination code & side on the attempt row
+        if parsed_code:
+            attempt.termination_code = parsed_code.value
+            attempt.termination_side = "tenant" if is_tenant_side else "system"
+
+        # Update invitation status
+        if invitation.status == InvitationStatus.STARTED:
+            if is_system_side:
+                invitation.status = InvitationStatus.FAILED
+            else:
                 invitation.status = InvitationStatus.ABANDONED
 
-        # Log audit trail for assessment exit
+        await db.commit()
+
+    # -------------------------------------------------------------------------
+    # BILLING LOGIC (Section 6)
+    # -------------------------------------------------------------------------
+    billing_action = "none"
+
+    if is_tenant_side:
+        # Section 6.1 — Tenant-side interruption: always charge 1 AS unit
+        # regardless of how early the session was terminated.
+        billing_action = "charge"
+        try:
+            from app.database import AsyncSessionLocal
+            from app.middleware.unit_validation import consume_assessment_units
+            from app.services.usage_tracking import track_usage_external
+
+            already_deducted = float(invitation.units_consumed_amount or 0)
+            units_to_charge = max(0.0, 1.0 - already_deducted)  # top-up to 1 full unit
+
+            if units_to_charge > 0:
+                async with AsyncSessionLocal() as landlord_db:
+                    unit_consumed, _ = await consume_assessment_units(
+                        db=landlord_db,
+                        tenant_id=invitation.tenant_id,
+                        user_id=invitation.invited_by or invitation.tenant_id,
+                        assessment_id=invitation.assessment_id,
+                        attempt_id=attempt.id,
+                        candidate_id=None,
+                        candidate_email=invitation.candidate_email,
+                        completion_percentage=0.0,
+                        units_to_deduct=units_to_charge,
+                    )
+
+                if unit_consumed:
+                    async with get_tenant_db_context_manager() as db2:
+                        result2 = await db2.execute(
+                            select(AssessmentInvitation).filter(
+                                AssessmentInvitation.invitation_token == UUID(token)
+                            )
+                        )
+                        inv2 = result2.scalar_one_or_none()
+                        if inv2:
+                            inv2.unit_consumed = True
+                            inv2.units_consumed_amount = already_deducted + units_to_charge
+                            await db2.commit()
+
+                    # Sync with external quota API
+                    try:
+                        await track_usage_external(
+                            api_key=str(invitation.tenant_id),
+                            quota_type="AS",
+                            amount=units_to_charge,
+                            operation_type="assessment_tenant_interruption",
+                            resource_id=str(attempt.id),
+                            tenant_id=str(invitation.tenant_id),
+                            metadata={
+                                "termination_code": parsed_code.value,
+                                "assessment_id": str(invitation.assessment_id),
+                                "candidate_email": invitation.candidate_email,
+                            },
+                        )
+                    except Exception as ext_err:
+                        print(f"[BILLING] External usage sync failed (tenant interruption): {ext_err}")
+
+                    print(f"[BILLING] Charged {units_to_charge} AS unit(s) for {parsed_code.value}")
+        except Exception as billing_err:
+            print(f"[BILLING] ERROR charging tenant-side unit: {billing_err}")
+
+    elif is_system_side:
+        # Section 6.2 — System-side failure: reverse any units already deducted
+        billing_action = "refund"
+        already_deducted = float(invitation.units_consumed_amount or 0)
+
+        if already_deducted > 0:
+            try:
+                from app.database import AsyncSessionLocal
+                from app.services.unit_pool import UnitPoolService
+                from app.services.usage_tracking import track_usage_external
+
+                async with AsyncSessionLocal() as landlord_db:
+                    pool_service = UnitPoolService(landlord_db)
+                    await pool_service.refund_units(
+                        tenant_id=invitation.tenant_id,
+                        unit_type="AS",
+                        units=already_deducted,
+                        user_id=invitation.invited_by or invitation.tenant_id,
+                        reason=f"System-side failure: {parsed_code.value}",
+                        entity_type="assessment_attempt",
+                        entity_id=attempt.id,
+                    )
+
+                # Reset unit tracking on the invitation
+                async with get_tenant_db_context_manager() as db3:
+                    result3 = await db3.execute(
+                        select(AssessmentInvitation).filter(
+                            AssessmentInvitation.invitation_token == UUID(token)
+                        )
+                    )
+                    inv3 = result3.scalar_one_or_none()
+                    if inv3:
+                        inv3.unit_consumed = False
+                        inv3.units_consumed_amount = 0
+                        inv3.refund_status = "approved"
+                        inv3.refund_reason = f"Auto-refund: {parsed_code.value}"
+                        inv3.refund_processed_at = datetime.utcnow()
+                        await db3.commit()
+
+                # Sync refund with external quota API
+                try:
+                    await track_usage_external(
+                        api_key=str(invitation.tenant_id),
+                        quota_type="AS",
+                        amount=-already_deducted,
+                        operation_type="assessment_system_failure_refund",
+                        resource_id=str(attempt.id),
+                        tenant_id=str(invitation.tenant_id),
+                        metadata={
+                            "termination_code": parsed_code.value,
+                            "assessment_id": str(invitation.assessment_id),
+                            "units_refunded": already_deducted,
+                        },
+                    )
+                except Exception as ext_err:
+                    print(f"[BILLING] External refund sync failed: {ext_err}")
+
+                print(f"[BILLING] Refunded {already_deducted} AS unit(s) for {parsed_code.value}")
+            except Exception as refund_err:
+                print(f"[BILLING] ERROR processing system-side refund: {refund_err}")
+        else:
+            print(f"[BILLING] System failure {parsed_code.value} — no units were deducted, nothing to refund")
+
+    # -------------------------------------------------------------------------
+    # Audit log
+    # -------------------------------------------------------------------------
+    async with get_tenant_db_context_manager() as db_audit:
         exit_details = {
             "assessment_id": str(invitation.assessment_id),
             "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
@@ -4155,29 +4317,32 @@ async def exit_assessment(
             "current_question": attempt.current_question_index or 0,
             "total_questions": attempt.total_questions or 0,
             "exit_reason": exit_reason or "Candidate exited assessment",
+            "termination_code": parsed_code.value if parsed_code else None,
+            "termination_side": attempt.termination_side,
+            "billing_action": billing_action,
         }
+        try:
+            await log_audit(
+                db=db_audit,
+                tenant_id=invitation.tenant_id,
+                user_id=None,
+                action=AuditAction.ASSESSMENT_EXIT,
+                entity_type="assessment_attempt",
+                entity_id=attempt.id,
+                details=exit_details,
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[BILLING] Audit log failed: {audit_err}")
 
-        await log_audit(
-            db=db,
-            tenant_id=invitation.tenant_id,
-            user_id=None,  # Candidate has no user_id
-            action=AuditAction.ASSESSMENT_EXIT,
-            entity_type="assessment_attempt",
-            entity_id=attempt.id,
-            details=exit_details,
-            ip_address=get_client_ip(request),
-            user_agent=request.headers.get("user-agent"),
-            auto_commit=False,
-        )
-
-        await db.commit()
-
-        return ExitAssessmentResponse(
-            success=True,
-            message="Assessment exit recorded",
-            exited_at=attempt.exited_at,
-            time_spent_seconds=attempt.time_spent_seconds,
-        )
+    return ExitAssessmentResponse(
+        success=True,
+        message="Assessment exit recorded",
+        exited_at=attempt.exited_at,
+        time_spent_seconds=attempt.time_spent_seconds,
+    )
 
 
 @router.post("/assessment/{token}/complete")

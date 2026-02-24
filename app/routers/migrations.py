@@ -104,6 +104,8 @@ MIGRATION_TABLES = {
             can_view_jd BOOLEAN DEFAULT FALSE,
             can_update_jd BOOLEAN DEFAULT FALSE,
             can_delete_jd BOOLEAN DEFAULT FALSE,
+            can_archive_jd BOOLEAN DEFAULT FALSE,
+            can_disable_jd BOOLEAN DEFAULT FALSE,
 
             -- Resumes
             can_view_resumes_granular BOOLEAN DEFAULT FALSE,

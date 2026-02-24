@@ -481,7 +481,8 @@ class AuthService:
                                    can_view_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
-                                   can_export, can_api_access
+                                   can_export, can_api_access,
+                                   can_archive_jd, can_disable_jd
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -511,7 +512,8 @@ class AuthService:
                                    can_view_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
-                                   can_export, can_api_access
+                                   can_export, can_api_access,
+                                   can_archive_jd, can_disable_jd
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -603,6 +605,9 @@ class AuthService:
                     can_bulk_operations = user_row[45]
                     can_export = user_row[46]
                     can_api_access = user_row[47]
+                    # JD action permissions
+                    can_archive_jd = user_row[48]
+                    can_disable_jd = user_row[49]
                 else:
                     # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
@@ -656,6 +661,9 @@ class AuthService:
                     can_bulk_operations = user_row[46]
                     can_export = user_row[47]
                     can_api_access = user_row[48]
+                    # JD action permissions
+                    can_archive_jd = user_row[49]
+                    can_disable_jd = user_row[50]
 
                 # ✅ NEW: Get permission version for cache invalidation
                 permission_version = await self.get_user_permission_version(tenant_db, user_id)
@@ -735,6 +743,8 @@ class AuthService:
                             can_view_jd=can_view_jd or False,
                             can_update_jd=can_update_jd or False,
                             can_delete_jd=can_delete_jd or False,
+                            can_archive_jd=can_archive_jd or False,
+                            can_disable_jd=can_disable_jd or False,
                             # Legacy field for backward compatibility
                             can_manage_jd=(can_update_jd or can_delete_jd) or False,
 
