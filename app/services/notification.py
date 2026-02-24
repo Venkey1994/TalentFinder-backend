@@ -260,20 +260,32 @@ class NotificationService:
 
         # Pre-expiry: expiry is still in the future but within 3 days
         if expiry_in_future and days_until_expiry is not None and days_until_expiry <= 3:
-            title = "Plan Expiring Soon"
-            if not await self._notification_exists_recent(user_id, title, days=7):
-                if days_until_expiry == 0:
-                    time_msg = "less than a day"
-                elif days_until_expiry == 1:
-                    time_msg = "1 day"
-                else:
-                    time_msg = f"{days_until_expiry} days"
+            # Use distinct titles so deduplication doesn't block day-0 when 3-day was already sent
+            if days_until_expiry == 0:
+                title = "Trial Expiring Today"
+                time_msg = "today"
+                notif_type = "error"
+                message = f"Your {plan_label} expires today! Renew now to continue using TalentFlow without interruption."
+            elif days_until_expiry == 1:
+                title = "Plan Expiring Tomorrow"
+                time_msg = "tomorrow"
+                notif_type = "warning"
+                message = f"Your {plan_label} expires tomorrow. Renew now to avoid service interruption."
+            else:
+                title = "Plan Expiring Soon"
+                time_msg = f"{days_until_expiry} days"
+                notif_type = "warning"
+                message = f"Your {plan_label} expires in {time_msg}. Renew now to avoid service interruption."
+
+            # Use 1-day dedup for day-0 (can fire once per day), 7-day for others
+            dedup_days = 1 if days_until_expiry == 0 else 7
+            if not await self._notification_exists_recent(user_id, title, days=dedup_days):
                 nid = await self.create_notification(
                     tenant_id=tenant_id,
                     user_id=user_id,
                     title=title,
-                    message=f"Your {plan_label} expires in {time_msg}. Renew now to avoid service interruption.",
-                    type="warning",
+                    message=message,
+                    type=notif_type,
                     category="billing",
                     action_label="Renew Plan",
                     action_url="/subscription/current-plan",
