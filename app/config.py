@@ -111,7 +111,7 @@ class Settings(BaseSettings):
     ALEMBIC_VERSION_TABLE: str = ""  # Required: Set in .env (e.g., "alembic_version_dataplane")
 
     # Subdomain-scoped login: base domain for tenant subdomains
-    BASE_DOMAIN: str = "0sms.com"  # Override in .env: BASE_DOMAIN=0sms.com
+    BASE_DOMAIN: str = "talentflow.data.mo.vc"  # Override in .env: BASE_DOMAIN=talentflow.data.mo.vc
 
     # CORS (comma-separated string in .env, converted to list)
     CORS_ORIGINS: str = ""  # Required: Set in .env (e.g., "http://localhost:3000,https://app.example.com")
