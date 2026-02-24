@@ -1474,7 +1474,13 @@ class UnitPoolService:
         pool = await self._get_pool(tenant_id, unit_type, for_update=True)
 
         if not pool:
-            # No pool exists - create one with 0 units
+            # No pool exists - tenant_unit_pools was never initialized for this tenant/unit_type.
+            # This means the local pool is out of sync with the control plane.
+            # Create a placeholder row with 0 units so the deduction fails gracefully;
+            # the caller (resume_scoring.py) will fall through to track_usage_external()
+            # which is the authoritative billing source.
+            print(f"[UNIT-POOL WARNING] No {unit_type} pool found for tenant {tenant_id}. "
+                  f"Local pool uninitialized - deduction will fail and fall back to external API.")
             pool = TenantUnitPool(
                 tenant_id=tenant_id,
                 unit_type=unit_type,

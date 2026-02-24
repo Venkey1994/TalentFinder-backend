@@ -1709,10 +1709,12 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
             # Use tenant database for RBAC checks
             if current_user.database_name:
-                async with TenantDatabaseManager.get_tenant_session(
-                    current_user.database_name,
-                    current_user.database_host,
-                    current_user.database_port
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
                 ) as tenant_db:
                     # Check if user has this permission via RBAC
                     has_permission = await RBACService.check_user_permission(

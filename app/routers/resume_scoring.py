@@ -477,18 +477,14 @@ async def score_resume(
                     overall_score=score_overall_score,
                 )
                 if not unit_consumed:
-                    # Deduction failed AFTER scoring succeeded — billing inconsistency.
-                    # The score is valid; raise so the caller retries rather than getting a free score.
-                    print(f"[UN03-CRITICAL] Unit deduction failed after successful scoring. "
+                    # Local pool deduction failed — likely the local tenant_unit_pools table is
+                    # out of sync with the control plane (e.g. pool never initialized for this tenant).
+                    # The pre-validation already confirmed quota via the external API (remaining=available).
+                    # Do NOT raise 402 here: the external track_usage_external() call below is the
+                    # authoritative billing deduction and will handle it.
+                    print(f"[UN03 WARNING] Local pool deduction failed after successful scoring "
+                          f"(local pool may be uninitialized - will deduct via external API). "
                           f"score_id={score_id} tenant={current_user.tenant_id}")
-                    raise HTTPException(
-                        status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                        detail={
-                            "error": "UNIT_DEDUCTION_FAILED",
-                            "message": "Scoring completed but unit deduction failed (insufficient quota). "
-                                       "Please check your RS unit balance.",
-                        }
-                    )
             else:
                 # Race-condition path: concurrent request already scored and paid.
                 unit_consumed = False
