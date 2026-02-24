@@ -1,6 +1,6 @@
 """add can_archive_jd and can_disable_jd permission columns
 
-Revision ID: add_jd_archive_disable_permissions
+Revision ID: jd_archive_disable_perms
 Revises: add_jd_nice_to_have_skills
 Create Date: 2026-02-23
 
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision: str = 'add_jd_archive_disable_permissions'
+revision: str = 'jd_archive_disable_perms'
 down_revision: Union[str, None] = 'add_jd_nice_to_have_skills'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
