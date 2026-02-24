@@ -2042,6 +2042,57 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    "ai_interview_version_history": """
+        CREATE TABLE IF NOT EXISTS ai_interview_version_history (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            config_id UUID NOT NULL,
+            version INTEGER NOT NULL,
+            jd_id UUID,
+            jd_title VARCHAR(255),
+            position VARCHAR(255),
+            interview_type VARCHAR(50),
+            duration_minutes INTEGER,
+            total_questions INTEGER,
+            rounds_config JSONB,
+            recording_enabled BOOLEAN,
+            ai_voice_language VARCHAR(50),
+            custom_questions JSONB,
+            special_instructions TEXT,
+            status VARCHAR(50),
+            changed_by UUID,
+            changed_by_name VARCHAR(255),
+            change_summary VARCHAR(500),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "disputes": """
+        CREATE TABLE IF NOT EXISTS disputes (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            control_plane_dispute_id UUID,
+            data_plane_dispute_id UUID,
+            consumption_log_id VARCHAR(255) NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            units_to_refund NUMERIC(10, 2) NOT NULL,
+            reason VARCHAR(50) NOT NULL,
+            description TEXT,
+            status VARCHAR(50) NOT NULL DEFAULT 'PENDING_REVIEW',
+            requested_by_id UUID NOT NULL,
+            requested_by_name VARCHAR(255),
+            requested_by_email VARCHAR(255),
+            requested_by_role VARCHAR(50),
+            audit_trail JSONB,
+            resolution_notes TEXT,
+            units_restored NUMERIC(10, 2),
+            refund_transaction_id VARCHAR(255),
+            resolved_by VARCHAR(255),
+            resolved_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
