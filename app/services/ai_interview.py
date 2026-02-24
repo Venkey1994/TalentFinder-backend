@@ -28,6 +28,66 @@ class AIInterviewService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    @staticmethod
+    def _migrate_legacy_rounds(rounds_config: list) -> list:
+        """Convert old 'technical' rounds with sub-percentages to separate
+        'must_have_skills' + 'nice_to_have_skills' rounds at read-time.
+        Does NOT modify the DB — purely an in-memory transformation."""
+        if not rounds_config:
+            return rounds_config
+
+        migrated = []
+        for r in rounds_config:
+            if r.get("type") != "technical":
+                migrated.append(r)
+                continue
+
+            mh_pct = r.get("must_have_percentage")
+            nth_pct = r.get("nice_to_have_percentage")
+
+            # Only migrate if sub-percentages are present
+            if mh_pct is None and nth_pct is None:
+                migrated.append(r)
+                continue
+
+            base_order = r.get("order", 1)
+            topics = r.get("topics") or []
+            enabled = r.get("enabled", True)
+            total_duration = r.get("duration_minutes", 0)
+            total_pct = r.get("percentage", 0)
+
+            # Must-Have Skills round
+            mh_pct = mh_pct or 0
+            nth_pct = nth_pct or 0
+
+            if mh_pct > 0:
+                mh_duration = round(mh_pct * total_duration / total_pct) if total_pct else 0
+                migrated.append({
+                    "type": "must_have_skills",
+                    "percentage": mh_pct,
+                    "duration_minutes": mh_duration,
+                    "topics": list(topics),
+                    "enabled": enabled,
+                    "order": base_order,
+                })
+
+            if nth_pct > 0:
+                nth_duration = round(nth_pct * total_duration / total_pct) if total_pct else 0
+                migrated.append({
+                    "type": "nice_to_have_skills",
+                    "percentage": nth_pct,
+                    "duration_minutes": nth_duration,
+                    "topics": [],
+                    "enabled": enabled,
+                    "order": base_order + 1,
+                })
+
+            # If both were 0, keep the original technical round
+            if mh_pct == 0 and nth_pct == 0:
+                migrated.append(r)
+
+        return migrated
+
     async def _ensure_tables(self):
         """Ensure AI interview tables exist in the current schema (cached per schema)."""
         global _tables_ensured
@@ -286,7 +346,10 @@ class AIInterviewService:
                 )
             )
         )
-        return result.scalar_one_or_none()
+        session = result.scalar_one_or_none()
+        if session and session.rounds_config:
+            session.rounds_config = self._migrate_legacy_rounds(session.rounds_config)
+        return session
 
     async def create(
         self,
@@ -372,18 +435,6 @@ class AIInterviewService:
                         raise ValueError(
                             f"Enabled round percentages must total 100%. Current total: {total_pct}%"
                         )
-
-                # Validate technical round sub-percentages
-                for r in enabled_rounds:
-                    if r.get("type") == "technical":
-                        mh = r.get("must_have_percentage")
-                        nth = r.get("nice_to_have_percentage")
-                        if mh is not None and nth is not None:
-                            if mh + nth != r.get("percentage", 0):
-                                raise ValueError(
-                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
-                                    f"the round total ({r.get('percentage', 0)}%)"
-                                )
 
             # Calculate totals from rounds
             duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
@@ -533,7 +584,10 @@ class AIInterviewService:
                 AIInterviewSession.interview_token == interview_token
             )
         )
-        return result.scalar_one_or_none()
+        session = result.scalar_one_or_none()
+        if session and session.rounds_config:
+            session.rounds_config = self._migrate_legacy_rounds(session.rounds_config)
+        return session
 
     async def record_consent(
         self,
@@ -713,8 +767,16 @@ class AIInterviewService:
         nice_to_have = jd.nice_to_have_skills or []
         description = jd.description or ""
 
-        if round_type == "technical":
-            # Use must_have + nice_to_have skills directly
+        if round_type == "must_have_skills":
+            # Return JD's must_have_skills directly
+            suggested = list(must_have)
+            source = "jd_skills" if must_have else "generic"
+        elif round_type == "nice_to_have_skills":
+            # Return JD's nice_to_have_skills directly
+            suggested = list(nice_to_have)
+            source = "jd_skills" if nice_to_have else "generic"
+        elif round_type == "technical":
+            # Use must_have + nice_to_have skills directly (legacy)
             suggested = list(must_have) + list(nice_to_have)
             source = "jd_skills"
         elif round_type == "hr":
@@ -819,18 +881,6 @@ class AIInterviewService:
                 total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
                 if total_pct != 100:
                     raise ValueError(f"Enabled round percentages must total 100%. Current: {total_pct}%")
-
-                # Validate technical round sub-percentages
-                for r in enabled_rounds:
-                    if r.get("type") == "technical":
-                        mh = r.get("must_have_percentage")
-                        nth = r.get("nice_to_have_percentage")
-                        if mh is not None and nth is not None:
-                            if mh + nth != r.get("percentage", 0):
-                                raise ValueError(
-                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
-                                    f"the round total ({r.get('percentage', 0)}%)"
-                                )
 
         # Assign sequential display_id if not already set
         if not interview.display_id:
@@ -1152,6 +1202,7 @@ class AIInterviewService:
                 "nice_to_have_skills": jd.nice_to_have_skills or [],
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
+                "education_requirements": getattr(jd, 'education_requirements', None) or {},
                 "coding_required": getattr(jd, 'coding_required', False) or False,
                 "created_at": jd.created_at.isoformat() if jd.created_at else None,
                 "published_at": jd.published_at.isoformat() if getattr(jd, 'published_at', None) else None,

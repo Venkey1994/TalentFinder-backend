@@ -164,7 +164,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             duration_minutes = interview.duration_minutes or 30
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
-            rounds_config = interview.rounds_config or []
+            rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             experience_level = getattr(interview, 'jd_experience_level', '') or ""
             jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
             jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
