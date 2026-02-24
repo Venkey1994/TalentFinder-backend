@@ -36,6 +36,51 @@ class RefundStatus(str, enum.Enum):
     REJECTED = "rejected"
 
 
+class TerminationCode(str, enum.Enum):
+    """
+    Structured termination codes for interrupted/failed assessment sessions.
+
+    TENANT-SIDE codes (billing rule: deduct 1 AS unit, no refund):
+        The interruption was caused by the candidate or their environment.
+    SYSTEM-SIDE codes (billing rule: 0 units / immediate refund):
+        The interruption was caused by platform infrastructure.
+    """
+    # Tenant-side — charge 1 unit
+    TENANT_BROWSER_CLOSED       = "TENANT_BROWSER_CLOSED"
+    TENANT_NETWORK_DISCONNECT   = "TENANT_NETWORK_DISCONNECT"
+    TENANT_MANUAL_TERMINATION   = "TENANT_MANUAL_TERMINATION"
+    TENANT_SESSION_TIMEOUT      = "TENANT_SESSION_TIMEOUT"
+    TENANT_DEVICE_FAILURE       = "TENANT_DEVICE_FAILURE"
+
+    # System-side — refund / no charge
+    SYSTEM_SERVER_ERROR         = "SYSTEM_SERVER_ERROR"
+    SYSTEM_DATABASE_FAILURE     = "SYSTEM_DATABASE_FAILURE"
+    SYSTEM_QUEUE_FAILURE        = "SYSTEM_QUEUE_FAILURE"
+    SYSTEM_PROVIDER_API_ERROR   = "SYSTEM_PROVIDER_API_ERROR"
+    SYSTEM_EVALUATION_FAILURE   = "SYSTEM_EVALUATION_FAILURE"
+    SYSTEM_UNEXPECTED_EXCEPTION = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+
+# Codes that belong to the tenant side (candidate/environment caused)
+TENANT_SIDE_CODES = {
+    TerminationCode.TENANT_BROWSER_CLOSED,
+    TerminationCode.TENANT_NETWORK_DISCONNECT,
+    TerminationCode.TENANT_MANUAL_TERMINATION,
+    TerminationCode.TENANT_SESSION_TIMEOUT,
+    TerminationCode.TENANT_DEVICE_FAILURE,
+}
+
+# Codes that belong to the system side (platform infrastructure caused)
+SYSTEM_SIDE_CODES = {
+    TerminationCode.SYSTEM_SERVER_ERROR,
+    TerminationCode.SYSTEM_DATABASE_FAILURE,
+    TerminationCode.SYSTEM_QUEUE_FAILURE,
+    TerminationCode.SYSTEM_PROVIDER_API_ERROR,
+    TerminationCode.SYSTEM_EVALUATION_FAILURE,
+    TerminationCode.SYSTEM_UNEXPECTED_EXCEPTION,
+}
+
+
 class QuestionType(str, enum.Enum):
     MCQ = "mcq"
     TEXT = "text"
@@ -380,6 +425,12 @@ class AssessmentAttempt(Base):
     # abandoned: User left without completing (cleanup target)
     status = Column(String(30), default="pending_system_check")
     questions_generated_at = Column(DateTime)  # When AI finished generating questions
+
+    # Billing termination tracking (Section 6 billing logic)
+    # termination_code: why the session ended (TENANT_* or SYSTEM_* codes)
+    termination_code = Column(String(50), nullable=True)
+    # termination_side: 'tenant' → charge 1 unit; 'system' → 0 units / refund
+    termination_side = Column(String(10), nullable=True)
 
     # AS-09/AS-83: AI model traceability
     ai_model_version = Column(String(50))  # e.g., "gpt-4o-mini", "gpt-4-turbo"
