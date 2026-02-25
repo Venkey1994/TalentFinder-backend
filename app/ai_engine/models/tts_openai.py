@@ -16,10 +16,11 @@ class OpenAITTS:
     def __init__(
         self,
         api_key: str = None,
-        voice: str = "nova",
-        model: str = "tts-1",
+        voice: str = "coral",
+        model: str = "gpt-4o-mini-tts",
         sample_rate: int = 24000,
         chunk_duration_ms: int = 250,
+        instructions: str = "Speak in a clear, professional, and conversational tone as a friendly AI interviewer.",
         **kwargs,
     ):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -28,6 +29,7 @@ class OpenAITTS:
         self.sample_rate = sample_rate
         self.chunk_duration_ms = chunk_duration_ms
         self.samples_per_chunk = int(sample_rate * chunk_duration_ms / 1000)
+        self.instructions = instructions
         self.client = None
 
     async def load(self) -> None:
@@ -65,6 +67,7 @@ class OpenAITTS:
                 model=self.model,
                 voice=self.voice,
                 input=text,
+                instructions=self.instructions,
                 response_format="pcm",
             ) as response:
                 async for raw_chunk in response.iter_bytes():
@@ -98,6 +101,7 @@ class OpenAITTS:
             model=self.model,
             voice=self.voice,
             input=text,
+            instructions=self.instructions,
             response_format="pcm",
         )
         return response.read()
