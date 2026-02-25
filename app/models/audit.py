@@ -89,6 +89,8 @@ class AuditAction(str, enum.Enum):
     # Duplicate detection & resolution
     DUPLICATE_DETECTED = "duplicate_detected"
     DUPLICATE_RESOLVED = "duplicate_resolved"
+    RESUME_BATCH_RETRIED = "resume_batch_retried"
+    RESUME_BATCH_CANCELLED = "resume_batch_cancelled"
 
     # Failed operations
     RESUME_UPLOAD_FAILED = "resume_upload_failed"

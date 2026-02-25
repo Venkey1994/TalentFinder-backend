@@ -1845,6 +1845,355 @@ async def delete_completed_batches(
         )
 
 
+@router.post("/upload/batch/{batch_id}/retry")
+async def retry_stuck_batch_items(
+    batch_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Retry pending/error items in a batch that are stuck.
+    Units are NOT re-deducted — they were already pre-consumed at upload time.
+    """
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    # Find items that are stuck (pending or error) and have a file_path to re-process
+    items_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.batch_id == batch_id,
+            ResumeUploadItem.status.in_(["pending", "error"]),
+            ResumeUploadItem.file_path.isnot(None),
+        )
+    )
+    items = items_result.scalars().all()
+
+    if not items:
+        raise HTTPException(status_code=400, detail="No retryable items found in this batch")
+
+    error_items = [i for i in items if i.status == "error"]
+    pending_items = [i for i in items if i.status == "pending"]
+
+    # Reset error items back to pending and clear error message
+    for item in error_items:
+        item.status = "pending"
+        item.error_message = None
+        item.processed_at = None
+
+    # Update batch counters: move errors back to pending
+    batch.errors = max(0, batch.errors - len(error_items))
+    batch.pending = (batch.pending or 0) + len(error_items)
+    batch.status = "processing"
+
+    await db.commit()
+
+    # Dispatch Celery tasks with pre_consumed=True — no new unit deduction
+    dispatched = 0
+    for item in items:
+        process_resume_task.delay(
+            batch_id=str(batch.id),
+            batch_item_id=str(item.id),
+            tenant_id=str(current_user.tenant_id),
+            user_id=str(current_user.id),
+            file_path=item.file_path,
+            file_name=item.file_name,
+            folder_id=None,
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            store_in_internal_db=True,
+            pre_consumed=True,  # Units already deducted — do NOT charge again
+        )
+        dispatched += 1
+
+    print(f"[RETRY] Dispatched {dispatched} Celery tasks for batch {batch_id} (pre_consumed=True)")
+
+    # Audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_RETRIED,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "batch_id": str(batch_id),
+                "retried_count": dispatched,
+                "note": "No additional units deducted — pre-consumed at upload time",
+            },
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log batch retry: {e}")
+
+    return {
+        "batch_id": str(batch_id),
+        "retried": dispatched,
+        "message": f"Retrying {dispatched} item(s). No additional units deducted.",
+    }
+
+
+@router.post("/upload/batch/{batch_id}/cancel")
+async def cancel_batch(
+    batch_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Cancel all pending items in a batch and refund units for them.
+    """
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.services.usage_tracking import track_usage_external
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    # Find all still-pending items
+    items_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.batch_id == batch_id,
+            ResumeUploadItem.status == "pending",
+        )
+    )
+    pending_items = items_result.scalars().all()
+
+    if not pending_items:
+        raise HTTPException(status_code=400, detail="No pending items to cancel")
+
+    cancel_count = len(pending_items)
+
+    # Mark items as cancelled
+    for item in pending_items:
+        item.status = "cancelled"
+        item.error_message = "Cancelled by user"
+
+    # Update batch counters
+    batch.pending = 0
+    batch.errors = (batch.errors or 0) + cancel_count
+    batch.status = "completed"
+
+    await db.commit()
+
+    # Refund units for cancelled items (they were pre-consumed but never processed)
+    try:
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=-cancel_count,
+            operation_type="bulk_upload_cancel_refund",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "cancelled_count": cancel_count},
+        )
+        print(f"[CANCEL] Refunded {cancel_count} RU units for cancelled batch {batch_id}")
+    except Exception as e:
+        print(f"[CANCEL] WARNING: Refund failed for batch {batch_id}: {e}")
+
+    # Audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_CANCELLED,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "batch_id": str(batch_id),
+                "cancelled_count": cancel_count,
+                "refunded_units": cancel_count,
+            },
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log batch cancel: {e}")
+
+    return {
+        "batch_id": str(batch_id),
+        "cancelled": cancel_count,
+        "refunded_units": cancel_count,
+        "message": f"Cancelled {cancel_count} pending item(s). {cancel_count} unit(s) refunded.",
+    }
+
+
+@router.post("/upload/batch/{batch_id}/item/{item_id}/retry")
+async def retry_single_item(
+    batch_id: UUID,
+    item_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Retry a single stuck/failed item. Units are NOT re-deducted."""
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    item_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.id == item_id,
+            ResumeUploadItem.batch_id == batch_id,
+        )
+    )
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if item.status not in ("pending", "error"):
+        raise HTTPException(status_code=400, detail=f"Item is not retryable (status: {item.status})")
+    if not item.file_path:
+        raise HTTPException(status_code=400, detail="Item has no file path — cannot retry")
+
+    # Reset error item back to pending
+    was_error = item.status == "error"
+    item.status = "pending"
+    item.error_message = None
+    item.processed_at = None
+
+    if was_error:
+        batch.errors = max(0, (batch.errors or 0) - 1)
+        batch.pending = (batch.pending or 0) + 1
+    batch.status = "processing"
+
+    await db.commit()
+
+    process_resume_task.delay(
+        batch_id=str(batch.id),
+        batch_item_id=str(item.id),
+        tenant_id=str(current_user.tenant_id),
+        user_id=str(current_user.id),
+        file_path=item.file_path,
+        file_name=item.file_name,
+        folder_id=None,
+        database_name=current_user.database_name,
+        schema_name=current_user.schema_name,
+        store_in_internal_db=True,
+        pre_consumed=True,
+    )
+
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_RETRIED,
+            entity_type="resume_batch_item",
+            entity_id=item.id,
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name},
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log item retry: {e}")
+
+    return {"item_id": str(item_id), "message": f"Retrying '{item.file_name}'. No additional units deducted."}
+
+
+@router.post("/upload/batch/{batch_id}/item/{item_id}/cancel")
+async def cancel_single_item(
+    batch_id: UUID,
+    item_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Cancel a single pending (queued) item and refund its unit."""
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.services.usage_tracking import track_usage_external
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    item_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.id == item_id,
+            ResumeUploadItem.batch_id == batch_id,
+        )
+    )
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if item.status != "pending":
+        raise HTTPException(status_code=400, detail="Only queued (pending) items can be cancelled")
+
+    item.status = "cancelled"
+    item.error_message = "Cancelled by user"
+    batch.pending = max(0, (batch.pending or 0) - 1)
+    batch.errors = (batch.errors or 0) + 1
+    if batch.pending == 0:
+        batch.status = "completed"
+
+    await db.commit()
+
+    try:
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=-1,
+            operation_type="upload_item_cancel_refund",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name},
+        )
+    except Exception as e:
+        print(f"[CANCEL] WARNING: Refund failed for item {item_id}: {e}")
+
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_CANCELLED,
+            entity_type="resume_batch_item",
+            entity_id=item.id,
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name, "refunded_units": 1},
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log item cancel: {e}")
+
+    return {"item_id": str(item_id), "message": f"'{item.file_name}' cancelled. 1 unit refunded."}
+
+
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
