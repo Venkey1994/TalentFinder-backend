@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -400,7 +401,7 @@ async def purchase_addon(
                             "error_message": f"Addon {request.addon_id} not found",
                             "http_status": 404,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -519,7 +520,7 @@ async def purchase_addon(
                                 }),
                                 "units_consumed": total_credits,
                                 "unit_type": addon["credit_type"],
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -556,7 +557,7 @@ async def purchase_addon(
                         "expires_on": purchase_info.get("expires_on"),
                         "days_until_expiry": purchase_info.get("days_until_expiry"),
                         "remaining": purchase_info.get("remaining"),
-                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                        "purchased_at": tz_now().isoformat() + "Z",
                     }
                 }
             elif response.status_code == 403:
@@ -611,7 +612,7 @@ async def purchase_addon(
                                     "error_message": "Addon purchases are only available for paid plans",
                                     "http_status": 403,
                                 }),
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -680,7 +681,7 @@ async def purchase_addon(
                                     "error_message": str(error_detail),
                                     "http_status": response.status_code,
                                 }),
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -740,7 +741,7 @@ async def purchase_addon(
                             "error_message": str(e),
                             "http_status": 503,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -798,7 +799,7 @@ async def purchase_addon(
                             "error_message": str(e),
                             "http_status": 500,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -1013,7 +1014,7 @@ async def purchase_seats(
                         "payment_reference": result.get("payment_reference", payment_ref),
                         "new_total": purchase_info.get("remaining"),
                         "expires_on": purchase_info.get("expires_on"),
-                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                        "purchased_at": tz_now().isoformat() + "Z",
                     }
                 }
             elif response.status_code == 403:

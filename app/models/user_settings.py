@@ -5,6 +5,7 @@ Stores user-specific preferences, notifications, and workflow settings
 from sqlalchemy import Column, String, Boolean, DateTime, Integer, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.models.tenant_user import TenantBase
@@ -85,8 +86,8 @@ class UserSettings(TenantBase):
     session_timeout_minutes = Column(Integer, default=30)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     def to_dict(self):
         """Convert settings to dictionary"""

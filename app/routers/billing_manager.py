@@ -13,6 +13,7 @@ from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from pydantic import BaseModel
 
 from app.database import get_db
@@ -198,7 +199,7 @@ async def get_subscription_details(
             expiry_date = row[4]
             days_until = None
             if expiry_date:
-                days_until = (expiry_date - datetime.utcnow()).days
+                days_until = (expiry_date - tz_now()).days
 
             subscription = {
                 "plan_id": row[0],

@@ -10,6 +10,7 @@ from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -708,7 +709,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                             feedback=feedback_text,
                             strengths=strengths,
                             improvements=improvements,
-                            scored_at=datetime.utcnow(),
+                            scored_at=tz_now(),
                             status="scored",
                         )
                     )
@@ -1068,7 +1069,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
 
             # Check expiration
             is_expired = False
-            if invitation.expires_at and invitation.expires_at < datetime.utcnow():
+            if invitation.expires_at and invitation.expires_at < tz_now():
                 is_expired = True
 
             # Check for existing attempt (get latest if multiple exist)
@@ -1381,13 +1382,13 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
 
             # Update consent on invitation (legacy field)
             invitation.consent_accepted = True
-            invitation.consent_accepted_at = datetime.utcnow()
+            invitation.consent_accepted_at = tz_now()
             invitation.consent_ip = ip_address
 
             # Update status to opened if pending or sent
             if invitation.status in (InvitationStatus.PENDING, InvitationStatus.SENT):
                 invitation.status = InvitationStatus.OPENED
-                invitation.opened_at = datetime.utcnow()
+                invitation.opened_at = tz_now()
 
             # Commit the core consent changes first (this is the primary record)
             await db.commit()
@@ -1510,7 +1511,7 @@ async def submit_system_check(token: str, check: SystemCheckRequest, request: Re
                 "screen_share": check.screen_share_available,
                 "browser_compatible": check.browser_compatible,
                 "internet_speed_mbps": check.internet_speed_mbps,
-                "checked_at": datetime.utcnow().isoformat(),
+                "checked_at": tz_now().isoformat(),
             }
             attempt.browser_info = check.browser_info
             attempt.camera_enabled = check.camera_available
@@ -1578,6 +1579,13 @@ async def _generate_questions_background(
     print(f"[BACKGROUND] Starting question generation for attempt {attempt_id}")
 
     try:
+        # ── Session 1: Read assessment data (short-lived) ─────────────────────
+        # We close this session BEFORE calling the OpenAI API so that the DB
+        # connection is not held open during the long AI generation + retries.
+        jd_input = None
+        assessment_config_input = None
+        jd_id = None  # extracted string so session can be closed
+
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -1599,13 +1607,16 @@ async def _generate_questions_background(
 
             jd = assessment.job_description
 
+            # Extract jd_id as string before session closes
+            jd_id = str(jd.id) if jd else None
+
             # 🔍 DEBUG: Log assessment topics from database
             print(f"[BACKGROUND] 📊 Assessment Topics from DB:")
             print(f"  - HR topics: {assessment.hr_topics}")
             print(f"  - Technical topics: {assessment.technical_topics}")
             print(f"  - Coding topics: {assessment.coding_topics}")
 
-            # Build inputs for the agent
+            # Build inputs for the agent (plain dicts — no ORM objects escape this block)
             jd_input = build_jd_input(jd)
             assessment_config_input = build_assessment_config(assessment, jd)
 
@@ -1635,48 +1646,57 @@ async def _generate_questions_background(
                 raise ValueError("Total weightage is 0 - all rounds have 0% weightage")
 
             print(f"[BACKGROUND] Validation passed, total weightage: {total_weightage}%")
+        # ── Session 1 closed — DB connection released before AI call ──────────
 
-            # Generate questions with retry logic
-            generated_data = None
-            last_error = None
+        # ── AI generation (no DB connection held during OpenAI call / retries) ─
+        generated_data = None
+        last_error = None
 
-            for retry_num in range(MAX_RETRIES):
-                try:
-                    print(f"[BACKGROUND] Generation attempt {retry_num + 1}/{MAX_RETRIES}")
+        for retry_num in range(MAX_RETRIES):
+            try:
+                print(f"[BACKGROUND] Generation attempt {retry_num + 1}/{MAX_RETRIES}")
 
-                    # Generate questions using autonomous agent
-                    agent = QuestionGeneratorAgent()
-                    generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+                # Generate questions using autonomous agent
+                agent = QuestionGeneratorAgent()
+                generated_data = await agent.generate_questions(jd_input, assessment_config_input)
 
-                    # Validate we got questions
-                    rounds_count = len(generated_data.get('rounds', []))
-                    questions_count = sum(len(r.get("questions", [])) for r in generated_data.get("rounds", []))
+                # Validate we got questions
+                rounds_count = len(generated_data.get('rounds', []))
+                questions_count = sum(len(r.get("questions", [])) for r in generated_data.get("rounds", []))
 
-                    if questions_count == 0:
-                        raise ValueError(f"No questions generated (got {rounds_count} rounds with 0 questions)")
+                if questions_count == 0:
+                    raise ValueError(f"No questions generated (got {rounds_count} rounds with 0 questions)")
 
-                    print(f"[BACKGROUND] Agent generated data: {rounds_count} rounds, {questions_count} questions")
-                    break  # Success - exit retry loop
+                print(f"[BACKGROUND] Agent generated data: {rounds_count} rounds, {questions_count} questions")
+                break  # Success - exit retry loop
 
-                except Exception as gen_error:
-                    last_error = gen_error
-                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {type(gen_error).__name__}: {gen_error}")
-                    import traceback
-                    print(f"[BACKGROUND] Full traceback:")
-                    traceback.print_exc()
+            except Exception as gen_error:
+                last_error = gen_error
+                print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {type(gen_error).__name__}: {gen_error}")
+                import traceback
+                print(f"[BACKGROUND] Full traceback:")
+                traceback.print_exc()
 
-                    if retry_num < MAX_RETRIES - 1:
-                        delay = RETRY_DELAYS[retry_num]
-                        print(f"[BACKGROUND] Retrying in {delay} seconds...")
-                        await asyncio.sleep(delay)
-                    else:
-                        print(f"[BACKGROUND] All {MAX_RETRIES} attempts failed")
-                        raise last_error
+                if retry_num < MAX_RETRIES - 1:
+                    delay = RETRY_DELAYS[retry_num]
+                    print(f"[BACKGROUND] Retrying in {delay} seconds...")
+                    await asyncio.sleep(delay)
+                else:
+                    print(f"[BACKGROUND] All {MAX_RETRIES} attempts failed")
+                    raise last_error
 
-            # If we get here without generated_data, something went wrong
-            if not generated_data:
-                raise ValueError("Question generation failed - no data returned")
+        # If we get here without generated_data, something went wrong
+        if not generated_data:
+            raise ValueError("Question generation failed - no data returned")
 
+        # ── Session 2: Write results (fresh connection after AI generation) ───
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
             # Store generated questions in database
             total_questions = 0
             for round_data in generated_data.get("rounds", []):
@@ -1798,10 +1818,10 @@ async def _generate_questions_background(
                 .values(
                     total_questions=stored_count,  # Use verified count
                     status="ready",
-                    questions_generated_at=datetime.utcnow(),
+                    questions_generated_at=tz_now(),
                     ai_model_version=generated_data.get("ai_model_version"),
                     ai_generation_params={
-                        "jd_id": str(jd.id) if jd else None,
+                        "jd_id": jd_id,
                         "jd_title": jd_input.get("title"),
                         "experience_level": jd_input.get("job_level") or f"{jd_input.get('experience_min', 0)}-{jd_input.get('experience_max', 0)} years",
                         "duration_minutes": assessment_config_input.get("total_duration_minutes"),
@@ -1814,7 +1834,7 @@ async def _generate_questions_background(
                             }
                             for r in assessment_config_input.get("rounds", [])
                         ],
-                        "generation_timestamp": datetime.utcnow().isoformat(),
+                        "generation_timestamp": tz_now().isoformat(),
                     }
                 )
             )
@@ -2206,7 +2226,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     detail="You have already completed this assessment. Each candidate can only complete an assessment once."
                 )
 
-            if invitation.expires_at and invitation.expires_at < datetime.utcnow():
+            if invitation.expires_at and invitation.expires_at < tz_now():
                 raise HTTPException(status_code=400, detail="Invitation has expired")
 
             # Find or get existing attempt (get latest if multiple exist)
@@ -2271,7 +2291,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         tenant_id=invitation.tenant_id,
                         event_type="multi_device_attempt",
                         severity="critical",
-                        timestamp=datetime.utcnow(),
+                        timestamp=tz_now(),
                         details={
                             "original_ip": attempt.ip_address,
                             "original_user_agent": attempt.user_agent[:100] if attempt.user_agent else None,
@@ -2287,7 +2307,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     violations = attempt.proctoring_violations or []
                     violations.append({
                         "type": "multi_device_attempt",
-                        "timestamp": datetime.utcnow().isoformat(),
+                        "timestamp": tz_now().isoformat(),
                         "blocked_ip": current_ip,
                         "severity": "critical"
                     })
@@ -2314,9 +2334,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 new_session_token = secrets.token_hex(32)
 
                 # Update attempt to in_progress with session tracking
-                attempt.started_at = datetime.utcnow()
+                attempt.started_at = tz_now()
                 attempt.status = "in_progress"
-                attempt.last_heartbeat = datetime.utcnow()
+                attempt.last_heartbeat = tz_now()
                 attempt.ip_address = current_ip
                 attempt.user_agent = current_user_agent
                 attempt.session_token = new_session_token
@@ -2324,15 +2344,15 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
                 # Determine first round
                 first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
-                attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+                attempt.round_start_times = {first_round: tz_now().isoformat()}
 
                 # Update invitation status
                 invitation.status = InvitationStatus.STARTED
-                invitation.started_at = datetime.utcnow()
+                invitation.started_at = tz_now()
 
                 # Generate candidate display ID (CID-01, CID-02, ...)
                 if not invitation.candidate_display_id:
-                    seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                    seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id, invitation.assessment_id)
                     invitation.candidate_seq_no = seq_no
                     invitation.candidate_display_id = display_id
 
@@ -2587,20 +2607,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             new_session_token = secrets.token_hex(32)
 
             # Update attempt with session tracking
-            attempt.started_at = datetime.utcnow()
+            attempt.started_at = tz_now()
             attempt.current_round = first_round
             attempt.current_round_order = 1
             attempt.current_question_index = 0
-            attempt.last_heartbeat = datetime.utcnow()
+            attempt.last_heartbeat = tz_now()
             attempt.ip_address = current_ip
             attempt.user_agent = current_user_agent
             attempt.session_token = new_session_token
-            attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+            attempt.round_start_times = {first_round: tz_now().isoformat()}
             print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
             # Update invitation status
             invitation.status = InvitationStatus.STARTED
-            invitation.started_at = datetime.utcnow()
+            invitation.started_at = tz_now()
 
             # Generate candidate display ID (CID-01, CID-02, ...)
             if not invitation.candidate_display_id:
@@ -2737,7 +2757,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     .where(AssessmentAttempt.id == attempt_id)
                     .values(
                         total_questions=total_questions,
-                        questions_generated_at=datetime.utcnow(),
+                        questions_generated_at=tz_now(),
                         ai_model_version=generated_data.get("ai_model_version"),
                         ai_generation_params={
                             "jd_id": str(jd.id) if jd else None,
@@ -2753,7 +2773,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                                 }
                                 for r in assessment_config_input.get("rounds", [])
                             ],
-                            "generation_timestamp": datetime.utcnow().isoformat(),
+                            "generation_timestamp": tz_now().isoformat(),
                         }
                     )
                 )
@@ -2909,7 +2929,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                 raise HTTPException(status_code=400, detail="Assessment not started")
 
             # Check if time expired (but allow navigation for review if not completed)
-            elapsed = (datetime.utcnow() - attempt.started_at).total_seconds()
+            elapsed = (tz_now() - attempt.started_at).total_seconds()
             total_seconds = invitation.assessment.duration_minutes * 60
             if elapsed >= total_seconds and not attempt.completed_at:
                 raise HTTPException(status_code=400, detail="Assessment time expired")
@@ -3194,11 +3214,11 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 question.candidate_code_submission = answer.get_code_submission()  # Use getter to support multiple field names
                 question.candidate_code_language = answer.get_code_language()
                 question.time_taken_seconds = answer.time_taken_seconds or 0
-                question.answered_at = datetime.utcnow()
+                question.answered_at = tz_now()
                 question.status = "answered"
                 question.is_locked = should_lock  # Lock answer if is_draft=False
 
-            attempt.auto_saved_at = datetime.utcnow()
+            attempt.auto_saved_at = tz_now()
 
             # Get the next question based on the submitted question's position and round
             # This works correctly for both new answers and editing previous answers
@@ -3257,7 +3277,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     if not is_editing_previous and should_lock:
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
-                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        round_end_times[question.round_type] = tz_now().isoformat()
                         attempt.round_end_times = round_end_times
 
                         # Move to next round
@@ -3267,7 +3287,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                         # Mark round start time
                         round_start_times = attempt.round_start_times or {}
-                        round_start_times[next_round] = datetime.utcnow().isoformat()
+                        round_start_times[next_round] = tz_now().isoformat()
                         attempt.round_start_times = round_start_times
                 else:
                     # All rounds completed - only mark as complete if:
@@ -3281,15 +3301,15 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
-                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        round_end_times[question.round_type] = tz_now().isoformat()
                         attempt.round_end_times = round_end_times
 
                         # Mark attempt and invitation as completed
-                        attempt.completed_at = datetime.utcnow()
+                        attempt.completed_at = tz_now()
                         if attempt.started_at:
                             attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
                         invitation.status = InvitationStatus.COMPLETED
-                        invitation.completed_at = datetime.utcnow()
+                        invitation.completed_at = tz_now()
 
             await db.commit()
 
@@ -3712,7 +3732,7 @@ async def run_background_scoring(
                         feedback=feedback_text,
                         strengths=strengths,
                         improvements=improvements,
-                        scored_at=datetime.utcnow(),
+                        scored_at=tz_now(),
                         status="scored",
                     )
                 )
@@ -3959,7 +3979,7 @@ async def check_time_based_deduction(token: str, request: Request, _: None = Dep
             duration_minutes = assessment.duration_minutes if assessment else 30
 
             # Calculate elapsed time
-            elapsed_seconds = int((datetime.utcnow() - attempt.started_at).total_seconds())
+            elapsed_seconds = int((tz_now() - attempt.started_at).total_seconds())
             total_seconds = duration_minutes * 60
             time_percentage = (elapsed_seconds / total_seconds) * 100
 
@@ -4158,7 +4178,7 @@ async def exit_assessment(
 
         # Record exit time
         if not attempt.exited_at:
-            attempt.exited_at = datetime.utcnow()
+            attempt.exited_at = tz_now()
             if attempt.started_at:
                 time_spent = (attempt.exited_at - attempt.started_at).total_seconds()
                 attempt.time_spent_seconds = int(time_spent)
@@ -4279,7 +4299,7 @@ async def exit_assessment(
                         inv3.units_consumed_amount = 0
                         inv3.refund_status = "approved"
                         inv3.refund_reason = f"Auto-refund: {parsed_code.value}"
-                        inv3.refund_processed_at = datetime.utcnow()
+                        inv3.refund_processed_at = tz_now()
                         await db3.commit()
 
                 # Sync refund with external quota API
@@ -4429,7 +4449,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             # This is the most critical write. We do it FIRST, in its own commit,
             # before any secondary queries (counting, unit deduction, etc.) that
             # could abort the transaction and prevent the status from being saved.
-            now = datetime.utcnow()
+            now = tz_now()
             attempt.completed_at = now
             if attempt.started_at:
                 attempt.time_spent_seconds = int((now - attempt.started_at).total_seconds())
@@ -4795,7 +4815,7 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 time_since_completion = None
 
                 if attempt.completed_at:
-                    time_since_completion = (datetime.utcnow() - attempt.completed_at).total_seconds()
+                    time_since_completion = (tz_now() - attempt.completed_at).total_seconds()
 
                     # Check retry count (stored in attempt metadata or default to 0)
                     current_retries = attempt.ai_generation_params.get("scoring_auto_retries", 0) if attempt.ai_generation_params else 0
@@ -4809,7 +4829,7 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     if not attempt.ai_generation_params:
                         attempt.ai_generation_params = {}
                     attempt.ai_generation_params["scoring_auto_retries"] = current_retries + 1
-                    attempt.ai_generation_params["last_auto_retry_at"] = datetime.utcnow().isoformat()
+                    attempt.ai_generation_params["last_auto_retry_at"] = tz_now().isoformat()
                     await db.commit()
 
                     # Trigger background scoring
@@ -5091,14 +5111,14 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                 return {"success": False, "reason": "No active attempt"}
 
             # Update heartbeat
-            attempt.last_heartbeat = datetime.utcnow()
+            attempt.last_heartbeat = tz_now()
 
             # Track tab switch if tab not visible
             if heartbeat.tab_visible is False:  # Explicitly false, not just falsy
                 attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
                 # Create a NEW list to avoid JSONB mutation issues on Windows
                 existing_violations = attempt.proctoring_violations or []
-                event_timestamp = heartbeat.timestamp or datetime.utcnow()
+                event_timestamp = heartbeat.timestamp or tz_now()
                 new_violations = list(existing_violations)  # Create a copy
                 new_violations.append({
                     "type": "tab_not_visible",
@@ -5118,7 +5138,7 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
 
             # Calculate remaining time
             if attempt.started_at:
-                elapsed = (datetime.utcnow() - attempt.started_at).total_seconds()
+                elapsed = (tz_now() - attempt.started_at).total_seconds()
                 total_seconds = invitation.assessment.duration_minutes * 60
                 remaining = max(0, total_seconds - elapsed)
             else:
@@ -5200,7 +5220,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
 
             # Get timestamp (use current time if not provided)
             # Strip timezone info to avoid "can't subtract offset-naive and offset-aware datetimes" error
-            event_timestamp = event.timestamp or datetime.utcnow()
+            event_timestamp = event.timestamp or tz_now()
             if event_timestamp.tzinfo is not None:
                 event_timestamp = event_timestamp.replace(tzinfo=None)
             event_details = event.get_details()
@@ -5991,7 +6011,7 @@ async def cleanup_stale_attempts():
     from app.models.tenant import Tenant
 
     cleanup_count = 0
-    stale_threshold = datetime.utcnow() - timedelta(minutes=15)
+    stale_threshold = tz_now() - timedelta(minutes=15)
 
     print(f"[CLEANUP] Starting cleanup of stale attempts older than {stale_threshold}")
 

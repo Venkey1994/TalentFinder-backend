@@ -5,6 +5,7 @@ Stores tenant's subscription and plan information in their isolated database
 from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey, Boolean, text as sql_text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -63,11 +64,11 @@ class CompanySettings(TenantBase):
     )
 
     # Dates
-    plan_start_date = Column(DateTime, default=datetime.utcnow)
+    plan_start_date = Column(DateTime, default=tz_now)
     plan_expiry_date = Column(DateTime, nullable=True)
 
     # Sync tracking
-    last_synced_at = Column(DateTime, default=datetime.utcnow)
+    last_synced_at = Column(DateTime, default=tz_now)
 
     # Overall status
     status = Column(
@@ -98,7 +99,7 @@ class CompanySettings(TenantBase):
     current_storage_used_gb = Column(Numeric(10, 2), default=0)
 
     # Trial information
-    trial_start_date = Column(DateTime, default=datetime.utcnow)
+    trial_start_date = Column(DateTime, default=tz_now)
     trial_end_date = Column(DateTime, nullable=True)  # 14 days from trial_start_date
 
     # Selected plan (when user chooses a plan)
@@ -149,8 +150,8 @@ class CompanySettings(TenantBase):
     assessment_coding_scoring_type = Column(String(50), default="scored")
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
 
 class BillingTransaction(TenantBase):
@@ -208,6 +209,6 @@ class BillingTransaction(TenantBase):
     extra_data = Column(JSONB, nullable=True)
 
     # Timestamps
-    transaction_date = Column(DateTime, default=datetime.utcnow, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    transaction_date = Column(DateTime, default=tz_now, index=True)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)

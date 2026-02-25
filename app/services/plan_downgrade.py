@@ -11,6 +11,7 @@ Key Features:
 from typing import Optional, Tuple, Dict, Any, List
 from uuid import UUID, uuid4
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import json
@@ -67,7 +68,7 @@ class PlanDowngradeService:
 
         Returns: (success, message, downgrade_details)
         """
-        now = datetime.utcnow()
+        now = tz_now()
         downgrade_details = {}
 
         try:
@@ -356,7 +357,7 @@ class PlanDowngradeService:
                                 updated_at = :now
                             WHERE id = :cs_id
                         """),
-                        {"now": datetime.utcnow(), "cs_id": cs_row[0]}
+                        {"now": tz_now(), "cs_id": cs_row[0]}
                     )
                     await tenant_db_session.commit()
 
@@ -559,7 +560,7 @@ class PlanDowngradeService:
         current_usage: Dict[str, Any],
     ) -> None:
         """Update company_settings with new limits and read-only status."""
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Build read-only reason message
         read_only_reason = None
@@ -654,7 +655,7 @@ class PlanDowngradeService:
                 },
                 "read_only_enforced": read_only_enforced,
                 "violations": violations,
-                "downgrade_timestamp": datetime.utcnow().isoformat(),
+                "downgrade_timestamp": tz_now().isoformat(),
                 "downgraded_by_id": str(downgraded_by) if downgraded_by else None,
             }
 
@@ -690,7 +691,7 @@ class PlanDowngradeService:
                 "violations": violations,
                 "current_usage": current_usage,
                 "new_limits": new_limits,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": tz_now().isoformat(),
             }
 
             await log_audit(
@@ -719,7 +720,7 @@ class PlanDowngradeService:
             audit_details = {
                 "event": "compliance_restored",
                 "message": "Usage is now within plan limits. Read-only mode disabled.",
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": tz_now().isoformat(),
                 "restored_by_id": str(restored_by) if restored_by else None,
             }
 
@@ -757,7 +758,7 @@ async def log_blocked_action_audit(
             "action_attempted": action_attempted,
             "violations": violations,
             "new_limits": new_limits,
-            "blocked_at": datetime.utcnow().isoformat(),
+            "blocked_at": tz_now().isoformat(),
             "reason": "Account is in read-only mode due to usage exceeding plan limits.",
         }
 

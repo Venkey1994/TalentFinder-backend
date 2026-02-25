@@ -9,6 +9,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
 from decimal import Decimal
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, or_
 
@@ -85,7 +86,7 @@ class ScoringService:
             "gaps": score_result.get("gaps", []),
             # Metadata
             "unit_consumed": True,
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": tz_now().isoformat(),
         }
 
     async def bulk_score(
@@ -100,7 +101,7 @@ class ScoringService:
         Score multiple resumes against a job description.
         Returns job tracking info with initial status.
         """
-        job_id = f"score_{jd_id}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
+        job_id = f"score_{jd_id}_{tz_now().strftime('%Y%m%d%H%M%S')}"
 
         # Debug: Log input count
         print(f"[SCORING-DEBUG] Input resume_ids count: {len(resume_ids)}")
@@ -152,8 +153,8 @@ class ScoringService:
             "failed": len([i for i in scored_items if i["status"] == "failed"]),
             "status": "completed",
             "items": scored_items,
-            "created_at": datetime.utcnow().isoformat(),
-            "completed_at": datetime.utcnow().isoformat(),
+            "created_at": tz_now().isoformat(),
+            "completed_at": tz_now().isoformat(),
         }
 
     async def _process_bulk_scores(
@@ -190,7 +191,7 @@ class ScoringService:
                     "gaps": score_result.get("gaps", []),
                     "ai_summary": score_result.get("summary", ""),
                     "error_message": None,
-                    "processed_at": datetime.utcnow().isoformat(),
+                    "processed_at": tz_now().isoformat(),
                 })
             except Exception as e:
                 items.append({
@@ -207,7 +208,7 @@ class ScoringService:
                     "gaps": [],
                     "ai_summary": None,
                     "error_message": str(e),
-                    "processed_at": datetime.utcnow().isoformat(),
+                    "processed_at": tz_now().isoformat(),
                 })
 
         return items

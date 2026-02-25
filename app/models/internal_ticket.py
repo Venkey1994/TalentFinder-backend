@@ -7,6 +7,7 @@ Different from external support tickets which go to the control plane super admi
 from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -60,8 +61,8 @@ class InternalSupportTicket(Base):
     priority = Column(String(20), nullable=False, default="medium")
     status = Column(String(20), nullable=False, default="open")
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
 
 class InternalTicketResponse(Base):
@@ -79,4 +80,4 @@ class InternalTicketResponse(Base):
     user_role = Column(String(50))  # 'user' or 'admin'
 
     message = Column(Text, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)

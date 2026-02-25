@@ -29,6 +29,7 @@ from app.services.notification import NotificationService
 from app.services.websocket_manager import ws_manager
 from app.config import settings
 import logging
+from app.utils.tz import tz_now
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ async def get_free_trial_settings(
                         trial_end_date = trial_end.date() if hasattr(trial_end, 'date') else trial_end
                     else:
                         trial_end_date = trial_end
-                    days_remaining = max(0, (trial_end_date - datetime.utcnow().date()).days)
+                    days_remaining = max(0, (trial_end_date - tz_now().date()).days)
                 except Exception as e:
                     print(f"[QUOTA-STATUS] Error calculating trial days remaining: {e}")
                     days_remaining = 0
@@ -301,7 +302,7 @@ async def get_usage_summary(
 
     # Get usage for each quota type
     from datetime import datetime, timedelta
-    period_start = datetime.utcnow() - timedelta(days=30)
+    period_start = tz_now() - timedelta(days=30)
 
     ru_count = await usage_service.get_usage_count(current_user.tenant_id, QuotaType.RESUME_UPLOAD, period_start)
     rs_count = await usage_service.get_usage_count(current_user.tenant_id, QuotaType.RESUME_SCORING, period_start)
@@ -709,7 +710,7 @@ async def select_plan(
 
                     # Has active paid plan if: plan_id > 1 (not trial), status is active, and not expired
                     if current_plan_id and current_plan_id > 1 and subscription_status == 'active':
-                        if plan_expiry_date and plan_expiry_date > datetime.utcnow():
+                        if plan_expiry_date and plan_expiry_date > tz_now():
                             has_active_paid_plan = True
                             print(f"[SELECT-PLAN] Tenant has active plan: {current_plan_name} (ID: {current_plan_id}), expires: {plan_expiry_date}")
         except Exception as e:
@@ -852,7 +853,7 @@ async def select_plan(
         # Generate transaction IDs
         subscription_ref = f"sub_{uuid.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-        now = datetime.utcnow()
+        now = tz_now()
 
         # ================================================================
         # QUEUE LOGIC: If tenant has active paid plan, queue the upgrade
@@ -1881,7 +1882,7 @@ async def apply_queued_upgrade(
             detail="You must accept the terms and conditions to apply this upgrade immediately. Remaining credits on your current plan will be forfeited."
         )
 
-    now = datetime.utcnow()
+    now = tz_now()
     tenant_id = str(current_user.tenant_id)
 
     # STEP 1: Get pending upgrade from admin API (source of truth)
@@ -2277,7 +2278,7 @@ async def cancel_queued_upgrade(
     from datetime import datetime
     from app.tenant_db import TenantDatabaseManager
 
-    now = datetime.utcnow()
+    now = tz_now()
     cancellation_reason = reason or "Cancelled by user"
 
     # FIRST: Cancel in admin API (source of truth)
@@ -2526,7 +2527,7 @@ async def upgrade_plan(
         # Generate transaction IDs
         payment_ref = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Get tenant DB session for updating company_settings
         tenant_db_session = None

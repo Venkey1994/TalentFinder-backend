@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 from typing import List, Optional, Set
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.models.rbac import (
     Permission, Role, RolePermission, UserRole,
@@ -288,7 +289,7 @@ class RBACService:
                 )
                 db.add(role_perm)
 
-        role.updated_at = datetime.utcnow()
+        role.updated_at = tz_now()
 
         # ✅ NEW: Auto-sync permissions for all users with this role
         if role_data.permission_ids is not None:
@@ -769,7 +770,7 @@ class RBACService:
 
         for user_role in user_roles:
             # Check expiration
-            if user_role.expires_at and user_role.expires_at < datetime.utcnow():
+            if user_role.expires_at and user_role.expires_at < tz_now():
                 continue
 
             # Get permissions from role

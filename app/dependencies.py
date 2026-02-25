@@ -11,6 +11,7 @@ from typing import Callable, Optional
 from uuid import UUID
 from dataclasses import dataclass
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.database import get_db
 from app.config import settings
@@ -298,7 +299,7 @@ async def log_blocked_access_audit(
             "tenant_status": tenant_status,
             "action_attempted": action_attempted or request_path,
             "request_path": request_path,
-            "blocked_at": datetime.utcnow().isoformat(),
+            "blocked_at": tz_now().isoformat(),
             "reason": f"Access denied due to tenant status: {tenant_status}",
         }
 
@@ -321,7 +322,7 @@ async def log_blocked_access_audit(
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -1081,7 +1082,7 @@ async def log_permission_denied_audit(
         details = {
             "permission_required": permission,
             "request_path": request_path,
-            "denied_at": datetime.utcnow().isoformat(),
+            "denied_at": tz_now().isoformat(),
             "reason": f"User lacks required permission: {permission}",
         }
 
@@ -1102,7 +1103,7 @@ async def log_permission_denied_audit(
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()

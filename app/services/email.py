@@ -8,6 +8,7 @@ import string
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Tuple
 from uuid import UUID
 import logging
@@ -60,7 +61,7 @@ class EmailVerificationService:
             email=email_lower,
             otp_code=otp,
             full_name=full_name,
-            expires_at=datetime.utcnow() + timedelta(minutes=expires_minutes),
+            expires_at=tz_now() + timedelta(minutes=expires_minutes),
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -97,7 +98,7 @@ class EmailVerificationService:
             return False, "No verification code found. Please request a new code."
 
         # Check if expired
-        if datetime.utcnow() > verification.expires_at:
+        if tz_now() > verification.expires_at:
             verification.is_expired = True
             await self.db.commit()
             return False, "Verification code has expired. Please request a new code."
@@ -117,7 +118,7 @@ class EmailVerificationService:
 
         # Success - mark as verified
         verification.is_verified = True
-        verification.verified_at = datetime.utcnow()
+        verification.verified_at = tz_now()
         await self.db.commit()
 
         logger.info(f"Email verified successfully: {email_lower}")
@@ -140,14 +141,14 @@ class EmailVerificationService:
             select(EmailVerification).where(
                 EmailVerification.email == email_lower,
                 EmailVerification.is_verified == True,
-                EmailVerification.verified_at >= datetime.utcnow() - timedelta(days=7),
+                EmailVerification.verified_at >= tz_now() - timedelta(days=7),
             ).order_by(EmailVerification.verified_at.desc()).limit(1)
         )
         return result.scalar_one_or_none() is not None
 
     async def cleanup_expired(self, days: int = 7) -> int:
         """Delete verification records older than specified days"""
-        cutoff = datetime.utcnow() - timedelta(days=days)
+        cutoff = tz_now() - timedelta(days=days)
         result = await self.db.execute(
             delete(EmailVerification).where(
                 EmailVerification.created_at < cutoff
@@ -636,7 +637,7 @@ async def send_password_reset_otp(
             otp_code=otp,
             verification_type='password_reset',
             full_name=full_name,
-            expires_at=datetime.utcnow() + timedelta(minutes=10),
+            expires_at=tz_now() + timedelta(minutes=10),
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -687,7 +688,7 @@ async def verify_password_reset_otp(
         return False, "No password reset code found. Please request a new code."
 
     # Check if expired
-    if datetime.utcnow() > verification.expires_at:
+    if tz_now() > verification.expires_at:
         verification.is_expired = True
         await db.commit()
         return False, "Verification code has expired. Please request a new code."
@@ -707,7 +708,7 @@ async def verify_password_reset_otp(
 
     # Success - mark as verified
     verification.is_verified = True
-    verification.verified_at = datetime.utcnow()
+    verification.verified_at = tz_now()
     await db.commit()
 
     logger.info(f"Password reset OTP verified successfully: {email_lower}")
@@ -726,7 +727,7 @@ def store_otp(email: str, otp: str, expires_minutes: int = 10) -> None:
     """Store OTP with expiry time (DEPRECATED - use database)"""
     otp_storage[email.lower()] = {
         "otp": otp,
-        "expires_at": datetime.utcnow() + timedelta(minutes=expires_minutes),
+        "expires_at": tz_now() + timedelta(minutes=expires_minutes),
         "attempts": 0
     }
 
@@ -744,7 +745,7 @@ def verify_otp(email: str, otp: str) -> Tuple[bool, str]:
     stored = otp_storage[email_lower]
 
     # Check if expired
-    if datetime.utcnow() > stored["expires_at"]:
+    if tz_now() > stored["expires_at"]:
         del otp_storage[email_lower]
         return False, "Verification code has expired. Please request a new code."
 
@@ -1182,7 +1183,7 @@ def send_activation_failure_alert(
     Returns (success, message)
     """
     if not timestamp:
-        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        timestamp = tz_now().strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Development mode
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:

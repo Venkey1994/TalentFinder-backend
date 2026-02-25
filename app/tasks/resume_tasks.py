@@ -7,6 +7,7 @@ import json
 import hashlib
 import time
 from datetime import datetime
+from app.utils.tz import tz_now
 from uuid import UUID, uuid4
 from typing import Optional
 
@@ -1010,7 +1011,7 @@ def update_batch_counts(db: Session, batch_id: str):
     # Batch is complete when no pending tasks AND no versioned items waiting for resolution
     if pending == 0 and versioned == 0:
         batch.status = "completed"
-        batch.completed_at = datetime.utcnow()
+        batch.completed_at = tz_now()
 
     db.commit()
 

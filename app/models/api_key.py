@@ -5,6 +5,7 @@ Stores API keys for tenant access
 from sqlalchemy import Column, String, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.models.tenant_user import TenantBase
@@ -26,7 +27,7 @@ class ApiKey(TenantBase):
     last_used_at = Column(DateTime, nullable=True)
     created_by = Column(UUID(as_uuid=True), nullable=True)  # User who created the key
     expires_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     def to_dict(self):
         """Convert to dictionary for API response"""

@@ -3,6 +3,7 @@ Notification Service - Business logic for notifications
 """
 import json
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
 from sqlalchemy import text, and_, or_, desc
@@ -37,7 +38,7 @@ class NotificationService:
 
     def _format_time_ago(self, created_at: datetime) -> str:
         """Convert datetime to human-readable time ago string"""
-        now = datetime.utcnow()
+        now = tz_now()
         if created_at.tzinfo:
             # Remove timezone for comparison
             created_at = created_at.replace(tzinfo=None)
@@ -216,7 +217,7 @@ class NotificationService:
         days: int = 30,
     ) -> bool:
         """Check if a notification with this title was created recently."""
-        cutoff = datetime.utcnow() - timedelta(days=days)
+        cutoff = tz_now() - timedelta(days=days)
         result = await self.db.execute(
             text("""
                 SELECT id FROM notifications
@@ -237,7 +238,7 @@ class NotificationService:
         """Check subscription/quota status and create notifications as needed.
         Returns list of created notifications with type and id."""
         created: List[Dict[str, str]] = []
-        now = datetime.utcnow()
+        now = tz_now()
 
         plan_label = "free trial" if request.is_trial else (request.plan_name or "plan")
 

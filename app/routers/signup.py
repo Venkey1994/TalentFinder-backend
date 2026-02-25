@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Union, Tuple
 from pydantic import BaseModel, EmailStr, model_validator
 import httpx
@@ -250,7 +251,7 @@ async def register_tenant(
         payment_method_id=payload.payment_method_id,
         ip_address=client_ip,
         user_agent=user_agent,
-        expires_at=datetime.utcnow() + timedelta(hours=24),
+        expires_at=tz_now() + timedelta(hours=24),
     )
     db.add(pending_reg)
     await db.commit()
@@ -792,7 +793,7 @@ async def complete_registration(
                                             break
 
                             if plan_data:
-                                now = datetime.utcnow()
+                                now = tz_now()
                                 total_amount = int(plan_data.get("base_price", 0))
 
                                 # Update company_settings with selected plan (payment pending)
@@ -1238,7 +1239,7 @@ async def process_signup_payment(
             )
             raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found. Please select a valid plan.")
 
-        now = datetime.utcnow()
+        now = tz_now()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
         invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
         total_amount = int(plan_data.get("base_price", 0))

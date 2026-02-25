@@ -3,6 +3,7 @@ Resume Scoring Service
 Updated to match existing database schema
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -423,7 +424,7 @@ class ScoringService:
         # Row 3: Export timestamp
         ws['A3'] = "Exported:"
         ws['A3'].font = Font(bold=True)
-        ws['B3'] = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
+        ws['B3'] = tz_now().strftime('%Y-%m-%d %H:%M UTC')
         ws.merge_cells('B3:F3')
 
         # Row 4: Total candidates
