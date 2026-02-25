@@ -203,6 +203,31 @@ class MessageHandler:
         print("[Turn] User ended speaking turn")
         await self.audio_queue.put(None)
 
+    async def run_text_pipeline(self, text: str) -> None:
+        """Run LLM -> TTS for manually typed candidate text — skips ASR entirely."""
+        print(f"[TextInput] '{text[:80]}'")
+        self.session.reset_cancel()
+        self.transcript_queue = asyncio.Queue()
+        self.llm_queue = asyncio.Queue()
+
+        # Show typed text in frontend transcript (same as ASR result)
+        await self.send_json({"type": "transcript", "text": text, "is_final": True})
+
+        # Inject directly as final transcript
+        await self.transcript_queue.put({"text": text, "is_final": True})
+        await self.transcript_queue.put({"done": True})
+
+        llm_task = asyncio.create_task(self._process_llm())
+        tts_task = asyncio.create_task(self._process_tts())
+
+        self.session.llm_task = llm_task
+        self.session.tts_task = tts_task
+
+        try:
+            await asyncio.gather(llm_task, tts_task)
+        except asyncio.CancelledError:
+            pass
+
     async def handle_interrupt(self) -> None:
         self.session.cancel_generation()
         self.session.is_ai_speaking = False

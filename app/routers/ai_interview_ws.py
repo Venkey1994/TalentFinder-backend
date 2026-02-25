@@ -310,6 +310,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         await asyncio.sleep(2)
                         break
 
+                elif msg_type == "text_input":
+                    text = data.get("text", "").strip()
+                    if text:
+                        await handler.run_text_pipeline(text)
+                        if session.closing_initiated:
+                            await asyncio.sleep(2)
+                            break
+
                 elif msg_type == "end_interview":
                     if not session.closing_initiated:
                         await handler.handle_end_interview()
