@@ -5215,7 +5215,9 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 severity = "high"
             elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 severity = "high"
-            elif event.event_type in ["voice_detected"]:
+            elif event.event_type in ["face_missing"]:
+                severity = "high"
+            elif event.event_type in ["voice_detected", "fullscreen_exit", "gaze_away"]:
                 severity = "medium"
             elif event.event_type in ["tab_switch", "window_blur"]:
                 severity = "low"
@@ -5273,7 +5275,8 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             # New proctoring events
-            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces"]:
+            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces",
+                                      "face_missing", "gaze_away"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,
