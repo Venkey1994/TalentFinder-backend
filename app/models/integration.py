@@ -5,6 +5,7 @@ Stores third-party integration configurations for tenants
 from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.models.tenant_user import TenantBase
@@ -28,8 +29,8 @@ class Integration(TenantBase):
     config = Column(JSONB, default={})  # Integration-specific configuration
     connected_at = Column(DateTime, nullable=True)
     connected_by = Column(UUID(as_uuid=True), nullable=True)  # User who connected
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     def to_dict(self):
         """Convert to dictionary for API response"""

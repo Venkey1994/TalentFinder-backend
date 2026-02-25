@@ -11,6 +11,7 @@ Provides:
 
 import logging
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 
@@ -168,7 +169,7 @@ class AuditEnforcementService:
             corrected_by_email=approved_by_email,
             approved_by_id=approved_by_id,
             approved_by_email=approved_by_email,
-            approved_at=datetime.utcnow(),
+            approved_at=tz_now(),
             approval_notes=approval_notes,
         )
 
@@ -293,7 +294,7 @@ class AuditEnforcementService:
         days: int = 30,
     ) -> Dict[str, Any]:
         """Get summary of modification attempts for the given period."""
-        start_date = datetime.utcnow() - timedelta(days=days)
+        start_date = tz_now() - timedelta(days=days)
 
         # Count by table
         table_query = (
@@ -334,7 +335,7 @@ class AuditEnforcementService:
             "by_table": by_table,
             "by_operation": by_operation,
             "start_date": start_date.isoformat(),
-            "end_date": datetime.utcnow().isoformat(),
+            "end_date": tz_now().isoformat(),
         }
 
     # =========================================================================
@@ -359,7 +360,7 @@ class AuditEnforcementService:
         Note: Creates a new metadata record. If metadata already exists,
         the new record supersedes the old one (old record is retained).
         """
-        retention_expires_at = datetime.utcnow() + timedelta(days=retention_period_days)
+        retention_expires_at = tz_now() + timedelta(days=retention_period_days)
 
         metadata = ComplianceMetadata(
             record_table=record_table,
@@ -395,7 +396,7 @@ class AuditEnforcementService:
             record_table=record_table,
             record_id=record_id,
             retention_hold=True,
-            retention_hold_reason=f"{hold_reason} (Set by {set_by_email} at {datetime.utcnow().isoformat()})",
+            retention_hold_reason=f"{hold_reason} (Set by {set_by_email} at {tz_now().isoformat()})",
         )
 
         self.db.add(metadata)
@@ -434,7 +435,7 @@ class AuditEnforcementService:
         metadata = ComplianceMetadata(
             record_table=record_table,
             record_id=record_id,
-            last_exported_at=datetime.utcnow(),
+            last_exported_at=tz_now(),
             export_count=(existing.export_count + 1) if existing else 1,
             # Copy over existing flags
             gdpr_applicable=existing.gdpr_applicable if existing else False,
@@ -547,9 +548,9 @@ class AuditEnforcementService:
         Supports GDPR, DPDP (India), CCPA requirements.
         """
         if not start_date:
-            start_date = datetime.utcnow() - timedelta(days=365)
+            start_date = tz_now() - timedelta(days=365)
         if not end_date:
-            end_date = datetime.utcnow()
+            end_date = tz_now()
 
         # Build audit summary
         audit_query = (
@@ -633,7 +634,7 @@ class AuditEnforcementService:
                 "full_audit_trail": True,
                 "corrections_via_new_records": True,
             },
-            "generated_at": datetime.utcnow().isoformat(),
+            "generated_at": tz_now().isoformat(),
         }
 
     async def get_data_subject_records(

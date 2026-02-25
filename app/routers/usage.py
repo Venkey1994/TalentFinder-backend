@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import httpx
 from sqlalchemy import text
 
@@ -658,7 +659,7 @@ async def get_quota_status(
                             # Override RU "used" with actual resume count
                             try:
                                 ru_count_result = await tenant_db.execute(
-                                    text("SELECT COUNT(*) FROM resumes WHERE is_deleted = false")
+                                    text("SELECT COUNT(*) FROM resumes WHERE is_active = true")
                                 )
                                 actual_resume_count = ru_count_result.scalar() or 0
                                 ru_quota = quotas.get("RU")
@@ -688,6 +689,7 @@ async def get_quota_status(
                                         print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}")
                             except Exception as ru_err:
                                 print(f"[USAGE] RU count override failed: {ru_err}")
+                                await tenant_db.rollback()
 
                             # Override max_seats "used" with actual active user count
                             try:
@@ -737,7 +739,7 @@ async def get_quota_status(
                         "status": "success",
                         "data": api_data,
                         "meta": {
-                            "timestamp": datetime.utcnow().isoformat() + "Z",
+                            "timestamp": tz_now().isoformat() + "Z",
                             "source": "admin_api",
                         }
                     }

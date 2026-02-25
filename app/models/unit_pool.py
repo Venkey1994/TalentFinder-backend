@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Bool
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -91,8 +92,8 @@ class TenantUnitPool(Base):
     # Timestamps
     last_consumption_at = Column(DateTime)
     last_adjustment_at = Column(DateTime)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     __table_args__ = (
         # Unique constraint: one pool per unit type per tenant
@@ -159,7 +160,7 @@ class UnitConsumptionLog(Base):
     # Feature-Level Unit Deduction Recording: Link to audit log entry
     audit_log_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # Reference to audit_logs.id
 
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=tz_now, index=True)
 
     __table_args__ = (
         Index('ix_consumption_tenant_date', 'tenant_id', 'created_at'),
@@ -207,7 +208,7 @@ class UnitAdjustmentLog(Base):
     # Request metadata
     ip_address = Column(String(50))
 
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=tz_now, index=True)
 
     __table_args__ = (
         Index('ix_adjustment_tenant_date', 'tenant_id', 'created_at'),
@@ -239,8 +240,8 @@ class UnitPoolSummary(Base):
     # Top consumers (JSONB for flexibility)
     top_users = Column(JSONB)  # [{user_id, user_name, units_consumed}]
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     __table_args__ = (
         Index('ix_summary_tenant_date', 'tenant_id', 'summary_date', unique=True),
@@ -319,7 +320,7 @@ class ManualRefundLog(Base):
     request_id = Column(String(100))  # For request tracing
 
     # Timestamps (immutable - created_at only, no updated_at)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=tz_now, index=True)
 
     __table_args__ = (
         Index('ix_manual_refund_tenant_date', 'tenant_id', 'created_at'),
@@ -355,7 +356,7 @@ class UnitAddon(Base):
     total_amount = Column(Numeric(10, 2))  # Total purchase amount
 
     # Validity period (UN07 AC4: Valid until plan expiry only)
-    valid_from = Column(DateTime, nullable=False, default=datetime.utcnow)
+    valid_from = Column(DateTime, nullable=False, default=tz_now)
     valid_until = Column(DateTime, nullable=False)  # Plan expiry date
     expired_at = Column(DateTime)  # When units actually expired
 
@@ -383,8 +384,8 @@ class UnitAddon(Base):
     invoice_id = Column(String(100))
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now, index=True)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     __table_args__ = (
         Index('ix_addons_tenant_status', 'tenant_id', 'status'),

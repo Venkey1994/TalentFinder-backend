@@ -11,6 +11,7 @@ This service handles:
 from typing import Optional, Dict, List, Tuple
 from uuid import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, and_, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -109,7 +110,7 @@ class UnitPoolService:
             allocation = self.DEFAULT_PLAN_UNITS.get(plan_key, self.DEFAULT_PLAN_UNITS["starter"])
 
         pools = {}
-        now = datetime.utcnow()
+        now = tz_now()
 
         for unit_type_enum in UnitType:
             unit_type = unit_type_enum.value
@@ -221,7 +222,7 @@ class UnitPoolService:
             Dict of unit type to TenantUnitPool
         """
         pools = {}
-        now = datetime.utcnow()
+        now = tz_now()
 
         for unit_type_enum in UnitType:
             unit_type = unit_type_enum.value
@@ -374,7 +375,7 @@ class UnitPoolService:
             Dict of unit type to TenantUnitPool
         """
         pools = {}
-        now = datetime.utcnow()
+        now = tz_now()
 
         for unit_type_enum in UnitType:
             unit_type = unit_type_enum.value
@@ -512,7 +513,7 @@ class UnitPoolService:
             Dict of unit type to expired units count
         """
         expired_counts = {}
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Get all annual pools for this tenant
         result = await self.db.execute(
@@ -608,7 +609,7 @@ class UnitPoolService:
         plan_expiry = tenant_data.subscription_end_date
         if not plan_expiry:
             # Default to 30 days from now if no plan end date
-            plan_expiry = datetime.utcnow() + timedelta(days=30)
+            plan_expiry = tz_now() + timedelta(days=30)
 
         # Calculate total amount if unit price provided
         total_amount = None
@@ -623,7 +624,7 @@ class UnitPoolService:
             status=AddonStatus.PENDING.value,
             unit_price=unit_price,
             total_amount=total_amount,
-            valid_from=datetime.utcnow(),
+            valid_from=tz_now(),
             valid_until=plan_expiry,  # UN07 AC4: Valid until plan expiry
             requested_by=requested_by,
             requested_by_email=requested_by_email,
@@ -697,7 +698,7 @@ class UnitPoolService:
         addon.approved_by_email = approved_by_email
         addon.approved_by_name = approved_by_name
         addon.approval_notes = approval_notes
-        addon.approved_at = datetime.utcnow()
+        addon.approved_at = tz_now()
 
         # UN07 AC3: Add units directly to shared pool
         pool = await self._get_pool(addon.tenant_id, addon.unit_type, for_update=True)
@@ -710,8 +711,8 @@ class UnitPoolService:
         # UN07 AC5: Track add-on units separately
         pool.addon_units_allocated += final_units
         pool.available_units += final_units
-        pool.last_adjustment_at = datetime.utcnow()
-        pool.updated_at = datetime.utcnow()
+        pool.last_adjustment_at = tz_now()
+        pool.updated_at = tz_now()
 
         # Log the add-on adjustment
         await self._log_adjustment(
@@ -746,7 +747,7 @@ class UnitPoolService:
         adjustment_log_id = adjustment_result.scalar_one_or_none()
 
         addon.applied_to_pool = True
-        addon.applied_at = datetime.utcnow()
+        addon.applied_at = tz_now()
         addon.adjustment_log_id = adjustment_log_id
 
         await self.db.commit()
@@ -797,7 +798,7 @@ class UnitPoolService:
         addon.approved_by_email = rejected_by_email
         addon.approved_by_name = rejected_by_name
         addon.approval_notes = rejection_notes  # Reuse field for rejection notes
-        addon.rejected_at = datetime.utcnow()
+        addon.rejected_at = tz_now()
 
         await self.db.commit()
         await self.db.refresh(addon)
@@ -825,7 +826,7 @@ class UnitPoolService:
         from app.models.unit_pool import UnitAddon, AddonStatus
 
         expired_counts = {}
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Find all approved add-ons that have expired
         result = await self.db.execute(
@@ -1013,8 +1014,8 @@ class UnitPoolService:
         # Add units to pool
         pool.available_units += units
         pool.total_adjusted += units
-        pool.last_adjustment_at = datetime.utcnow()
-        pool.updated_at = datetime.utcnow()
+        pool.last_adjustment_at = tz_now()
+        pool.updated_at = tz_now()
 
         balance_after = float(pool.available_units)
 
@@ -1118,7 +1119,7 @@ class UnitPoolService:
 
         # Update acknowledgement (write-once fields)
         refund_log.acknowledgement_status = RefundAcknowledgementStatus.ACKNOWLEDGED.value
-        refund_log.acknowledged_at = datetime.utcnow()
+        refund_log.acknowledged_at = tz_now()
         refund_log.acknowledged_by_user_id = user_id
         refund_log.acknowledged_by_email = user_email
         refund_log.acknowledged_by_name = user_name
@@ -1280,8 +1281,8 @@ class UnitPoolService:
         # Apply correction to pool
         pool.available_units += corrected_units
         pool.total_adjusted += corrected_units
-        pool.last_adjustment_at = datetime.utcnow()
-        pool.updated_at = datetime.utcnow()
+        pool.last_adjustment_at = tz_now()
+        pool.updated_at = tz_now()
 
         balance_after = float(pool.available_units)
 
@@ -1528,8 +1529,8 @@ class UnitPoolService:
         # Step 4: Consume the units
         pool.available_units -= units
         pool.total_consumed += units
-        pool.last_consumption_at = datetime.utcnow()
-        pool.updated_at = datetime.utcnow()
+        pool.last_consumption_at = tz_now()
+        pool.updated_at = tz_now()
 
         # Step 5: Log successful consumption
         await self._log_consumption(
@@ -1581,7 +1582,7 @@ class UnitPoolService:
         balance_before = pool.available_units
         pool.available_units += units
         pool.total_consumed -= units  # Reduce consumption count
-        pool.updated_at = datetime.utcnow()
+        pool.updated_at = tz_now()
 
         # Log the refund
         await self._log_adjustment(
@@ -1624,7 +1625,7 @@ class UnitPoolService:
         Returns:
             Tuple of (balance_before, balance_after)
         """
-        now = datetime.utcnow()
+        now = tz_now()
         pool = await self._get_pool(tenant_id, unit_type, for_update=True)
 
         if pool:
@@ -1744,8 +1745,8 @@ class UnitPoolService:
         # Apply adjustment
         pool.available_units += adjustment
         pool.total_adjusted += adjustment
-        pool.last_adjustment_at = datetime.utcnow()
-        pool.updated_at = datetime.utcnow()
+        pool.last_adjustment_at = tz_now()
+        pool.updated_at = tz_now()
 
         # Ensure non-negative (soft constraint)
         if pool.available_units < 0:
@@ -1812,8 +1813,8 @@ class UnitPoolService:
             adjustment = new_balance - balance_before
             pool.available_units = new_balance
             pool.total_adjusted += adjustment
-            pool.last_adjustment_at = datetime.utcnow()
-            pool.updated_at = datetime.utcnow()
+            pool.last_adjustment_at = tz_now()
+            pool.updated_at = tz_now()
 
         await self._log_adjustment(
             tenant_id=tenant_id,
@@ -2096,9 +2097,9 @@ class UnitPoolService:
         Get aggregated usage summary.
         """
         if not start_date:
-            start_date = datetime.utcnow() - timedelta(days=30)
+            start_date = tz_now() - timedelta(days=30)
         if not end_date:
-            end_date = datetime.utcnow()
+            end_date = tz_now()
 
         # Aggregate consumption by unit type
         query = select(

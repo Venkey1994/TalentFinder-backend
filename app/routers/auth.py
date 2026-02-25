@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing_extensions import Annotated
 
 from app.database import get_db
@@ -199,7 +200,7 @@ async def create_user_session(
             "ip_address": ip_address,
             "location": location,
             "user_agent": user_agent[:500] if user_agent else None,
-            "expires_at": expires_at or (datetime.utcnow() + timedelta(days=30)),
+            "expires_at": expires_at or (tz_now() + timedelta(days=30)),
         })
         await tenant_db.commit()
         print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
@@ -335,7 +336,7 @@ def create_temp_2fa_token(user_id: str, tenant_id: str, email: str, login_respon
     from datetime import datetime, timedelta
     from app.config import settings
 
-    expire = datetime.utcnow() + timedelta(minutes=5)  # 5 minute expiry
+    expire = tz_now() + timedelta(minutes=5)  # 5 minute expiry
     payload = {
         "sub": user_id,
         "tenant_id": tenant_id,
@@ -1115,7 +1116,7 @@ async def get_current_user_info(
             can_api_access=getattr(current_user, 'can_api_access', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
-        created_at=datetime.utcnow(),  # Placeholder
+        created_at=tz_now(),  # Placeholder
         plan_id=plan_id,
         is_trial=is_trial,
         can_upgrade_plan=can_upgrade_plan,

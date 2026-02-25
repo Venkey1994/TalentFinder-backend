@@ -6,6 +6,7 @@ Uses raw SQL to handle varying schemas across different tenant databases
 from typing import Optional, List, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import json
@@ -863,7 +864,7 @@ class TenantUserService:
         print(f"[DEBUG] Role: {role_value}")
 
         user_id = uuid4()
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Build SQL based on which columns exist
         if has_password_col and has_password_hash_col:
@@ -1394,7 +1395,7 @@ class TenantUserService:
             params["permissions"] = json.dumps(current_perms)
 
         set_clauses.append("updated_at = :updated_at")
-        params["updated_at"] = datetime.utcnow()
+        params["updated_at"] = tz_now()
 
         # Capture the current schema BEFORE the commit so we can restore it after.
         # asyncpg can reset search_path when a transaction ends and the underlying

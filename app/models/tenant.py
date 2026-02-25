@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, Integer, DECIMAL, ForeignKey, Da
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -120,8 +121,8 @@ class Tenant(Base):
     reactivated_at = Column(DateTime)
     reactivated_by = Column(UUID(as_uuid=True))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships (optional - remove if tables don't exist)
     # users = relationship("User", back_populates="tenant", cascade="all, delete-orphan")
@@ -149,7 +150,7 @@ class Plan(Base):
     price_monthly = Column(DECIMAL(10, 2))
     price_yearly = Column(DECIMAL(10, 2))
     is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     subscriptions = relationship("Subscription", back_populates="plan")
@@ -162,7 +163,7 @@ class Subscription(Base):
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
     plan_id = Column(UUID(as_uuid=True), ForeignKey("plans.id"), nullable=False)
     status = Column(String(20), nullable=False, default="active")
-    start_date = Column(DateTime, nullable=False, default=datetime.utcnow)
+    start_date = Column(DateTime, nullable=False, default=tz_now)
     end_date = Column(DateTime)
     renewal_date = Column(DateTime)
 
@@ -174,8 +175,8 @@ class Subscription(Base):
     job_postings_used = Column(Integer, default=0)
     storage_used_mb = Column(DECIMAL(10, 2), default=0)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships (removed back_populates to Tenant)
     plan = relationship("Plan", back_populates="subscriptions")

@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, DECIMAL, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.database import Base
@@ -35,7 +36,7 @@ class AITalentMatchSession(Base):
     error_message = Column(Text)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     completed_at = Column(DateTime)
 
     # Relationships
@@ -72,8 +73,8 @@ class AITalentMatchResult(Base):
     status = Column(String(20), default="pending")  # pending, shortlisted, rejected, contacted
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     session = relationship("AITalentMatchSession", back_populates="results")

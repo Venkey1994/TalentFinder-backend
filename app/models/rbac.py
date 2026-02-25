@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Inte
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.database import Base
@@ -25,8 +26,8 @@ class Permission(Base):
     module = Column(String(50), nullable=False)  # e.g., "jd", "resumes", "users"
     action = Column(String(50), nullable=False)  # e.g., "create", "read", "update", "delete"
     is_system = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     role_permissions = relationship("RolePermission", back_populates="permission", cascade="all, delete-orphan")
@@ -53,8 +54,8 @@ class Role(Base):
     priority = Column(Integer, default=0)  # Higher priority = more permissions in conflicts
     parent_role_id = Column(Integer, ForeignKey("roles.id", ondelete="SET NULL"))
     created_by = Column(UUID(as_uuid=True), nullable=True, index=True)  # NULL = seeded role (visible to all), UUID = custom role (visible to creator only)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     role_permissions = relationship("RolePermission", back_populates="role", cascade="all, delete-orphan")
@@ -90,7 +91,7 @@ class RolePermission(Base):
     role_id = Column(Integer, ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
     permission_id = Column(Integer, ForeignKey("permissions.id", ondelete="CASCADE"), nullable=False)
     granted_by = Column(UUID(as_uuid=True))
-    granted_at = Column(DateTime, default=datetime.utcnow)
+    granted_at = Column(DateTime, default=tz_now)
 
     # Relationships
     role = relationship("Role", back_populates="role_permissions")
@@ -113,7 +114,7 @@ class UserRole(Base):
     user_id = Column(UUID(as_uuid=True), nullable=False)
     role_id = Column(Integer, ForeignKey("roles.id", ondelete="CASCADE"), nullable=False)
     assigned_by = Column(UUID(as_uuid=True))
-    assigned_at = Column(DateTime, default=datetime.utcnow)
+    assigned_at = Column(DateTime, default=tz_now)
     expires_at = Column(DateTime)  # Optional expiration for temporary role assignments
     is_active = Column(Boolean, default=True)
 

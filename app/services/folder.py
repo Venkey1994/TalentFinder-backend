@@ -2,6 +2,7 @@
 Folder Service
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -234,7 +235,7 @@ class FolderService:
 
         # Generate ID in Python to avoid refresh issues
         folder_id = uuid_module.uuid4()
-        now = datetime.utcnow()
+        now = tz_now()
         folder = Folder(
             id=folder_id,
             tenant_id=tenant_id,

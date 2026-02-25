@@ -5,6 +5,7 @@ Stores OTP codes for email verification during signup
 from sqlalchemy import Column, String, Integer, DateTime, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 import uuid
 
 from app.database import Base
@@ -27,7 +28,7 @@ class EmailVerification(Base):
     is_expired = Column(Boolean, default=False)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     expires_at = Column(DateTime, nullable=False)
     verified_at = Column(DateTime, nullable=True)
 
@@ -40,7 +41,7 @@ class EmailVerification(Base):
         """Check if OTP is still valid (not expired and attempts not exceeded)"""
         if self.is_expired or self.is_verified:
             return False
-        if datetime.utcnow() > self.expires_at:
+        if tz_now() > self.expires_at:
             return False
         if self.attempts >= self.max_attempts:
             return False

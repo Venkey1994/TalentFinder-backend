@@ -2,6 +2,7 @@
 AI Interview Service
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -455,7 +456,7 @@ class AIInterviewService:
         if interview.config_id is None:
             interview.version = (interview.version or 1) + 1
 
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
         await self.db.commit()
 
         # Create version history for config-level records
@@ -494,7 +495,7 @@ class AIInterviewService:
                 candidate_email=candidate.get("email", candidate.get("candidate_email", "")),
                 sent_by=user_id,
                 email_sent=True,
-                email_sent_at=datetime.utcnow(),
+                email_sent_at=tz_now(),
             )
             self.db.add(invitation)
             invitations.append(invitation)
@@ -553,10 +554,10 @@ class AIInterviewService:
         interview.consent_biometric = consent_data.get("consent_biometric", False)
         interview.consent_ai_analysis = consent_data.get("consent_ai_analysis", False)
         interview.consent_terms = consent_data.get("consent_terms", False)
-        interview.consent_accepted_at = datetime.utcnow()
+        interview.consent_accepted_at = tz_now()
         interview.consent_ip = consent_data.get("consent_ip")
         interview.status = AIInterviewStatus.SYSTEM_CHECK
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
 
         await self.db.commit()
         return interview
@@ -590,7 +591,7 @@ class AIInterviewService:
 
         interview.system_check_passed = all_passed
         interview.system_check_results = check_data
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
 
         await self.db.commit()
         return interview
@@ -619,8 +620,8 @@ class AIInterviewService:
             raise ValueError("Cannot start interview: system check has not passed")
 
         interview.status = AIInterviewStatus.IN_PROGRESS
-        interview.started_at = datetime.utcnow()
-        interview.updated_at = datetime.utcnow()
+        interview.started_at = tz_now()
+        interview.updated_at = tz_now()
 
         await self.db.commit()
         logger.info(f"[START-INTERVIEW] Interview {interview_id} started successfully")
@@ -641,12 +642,12 @@ class AIInterviewService:
             raise ValueError(f"Cannot complete interview: interview is in '{interview.status.value}' state")
 
         interview.status = AIInterviewStatus.COMPLETED
-        interview.completed_at = datetime.utcnow()
+        interview.completed_at = tz_now()
         if score is not None:
             interview.score = Decimal(str(score))
         if ai_evaluation is not None:
             interview.ai_evaluation = ai_evaluation
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
 
         await self.db.commit()
         return interview
@@ -664,7 +665,7 @@ class AIInterviewService:
             raise ValueError(f"Cannot cancel interview: interview is in '{interview.status.value}' state")
 
         interview.status = AIInterviewStatus.CANCELLED
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
 
         await self.db.commit()
         return interview
@@ -694,7 +695,7 @@ class AIInterviewService:
             if value is not None and hasattr(settings, key):
                 setattr(settings, key, value)
 
-        settings.updated_at = datetime.utcnow()
+        settings.updated_at = tz_now()
         await self.db.commit()
         return settings
 
@@ -836,7 +837,7 @@ class AIInterviewService:
 
         interview.status = AIInterviewStatus.PUBLISHED
         interview.version = (interview.version or 1) + 1
-        interview.updated_at = datetime.utcnow()
+        interview.updated_at = tz_now()
         await self.db.commit()
 
         await self._create_version_history(interview, None, "Config published")
@@ -1196,7 +1197,7 @@ class AIInterviewService:
 
         config.status = AIInterviewStatus.ARCHIVED
         config.version = (config.version or 1) + 1
-        config.updated_at = datetime.utcnow()
+        config.updated_at = tz_now()
         await self.db.commit()
 
         await self._create_version_history(config, None, "Config archived")
@@ -1218,7 +1219,7 @@ class AIInterviewService:
 
         config.status = AIInterviewStatus.DRAFT
         config.version = (config.version or 1) + 1
-        config.updated_at = datetime.utcnow()
+        config.updated_at = tz_now()
         await self.db.commit()
 
         await self._create_version_history(config, None, "Config unarchived (restored to draft)")

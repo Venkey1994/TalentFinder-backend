@@ -15,6 +15,7 @@ from typing import Optional, Dict, Any, List
 from enum import Enum
 from uuid import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import httpx
@@ -149,7 +150,7 @@ class UsageTrackingService:
         quota_limit = row[1]
 
         # Get usage count (for current billing period - last 30 days)
-        period_start = datetime.utcnow() - timedelta(days=30)
+        period_start = tz_now() - timedelta(days=30)
         used = await self.get_usage_count(tenant_id, quota_type, period_start)
 
         # Calculate remaining (-1 means unlimited)
@@ -270,7 +271,7 @@ class UsageTrackingService:
                 "resource_id": resource_id,
                 "user_id": user_id,
                 "metadata": metadata_json,
-                "created_at": datetime.utcnow()
+                "created_at": tz_now()
             }
 
             try:

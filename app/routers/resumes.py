@@ -4,6 +4,7 @@ Resume Router
 import hashlib
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request, Body
+from app.utils.tz import tz_now
 
 logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2322,7 +2323,7 @@ async def archive_resume(
 
     # Update archive status
     resume.is_archived = is_archived
-    resume.archived_at = datetime.utcnow() if is_archived else None
+    resume.archived_at = tz_now() if is_archived else None
     await db.commit()
 
     action = "archived" if is_archived else "unarchived"

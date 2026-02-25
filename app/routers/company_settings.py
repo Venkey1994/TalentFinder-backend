@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Union
 from pydantic import BaseModel
 from uuid import UUID
@@ -336,7 +337,7 @@ async def get_company_settings(
                         subscription_status=subscription_status,
                         plan_start_date=row[5],
                         plan_expiry_date=row[6],
-                        last_synced_at=datetime.utcnow(),
+                        last_synced_at=tz_now(),
                         status=row[8] or "trial",
                         max_seats=features.get("MAX_SEATS", 5),
                         max_jobs=features.get("MAX_JOBS", 1),
@@ -409,7 +410,7 @@ async def get_company_settings(
                 trial_days = trial_settings.get("trial_days", 15)
 
                 # Create default settings with free trial values
-                trial_end = datetime.utcnow() + timedelta(days=trial_days)
+                trial_end = tz_now() + timedelta(days=trial_days)
                 insert_sql = text("""
                     INSERT INTO company_settings (
                         tenant_id, current_plan_name, subscription_status, status,
@@ -838,7 +839,7 @@ async def update_payment_status(
             elif payment_data.payment_status == "failed":
                 # Payment failed - check if trial is still valid
                 trial_end = current[3]
-                now = datetime.utcnow()
+                now = tz_now()
 
                 if trial_end and trial_end > now:
                     # Trial still valid - continue with trial

@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Enum
 from sqlalchemy.dialects.postgresql import UUID, ENUM as PG_ENUM
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -141,8 +142,8 @@ class User(Base):
     can_view_dashboard = Column(Boolean, default=True)  # Default enabled for all users
     can_view_support = Column(Boolean, default=True)    # Default enabled for all users
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     @property
     def permissions(self):
@@ -450,7 +451,7 @@ class UserSession(Base):
     device_info = Column(Text)
     ip_address = Column(String(50))
     expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     user = relationship("User", back_populates="sessions")

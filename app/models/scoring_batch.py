@@ -4,6 +4,7 @@ For tracking async bulk resume scoring jobs via Celery
 """
 from uuid import uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Text, Enum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
@@ -47,7 +48,7 @@ class ScoringBatch(Base):
     status = Column(String(50), default="pending")
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
 
@@ -78,7 +79,7 @@ class ScoringBatchItem(Base):
     celery_task_id = Column(String(255), nullable=True)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
 

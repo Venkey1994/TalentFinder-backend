@@ -4,6 +4,7 @@ Audit Log Model
 from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -311,7 +312,7 @@ class AuditLog(Base):
     units_consumed = Column(Integer, default=0)
     unit_type = Column(String(50))  # resume_scoring, assessment
 
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=tz_now)
 
 
 # =============================================================================
@@ -359,7 +360,7 @@ class AuditModificationAttempt(Base):
     details = Column(JSONB, default={})
 
     # Timestamp (immutable)
-    attempted_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    attempted_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
 class AuditCorrection(Base):
@@ -410,7 +411,7 @@ class AuditCorrection(Base):
     approval_notes = Column(Text)
 
     # Timestamp (immutable - no updated_at)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
 class ComplianceMetadata(Base):
@@ -449,4 +450,4 @@ class ComplianceMetadata(Base):
     export_count = Column(Integer, default=0)
 
     # Timestamp (immutable)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)

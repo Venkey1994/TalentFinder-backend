@@ -404,7 +404,7 @@ async def log_scoring_attempt(
                 "audit_log_id": audit_log_id,
                 "match_result": match_result,
                 "resume_version": resume_version,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -487,7 +487,7 @@ async def log_abandoned_action(
                 "job_description_id": job_description_id,
                 "candidate_id": candidate_id,
                 "failure_reason": reason or "User abandoned action",
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -565,7 +565,7 @@ async def log_interrupted_action(
                 "job_description_id": job_description_id,
                 "candidate_id": candidate_id,
                 "failure_reason": reason or "Action interrupted",
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -795,7 +795,7 @@ async def log_assessment_attempt(
                 "entity_id": attempt_id,
                 "entity_name": f"Assessment {assessment_id} - {mask_email(candidate_email)} ({completion_percentage}% complete)",  # ✅ GDPR: Masked
                 "failure_reason": error_message,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -835,6 +835,7 @@ async def log_scoring_log_access(
     """
     try:
         from datetime import datetime
+from app.utils.tz import tz_now
         from sqlalchemy import text
         import json
 
@@ -863,7 +864,7 @@ async def log_scoring_log_access(
                 "user_id": user_id,
                 "reason": f"Scoring log {action}",
                 "notes": json.dumps(details),
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()

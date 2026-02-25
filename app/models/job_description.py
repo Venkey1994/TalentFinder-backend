@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -108,8 +109,8 @@ class JobDescription(Base):
     embedding_created_at = Column(DateTime, nullable=True)
     embedding_text_hash = Column(String(64), nullable=True)  # SHA256 hash of text used for embedding
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     # tenant relationship removed for multi-db
@@ -133,7 +134,7 @@ class JDLocation(Base):
     radius_km = Column(Integer, nullable=True)
     is_required = Column(Boolean, default=False)
     is_primary = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
 
 class JDVersion(Base):
@@ -150,7 +151,7 @@ class JDVersion(Base):
     # Version Info
     version_number = Column(Integer, nullable=False)
     published_by = Column(UUID(as_uuid=True), nullable=False)
-    published_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    published_at = Column(DateTime, nullable=False, default=tz_now)
 
     # Snapshot of all JD fields at time of publish
     title = Column(String(255), nullable=False)
@@ -190,4 +191,4 @@ class JDVersion(Base):
     locations_snapshot = Column(JSONB, default=[])
 
     # Metadata
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)

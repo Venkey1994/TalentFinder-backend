@@ -5,6 +5,7 @@ All dispute data is stored and managed by the Control Plane Admin API.
 from typing import Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import httpx
 import logging
 
@@ -61,7 +62,7 @@ class DisputeService:
             "units_to_refund": units_to_refund,
             "reason": reason,
             "description": description,
-            "requested_at": datetime.utcnow().isoformat() + "Z",
+            "requested_at": tz_now().isoformat() + "Z",
             "requested_by": requested_by,
         }
         if audit_trail:

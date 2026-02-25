@@ -3,6 +3,7 @@ Tenant Lifecycle Service (PS03)
 Handles tenant creation, activation, suspension, expiry, and reactivation.
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, Tuple
 from uuid import UUID, uuid4
 import json
@@ -82,11 +83,11 @@ class TenantLifecycleService:
                 """),
                 {
                     "status": TenantStatus.SUSPENDED.value,
-                    "suspended_at": datetime.utcnow(),
+                    "suspended_at": tz_now(),
                     "suspended_by": str(suspended_by),
                     "reason": reason.value,
                     "notes": notes,
-                    "now": datetime.utcnow(),
+                    "now": tz_now(),
                     "tenant_id": str(tenant_id),
                 }
             )
@@ -160,9 +161,9 @@ class TenantLifecycleService:
                 """),
                 {
                     "status": TenantStatus.ACTIVE.value,
-                    "unsuspended_at": datetime.utcnow(),
+                    "unsuspended_at": tz_now(),
                     "unsuspended_by": str(unsuspended_by),
-                    "now": datetime.utcnow(),
+                    "now": tz_now(),
                     "tenant_id": str(tenant_id),
                 }
             )
@@ -236,8 +237,8 @@ class TenantLifecycleService:
                 """),
                 {
                     "status": TenantStatus.EXPIRED.value,
-                    "expired_at": datetime.utcnow(),
-                    "now": datetime.utcnow(),
+                    "expired_at": tz_now(),
+                    "now": tz_now(),
                     "tenant_id": str(tenant_id),
                 }
             )
@@ -328,9 +329,9 @@ class TenantLifecycleService:
                 """),
                 {
                     "status": TenantStatus.ACTIVE.value,
-                    "reactivated_at": datetime.utcnow(),
+                    "reactivated_at": tz_now(),
                     "reactivated_by": str(reactivated_by),
-                    "now": datetime.utcnow(),
+                    "now": tz_now(),
                     "tenant_id": str(tenant_id),
                 }
             )
@@ -430,7 +431,7 @@ class TenantLifecycleService:
                             updated_at = :now
                         WHERE id = :tenant_id
                     """),
-                    {"now": datetime.utcnow(), "tenant_id": str(tenant_id)}
+                    {"now": tz_now(), "tenant_id": str(tenant_id)}
                 )
                 await self.db.commit()
 
@@ -484,18 +485,18 @@ class TenantLifecycleService:
             for row in expiring_tenants:
                 tenant_id, name, status, expiry_date, warning_sent_at = row
 
-                if expiry_date <= datetime.utcnow():
+                if expiry_date <= tz_now():
                     # Plan has expired - mark tenant as expired
                     success, _ = await self.expire_tenant(UUID(str(tenant_id)))
                     if success:
                         summary["tenants_expired"] += 1
                 else:
                     # Calculate days remaining
-                    days_remaining = (expiry_date - datetime.utcnow()).days
+                    days_remaining = (expiry_date - tz_now()).days
 
                     # Send warning if not sent recently for this threshold
                     if days_remaining in warning_days:
-                        if not warning_sent_at or (datetime.utcnow() - warning_sent_at).days >= 1:
+                        if not warning_sent_at or (tz_now() - warning_sent_at).days >= 1:
                             success, _ = await self.send_expiry_warning(
                                 UUID(str(tenant_id)),
                                 days_remaining
@@ -589,7 +590,7 @@ class TenantLifecycleService:
         try:
             audit_details = {
                 "event": action,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": tz_now().isoformat(),
                 **(details or {})
             }
 
@@ -614,7 +615,7 @@ class TenantLifecycleService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()

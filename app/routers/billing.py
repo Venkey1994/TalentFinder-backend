@@ -10,6 +10,7 @@ from typing import Optional, List
 from uuid import UUID
 from pydantic import BaseModel
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import httpx
 
@@ -442,7 +443,7 @@ async def store_billing_transaction(
     Returns the generated transaction ID.
     """
     txn_id = transaction_id or f"txn_{uuid.uuid4().hex[:16]}"
-    now = datetime.utcnow()
+    now = tz_now()
 
     await tenant_db.execute(
         text("""
