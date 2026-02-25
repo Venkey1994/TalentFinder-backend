@@ -760,6 +760,20 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_bulk_operations": get_bool('can_bulk_operations'),
             "can_export": get_bool('can_export'),
             "can_api_access": get_bool('can_api_access'),
+
+            # Granular billing section view permissions
+            "can_view_current_plan": get_bool('can_view_current_plan'),
+            "can_view_payment_methods": get_bool('can_view_payment_methods'),
+            "can_view_billing_history": get_bool('can_view_billing_history'),
+            "can_view_refund_history": get_bool('can_view_refund_history'),
+            "can_view_dispute_history": get_bool('can_view_dispute_history'),
+
+            # Granular settings section view permissions
+            "can_view_general_settings": get_bool('can_view_general_settings'),
+            "can_view_permissions_roles": get_bool('can_view_permissions_roles'),
+            "can_view_api_management": get_bool('can_view_api_management'),
+            "can_view_branding": get_bool('can_view_branding'),
+            "can_view_security_settings": get_bool('can_view_security_settings'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -2377,8 +2391,7 @@ async def create_user(
         import secrets, string as _string
         alphabet = _string.ascii_letters + _string.digits + "!@#$%"
         request.password = ''.join(secrets.choice(alphabet) for _ in range(12))
-        # Flag must_reset_password atomically in the INSERT (via create_user)
-        request.must_reset_password = True
+        # No forced reset — user logs in with temp password and changes via Settings
 
     temp_password_plain = request.password  # keep plain copy for invite email before hashing
 

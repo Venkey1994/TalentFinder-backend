@@ -704,7 +704,7 @@ async def change_password(
             # Hash new password
             new_password_hash = auth_service.hash_password(request.new_password)
 
-            # Update password in tenants table
+            # Update password in tenants table (landlord DB)
             update_sql = text("""
                 UPDATE tenants
                 SET password = :password, updated_at = CURRENT_TIMESTAMP
@@ -715,6 +715,25 @@ async def change_password(
                 "tenant_id": current_user.tenant_id
             })
             await db.commit()
+
+            # Also update the users table in tenant DB so subdomain login works
+            if current_user.database_name:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        schema_name=current_user.schema_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        isolation_type=current_user.isolation_type or "SCHEMA"
+                    ) as tenant_db:
+                        pwd_column = await _detect_password_column(tenant_db, current_user.schema_name)
+                        await tenant_db.execute(
+                            text(f"UPDATE users SET {pwd_column} = :password, updated_at = CURRENT_TIMESTAMP WHERE id = :user_id"),
+                            {"password": new_password_hash, "user_id": current_user.id}
+                        )
+                        await tenant_db.commit()
+                except Exception as e:
+                    print(f"[DEBUG] Error updating tenant admin password in users table (non-critical): {e}")
 
             # Invalidate all sessions for tenant admin (sessions are in tenant DB)
             if current_user.database_name:

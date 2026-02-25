@@ -124,6 +124,18 @@ class User(Base):
     can_view_usage_granular = Column(Boolean, default=False)  # Separate from legacy
     can_manage_usage = Column(Boolean, default=False)
 
+    # Granular Billing/Settings View Permissions
+    can_view_current_plan = Column(Boolean, default=False)
+    can_view_payment_methods = Column(Boolean, default=False)
+    can_view_billing_history = Column(Boolean, default=False)
+    can_view_refund_history = Column(Boolean, default=False)
+    can_view_dispute_history = Column(Boolean, default=False)
+    can_view_general_settings = Column(Boolean, default=False)
+    can_view_permissions_roles = Column(Boolean, default=False)
+    can_view_api_management = Column(Boolean, default=False)
+    can_view_branding = Column(Boolean, default=False)
+    can_view_security_settings = Column(Boolean, default=False)
+
     # ========================================================================
     # FEATURE FLAGS - Control access to advanced features
     # ========================================================================
@@ -222,6 +234,18 @@ class User(Base):
             # Usage & Quotas
             'can_view_usage_granular': self.can_view_usage_granular,
             'can_manage_usage': self.can_manage_usage,
+
+            # Granular Billing/Settings View Permissions
+            'can_view_current_plan': self.can_view_current_plan,
+            'can_view_payment_methods': self.can_view_payment_methods,
+            'can_view_billing_history': self.can_view_billing_history,
+            'can_view_refund_history': self.can_view_refund_history,
+            'can_view_dispute_history': self.can_view_dispute_history,
+            'can_view_general_settings': self.can_view_general_settings,
+            'can_view_permissions_roles': self.can_view_permissions_roles,
+            'can_view_api_management': self.can_view_api_management,
+            'can_view_branding': self.can_view_branding,
+            'can_view_security_settings': self.can_view_security_settings,
 
             # ========== Feature Flags ==========
             'can_view_scoring': self.can_view_scoring,
@@ -323,6 +347,18 @@ class User(Base):
             self.can_view_usage_granular = True
             self.can_manage_usage = True
 
+            # Granular Billing/Settings View Permissions
+            self.can_view_current_plan = True
+            self.can_view_payment_methods = True
+            self.can_view_billing_history = True
+            self.can_view_refund_history = True
+            self.can_view_dispute_history = True
+            self.can_view_general_settings = True
+            self.can_view_permissions_roles = True
+            self.can_view_api_management = True
+            self.can_view_branding = True
+            self.can_view_security_settings = True
+
             # Feature Flags - ALL TRUE for tenant admin
             self.can_view_scoring = True
             self.can_run_scoring = True
@@ -420,6 +456,18 @@ class User(Base):
         # Usage & Quotas
         self.can_view_usage_granular = False
         self.can_manage_usage = False
+
+        # Granular Billing/Settings View Permissions
+        self.can_view_current_plan = False
+        self.can_view_payment_methods = False
+        self.can_view_billing_history = False
+        self.can_view_refund_history = False
+        self.can_view_dispute_history = False
+        self.can_view_general_settings = False
+        self.can_view_permissions_roles = False
+        self.can_view_api_management = False
+        self.can_view_branding = False
+        self.can_view_security_settings = False
 
         # ========== Feature Flags ==========
         self.can_view_scoring = False
