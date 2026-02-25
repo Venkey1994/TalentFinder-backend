@@ -436,6 +436,14 @@ async def purchase_addon(
 
             payment_ref = request.razorpay_payment_id
 
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(request.razorpay_payment_id)
+                print(f"[ADDON-PURCHASE] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[ADDON-PURCHASE] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
+
             purchase_payload = {
                 "purchases": [
                     {
@@ -444,7 +452,14 @@ async def purchase_addon(
                     }
                 ],
                 "payment_reference": payment_ref,
-                "source": "PURCHASE"
+                "source": "PURCHASE",
+                "payment_method": "razorpay",
+                "payment_status": "captured",
+                "razorpay_payment_id": payment_ref,
+                "razorpay_order_id": request.razorpay_order_id,
+                "razorpay_payment_details": razorpay_payment_details,
+                "payment_amount": total_price,
+                "payment_currency": "INR",
             }
 
             print(f"[ADDON-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")
@@ -939,6 +954,14 @@ async def purchase_seats(
 
             payment_ref = request.razorpay_payment_id
 
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(request.razorpay_payment_id)
+                print(f"[SEAT-PURCHASE] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[SEAT-PURCHASE] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
+
             purchase_payload = {
                 "purchases": [
                     {
@@ -947,7 +970,13 @@ async def purchase_seats(
                     }
                 ],
                 "payment_reference": payment_ref,
-                "source": "PURCHASE"
+                "source": "PURCHASE",
+                "payment_method": "razorpay",
+                "payment_status": "captured",
+                "razorpay_payment_id": payment_ref,
+                "razorpay_order_id": request.razorpay_order_id,
+                "razorpay_payment_details": razorpay_payment_details,
+                "payment_currency": "INR",
             }
 
             print(f"[SEAT-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")

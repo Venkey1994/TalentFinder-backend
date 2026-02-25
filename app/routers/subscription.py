@@ -843,10 +843,19 @@ async def select_plan(
                 )
             payment_ref = razorpay_payment_id
             print(f"[SELECT-PLAN] Razorpay signature verified: {razorpay_payment_id}")
+
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(razorpay_payment_id)
+                print(f"[SELECT-PLAN] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[SELECT-PLAN] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
         else:
             # Free plan, trial, or backward compatibility
             payment_ref = f"pay_{uuid.uuid4().hex[:24]}"
             razorpay_order_id = None
+            razorpay_payment_details = None
             print(f"[SELECT-PLAN] No Razorpay fields, using generated ref: {payment_ref}")
 
         # Generate transaction IDs
@@ -948,8 +957,13 @@ async def select_plan(
                                     "notes": f"Payment: {payment_ref}, Billing: {request.billing_interval}",
                                     "acknowledged_features": list(plan_data.get("quotas", {}).keys()) if plan_data.get("quotas") else None,
                                     # Payment details for the queued upgrade
+                                    "payment_method": "razorpay",
+                                    "payment_status": "captured",
+                                    "razorpay_payment_details": razorpay_payment_details,
                                     "payment_amount": total_amount,
                                     "payment_currency": plan_data.get("currency", "INR"),
+                                    "razorpay_payment_id": payment_ref,
+                                    "razorpay_order_id": razorpay_order_id,
                                     "billing_interval": request.billing_interval,
                                     "invoice_number": invoice_number,
                                     # Isolation type details
@@ -1431,9 +1445,14 @@ async def select_plan(
                         "schema_per_tenant": request.schema_per_tenant,
                         "database_per_tenant": request.database_per_tenant,
                         "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
-                        "external_transaction_id": payment_ref,
+                        "payment_method": "razorpay",
+                        "payment_status": "captured",
+                        "razorpay_payment_id": payment_ref,
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_details": razorpay_payment_details,
                         "total_amount": total_amount,
                         "currency": plan_data["currency"],
+                        "invoice_number": invoice_number,
                         "plan_start_date": now.isoformat() + "Z",
                         "plan_end_date": plan_end.isoformat() + "Z",
                         "subscription_status": "active",
@@ -2399,6 +2418,7 @@ class UpgradePlanRequest(BaseModel):
     new_plan_id: int
     billing_interval: str = "ANNUAL"  # MONTHLY or ANNUAL
     external_transaction_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
 
 
 @router.post("/{tenant_id}/upgrade")
@@ -2527,6 +2547,17 @@ async def upgrade_plan(
         payment_ref = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
         now = datetime.utcnow()
+
+        # Fetch full payment details from Razorpay if payment_ref is a real Razorpay ID
+        razorpay_payment_details = None
+        if payment_ref and payment_ref.startswith("pay_"):
+            try:
+                from app.services.razorpay_service import get_razorpay_service
+                rz = get_razorpay_service()
+                razorpay_payment_details = rz.fetch_payment(payment_ref)
+                print(f"[PS05] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[PS05] Could not fetch payment details: {fetch_err}")
 
         # Get tenant DB session for updating company_settings
         tenant_db_session = None
@@ -2663,6 +2694,14 @@ async def upgrade_plan(
                         "external_transaction_id": payment_ref,
                         "subscription_status": "active",
                         "upgrade_type": "immediate",
+                        "payment_method": "razorpay",
+                        "payment_status": "captured",
+                        "razorpay_payment_id": payment_ref,
+                        "razorpay_order_id": request.razorpay_order_id,
+                        "razorpay_payment_details": razorpay_payment_details,
+                        "payment_amount": plan_data.get("base_price", 0),
+                        "payment_currency": plan_data.get("currency", "INR"),
+                        "invoice_number": invoice_number,
                     }
                     response = await client.post(
                         f"{ADMIN_API_URL}/subscriptions/{tenant_id}/upgrade",
