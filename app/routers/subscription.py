@@ -576,11 +576,14 @@ async def create_subscription_order(
     if not plan_data:
         raise HTTPException(status_code=404, detail=f"Plan with ID {request.plan_id} not found")
 
-    total_amount = int(plan_data["base_price"])
-    if total_amount <= 0:
+    GST_RATE = 0.18
+    base_amount = int(plan_data["base_price"])
+    if base_amount <= 0:
         raise HTTPException(status_code=400, detail="Plan has no price set")
 
-    amount_paise = total_amount * 100
+    gst_amount = round(base_amount * GST_RATE, 2)
+    total_amount = round(base_amount + gst_amount, 2)
+    amount_paise = int(total_amount * 100)
     currency = plan_data.get("currency", "INR")
     receipt = f"upgrade_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
@@ -607,6 +610,10 @@ async def create_subscription_order(
         "key_id": rz.key_id,
         "plan_name": plan_data.get("plan_name"),
         "plan_id": request.plan_id,
+        "base_amount": base_amount,
+        "gst_amount": gst_amount,
+        "total_amount": total_amount,
+        "gst_rate": 18,
     }
 
 
@@ -820,9 +827,11 @@ async def select_plan(
                 detail=f"Plan with ID {request.plan_id} not found"
             )
 
-        # Use price directly from Admin API - no calculations
-        total_amount = int(plan_data["base_price"])
-        print(f"[SELECT-PLAN] Using price from Admin API: {total_amount} {plan_data.get('currency', 'INR')}")
+        # Use price from Admin API + add 18% GST
+        base_amount_raw = int(plan_data["base_price"])
+        gst_amount_raw = round(base_amount_raw * 0.18, 2)
+        total_amount = round(base_amount_raw + gst_amount_raw, 2)
+        print(f"[SELECT-PLAN] Price from Admin API: {base_amount_raw} + GST {gst_amount_raw} = {total_amount} {plan_data.get('currency', 'INR')}")
 
         # Razorpay payment verification
         razorpay_payment_id = request.razorpay_payment_id

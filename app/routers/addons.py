@@ -262,7 +262,11 @@ async def create_addon_order(
     if total_price <= 0:
         raise HTTPException(status_code=400, detail="Addon has no price set")
 
-    amount_paise = int(total_price * 100)
+    GST_RATE = 0.18
+    base_amount = total_price
+    gst_amount = round(base_amount * GST_RATE, 2)
+    total_with_gst = round(base_amount + gst_amount, 2)
+    amount_paise = int(total_with_gst * 100)
     currency = "INR"
     receipt = f"addon_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
@@ -289,6 +293,10 @@ async def create_addon_order(
         "currency": currency,
         "key_id": rz.key_id,
         "addon_name": addon_name,
+        "base_amount": base_amount,
+        "gst_amount": gst_amount,
+        "total_amount": total_with_gst,
+        "gst_rate": 18,
     }
 
 
