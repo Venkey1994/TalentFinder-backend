@@ -135,6 +135,30 @@ class PermissionsResponse(BaseModel):
     can_export: Optional[bool] = False
     can_api_access: Optional[bool] = False
 
+    # Granular View Permissions — Billing & Settings sidebar visibility
+    can_view_current_plan: Optional[bool] = False
+    can_view_payment_methods: Optional[bool] = False
+    can_view_billing_history: Optional[bool] = False
+    can_view_refund_history: Optional[bool] = False
+    can_view_dispute_history: Optional[bool] = False
+    can_view_permissions_roles: Optional[bool] = False
+    can_view_api_management: Optional[bool] = False
+    can_view_branding: Optional[bool] = False
+    can_view_security_settings: Optional[bool] = False
+
+    # Granular Action Permissions — Billing
+    can_upgrade_plan: Optional[bool] = False
+    can_export_usage: Optional[bool] = False
+    can_add_payment_method: Optional[bool] = False
+    can_edit_payment_method: Optional[bool] = False
+    can_delete_payment_method: Optional[bool] = False
+
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles: Optional[bool] = False
+    can_manage_api_management: Optional[bool] = False
+    can_manage_branding: Optional[bool] = False
+    can_manage_security_settings: Optional[bool] = False
+
 
 class UserResponse(BaseModel):
     id: UUID
@@ -223,6 +247,27 @@ class UserUpdate(BaseModel):
     can_bulk_operations: Optional[bool] = None
     can_export: Optional[bool] = None
     can_api_access: Optional[bool] = None
+    # Granular View Permissions — Billing & Settings sidebar visibility
+    can_view_current_plan: Optional[bool] = None
+    can_view_payment_methods: Optional[bool] = None
+    can_view_billing_history: Optional[bool] = None
+    can_view_refund_history: Optional[bool] = None
+    can_view_dispute_history: Optional[bool] = None
+    can_view_permissions_roles: Optional[bool] = None
+    can_view_api_management: Optional[bool] = None
+    can_view_branding: Optional[bool] = None
+    can_view_security_settings: Optional[bool] = None
+    # Granular Action Permissions — Billing
+    can_upgrade_plan: Optional[bool] = None
+    can_export_usage: Optional[bool] = None
+    can_add_payment_method: Optional[bool] = None
+    can_edit_payment_method: Optional[bool] = None
+    can_delete_payment_method: Optional[bool] = None
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles: Optional[bool] = None
+    can_manage_api_management: Optional[bool] = None
+    can_manage_branding: Optional[bool] = None
+    can_manage_security_settings: Optional[bool] = None
 
 
 class RefreshTokenRequest(BaseModel):

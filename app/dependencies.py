@@ -157,6 +157,29 @@ class CurrentUser:
     can_bulk_operations: bool = False
     can_export: bool = False
     can_api_access: bool = False
+    # Granular View Permissions — Billing & Settings sidebar visibility
+    can_view_current_plan: bool = False
+    can_view_payment_methods: bool = False
+    can_view_billing_history: bool = False
+    can_view_refund_history: bool = False
+    can_view_dispute_history: bool = False
+    can_view_permissions_roles: bool = False
+    can_view_api_management: bool = False
+    can_view_branding: bool = False
+    can_view_security_settings: bool = False
+    # Granular Action Permissions — Billing
+    can_upgrade_plan: bool = False
+    can_export_usage: bool = False
+    can_add_payment_method: bool = False
+    can_edit_payment_method: bool = False
+    can_delete_payment_method: bool = False
+    # Granular View Permissions — Settings sidebar
+    can_view_general_settings: bool = False
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles: bool = False
+    can_manage_api_management: bool = False
+    can_manage_branding: bool = False
+    can_manage_security_settings: bool = False
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None
@@ -780,6 +803,28 @@ async def get_current_user(
             can_bulk_operations=True,
             can_export=True,
             can_api_access=True,
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=True,
+            can_view_payment_methods=True,
+            can_view_billing_history=True,
+            can_view_refund_history=True,
+            can_view_dispute_history=True,
+            can_view_permissions_roles=True,
+            can_view_api_management=True,
+            can_view_branding=True,
+            can_view_security_settings=True,
+            can_view_general_settings=True,
+            # Granular Action Permissions — Billing
+            can_upgrade_plan=True,
+            can_export_usage=True,
+            can_add_payment_method=True,
+            can_edit_payment_method=True,
+            can_delete_payment_method=True,
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=True,
+            can_manage_api_management=True,
+            can_manage_branding=True,
+            can_manage_security_settings=True,
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -969,6 +1014,29 @@ async def get_current_user(
             can_bulk_operations=get_permission('can_bulk_operations'),
             can_export=get_permission('can_export'),
             can_api_access=get_permission('can_api_access'),
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=get_permission('can_view_current_plan'),
+            can_view_payment_methods=get_permission('can_view_payment_methods'),
+            can_view_billing_history=get_permission('can_view_billing_history'),
+            can_view_refund_history=get_permission('can_view_refund_history'),
+            can_view_dispute_history=get_permission('can_view_dispute_history'),
+            can_view_permissions_roles=get_permission('can_view_permissions_roles'),
+            can_view_api_management=get_permission('can_view_api_management'),
+            can_view_branding=get_permission('can_view_branding'),
+            can_view_security_settings=get_permission('can_view_security_settings'),
+            # Granular Action Permissions — Billing
+            can_upgrade_plan=get_permission('can_upgrade_plan'),
+            can_export_usage=get_permission('can_export_usage'),
+            can_add_payment_method=get_permission('can_add_payment_method'),
+            can_edit_payment_method=get_permission('can_edit_payment_method'),
+            can_delete_payment_method=get_permission('can_delete_payment_method'),
+            # Granular View Permissions — Settings sidebar
+            can_view_general_settings=get_permission('can_view_general_settings'),
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=get_permission('can_manage_permissions_roles'),
+            can_manage_api_management=get_permission('can_manage_api_management'),
+            can_manage_branding=get_permission('can_manage_branding'),
+            can_manage_security_settings=get_permission('can_manage_security_settings'),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,

@@ -306,6 +306,17 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
+            'can_view_refund_history', 'can_view_dispute_history',
+            'can_view_permissions_roles', 'can_view_api_management',
+            'can_view_branding', 'can_view_security_settings',
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan', 'can_export_usage',
+            'can_add_payment_method', 'can_edit_payment_method', 'can_delete_payment_method',
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles', 'can_manage_api_management',
+            'can_manage_branding', 'can_manage_security_settings',
         ]
 
         sql_parts = []
@@ -1358,6 +1369,17 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
+            'can_view_refund_history', 'can_view_dispute_history',
+            'can_view_permissions_roles', 'can_view_api_management',
+            'can_view_branding', 'can_view_security_settings',
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan', 'can_export_usage',
+            'can_add_payment_method', 'can_edit_payment_method', 'can_delete_payment_method',
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles', 'can_manage_api_management',
+            'can_manage_branding', 'can_manage_security_settings',
         ]
 
         # Get existing permissions from JSONB column (handle string or dict)
