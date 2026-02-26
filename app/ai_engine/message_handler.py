@@ -129,6 +129,9 @@ class MessageHandler:
             return
 
         self.session.is_ai_speaking = True
+
+        # Lip sync is now driven by real-time amplitude analysis in the browser
+        # (Web Audio AnalyserNode → viseme per animation frame). No timeline needed.
         await self.send_json({"type": "speaking_started"})
 
         chunk_count = 0
