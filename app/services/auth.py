@@ -466,6 +466,7 @@ class AuthService:
                     # For regular users, we need password to verify
                     if is_tenant_admin_login:
                         # Tenant admin - just get user info + boolean permission columns
+                        # Note: no is_active filter — we check it explicitly below to give the right error
                         sql = text(f"""
                             SELECT id, email, full_name, avatar_url, phone,
                                    role, is_active, last_login, created_at,
@@ -485,7 +486,7 @@ class AuthService:
                                    can_export, can_api_access,
                                    can_archive_jd, can_disable_jd
                             FROM users
-                            WHERE email = :email AND is_active = true
+                            WHERE email = :email
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -494,6 +495,7 @@ class AuthService:
                             print(f"[DEBUG] Login - Found tenant admin user record in {tenant.database_name}.{tenant.schema_name or 'public'}")
                     else:
                         # Regular user - need to verify password + get boolean permission columns
+                        # Note: no is_active filter — we check it explicitly below to give the right error
                         pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
                         print(f"[DEBUG] Login - Using password column: {pwd_column}")
 
@@ -516,7 +518,7 @@ class AuthService:
                                    can_export, can_api_access,
                                    can_archive_jd, can_disable_jd
                             FROM users
-                            WHERE email = :email AND is_active = true
+                            WHERE email = :email
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -532,6 +534,16 @@ class AuthService:
                     return LoginError(
                         code=LoginErrorCode.USER_NOT_FOUND,
                         message="Invalid email or password"
+                    )
+
+                # Check if user is blocked/deactivated in this organization
+                # is_active is at index 6 for tenant admin path, index 7 for regular user path
+                _is_active_idx = 6 if is_tenant_admin_login else 7
+                if not user_row[_is_active_idx]:
+                    print(f"[DEBUG] Login - User is deactivated/blocked in this organization")
+                    return LoginError(
+                        code=LoginErrorCode.ACCOUNT_INACTIVE,
+                        message="Your account has been blocked. You are not authorized to access this organization. Please contact your administrator."
                     )
 
                 # Verify password (skip if already authenticated as tenant admin)

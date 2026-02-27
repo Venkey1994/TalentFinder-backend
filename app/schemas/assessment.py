@@ -171,6 +171,7 @@ class InvitationResponse(BaseModel):
 
     sent_at: Optional[datetime] = None
     email_read_at: Optional[datetime] = None  # When tracking pixel fired (email opened in client)
+    bounced_at: Optional[datetime] = None     # When NDR bounce detected via IMAP
     opened_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

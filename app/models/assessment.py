@@ -22,6 +22,7 @@ class AssessmentStatus(str, enum.Enum):
 class InvitationStatus(str, enum.Enum):
     PENDING = "pending"
     SENT = "sent"
+    BOUNCED = "bounced"   # SMTP accepted but receiving server returned NDR
     OPENED = "opened"
     STARTED = "started"
     COMPLETED = "completed"
@@ -307,6 +308,7 @@ class AssessmentInvitation(Base):
     # Timestamps
     sent_at = Column(DateTime)
     email_read_at = Column(DateTime)  # Set when tracking pixel fires (email opened in client)
+    bounced_at = Column(DateTime)     # Set when NDR/bounce detected via IMAP
     opened_at = Column(DateTime)
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
