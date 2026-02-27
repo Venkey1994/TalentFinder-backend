@@ -872,6 +872,60 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
 # ==================== API ENDPOINTS ====================
 
+# 1x1 transparent GIF bytes — standard tracking pixel
+_TRACKING_PIXEL = bytes([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00,
+    0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x01, 0x44,
+    0x00, 0x3B,
+])
+
+
+@router.get("/track/email/{token}/open")
+async def track_email_open(token: str):
+    """
+    Email open tracking pixel.
+    Embedded as a 1x1 invisible image in invitation emails.
+    When the recipient's email client loads the image, this endpoint records
+    the first-open timestamp (email_read_at) on the invitation.
+    Always returns a transparent GIF — never errors, to avoid broken-image icons.
+    """
+    from fastapi.responses import Response
+    from sqlalchemy import text
+
+    try:
+        tenant_info = await find_invitation_tenant(token)
+        if tenant_info:
+            tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                int(tenant_port) if tenant_port else None,
+                "SCHEMA" if tenant_schema else "DATABASE",
+            ) as db:
+                # Only stamp the first open — ignore repeat pixel loads
+                await db.execute(
+                    text("""
+                        UPDATE assessment_invitations
+                        SET email_read_at = :now
+                        WHERE invitation_token = :token
+                          AND email_read_at IS NULL
+                    """),
+                    {"now": tz_now(), "token": token},
+                )
+                await db.commit()
+    except Exception as e:
+        print(f"[TRACK] Pixel error for token {token}: {e}")
+
+    return Response(content=_TRACKING_PIXEL, media_type="image/gif", headers={
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+    })
+
+
 async def find_invitation_tenant(token: str):
     """
     Find which tenant owns this invitation token by searching all tenant schemas.

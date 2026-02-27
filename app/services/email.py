@@ -799,6 +799,8 @@ def send_assessment_invitation_email(
     custom_message: Optional[str] = None,
     assessment_duration: Optional[str] = None,
     question_count: Optional[int] = None,
+    invitation_token: Optional[str] = None,
+    backend_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Send assessment invitation email to candidate.
@@ -928,6 +930,7 @@ Best regards,
             </div>
         </div>
     </div>
+    {f'<img src="{backend_url}/api/v1/candidate/track/email/{invitation_token}/open" width="1" height="1" style="display:none" alt="" />' if invitation_token and backend_url else ''}
 </body>
 </html>
 """
