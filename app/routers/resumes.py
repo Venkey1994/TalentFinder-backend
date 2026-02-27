@@ -1082,6 +1082,30 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
         )
+    except ValueError as _val_err:
+        error_msg = str(_val_err)
+        if error_msg.startswith("DUPLICATE:"):
+            parts = error_msg.split("|")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "DUPLICATE_RESUME",
+                    "message": parts[0].replace("DUPLICATE:", "") if parts else "Duplicate resume",
+                    "existing_resume_id": parts[1] if len(parts) > 1 else None,
+                    "candidate_name": parts[2] if len(parts) > 2 else None,
+                }
+            )
+        from app.models.audit import AuditAction as _AuditAction
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
+                details={"status": "failed", "reason": "validation_error", "file_name": file.filename, "error": error_msg[:500]},
+                ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": "UPLOAD_FAILED", "message": error_msg})
     except Exception as _upload_err:
         # REFUND: upload failed — return the unit we deducted before upload
         if _ru_deduction.get("status") != "error":
@@ -1097,7 +1121,22 @@ async def upload_single_resume(
                 print(f"[RU-REFUND] Refunded 1 RU unit for tenant={current_user.tenant_id} after upload failure")
             except Exception as _refund_err:
                 print(f"[RU-REFUND] WARNING: Refund call failed: {_refund_err}")
-        raise _upload_err
+        import traceback as _tb
+        logger.error(f"Resume upload failed: {_upload_err}\n{_tb.format_exc()}")
+        from app.models.audit import AuditAction as _AuditAction
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
+                details={"status": "failed", "reason": "system_error", "file_name": file.filename, "error": str(_upload_err)[:500]},
+                ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": "UPLOAD_FAILED", "message": str(_upload_err)}
+        )
 
     # Track local usage record (skip_external=True — unit already deducted above)
     await track_resume_upload(
@@ -1145,139 +1184,66 @@ async def upload_single_resume(
         except Exception:
             pass
 
-        # Log activity to control plane (fire-and-forget) with comprehensive details
-        log_resume_uploaded(
+    # Log activity to control plane (fire-and-forget) with comprehensive details
+    log_resume_uploaded(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=resume_dict.get("candidate_name", file.filename),
+        file_name=file.filename,
+        validation_status="Success",
+        duplicate_check_result="No Duplicate",
+        version_decision=None,
+        candidate_email=resume_dict.get("candidate_email"),
+        file_size_kb=len(file_content) // 1024,
+        existing_resume_id=None,
+    )
+
+    # Log to local audit trail for dashboard
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=resume_dict.get("candidate_name", file.filename),
-            file_name=file.filename,
-            validation_status="Success",
-            duplicate_check_result="No Duplicate",
-            version_decision=None,
-            candidate_email=resume_dict.get("candidate_email"),
-            file_size_kb=len(file_content) // 1024,
-            existing_resume_id=None,
-        )
-
-        # Log to local audit trail for dashboard
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD,
-                entity_type="resume",
-                entity_id=resume_id,
-                details={
-                    "status": "completed",
-                    "candidate_name": resume_dict.get("candidate_name", file.filename),
-                    "file_name": file.filename,
-                    "file_size_kb": len(file_content) // 1024,
-                    "balance_before": quota_check.get("remaining", None),
-                    "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=1,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception as e:
-            print(f"[AUDIT] Failed to log resume upload: {e}")
-
-        # Return batch-like response with completed status (no polling needed)
-        return {
-            "id": str(resume_id),
-            "total_files": 1,
-            "completed": 1,
-            "pending": 0,
-            "duplicates": 0,
-            "versions": 0,
-            "errors": 0,
-            "status": "completed",
-            "items": [{
-                "file_name": file.filename,
+            action=AuditAction.RESUME_UPLOAD,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
                 "status": "completed",
-                "resume_id": str(resume_id),
-                "candidate_name": resume_dict.get("candidate_name"),
-            }],
-        }
-
-    except ValueError as e:
-        error_msg = str(e)
-        # Check if it's a duplicate error from service - don't log to audit
-        # Duplicate resolution (discard/overwrite/version) is logged separately
-        if error_msg.startswith("DUPLICATE:"):
-            parts = error_msg.split("|")
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "error": "DUPLICATE_RESUME",
-                    "message": parts[0].replace("DUPLICATE:", "") if parts else "Duplicate resume",
-                    "existing_resume_id": parts[1] if len(parts) > 1 else None,
-                    "candidate_name": parts[2] if len(parts) > 2 else None,
-                }
-            )
-        # Log non-duplicate validation errors to audit trail
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
-                details={
-                    "status": "failed",
-                    "reason": "validation_error",
-                    "file_name": file.filename,
-                    "error": error_msg[:500],
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=0,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception:
-            pass
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": "UPLOAD_FAILED", "message": error_msg}
+                "candidate_name": resume_dict.get("candidate_name", file.filename),
+                "file_name": file.filename,
+                "file_size_kb": len(file_content) // 1024,
+                "balance_before": quota_check.get("remaining", None),
+                "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+            },
+            ip_address=get_client_ip(request),
+            units_consumed=1,
+            unit_type="RU",
+            auto_commit=True,
         )
     except Exception as e:
-        import traceback
-        error_details = traceback.format_exc()
-        print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
-        print(f"[UPLOAD-ERROR] Traceback: {error_details}")
-        logger.error(f"Resume upload failed: {e}\n{error_details}")
-        # Log upload failure to audit trail
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
-                details={
-                    "status": "failed",
-                    "reason": "system_error",
-                    "file_name": file.filename,
-                    "error": str(e)[:500],
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=0,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception:
-            pass
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error": "UPLOAD_FAILED", "message": str(e)}
-        )
+        print(f"[AUDIT] Failed to log resume upload: {e}")
+
+    # Return batch-like response with completed status (no polling needed)
+    return {
+        "id": str(resume_id),
+        "total_files": 1,
+        "completed": 1,
+        "pending": 0,
+        "duplicates": 0,
+        "versions": 0,
+        "errors": 0,
+        "status": "completed",
+        "items": [{
+            "file_name": file.filename,
+            "status": "completed",
+            "resume_id": str(resume_id),
+            "candidate_name": resume_dict.get("candidate_name"),
+        }],
+    }
+
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
