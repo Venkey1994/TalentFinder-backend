@@ -140,6 +140,14 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = "TalentFlow"
     SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
 
+    # IMAP Bounce Monitor — defaults to Gmail IMAP using same credentials as SMTP
+    # Set IMAP_HOST="" to disable bounce monitoring entirely
+    IMAP_HOST: str = "imap.gmail.com"
+    IMAP_PORT: int = 993
+    IMAP_USER: str = ""   # Defaults to SMTP_USER if blank
+    IMAP_PASSWORD: str = ""  # Defaults to SMTP_PASSWORD if blank
+    BOUNCE_POLL_INTERVAL: int = 300  # Seconds between bounce mailbox checks (default 5 min)
+
     # Razorpay Payment Gateway
     RAZORPAY_KEY_ID: str = ""  # Required: Set in .env (rzp_test_* or rzp_live_*)
     RAZORPAY_KEY_SECRET: str = ""  # Required: Set in .env

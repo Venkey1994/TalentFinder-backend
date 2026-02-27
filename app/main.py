@@ -290,6 +290,14 @@ async def lifespan(app: FastAPI):
                 import traceback
                 traceback.print_exc()
 
+        # Always run lightweight column-add migrations regardless of SKIP_TENANT_MIGRATIONS.
+        # These are idempotent (IF NOT EXISTS) and required for core features like bounce tracking.
+        try:
+            from app.startup.add_bounced_at_column import migrate_all_tenants_bounced_at
+            await migrate_all_tenants_bounced_at()
+        except Exception as e:
+            print(f"[STARTUP] Warning: bounced_at migration failed: {e}")
+
         # Step 4.6: Validate all active tenant schemas (non-blocking)
         if not settings.SKIP_TENANT_MIGRATIONS:
             print("[STARTUP] Step 4.6: Validating tenant schemas...")
@@ -329,10 +337,24 @@ async def lifespan(app: FastAPI):
             print("[STARTUP] Step 5.5: AI Interview disabled (AI_INTERVIEW_ENABLED=false)")
             app.state.ai_pipeline = None
 
-        print("[STARTUP] Step 6: About to yield (start serving requests)...")
+        # Step 6: Start email bounce monitor background task
+        print("[STARTUP] Step 6: Starting email bounce monitor...")
+        try:
+            from app.services.bounce_monitor import bounce_monitor_loop
+            _bounce_task = asyncio.create_task(bounce_monitor_loop())
+            app.state.bounce_task = _bounce_task
+            print("[STARTUP] Step 6 complete: Bounce monitor running")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Bounce monitor failed to start: {e}")
+
+        print("[STARTUP] Step 7: About to yield (start serving requests)...")
         print("[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!")
         yield
         print("[STARTUP] Shutdown: Application shutting down...")
+
+        # Shutdown bounce monitor
+        if hasattr(app.state, 'bounce_task') and app.state.bounce_task:
+            app.state.bounce_task.cancel()
 
         # Shutdown AI Interview Pipeline
         if hasattr(app.state, 'ai_pipeline') and app.state.ai_pipeline:

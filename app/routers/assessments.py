@@ -69,6 +69,31 @@ router = APIRouter()
 
 
 # ==========================================
+# HELPER FUNCTION: Tenant User Email Restriction
+# ==========================================
+
+async def _get_tenant_user_emails(db: AsyncSession) -> set[str]:
+    """Fetch all lowercase email addresses of users in this tenant's DB."""
+    result = await db.execute(select(User.email))
+    return {row[0].lower() for row in result.fetchall() if row[0]}
+
+
+def _check_candidate_email_not_tenant_user(
+    email: str,
+    tenant_emails: set[str],
+) -> None:
+    """Raise 400 if the candidate email belongs to a tenant user."""
+    if email.strip().lower() in tenant_emails:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "TENANT_USER_EMAIL",
+                "message": f"Cannot invite '{email}' — this email belongs to an existing team member. Assessment invitations are for external candidates only.",
+            },
+        )
+
+
+# ==========================================
 # HELPER FUNCTION: Server-Side Timer Validation
 # ==========================================
 
@@ -2097,6 +2122,10 @@ async def invite_candidate(
             }
         )
 
+    # Block inviting tenant's own users
+    tenant_emails = await _get_tenant_user_emails(db)
+    _check_candidate_email_not_tenant_user(request.candidate_email, tenant_emails)
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     # Get assessment to fetch title
@@ -2246,6 +2275,11 @@ async def bulk_invite_candidates(
                 "addon_url": "/subscription/addons"
             }
         )
+
+    # Block inviting tenant's own users (check all emails upfront)
+    tenant_emails = await _get_tenant_user_emails(db)
+    for candidate in request.candidates:
+        _check_candidate_email_not_tenant_user(candidate.email, tenant_emails)
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
@@ -2478,6 +2512,8 @@ async def list_invitations(
                 invitation_link=f"/assessment/take/{inv.invitation_token}",
                 status=inv.status,
                 sent_at=inv.sent_at,
+                email_read_at=inv.email_read_at if hasattr(inv, 'email_read_at') else None,
+                bounced_at=inv.bounced_at if hasattr(inv, 'bounced_at') else None,
                 opened_at=inv.opened_at,
                 started_at=inv.started_at,
                 completed_at=inv.completed_at,
@@ -2620,6 +2656,10 @@ async def update_invitation_email(
     from app.config import settings as _settings
 
     new_email = body.new_email.strip().lower()
+
+    # Block updating to a tenant user's email
+    tenant_emails = await _get_tenant_user_emails(db)
+    _check_candidate_email_not_tenant_user(new_email, tenant_emails)
 
     result = await db.execute(
         select(AssessmentInvitation).where(
