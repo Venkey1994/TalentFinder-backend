@@ -658,7 +658,7 @@ async def get_quota_status(
                             # Override RU "used" with actual resume count
                             try:
                                 ru_count_result = await tenant_db.execute(
-                                    text("SELECT COUNT(*) FROM resumes WHERE is_deleted = false")
+                                    text("SELECT COUNT(*) FROM resumes WHERE is_active = true")
                                 )
                                 actual_resume_count = ru_count_result.scalar() or 0
                                 ru_quota = quotas.get("RU")
@@ -688,6 +688,7 @@ async def get_quota_status(
                                         print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}")
                             except Exception as ru_err:
                                 print(f"[USAGE] RU count override failed: {ru_err}")
+                                await tenant_db.rollback()
 
                             # Override max_seats "used" with actual active user count
                             try:

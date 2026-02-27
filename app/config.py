@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     AI_MIN_SENTENCE_LENGTH: int = 20                      # Min chars before sending to TTS
     AI_MIN_TTS_LENGTH: int = 40                           # Min char buffer for TTS sentence flush
 
+    # Noise Suppression (DeepFilterNet)
+    AI_NOISE_SUPPRESSION_ENABLED: bool = True
+
     # Interview Closing Conditions
     AI_MAX_QUESTIONS: int = 15                            # End interview after N questions
     AI_MAX_DURATION_MINUTES: int = 30                     # End interview after N minutes

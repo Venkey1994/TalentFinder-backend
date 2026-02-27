@@ -118,5 +118,8 @@ pytest==7.4.4
 pytest-asyncio==0.23.3
 olefile>=0.46
 
+# Noise Suppression
+deepfilternet>=0.5
+
 # S3 Object Storage
 minio==7.2.9

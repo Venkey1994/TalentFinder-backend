@@ -18,6 +18,7 @@ class StreamingPipeline:
         self.asr: Optional[Any] = None
         self.llm: Optional[DeepInterviewAgent] = None
         self.tts: Optional[Any] = None
+        self.noise_filter: Optional[Any] = None
         self._initialized = False
 
     async def initialize(self) -> None:
@@ -59,6 +60,21 @@ class StreamingPipeline:
             temperature=self.settings.AI_LLM_TEMPERATURE,
         )
 
+        # Initialize Noise Filter (DeepFilterNet) — optional, non-fatal
+        if getattr(self.settings, 'AI_NOISE_SUPPRESSION_ENABLED', False):
+            try:
+                from app.ai_engine.models.noise_filter import DeepFilterNoise
+                print("Loading DeepFilterNet noise suppression...")
+                self.noise_filter = DeepFilterNoise(sample_rate=self.settings.AI_ASR_SAMPLE_RATE)
+                await self.noise_filter.load()
+                if self.noise_filter._loaded:
+                    self.asr.noise_filter = self.noise_filter
+                else:
+                    self.noise_filter = None
+            except Exception as e:
+                print(f"[Pipeline] Noise suppression unavailable: {e}")
+                self.noise_filter = None
+
         self._initialized = True
         print("AI Interview pipeline ready!")
 
@@ -66,6 +82,8 @@ class StreamingPipeline:
         """Cleanup and release resources."""
         print("Shutting down AI Interview pipeline...")
 
+        if self.noise_filter:
+            await self.noise_filter.unload()
         if self.asr:
             await self.asr.unload()
         if self.tts:

@@ -9,7 +9,9 @@ from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
 from app.ai_engine.prompts import (
     build_evaluation_prompt,
+    build_evaluator_turn_prompt,
     build_interview_summary_prompt,
+    build_sentiment_turn_prompt,
 )
 
 
@@ -82,6 +84,82 @@ class DeepInterviewAgent:
         async for chunk in llm.astream(messages):
             if chunk.content:
                 yield chunk.content
+
+    async def evaluate_turn(
+        self,
+        question: str,
+        response: str,
+        position: str = "",
+        experience_level: str = "",
+    ) -> Dict[str, Any]:
+        """Lightweight per-turn evaluation — fire-and-forget background call.
+
+        Uses low max_tokens and temperature for fast, deterministic scoring.
+        Returns {topic, score, strength, one_line_note}.
+        """
+        llm = self._create_llm(max_tokens=150, temperature=0.2)
+
+        system_msg = SystemMessage(content=(
+            "You are a concise interview evaluator. "
+            "Return ONLY valid JSON, no other text."
+        ))
+
+        eval_prompt = build_evaluator_turn_prompt(
+            question=question,
+            response=response,
+            position=position,
+            experience_level=experience_level,
+        )
+
+        result = await llm.ainvoke([system_msg, HumanMessage(content=eval_prompt)])
+        parsed = self._parse_json_response(result.content)
+
+        # Ensure required fields have defaults
+        return {
+            "topic": parsed.get("topic", "general"),
+            "score": parsed.get("score", 3),
+            "strength": parsed.get("strength", "average"),
+            "one_line_note": parsed.get("one_line_note", ""),
+        }
+
+    async def analyze_sentiment(
+        self,
+        question: str,
+        response: str,
+        turn_number: int = 0,
+        previous_sentiment: Dict[str, Any] = None,
+    ) -> Dict[str, Any]:
+        """Lightweight per-turn sentiment analysis — fire-and-forget background call.
+
+        Uses low max_tokens and temperature for fast, deterministic analysis.
+        Returns {confidence, nervousness, engagement, dominant_emotion, brief_note}.
+        """
+        llm = self._create_llm(max_tokens=150, temperature=0.2)
+
+        system_msg = SystemMessage(content=(
+            "You are a concise emotional intelligence analyst. "
+            "Analyze the candidate's emotional state from their interview response. "
+            "Return ONLY valid JSON, no other text."
+        ))
+
+        sentiment_prompt = build_sentiment_turn_prompt(
+            question=question,
+            response=response,
+            turn_number=turn_number,
+            previous_sentiment=previous_sentiment,
+        )
+
+        result = await llm.ainvoke([system_msg, HumanMessage(content=sentiment_prompt)])
+        parsed = self._parse_json_response(result.content)
+
+        # Ensure required fields have defaults
+        return {
+            "confidence": parsed.get("confidence", 3),
+            "nervousness": parsed.get("nervousness", 3),
+            "engagement": parsed.get("engagement", 3),
+            "dominant_emotion": parsed.get("dominant_emotion", "neutral"),
+            "brief_note": parsed.get("brief_note", ""),
+        }
 
     async def evaluate_response(
         self,

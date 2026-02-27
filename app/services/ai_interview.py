@@ -436,8 +436,14 @@ class AIInterviewService:
                             f"Enabled round percentages must total 100%. Current total: {total_pct}%"
                         )
 
-            # Calculate totals from rounds
-            duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
+            # Use the explicitly configured duration (from data payload) rather
+            # than summing individually-rounded per-round durations, which can
+            # exceed the total due to rounding accumulation (e.g., 31 instead of 30).
+            configured_duration = data.get("duration_minutes")
+            if configured_duration:
+                duration_minutes = configured_duration
+            else:
+                duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
             # Proportional question count based on percentage (min 2 per round)
             total_questions = sum(max(2, round(r.get("percentage", 0) / 10)) for r in enabled_rounds)
 
@@ -631,7 +637,12 @@ class AIInterviewService:
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
         passed_values = ("granted", "stable", "ready", "good", "normal")
-        failed_checks = {k: v for k, v in check_data.items() if v not in passed_values}
+        # Only check status fields (strings), skip metric fields (numbers, None, etc.)
+        status_fields = ("camera", "microphone", "network", "ai_engine", "lighting", "noise")
+        failed_checks = {
+            k: v for k, v in check_data.items()
+            if k in status_fields and v not in passed_values
+        }
         all_passed = len(failed_checks) == 0
 
         if all_passed:
@@ -659,18 +670,23 @@ class AIInterviewService:
             logger.warning(f"[START-INTERVIEW] Interview not found: {interview_id}")
             return None
 
-        if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+        # Allow resuming an already in-progress interview
+        if interview.status == AIInterviewStatus.IN_PROGRESS:
+            logger.info(f"[START-INTERVIEW] Interview {interview_id} already in progress, returning as-is")
+            return interview
+
+        # Block only terminal states
+        terminal_states = (
+            AIInterviewStatus.COMPLETED,
+            AIInterviewStatus.CANCELLED,
+            AIInterviewStatus.EXPIRED,
+            AIInterviewStatus.ARCHIVED,
+        )
+        if interview.status in terminal_states:
             logger.warning(
-                f"[START-INTERVIEW] Interview {interview_id} in wrong state: {interview.status.value} "
-                f"(expected: system_check)"
+                f"[START-INTERVIEW] Interview {interview_id} in terminal state: {interview.status.value}"
             )
             raise ValueError(f"Cannot start interview: interview is in '{interview.status.value}' state")
-        if not interview.system_check_passed:
-            logger.warning(
-                f"[START-INTERVIEW] Interview {interview_id} — system check not passed. "
-                f"Check results: {interview.system_check_results}"
-            )
-            raise ValueError("Cannot start interview: system check has not passed")
 
         interview.status = AIInterviewStatus.IN_PROGRESS
         interview.started_at = datetime.utcnow()
@@ -691,6 +707,8 @@ class AIInterviewService:
         if not interview:
             return None
 
+        if interview.status == AIInterviewStatus.COMPLETED:
+            return interview  # Already completed — idempotent
         if interview.status != AIInterviewStatus.IN_PROGRESS:
             raise ValueError(f"Cannot complete interview: interview is in '{interview.status.value}' state")
 

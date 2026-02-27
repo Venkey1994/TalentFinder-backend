@@ -7,7 +7,7 @@ from typing import Optional, List, Dict, Any
 from collections import deque
 from datetime import datetime
 
-from app.ai_engine.prompts import build_time_message
+from app.ai_engine.prompts import build_time_message, build_evaluator_summary_context, build_sentiment_summary_context
 
 
 @dataclass
@@ -71,13 +71,31 @@ class InterviewSession:
     rounds_config: List[Dict] = field(default_factory=list)
 
     # Time milestone tracking — system sends these to agent during interview
-    _last_progress_minutes: int = 0       # Last progress message sent at N minutes
+    _warned_15min: bool = False
     _warned_5min: bool = False
-    _warned_2min: bool = False
+    _warned_3min: bool = False
     _time_up_sent: bool = False
 
     # Evaluation scores (populated after interview ends)
     evaluations: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Evaluator state (per-turn background evaluator)
+    evaluator_results: List[Dict] = field(default_factory=list)
+    topics_covered: List[str] = field(default_factory=list)
+    last_context_injection_at_question: int = 0
+
+    # Sentiment state (per-turn background sentiment analyzer)
+    sentiment_results: List[Dict] = field(default_factory=list)
+    last_sentiment_injection_at_question: int = 0
+
+    # Proctoring state
+    proctoring_alerts: List[Dict] = field(default_factory=list)
+    high_severity_count: int = 0
+    MAX_HIGH_SEVERITY_VIOLATIONS: int = 5
+
+    # Silence tracking
+    last_audio_end_time: Optional[float] = None
+    silence_nudge_sent: bool = False
 
     def add_user_message(self, content: str) -> None:
         """Add a user message to conversation history."""
@@ -153,27 +171,134 @@ class InterviewSession:
             self._time_up_sent = True
             return build_time_message("time_up")
 
-        # Priority 2: 2-minute warning
-        if remaining <= 2 and not self._warned_2min:
-            self._warned_2min = True
-            return build_time_message("warning_2min")
+        # Priority 2: 3-minute warning
+        if remaining <= 3 and not self._warned_3min:
+            self._warned_3min = True
+            return build_time_message("warning_3min")
 
         # Priority 3: 5-minute warning
         if remaining <= 5 and not self._warned_5min:
             self._warned_5min = True
             return build_time_message("warning_5min")
 
-        # Priority 4: Progress update every 10 minutes
-        elapsed_int = int(elapsed)
-        if elapsed_int >= 10 and elapsed_int // 10 > self._last_progress_minutes // 10:
-            self._last_progress_minutes = elapsed_int
-            return build_time_message(
-                "progress",
-                elapsed=elapsed_int,
-                total=self.max_duration_minutes,
-            )
+        # Priority 4: 15-minute warning
+        if remaining <= 15 and not self._warned_15min:
+            self._warned_15min = True
+            return build_time_message("warning_15min")
 
         return None
+
+    def get_remaining_minutes(self) -> int:
+        """Get remaining interview time in whole minutes."""
+        elapsed = self.get_elapsed_minutes()
+        return max(0, int(self.max_duration_minutes - elapsed))
+
+    # ── Evaluator helpers ──
+
+    def add_evaluator_result(self, result: Dict) -> None:
+        """Add a per-turn evaluator result. Thread-safe via append."""
+        self.evaluator_results.append(result)
+        topic = result.get("topic", "")
+        if topic and topic not in self.topics_covered:
+            self.topics_covered.append(topic)
+
+    def should_inject_evaluator_context(self) -> bool:
+        """True every 3 questions since last injection."""
+        if not self.evaluator_results:
+            return False
+        questions_since = self.question_count - self.last_context_injection_at_question
+        return questions_since >= 3
+
+    def get_evaluator_summary(self) -> str:
+        """Build evaluator summary string for injection into Linda's conversation."""
+        self.last_context_injection_at_question = self.question_count
+        return build_evaluator_summary_context(
+            self.evaluator_results,
+            self.question_count,
+        )
+
+    # ── Sentiment helpers ──
+
+    def add_sentiment_result(self, result: Dict) -> None:
+        """Add a per-turn sentiment result. Thread-safe via append."""
+        result["turn_number"] = self.question_count
+        self.sentiment_results.append(result)
+
+    def get_latest_sentiment(self) -> Optional[Dict]:
+        """Get the most recent sentiment result, or None."""
+        return self.sentiment_results[-1] if self.sentiment_results else None
+
+    def should_inject_sentiment_context(self) -> bool:
+        """True every 3 questions since last sentiment injection."""
+        if not self.sentiment_results:
+            return False
+        questions_since = self.question_count - self.last_sentiment_injection_at_question
+        return questions_since >= 3
+
+    def get_sentiment_summary(self) -> str:
+        """Build sentiment summary string for injection into Linda's conversation."""
+        self.last_sentiment_injection_at_question = self.question_count
+        return build_sentiment_summary_context(
+            self.sentiment_results,
+            self.question_count,
+        )
+
+    def get_sentiment_timeline(self) -> List[Dict]:
+        """Build sentiment timeline for final evaluation storage."""
+        return [
+            {
+                "turn": r.get("turn_number", i + 1),
+                "confidence": r.get("confidence", 3),
+                "nervousness": r.get("nervousness", 3),
+                "engagement": r.get("engagement", 3),
+                "dominant_emotion": r.get("dominant_emotion", "neutral"),
+                "brief_note": r.get("brief_note", ""),
+            }
+            for i, r in enumerate(self.sentiment_results)
+        ]
+
+    def get_sentiment_averages(self) -> Dict:
+        """Calculate average sentiment scores across the interview."""
+        if not self.sentiment_results:
+            return {}
+        n = len(self.sentiment_results)
+        return {
+            "avg_confidence": round(sum(r.get("confidence", 3) for r in self.sentiment_results) / n, 2),
+            "avg_nervousness": round(sum(r.get("nervousness", 3) for r in self.sentiment_results) / n, 2),
+            "avg_engagement": round(sum(r.get("engagement", 3) for r in self.sentiment_results) / n, 2),
+            "total_turns_analyzed": n,
+        }
+
+    # ── Proctoring helpers ──
+
+    def add_proctoring_alert(self, alert: Dict) -> Optional[str]:
+        """Record a proctoring alert. Returns [SYSTEM] message for medium/high severity."""
+        self.proctoring_alerts.append(alert)
+        severity = alert.get("severity", "low")
+
+        if severity == "high":
+            self.high_severity_count += 1
+
+        if severity in ("medium", "high"):
+            alert_type = alert.get("alert_type", "suspicious activity")
+            duration = alert.get("duration_seconds")
+            alert_text = f"Proctoring alert: {alert_type} detected"
+            if duration:
+                alert_text += f" (duration: {duration}s)"
+            return build_time_message("proctor_alert", alert_text=alert_text)
+
+        return None
+
+    def should_auto_terminate(self) -> bool:
+        """True when high-severity violations exceed threshold."""
+        return self.high_severity_count >= self.MAX_HIGH_SEVERITY_VIOLATIONS
+
+    # ── Silence helpers ──
+
+    def reset_silence_state(self) -> None:
+        """Clear silence flags for next question."""
+        self.last_audio_end_time = None
+        self.silence_nudge_sent = False
 
     def check_closing_conditions(self, user_message: str) -> Optional[str]:
         """Check if interview should close. Returns reason or None.

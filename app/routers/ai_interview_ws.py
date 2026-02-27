@@ -274,7 +274,18 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Step 11: Send agent-generated greeting (via LLM + TTS)
         await handler.send_greeting()
 
-        # Step 12: Enter receive-and-process loop
+        # Step 12: Hard cutoff background task
+        async def enforce_hard_cutoff():
+            """Hard 30-min (or configured) cutoff — ensures interview ends."""
+            await asyncio.sleep(session.max_duration_minutes * 60)
+            if not session.closing_initiated:
+                print(f"[AI-WS] Hard cutoff reached: {session.max_duration_minutes} min")
+                session.initiate_closing("hard_time_limit")
+                await handler.handle_end_interview()
+
+        cutoff_task = asyncio.create_task(enforce_hard_cutoff())
+
+        # Step 13: Enter receive-and-process loop
         while True:
             try:
                 message = await websocket.receive()
@@ -316,6 +327,18 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         await asyncio.sleep(2)
                         break
 
+                elif msg_type == "skip_question":
+                    await handler.handle_skip_question(
+                        source=data.get("source", "auto")
+                    )
+
+                elif msg_type == "proctor_alert":
+                    await handler.handle_proctor_alert(data)
+                    # If auto-terminate was triggered, break
+                    if session.closing_initiated:
+                        await asyncio.sleep(2)
+                        break
+
                 elif msg_type == "interrupt":
                     await handler.handle_interrupt()
 
@@ -329,5 +352,15 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         import traceback
         traceback.print_exc()
     finally:
+        cutoff_task.cancel()
+        try:
+            await cutoff_task
+        except asyncio.CancelledError:
+            pass
+        # Save data on disconnect (tab close, network drop, etc.)
+        try:
+            await handler.save_on_disconnect()
+        except Exception as save_err:
+            logger.error(f"[AI-WS] Error saving on disconnect: {save_err}")
         await manager.remove_session(session_id)
         print(f"[AI-WS] Session cleaned up: {session_id}")

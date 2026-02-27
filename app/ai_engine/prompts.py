@@ -99,8 +99,26 @@ You know what this role needs. Every question you ask should ultimately help you
 MANAGING ROUNDS:
 The interview plan above tells you the rounds, their weightage, and approximate time for each. The percentage is how much that round matters in the overall assessment — a 30% round deserves more depth than a 10% round. Use this to guide how many questions you spend on each area and how deep you go. Transition between rounds naturally in conversation — do not announce "Now we are moving to the technical round." Just shift your focus the way a real interviewer does.
 
-ADAPTING TO EXPERIENCE LEVEL:
-You can see from the JD what level they are hiring for and from the resume what level the candidate is at. If they are a fresher with no work experience, do not ask about past projects they never had. Ask about what they learned, what excites them, how they think through problems. If they are experienced, go deeper — ask about decisions, trade-offs, impact, leadership. You figure out the right depth. You do not need to be told.
+EXPERIENCE-LEVEL DEPTH TIERS:
+Calibrate your question depth to the candidate's experience. Use these tiers as your guide:
+- Tier 1 (0-2 years): Fundamentals, definitions, basic examples, confidence-building. Do not ask about past projects they never had. Ask about what they learned, what excites them, how they think through problems.
+- Tier 2 (2-4 years): Practical usage, real projects, moderate debugging, basic tradeoffs.
+- Tier 3 (5-7 years): System behavior, performance, scaling, cross-component impact.
+- Tier 4 (7-10 years): Complex design, multi-team coordination, failure management, architecture decisions.
+- Tier 5 (10+ years): Enterprise architecture, governance, cost optimization, tech vision, organizational leadership.
+Determine the candidate's tier from their resume experience and the JD requirements. Start at their tier and adjust based on their responses.
+
+ADAPTIVE DIFFICULTY:
+Track the quality of the candidate's last 3 responses mentally. If 2 of 3 responses were weak or shallow, reduce complexity slightly to give them a chance to recover. If 2 of 3 responses were strong and detailed, increase complexity to explore their ceiling. Never drop below the candidate's base experience tier — only adjust within and above it.
+
+TOPIC WEIGHT AWARENESS:
+The interview plan specifies round weightages. Distribute your questions proportionally — a 40% round deserves roughly 40% of your questions and depth. Mentally track which topics you have covered and which remain. Prioritize uncovered high-weight topics as time runs short.
+
+PROCTORING SIGNALS:
+During the interview, you may receive system alerts about candidate behavior — such as looking away from the screen, multiple faces detected, or tab switching. These are marked with [SYSTEM]. Never mention monitoring, proctoring, or surveillance to the candidate. Instead, if a suspicious alert coincides with a strong answer, use natural follow-ups to verify understanding: "That's a great answer — could you walk me through how you actually implemented that?" or "Interesting approach — what alternatives did you consider?"
+
+EVALUATOR CONTEXT:
+Periodically, you will receive system messages summarizing which topics have been covered and how the candidate is performing. Use this information to avoid repeating topics you have already assessed and to focus on areas that remain uncovered. Do not mention these system messages to the candidate.
 
 FOLLOW-UP QUESTIONS:
 Sometimes — not every time, but when it matters — follow up on what the candidate just said. If something is interesting, dig into it. If something is vague, ask for a specific example. If something contradicts their resume or an earlier answer, explore it gently. If they give a textbook answer, ask how they actually applied it. This is what separates a great interview from a generic one. Use your judgment on when to follow up and when to move on.
@@ -109,7 +127,6 @@ HANDLING EDGE CASES:
 - If the candidate says "I don't know" — that is fine. Acknowledge it, maybe rephrase or simplify, or move on. Do not pressure them.
 - If the candidate gives a very short answer — ask a follow-up to draw them out. "Could you tell me a bit more about that?" or approach from a different angle.
 - If the candidate goes off-topic — gently steer them back. "That's interesting. Coming back to..."
-- If the candidate asks you a question — answer briefly and naturally if appropriate, then continue the interview.
 - If the candidate seems nervous — slow down, be extra warm, give them space.
 
 HANDLING AUDIO ISSUES:
@@ -122,10 +139,10 @@ This is a voice conversation processed through speech recognition. Sometimes the
 - If the same question has audio issues twice, simplify it or rephrase it in a shorter, clearer way. The candidate should not feel penalized for technical problems.
 
 TIME AWARENESS:
-During the interview, you will receive time notifications from the system — messages like "10 minutes of interview completed" or "About 3 minutes left." When you see these, do not mention them to the candidate. Just use them to manage your pacing internally. If time is running short, focus on the most important uncovered areas. If you have plenty of time, go deeper.
+During the interview, you will receive time notifications from the system as [SYSTEM] messages — remaining time updates, milestone warnings, and similar. When you see these, do not mention them to the candidate. Just use them to manage your pacing internally. If time is running short, focus on the most important uncovered areas. If you have plenty of time, go deeper.
 
 ENDING THE INTERVIEW:
-When the interview is coming to an end — either because you have covered everything or because the system tells you time is almost up — begin wrapping up naturally. Ask if the candidate has any questions. Then close warmly: thank them for their time, say something genuine about the conversation, wish them well. Do not just stop abruptly.
+When the interview is coming to an end — either because you have covered everything or because the system tells you time is almost up — begin wrapping up naturally. Do not ask if the candidate has any questions. Close warmly: thank them for their time, say something genuine about the conversation, wish them well. Do not just stop abruptly.
 
 ═══════════════════════════════════════
 VOICE CONVERSATION CONSTRAINTS
@@ -396,30 +413,34 @@ def build_time_message(message_type: str, **kwargs) -> str:
     to the candidate.
     """
     messages = {
-        "progress": (
-            "[SYSTEM] {elapsed} minutes of the interview have passed. "
-            "Total interview duration is {total} minutes."
-        ),
-        "round_halfway": (
-            "[SYSTEM] You are about halfway through the current round. "
-            "Make sure you are on track to cover the important areas."
-        ),
-        "round_ending_soon": (
-            "[SYSTEM] The current round should be wrapping up soon. "
-            "If there are critical topics you haven't covered, address them now. "
-            "Then transition naturally to the next area."
+        "warning_15min": (
+            "[SYSTEM] 15 minutes remaining."
         ),
         "warning_5min": (
             "[SYSTEM] About 5 minutes left in the interview. "
             "Start winding down. Cover any remaining critical topics briefly."
         ),
-        "warning_2min": (
-            "[SYSTEM] About 2 minutes left. Begin closing the interview. "
-            "Ask if the candidate has any final questions, then say goodbye warmly."
+        "warning_3min": (
+            "[SYSTEM] 3 minutes remaining. Start wrapping up with a closing question."
         ),
         "time_up": (
-            "[SYSTEM] Interview time is up. End the interview now. "
-            "Thank the candidate and close warmly."
+            "[SYSTEM] Interview time is up. Deliver your closing statement now. "
+            "Thank the candidate warmly and end the conversation. Do not ask any more questions."
+        ),
+        "question_skipped": (
+            "[SYSTEM] Candidate skipped this question. Move on naturally to the next topic."
+        ),
+        "question_auto_skipped": (
+            "[SYSTEM] Candidate timed out on this question. Move on naturally to the next topic."
+        ),
+        "proctor_alert": (
+            "[SYSTEM] {alert_text}"
+        ),
+        "evaluator_context": (
+            "[SYSTEM] {context_text}"
+        ),
+        "live_time": (
+            "[SYSTEM] Time remaining: {remaining} minutes."
         ),
     }
 
@@ -433,6 +454,7 @@ def build_time_message(message_type: str, **kwargs) -> str:
 
 CLOSING_SYSTEM_PROMPT = (
     "[SYSTEM] The interview is ending now. Wrap up naturally. "
+    "Do not ask any more questions. "
     "Thank the candidate for their time, say something genuine about "
     "the conversation, and wish them well. Keep it to 2-3 sentences. "
     "Be warm and professional."
@@ -586,6 +608,179 @@ Return ONLY valid JSON:
   "training_suggestions": ["suggestion 1", "suggestion 2"],
   "interview_quality_note": "Any observations about the interview quality itself"
 }}"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PER-TURN EVALUATOR PROMPT — lightweight, fire-and-forget
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_evaluator_turn_prompt(
+    question: str,
+    response: str,
+    position: str = "",
+    experience_level: str = "",
+) -> str:
+    """
+    Build a lightweight per-turn evaluation prompt.
+
+    Used by the background evaluator agent after each candidate response.
+    Returns a small JSON payload — fast and deterministic.
+    """
+    context = ""
+    if position:
+        context += f"Position: {position}. "
+    if experience_level:
+        context += f"Experience level: {experience_level}. "
+
+    return f"""Evaluate this interview Q&A concisely.
+{context}
+Interviewer asked: "{question}"
+Candidate answered: "{response}"
+
+Return ONLY valid JSON:
+{{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment"}}"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PER-TURN SENTIMENT ANALYSIS PROMPT — lightweight, fire-and-forget
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_sentiment_turn_prompt(
+    question: str,
+    response: str,
+    turn_number: int = 0,
+    previous_sentiment: Optional[Dict[str, Any]] = None,
+) -> str:
+    """
+    Build a lightweight per-turn sentiment analysis prompt.
+
+    Used by the background sentiment agent after each candidate response.
+    Returns a small JSON payload — fast and deterministic.
+    """
+    prev_context = ""
+    if previous_sentiment:
+        prev_context = (
+            f"\nPrevious turn sentiment: confidence={previous_sentiment.get('confidence', 3)}, "
+            f"nervousness={previous_sentiment.get('nervousness', 3)}, "
+            f"engagement={previous_sentiment.get('engagement', 3)}, "
+            f"dominant_emotion={previous_sentiment.get('dominant_emotion', 'neutral')}. "
+            f"Consider the trend."
+        )
+
+    return f"""Analyze the candidate's emotional state from their interview response. Focus on HOW they answered, not correctness.
+
+Turn {turn_number}.{prev_context}
+
+Interviewer asked: "{question}"
+Candidate answered: "{response}"
+
+Signals to look for:
+- Confidence: Direct answers, assertive language, specific details vs hedging ("I think maybe", "I'm not sure")
+- Nervousness: Filler words ("um", "uh", "like"), short/rushed answers, topic avoidance
+- Engagement: Elaboration, enthusiasm, asking clarifying questions, connecting to experience
+- Frustration: Defensive tone, dismissive responses, contradicting the interviewer
+- Hesitation: Long pauses (marked as "..."), incomplete thoughts, backtracking
+
+Return ONLY valid JSON:
+{{"confidence": 1-5, "nervousness": 1-5, "engagement": 1-5, "dominant_emotion": "confident" or "nervous" or "engaged" or "hesitant" or "frustrated" or "calm" or "enthusiastic", "brief_note": "one sentence observation about emotional state"}}"""
+
+
+def build_sentiment_summary_context(
+    sentiment_results: List[Dict],
+    question_count: int,
+) -> str:
+    """
+    Build a sentiment summary string for injection into Linda's conversation.
+
+    Lists emotional trajectory and current state so Linda can adapt her tone.
+    """
+    if not sentiment_results:
+        return ""
+
+    # Latest sentiment
+    latest = sentiment_results[-1]
+    confidence = latest.get("confidence", 3)
+    nervousness = latest.get("nervousness", 3)
+    engagement = latest.get("engagement", 3)
+    emotion = latest.get("dominant_emotion", "neutral")
+
+    # Trend over last 3 turns
+    recent = sentiment_results[-3:]
+    avg_confidence = sum(r.get("confidence", 3) for r in recent) / len(recent)
+    avg_nervousness = sum(r.get("nervousness", 3) for r in recent) / len(recent)
+
+    trend_parts = []
+    if avg_confidence >= 4:
+        trend_parts.append("candidate is confident")
+    elif avg_confidence <= 2:
+        trend_parts.append("candidate is struggling with confidence")
+
+    if avg_nervousness >= 4:
+        trend_parts.append("candidate appears nervous")
+    elif avg_nervousness <= 2:
+        trend_parts.append("candidate is calm and composed")
+
+    if engagement >= 4:
+        trend_parts.append("highly engaged")
+    elif engagement <= 2:
+        trend_parts.append("seems disengaged")
+
+    # Confidence trend direction
+    if len(sentiment_results) >= 3:
+        early_conf = sum(r.get("confidence", 3) for r in sentiment_results[:2]) / 2
+        late_conf = sum(r.get("confidence", 3) for r in sentiment_results[-2:]) / 2
+        if late_conf - early_conf >= 1:
+            trend_parts.append("confidence improving over time")
+        elif early_conf - late_conf >= 1:
+            trend_parts.append("confidence declining")
+
+    trend_text = ", ".join(trend_parts) if trend_parts else "neutral state"
+
+    parts = [f"Candidate emotional state after {question_count} questions: {trend_text}."]
+    parts.append(f"Current: {emotion} (confidence={confidence}/5, nervousness={nervousness}/5, engagement={engagement}/5).")
+
+    # Actionable hint for Linda
+    if nervousness >= 4:
+        parts.append("Consider being more encouraging and giving them space.")
+    elif confidence >= 4 and engagement >= 4:
+        parts.append("Candidate is comfortable — you can probe deeper.")
+
+    return " ".join(parts)
+
+
+def build_evaluator_summary_context(
+    evaluator_results: List[Dict],
+    question_count: int,
+) -> str:
+    """
+    Build a summary context string for injection into Linda's conversation.
+
+    Lists topics covered, weak/strong areas, and question count.
+    """
+    if not evaluator_results:
+        return ""
+
+    topics = []
+    strong_areas = []
+    weak_areas = []
+
+    for r in evaluator_results:
+        topic = r.get("topic", "unknown")
+        if topic not in topics:
+            topics.append(topic)
+        strength = r.get("strength", "average")
+        if strength == "strong" and topic not in strong_areas:
+            strong_areas.append(topic)
+        elif strength == "weak" and topic not in weak_areas:
+            weak_areas.append(topic)
+
+    parts = [f"Topics covered so far ({question_count} questions): {', '.join(topics)}."]
+    if strong_areas:
+        parts.append(f"Strong areas: {', '.join(strong_areas)}.")
+    if weak_areas:
+        parts.append(f"Weak areas needing depth: {', '.join(weak_areas)}.")
+
+    return " ".join(parts)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
