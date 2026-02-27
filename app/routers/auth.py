@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing_extensions import Annotated
 
 from app.database import get_db
@@ -199,7 +200,7 @@ async def create_user_session(
             "ip_address": ip_address,
             "location": location,
             "user_agent": user_agent[:500] if user_agent else None,
-            "expires_at": expires_at or (datetime.utcnow() + timedelta(days=30)),
+            "expires_at": expires_at or (tz_now() + timedelta(days=30)),
         })
         await tenant_db.commit()
         print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
@@ -335,7 +336,7 @@ def create_temp_2fa_token(user_id: str, tenant_id: str, email: str, login_respon
     from datetime import datetime, timedelta
     from app.config import settings
 
-    expire = datetime.utcnow() + timedelta(minutes=5)  # 5 minute expiry
+    expire = tz_now() + timedelta(minutes=5)  # 5 minute expiry
     payload = {
         "sub": user_id,
         "tenant_id": tenant_id,
@@ -1113,9 +1114,32 @@ async def get_current_user_info(
             can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
             can_export=getattr(current_user, 'can_export', False),
             can_api_access=getattr(current_user, 'can_api_access', False),
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=getattr(current_user, 'can_view_current_plan', False),
+            can_view_payment_methods=getattr(current_user, 'can_view_payment_methods', False),
+            can_view_billing_history=getattr(current_user, 'can_view_billing_history', False),
+            can_view_refund_history=getattr(current_user, 'can_view_refund_history', False),
+            can_view_dispute_history=getattr(current_user, 'can_view_dispute_history', False),
+            can_view_general_settings=getattr(current_user, 'can_view_general_settings', False),
+            can_view_permissions_roles=getattr(current_user, 'can_view_permissions_roles', False),
+            can_view_api_management=getattr(current_user, 'can_view_api_management', False),
+            can_view_branding=getattr(current_user, 'can_view_branding', False),
+            can_view_security_settings=getattr(current_user, 'can_view_security_settings', False),
+            # Granular Action Permissions — Billing
+            # tenant_admin bypasses all — use computed value for upgrade/billing
+            can_upgrade_plan=can_upgrade_plan,
+            can_export_usage=getattr(current_user, 'can_export_usage', False),
+            can_add_payment_method=getattr(current_user, 'can_add_payment_method', False),
+            can_edit_payment_method=getattr(current_user, 'can_edit_payment_method', False),
+            can_delete_payment_method=getattr(current_user, 'can_delete_payment_method', False),
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=getattr(current_user, 'can_manage_permissions_roles', False),
+            can_manage_api_management=getattr(current_user, 'can_manage_api_management', False),
+            can_manage_branding=getattr(current_user, 'can_manage_branding', False),
+            can_manage_security_settings=getattr(current_user, 'can_manage_security_settings', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
-        created_at=datetime.utcnow(),  # Placeholder
+        created_at=tz_now(),  # Placeholder
         plan_id=plan_id,
         is_trial=is_trial,
         can_upgrade_plan=can_upgrade_plan,

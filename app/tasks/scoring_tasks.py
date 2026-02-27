@@ -3,6 +3,7 @@ Celery Tasks for Resume Scoring
 Handles async bulk resume scoring
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from uuid import UUID
 from typing import Optional
 
@@ -303,9 +304,9 @@ def update_batch_item(
     values = {"status": status}
 
     if status == "processing":
-        values["started_at"] = datetime.utcnow()
+        values["started_at"] = tz_now()
     elif status in ("completed", "failed"):
-        values["completed_at"] = datetime.utcnow()
+        values["completed_at"] = tz_now()
 
     if score_id:
         values["score_id"] = score_id
@@ -349,10 +350,10 @@ def update_batch_counts(db: Session, batch_id: str):
     # Update batch status
     if queued == 0 and processing == 0:
         batch.status = "completed"
-        batch.completed_at = datetime.utcnow()
+        batch.completed_at = tz_now()
     elif processing > 0 or completed > 0 or failed > 0:
         batch.status = "processing"
         if not batch.started_at:
-            batch.started_at = datetime.utcnow()
+            batch.started_at = tz_now()
 
     db.commit()

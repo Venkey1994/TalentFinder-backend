@@ -14,6 +14,7 @@ from sqlalchemy import select, func, or_, desc, and_, text
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid as uuid_module
 import math
 import json
@@ -409,7 +410,7 @@ async def notify_user_ticket_status_change(
 
 def generate_ticket_number() -> str:
     """Generate a unique internal ticket number"""
-    now = datetime.utcnow()
+    now = tz_now()
     return f"INT-{now.year}-{uuid_module.uuid4().hex[:6].upper()}"
 
 
@@ -782,7 +783,7 @@ async def add_response(
     db.add(response)
 
     # Update ticket's updated_at
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -1050,7 +1051,7 @@ async def assign_ticket(
     if ticket.status == "open":
         ticket.status = "in-progress"
 
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -1125,7 +1126,7 @@ async def update_ticket(
     if request.status is not None:
         ticket.status = request.status.value
 
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -1173,7 +1174,7 @@ async def close_ticket(
         )
 
     ticket.status = "closed"
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -1230,7 +1231,7 @@ async def resolve_ticket(
         )
 
     ticket.status = "resolved"
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -1293,7 +1294,7 @@ async def reopen_ticket(
         )
 
     ticket.status = "open"
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)

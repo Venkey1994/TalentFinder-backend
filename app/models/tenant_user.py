@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Boolean, DateTime, Text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import declarative_base
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -139,8 +140,8 @@ class TenantUser(TenantBase):
     last_login = Column(DateTime)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     @property
     def name(self):

@@ -4,6 +4,7 @@ Support Ticket Models
 from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -51,8 +52,8 @@ class SupportTicket(Base):
 
     assigned_agent = Column(String(100))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
 
 class TicketResponse(Base):
@@ -65,7 +66,7 @@ class TicketResponse(Base):
     message = Column(Text, nullable=False)
     agent_name = Column(String(100))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
 
 class TicketAttachment(Base):
@@ -78,4 +79,4 @@ class TicketAttachment(Base):
     file_size = Column(String(50))
     file_url = Column(String(500))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)

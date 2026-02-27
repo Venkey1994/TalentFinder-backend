@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import math
 import csv
 import io
@@ -424,7 +425,7 @@ async def export_audit_logs(
             ])
 
         output.seek(0)
-        filename = f"audit_logs_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"audit_logs_{tz_now().strftime('%Y%m%d_%H%M%S')}.csv"
 
         return StreamingResponse(
             iter([output.getvalue()]),

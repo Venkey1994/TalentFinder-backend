@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Union, Tuple
 from pydantic import BaseModel, EmailStr, model_validator
 import httpx
@@ -250,7 +251,7 @@ async def register_tenant(
         payment_method_id=payload.payment_method_id,
         ip_address=client_ip,
         user_agent=user_agent,
-        expires_at=datetime.utcnow() + timedelta(hours=24),
+        expires_at=tz_now() + timedelta(hours=24),
     )
     db.add(pending_reg)
     await db.commit()
@@ -792,7 +793,7 @@ async def complete_registration(
                                             break
 
                             if plan_data:
-                                now = datetime.utcnow()
+                                now = tz_now()
                                 total_amount = int(plan_data.get("base_price", 0))
 
                                 # Update company_settings with selected plan (payment pending)
@@ -1061,12 +1062,15 @@ async def create_signup_order(
         if not plan_data:
             raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found")
 
-        total_amount = int(plan_data.get("base_price", 0))
-        if total_amount <= 0:
+        GST_RATE = 0.18
+        base_amount = int(plan_data.get("base_price", 0))
+        if base_amount <= 0:
             raise HTTPException(status_code=400, detail="Plan has no price set")
 
+        gst_amount = round(base_amount * GST_RATE, 2)
+        total_amount = round(base_amount + gst_amount, 2)
         # Convert to paise (INR smallest unit)
-        amount_paise = total_amount * 100
+        amount_paise = int(total_amount * 100)
         currency = plan_data.get("currency", "INR")
         receipt = f"signup_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
@@ -1094,6 +1098,10 @@ async def create_signup_order(
             "key_id": rz.key_id,
             "plan_name": plan_data.get("plan_name"),
             "plan_id": plan_id,
+            "base_amount": base_amount,
+            "gst_amount": gst_amount,
+            "total_amount": total_amount,
+            "gst_rate": 18,
         }
 
     except HTTPException:
@@ -1207,15 +1215,26 @@ async def process_signup_payment(
                         monthly_plan = billing_options.get("monthly") or {}
                         annual_plan = billing_options.get("annual") or {}
 
+                        matched_plan = None
                         if monthly_plan.get("id") == plan_id:
-                            plan_data = dict(monthly_plan)  # Copy to avoid mutation issues
-                            plan_data["plan_name"] = grouped_plan.get("plan_name")
-                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
-                            break
+                            matched_plan = monthly_plan
                         elif annual_plan.get("id") == plan_id:
-                            plan_data = dict(annual_plan)  # Copy to avoid mutation issues
-                            plan_data["plan_name"] = grouped_plan.get("plan_name")
-                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                            matched_plan = annual_plan
+
+                        if matched_plan:
+                            raw_quotas = matched_plan.get("quotas", {})
+                            plan_data = dict(matched_plan)
+                            plan_data["plan_name"] = matched_plan.get("plan_name") or grouped_plan.get("plan_name")
+                            plan_data["plan_tier"] = matched_plan.get("plan_tier") or grouped_plan.get("plan_tier")
+                            plan_data["quotas"] = {
+                                "RU": raw_quotas.get("RU", 100),
+                                "RS": raw_quotas.get("RS", 100),
+                                "AS": raw_quotas.get("AS", 10),
+                                "AIU": raw_quotas.get("AIU", 10),
+                                "max_jobs": raw_quotas.get("max_jobs", 10),
+                                "max_seats": raw_quotas.get("max_seats") or matched_plan.get("included_seats", 5),
+                                "storage_gb": raw_quotas.get("storage_gb", 10),
+                            }
                             break
                 else:
                     print(f"[SIGNUP-PAYMENT] Plans API error: {plans_response.text}")
@@ -1238,10 +1257,12 @@ async def process_signup_payment(
             )
             raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found. Please select a valid plan.")
 
-        now = datetime.utcnow()
+        now = tz_now()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
         invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
-        total_amount = int(plan_data.get("base_price", 0))
+        base_amount_raw = int(plan_data.get("base_price", 0))
+        gst_amount_raw = round(base_amount_raw * 0.18, 2)
+        total_amount = round(base_amount_raw + gst_amount_raw, 2)
 
         # Razorpay payment verification
         razorpay_payment_id = request_body.razorpay_payment_id
@@ -1274,10 +1295,19 @@ async def process_signup_payment(
                 )
             payment_ref = razorpay_payment_id
             print(f"[SIGNUP-PAYMENT] Razorpay signature verified: {razorpay_payment_id}")
+
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(razorpay_payment_id)
+                print(f"[SIGNUP-PAYMENT] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[SIGNUP-PAYMENT] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
         else:
             # Fallback for backward compatibility (test/dev mode)
             payment_ref = f"pay_{uuid_module.uuid4().hex[:24]}"
             razorpay_order_id = None
+            razorpay_payment_details = None
             print(f"[SIGNUP-PAYMENT] No Razorpay fields, using generated ref: {payment_ref}")
 
         # Update tenant's plan in landlord database
@@ -1304,12 +1334,20 @@ async def process_signup_payment(
                     json={
                         "tenant_id": tenant_id,
                         "plan_id": plan_id,
+                        "plan_name": plan_data.get("plan_name"),
                         "billing_interval": billing_interval,
                         "payment_amount": total_amount,
                         "payment_currency": plan_data.get("currency", "INR"),
-                        "payment_intent_id": payment_ref,
+                        "payment_method": "razorpay",
+                        "payment_status": "captured",
+                        "razorpay_payment_id": payment_ref,
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_details": razorpay_payment_details,
                         "invoice_number": invoice_number,
                         "status": "active",
+                        "plan_start_date": now.isoformat() + "Z",
+                        "plan_end_date": plan_end.isoformat() + "Z",
+                        "quotas": plan_data.get("quotas", {}),
                     },
                 )
                 print(f"[SIGNUP-PAYMENT] Admin API sync response: {sync_response.status_code}")
@@ -1405,6 +1443,9 @@ async def process_signup_payment(
         # Only update company_settings if Admin API sync was successful
         if admin_api_success:
             from app.tenant_db import TenantDatabaseManager
+            from app.utils.quota_helpers import sanitize_quota_value
+            plan_quotas = plan_data.get("quotas", {})
+
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 database_name=database_name,
                 schema_name=schema_name,
@@ -1425,6 +1466,16 @@ async def process_signup_payment(
                             selected_plan_name = :plan_name,
                             selected_plan_price = :price,
                             payment_status = 'success',
+                            payment_reference = :payment_ref,
+                            payment_method = 'razorpay',
+                            payment_attempted_at = :now,
+                            max_seats = :max_seats,
+                            max_jobs = :max_jobs,
+                            max_resume_uploads = :max_ru,
+                            max_resume_searches = :max_rs,
+                            max_assessments = :max_as,
+                            max_ai_interviews = :max_aiu,
+                            storage_limit_gb = :storage_gb,
                             updated_at = :now
                     """),
                     {
@@ -1433,24 +1484,45 @@ async def process_signup_payment(
                         "plan_start": now,
                         "plan_end": plan_end,
                         "price": total_amount,
+                        "payment_ref": payment_ref,
                         "now": now,
+                        "max_seats": sanitize_quota_value(plan_quotas.get("max_seats"), "5"),
+                        "max_jobs": sanitize_quota_value(plan_quotas.get("max_jobs"), "10"),
+                        "max_ru": sanitize_quota_value(plan_quotas.get("RU"), "0"),
+                        "max_rs": sanitize_quota_value(plan_quotas.get("RS"), "0"),
+                        "max_as": sanitize_quota_value(plan_quotas.get("AS"), "0"),
+                        "max_aiu": sanitize_quota_value(plan_quotas.get("AIU"), "0"),
+                        "storage_gb": sanitize_quota_value(plan_quotas.get("storage_gb"), "10"),
                     }
                 )
                 await tenant_db.commit()
-                print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan (Admin API sync successful)")
+                print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan + quotas (Admin API sync successful)")
 
-                # Log audit entry for subscription activation (Usage & Billing visibility)
+                # Build provisioned_resources dict for audit (matches subscription upgrade)
+                provisioned_resources = {
+                    "max_seats": plan_quotas.get("max_seats"),
+                    "max_jobs": plan_quotas.get("max_jobs"),
+                    "max_resume_uploads": plan_quotas.get("RU"),
+                    "max_resume_searches": plan_quotas.get("RS"),
+                    "max_assessments": plan_quotas.get("AS"),
+                    "max_ai_interviews": plan_quotas.get("AIU"),
+                    "storage_limit_gb": plan_quotas.get("storage_gb"),
+                }
+
+                # Log audit entry for subscription activation to tenant DB
                 try:
                     import uuid as audit_uuid
                     audit_details = {
                         "event": "subscription_activation",
                         "plan_id": plan_id,
                         "plan_name": plan_data.get("plan_name"),
+                        "plan_tier": plan_data.get("plan_tier"),
                         "billing_interval": billing_interval,
                         "total_amount": total_amount,
                         "currency": plan_data.get("currency", "INR"),
                         "invoice_number": invoice_number,
                         "payment_intent_id": payment_ref,
+                        "provisioned_resources": provisioned_resources,
                         "source": "signup_payment",
                     }
                     await tenant_db.execute(
@@ -1472,9 +1544,88 @@ async def process_signup_payment(
                         }
                     )
                     await tenant_db.commit()
-                    print(f"[SIGNUP-PAYMENT] Logged subscription_activation audit")
+                    print(f"[SIGNUP-PAYMENT] Logged subscription_activation audit to tenant DB")
                 except Exception as audit_err:
-                    print(f"[SIGNUP-PAYMENT] Audit log failed (non-fatal): {audit_err}")
+                    print(f"[SIGNUP-PAYMENT] Tenant audit log failed (non-fatal): {audit_err}")
+
+                # Log audit entries to landlord DB via ProvisioningService (matches subscription upgrade)
+                try:
+                    from app.services.provisioning import ProvisioningService
+                    provisioning_service = ProvisioningService(db)
+
+                    await provisioning_service.log_payment_confirmation_audit(
+                        tenant_id=PyUUID(tenant_id),
+                        plan_id=plan_id,
+                        plan_name=plan_data.get("plan_name", ""),
+                        amount=float(total_amount),
+                        currency=plan_data.get("currency", "INR"),
+                        payment_intent_id=payment_ref,
+                        invoice_number=invoice_number,
+                        status="confirmed",
+                    )
+
+                    await provisioning_service.log_subscription_activation_audit(
+                        tenant_id=PyUUID(tenant_id),
+                        plan_id=plan_id,
+                        plan_name=plan_data.get("plan_name", ""),
+                        billing_cycle=billing_interval,
+                        resources=provisioned_resources,
+                        payment_status="confirmed",
+                        invoice_number=invoice_number,
+                    )
+
+                    await provisioning_service.log_resource_provisioning_audit(
+                        tenant_id=PyUUID(tenant_id),
+                        plan_name=plan_data.get("plan_name", ""),
+                        resources=provisioned_resources,
+                    )
+
+                    print(f"[SIGNUP-PAYMENT] Logged payment_confirmed + subscription_activation + resource_provisioning to landlord DB")
+                except Exception as prov_audit_err:
+                    print(f"[SIGNUP-PAYMENT] Provisioning audit failed (non-fatal): {prov_audit_err}")
+
+                # Store billing transaction record
+                try:
+                    import uuid as billing_uuid
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO billing_transactions (
+                                id, tenant_id, invoice_number, transaction_id, external_transaction_id,
+                                transaction_type, status, amount, currency, tax_amount, discount_amount,
+                                total_amount, plan_id, plan_name, billing_interval,
+                                billing_period_start, billing_period_end, payment_method,
+                                description, extra_data, transaction_date, created_at, updated_at
+                            ) VALUES (
+                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                'subscription', 'paid', :amount, :currency, 0, 0,
+                                :total_amount, :plan_id, :plan_name, :billing_interval,
+                                :billing_period_start, :billing_period_end, 'card',
+                                :description, :extra_data, :transaction_date, :now, :now
+                            )
+                        """),
+                        {
+                            "tenant_id": tenant_uuid,
+                            "invoice_number": invoice_number,
+                            "transaction_id": f"txn_{billing_uuid.uuid4().hex[:16]}",
+                            "external_transaction_id": payment_ref,
+                            "amount": total_amount,
+                            "currency": plan_data.get("currency", "INR"),
+                            "total_amount": total_amount,
+                            "plan_id": plan_id,
+                            "plan_name": plan_data.get("plan_name"),
+                            "billing_interval": billing_interval,
+                            "billing_period_start": now,
+                            "billing_period_end": plan_end,
+                            "description": f"Subscription to {plan_data.get('plan_name')} ({billing_interval})",
+                            "extra_data": json.dumps({}),
+                            "transaction_date": now,
+                            "now": now,
+                        }
+                    )
+                    await tenant_db.commit()
+                    print(f"[SIGNUP-PAYMENT] Stored billing transaction: {invoice_number}")
+                except Exception as billing_err:
+                    print(f"[SIGNUP-PAYMENT] Warning: Could not store billing record: {billing_err}")
 
                 # Send dashboard activation notification for paid signup
                 try:
@@ -1516,6 +1667,46 @@ async def process_signup_payment(
 
             logger.info(f"Payment processed successfully for tenant {tenant_id}")
             print(f"[SIGNUP-PAYMENT] Payment processed successfully!")
+
+        # POST billing invoice to external invoices API (matches subscription upgrade)
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as inv_client:
+                # Tax is inclusive in the total amount (18% GST)
+                base_amount = round(float(total_amount) / 1.18, 2)
+                tax_amount = round(float(total_amount) - base_amount, 2)
+                invoice_payload = {
+                    "tenant_id": tenant_id,
+                    "reason": "NEW_SUBSCRIPTION",
+                    "amount_inr": base_amount,
+                    "tax_amount_inr": tax_amount,
+                    "discount_amount_inr": 0.0,
+                    "due_date": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
+                    "line_items": [
+                        {
+                            "description": f"Subscription to {plan_data.get('plan_name')} ({billing_interval})",
+                            "quantity": 1,
+                            "unit_price": base_amount,
+                        }
+                    ],
+                    "previous_plan_id": 1,  # From trial/free
+                    "new_plan_id": plan_id,
+                    "payment_invoice_id": invoice_number,
+                    "metadata": {
+                        "billing_interval": billing_interval,
+                        "plan_name": plan_data.get("plan_name"),
+                        "upgrade_source": "signup_payment",
+                    },
+                }
+                inv_response = await inv_client.post(
+                    f"{settings.ADMIN_API_URL}/external/invoices/billing",
+                    json=invoice_payload,
+                )
+                if inv_response.status_code in [200, 201]:
+                    print(f"[SIGNUP-PAYMENT] Successfully created billing invoice for tenant {tenant_id}")
+                else:
+                    print(f"[SIGNUP-PAYMENT] Invoice API returned {inv_response.status_code}: {inv_response.text}")
+        except Exception as inv_err:
+            print(f"[SIGNUP-PAYMENT] Warning: Could not create invoice: {inv_err}")
 
         return {
             "status": "success",

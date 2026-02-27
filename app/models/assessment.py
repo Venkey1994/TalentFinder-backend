@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -150,8 +151,8 @@ class ProctoringSettings(Base):
     # Recording retention (days)
     recording_retention_days = Column(Integer, default=90)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
 
 class ProctoringEvent(Base):
@@ -169,7 +170,7 @@ class ProctoringEvent(Base):
     # Event details
     event_type = Column(String(50), nullable=False)  # tab_switch, copy_attempt, paste_attempt, window_blur, camera_disabled, screen_share_stopped, fullscreen_exit
     severity = Column(String(20), default="low")  # low, medium, high
-    timestamp = Column(DateTime, default=datetime.utcnow)
+    timestamp = Column(DateTime, default=tz_now)
 
     # Context
     details = Column(JSONB, default={})  # Additional event-specific data
@@ -182,7 +183,7 @@ class ProctoringEvent(Base):
     reviewed_at = Column(DateTime)
     review_notes = Column(Text)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
 
 class Assessment(Base):
@@ -235,8 +236,8 @@ class Assessment(Base):
     status = Column(Enum(AssessmentStatus, native_enum=False), default=AssessmentStatus.DRAFT)
     published_at = Column(DateTime)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     # tenant relationship removed for multi-db
@@ -276,7 +277,7 @@ class AssessmentVersionHistory(Base):
     changed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
     changed_by_name = Column(String(255))  # Cached for display
     change_summary = Column(Text)  # Summary of what changed
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     assessment = relationship("Assessment", back_populates="version_history")
@@ -305,6 +306,7 @@ class AssessmentInvitation(Base):
 
     # Timestamps
     sent_at = Column(DateTime)
+    email_read_at = Column(DateTime)  # Set when tracking pixel fires (email opened in client)
     opened_at = Column(DateTime)
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
@@ -337,7 +339,7 @@ class AssessmentInvitation(Base):
     candidate_seq_no = Column(Integer, nullable=True)
     candidate_display_id = Column(String(20), nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     assessment = relationship("Assessment", back_populates="invitations")
@@ -436,8 +438,8 @@ class AssessmentAttempt(Base):
     ai_model_version = Column(String(50))  # e.g., "gpt-4o-mini", "gpt-4-turbo"
     ai_generation_params = Column(JSONB)  # Input params snapshot for audit
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     invitation = relationship("AssessmentInvitation", back_populates="attempts")
@@ -514,8 +516,8 @@ class AssessmentQuizAns(Base):
     is_flagged = Column(Boolean, default=False)
     flag_reason = Column(Text)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     attempt = relationship("AssessmentAttempt", back_populates="quiz_answers")
@@ -572,7 +574,7 @@ class AssessmentResult(Base):
     proctoring_flags = Column(JSONB)  # [{"type": "tab_switch", "count": 3, "severity": "medium"}]
     integrity_status = Column(String(20), default="clean")  # clean, flagged, suspicious
 
-    evaluated_at = Column(DateTime, default=datetime.utcnow)
+    evaluated_at = Column(DateTime, default=tz_now)
     evaluated_by = Column(String(50), default="scoring_agent")  # Agent identifier
 
     # Relationships

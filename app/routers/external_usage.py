@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import text
 import traceback
 import json
@@ -132,7 +133,7 @@ async def record_usage_external(
                         }),
                         "units_consumed": request.amount or 1,
                         "unit_type": request.quota_type,
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()

@@ -2,6 +2,7 @@
 Job Description Service
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import List, Dict, Any, Optional,Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -863,7 +864,7 @@ class JDService:
             tenant_id=tenant_id,
             version_number=version_number,
             published_by=user_id,
-            published_at=datetime.utcnow(),
+            published_at=tz_now(),
             title=jd.title,
             description=jd.description,
             department=jd.department,
@@ -1553,7 +1554,7 @@ class JDService:
 
         # Update status, timestamp, and version
         jd.status = "published"
-        jd.published_at = datetime.utcnow()
+        jd.published_at = tz_now()
         jd.current_version = next_version
 
         # Get locations for version snapshot

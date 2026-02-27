@@ -5,6 +5,7 @@ Handles creation of tenant databases/schemas and initial setup
 from typing import Optional, Tuple
 from uuid import UUID, uuid4
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy import text
 import bcrypt
@@ -62,7 +63,7 @@ class ProvisioningService:
                 "selected_plan": plan_name,
                 "plan_id": plan_id,
                 "billing_cycle": billing_cycle,
-                "signup_timestamp": datetime.utcnow().isoformat(),
+                "signup_timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -84,7 +85,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -112,7 +113,7 @@ class ProvisioningService:
                 "selected_plan": plan_name,
                 "plan_id": plan_id,
                 "billing_cycle": billing_cycle,
-                "selection_timestamp": datetime.utcnow().isoformat(),
+                "selection_timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -134,7 +135,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -168,7 +169,7 @@ class ProvisioningService:
                 "payment_status": payment_status,
                 "invoice_number": invoice_number,
                 "provisioned_resources": resources,
-                "activation_timestamp": datetime.utcnow().isoformat(),
+                "activation_timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -190,7 +191,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -224,7 +225,7 @@ class ProvisioningService:
                     "max_ai_interviews": resources.get("max_ai_interviews"),
                     "max_jobs": resources.get("max_jobs"),
                 },
-                "provisioning_timestamp": datetime.utcnow().isoformat(),
+                "provisioning_timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -246,7 +247,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -282,7 +283,7 @@ class ProvisioningService:
                 "payment_intent_id": payment_intent_id,
                 "invoice_number": invoice_number,
                 "status": status,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -305,7 +306,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -332,7 +333,7 @@ class ProvisioningService:
                 "plan_name": plan_name,
                 "failed_step": failed_step,
                 "error_message": error_message,
-                "failure_timestamp": datetime.utcnow().isoformat(),
+                "failure_timestamp": tz_now().isoformat(),
             }
 
             await self.db.execute(
@@ -354,7 +355,7 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
-                    "created_at": datetime.utcnow(),
+                    "created_at": tz_now(),
                 }
             )
             await self.db.commit()
@@ -408,7 +409,7 @@ class ProvisioningService:
         password_hash = self._hash_password(data.admin_password)
 
         # Set trial dates (14 days trial)
-        trial_start = datetime.utcnow()
+        trial_start = tz_now()
         trial_end = trial_start + timedelta(days=14)
 
         result = await self.db.execute(
@@ -453,8 +454,8 @@ class ProvisioningService:
                 "trial_end_date": trial_end,
                 "user_limit": 50,  # Default
                 "storage_limit_gb": 50,  # Default
-                "created_at": datetime.utcnow(),
-                "updated_at": datetime.utcnow(),
+                "created_at": tz_now(),
+                "updated_at": tz_now(),
             }
         )
         await self.db.commit()
@@ -2022,7 +2023,7 @@ class ProvisioningService:
                     "id": tenant_id,
                     "status": status.value,
                     "onboarding_data": json.dumps({"error": error_message}),
-                    "updated_at": datetime.utcnow(),
+                    "updated_at": tz_now(),
                 }
             )
         else:
@@ -2035,8 +2036,8 @@ class ProvisioningService:
                 {
                     "id": tenant_id,
                     "status": status.value,
-                    "activated_at": datetime.utcnow() if status == TenantStatus.ACTIVE else None,
-                    "updated_at": datetime.utcnow(),
+                    "activated_at": tz_now() if status == TenantStatus.ACTIVE else None,
+                    "updated_at": tz_now(),
                 }
             )
         await self.db.commit()

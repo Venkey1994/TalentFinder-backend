@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any
 from collections import deque
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.ai_engine.prompts import build_time_message
 
@@ -22,7 +23,7 @@ class InterviewSession:
     """
 
     session_id: str
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=tz_now)
 
     # TalentFlow context
     interview_id: Optional[str] = None
@@ -84,7 +85,7 @@ class InterviewSession:
         self.conversation_history.append({
             "role": "user",
             "content": content,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": tz_now().isoformat(),
         })
 
     def add_assistant_message(self, content: str) -> None:
@@ -92,7 +93,7 @@ class InterviewSession:
         self.conversation_history.append({
             "role": "assistant",
             "content": content,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": tz_now().isoformat(),
         })
         self.current_question = content
         self.question_count += 1
@@ -106,7 +107,7 @@ class InterviewSession:
         self.conversation_history.append({
             "role": "system",
             "content": content,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": tz_now().isoformat(),
         })
 
     def get_messages_for_llm(self) -> List[Dict[str, Any]]:
@@ -133,7 +134,7 @@ class InterviewSession:
 
     def get_elapsed_minutes(self) -> float:
         """Get interview duration in minutes."""
-        delta = datetime.utcnow() - self.created_at
+        delta = tz_now() - self.created_at
         return delta.total_seconds() / 60.0
 
     def check_time_milestones(self) -> Optional[str]:

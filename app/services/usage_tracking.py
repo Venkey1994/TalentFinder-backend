@@ -15,6 +15,7 @@ from typing import Optional, Dict, Any, List
 from enum import Enum
 from uuid import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import httpx
@@ -149,7 +150,7 @@ class UsageTrackingService:
         quota_limit = row[1]
 
         # Get usage count (for current billing period - last 30 days)
-        period_start = datetime.utcnow() - timedelta(days=30)
+        period_start = tz_now() - timedelta(days=30)
         used = await self.get_usage_count(tenant_id, quota_type, period_start)
 
         # Calculate remaining (-1 means unlimited)
@@ -270,7 +271,7 @@ class UsageTrackingService:
                 "resource_id": resource_id,
                 "user_id": user_id,
                 "metadata": metadata_json,
-                "created_at": datetime.utcnow()
+                "created_at": tz_now()
             }
 
             try:
@@ -678,8 +679,22 @@ async def check_quota_external(
                     # Handle "unlimited" values
                     raw_limit = subscription.get("limit", 0)
                     is_unlimited = raw_limit == "unlimited" or raw_limit == -1
-                    limit = -1 if is_unlimited else (int(raw_limit) if isinstance(raw_limit, (int, float, str)) and str(raw_limit).isdigit() else 0)
-                    used = int(subscription.get("used", 0)) if str(subscription.get("used", 0)).isdigit() else 0
+                    if is_unlimited:
+                        limit = -1
+                    elif isinstance(raw_limit, (int, float)):
+                        limit = int(raw_limit)
+                    elif isinstance(raw_limit, str):
+                        try:
+                            limit = int(float(raw_limit))
+                        except ValueError:
+                            limit = 0
+                    else:
+                        limit = 0
+                    used_raw = subscription.get("used", 0)
+                    try:
+                        used = float(used_raw)
+                    except (TypeError, ValueError):
+                        used = 0.0
 
                     # Calculate remaining
                     if is_unlimited:
@@ -701,17 +716,13 @@ async def check_quota_external(
                         else:
                             sub_remaining = 0
 
-                        # Get addon remaining
-                        addon_remaining = addon.get("remaining", 0)
-                        if isinstance(addon_remaining, (int, float)):
-                            addon_remaining = float(addon_remaining)
-                        elif isinstance(addon_remaining, str):
-                            try:
-                                addon_remaining = float(addon_remaining)
-                            except ValueError:
-                                addon_remaining = 0
-                        else:
-                            addon_remaining = 0
+                        # addon.remaining removed from API — derive from total_purchased - total_consumed
+                        addon_purchased_val = addon.get("total_purchased", 0)
+                        addon_consumed_val = addon.get("total_consumed", 0)
+                        try:
+                            addon_remaining = max(0.0, float(addon_purchased_val) - float(addon_consumed_val))
+                        except (TypeError, ValueError):
+                            addon_remaining = 0.0
 
                         # Calculate total remaining
                         total_remaining = q.get("total_remaining")

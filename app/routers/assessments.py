@@ -8,6 +8,7 @@ from sqlalchemy import select, text, func
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import io
 import logging
 
@@ -114,7 +115,7 @@ async def validate_assessment_time(
         }
 
     # Calculate time elapsed and remaining
-    now = datetime.utcnow()
+    now = tz_now()
     elapsed_seconds = (now - attempt.started_at).total_seconds()
     duration_seconds = assessment.duration_minutes * 60
     remaining_seconds = duration_seconds - elapsed_seconds
@@ -1184,7 +1185,7 @@ async def create_assessment(
 
         # 🔍 DEBUG: Log timezone info
         from datetime import datetime
-        server_utc_now = datetime.utcnow()
+        server_utc_now = tz_now()
         print(f"[TIMEZONE_DEBUG] Server UTC time NOW: {server_utc_now.isoformat()}")
         print(f"[TIMEZONE_DEBUG] Assessment created_at (UTC): {assessment.created_at.isoformat() if assessment.created_at else 'None'}")
         print(f"[TIMEZONE_DEBUG] Expected IST display: {assessment.created_at.isoformat() if assessment.created_at else 'None'} + 5:30")
@@ -2141,7 +2142,7 @@ async def invite_candidate(
                 "invitation_status": invitation.status.value if invitation.status else "pending",
                 "invited_by": str(current_user.id),
                 "invited_by_email": current_user.email,
-                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2287,7 +2288,7 @@ async def bulk_invite_candidates(
                 ],
                 "invited_by": str(current_user.id),
                 "invited_by_email": current_user.email,
-                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
@@ -2561,7 +2562,7 @@ async def resend_invitation(
     if success:
         # Update invitation status to SENT
         invitation.status = InvitationStatus.SENT
-        invitation.sent_at = datetime.utcnow()
+        invitation.sent_at = tz_now()
         await db.commit()
         await db.refresh(invitation)
     else:
@@ -2589,6 +2590,92 @@ async def resend_invitation(
         invitation_link=invitation.invitation_link,
         status=invitation.status,
         sent_at=invitation.sent_at,
+        expires_at=invitation.expires_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        created_at=invitation.created_at,
+    )
+
+
+class UpdateInvitationEmailRequest(BaseModel):
+    new_email: str
+
+
+@router.patch("/{assessment_id}/invitations/{invitation_id}/update-email", response_model=InvitationResponse)
+async def update_invitation_email(
+    assessment_id: UUID,
+    invitation_id: UUID,
+    body: UpdateInvitationEmailRequest,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Update the candidate email on a failed invitation and resend.
+    Resets email_read_at so tracking starts fresh for the new address.
+    """
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentInvitation, InvitationStatus
+    from app.services.email import send_assessment_invitation_email
+    from app.config import settings as _settings
+
+    new_email = body.new_email.strip().lower()
+
+    result = await db.execute(
+        select(AssessmentInvitation).where(
+            AssessmentInvitation.id == invitation_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.tenant_id == current_user.tenant_id,
+        )
+    )
+    invitation = result.scalar_one_or_none()
+    if not invitation:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    # Update email and reset tracking
+    invitation.candidate_email = new_email
+    invitation.email_read_at = None
+
+    origin = http_request.headers.get("origin", "http://localhost:3000")
+    import re as _re
+    assessment_title_for_email = _re.sub(r' - Version \d+$', '', assessment.title)
+
+    success, _ = send_assessment_invitation_email(
+        to_email=new_email,
+        candidate_name=invitation.candidate_name,
+        assessment_title=assessment_title_for_email,
+        invitation_link=invitation.invitation_link or f"/assessment/take/{invitation.invitation_token}",
+        expires_at=invitation.expires_at,
+        frontend_url=origin,
+        invitation_token=str(invitation.invitation_token),
+        backend_url=_settings.BACKEND_URL or "http://localhost:8000",
+    )
+
+    invitation.status = InvitationStatus.SENT if success else InvitationStatus.FAILED
+    invitation.sent_at = tz_now() if success else invitation.sent_at
+    await db.commit()
+    await db.refresh(invitation)
+
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
+        candidate_display_id=invitation.candidate_display_id,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=invitation.invitation_link,
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        email_read_at=invitation.email_read_at,
         expires_at=invitation.expires_at,
         started_at=invitation.started_at,
         completed_at=invitation.completed_at,
@@ -3179,7 +3266,7 @@ async def get_result_details(
         AUTO_RETRY_THRESHOLD_SECONDS = 300  # 5 minutes
         MAX_AUTO_RETRIES = 3
 
-        time_since_completion = (datetime.utcnow() - attempt.completed_at).total_seconds()
+        time_since_completion = (tz_now() - attempt.completed_at).total_seconds()
 
         # Check retry count (stored in attempt metadata or default to 0)
         current_retries = attempt.ai_generation_params.get("scoring_auto_retries", 0) if attempt.ai_generation_params else 0
@@ -3191,7 +3278,7 @@ async def get_result_details(
             if not attempt.ai_generation_params:
                 attempt.ai_generation_params = {}
             attempt.ai_generation_params["scoring_auto_retries"] = current_retries + 1
-            attempt.ai_generation_params["last_auto_retry_at"] = datetime.utcnow().isoformat()
+            attempt.ai_generation_params["last_auto_retry_at"] = tz_now().isoformat()
             await db.commit()
 
             # Get tenant info for background scoring
@@ -4055,7 +4142,7 @@ async def start_candidate_assessment(
                     "candidate_email": mask_email(inv.candidate_email or ''),  # GDPR: Masked
                     "candidate_name": mask_candidate_name(inv.candidate_name or ''),  # GDPR: Masked
                     "consent_accepted": request_body.consent_accepted,
-                    "start_time": progress.started_at.strftime('%Y-%m-%d %H:%M:%S UTC') if progress.started_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                    "start_time": progress.started_at.strftime('%Y-%m-%d %H:%M:%S UTC') if progress.started_at else tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 },
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
@@ -4138,7 +4225,7 @@ async def save_candidate_answer_draft(
         "success": True,
         "message": "Draft saved successfully",
         "auto_saved_at": result.updated_at.isoformat() if result.updated_at else None,
-        "server_time": datetime.utcnow().isoformat(),
+        "server_time": tz_now().isoformat(),
         "time_remaining_seconds": time_info.get("remaining_seconds") if time_info else None,
     }
 
@@ -4477,7 +4564,7 @@ async def complete_candidate_assessment(
                 "technical_score": float(result.technical_score) if result.technical_score else None,
                 "coding_score": float(result.coding_score) if result.coding_score else None,
                 "passed": result.passed,
-                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 "answered_questions": answered_questions,
                 "total_questions": total_questions,
                 "units_consumed_actual": float(units_to_deduct),

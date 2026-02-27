@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.database import get_db
 from app.services.reports import ReportService
@@ -286,7 +287,7 @@ async def export_assessment_report(
                 "export_type": "individual",
                 "generated_by": current_user.email,
                 "filename": filename,
-                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -454,7 +455,7 @@ async def export_assessment_results_bulk(
                 "failed_count": len(failed_results),
                 "candidate_names": ", ".join(candidate_names_generated) if candidate_names_generated else None,
                 "generated_by": current_user.email,
-                "timestamp": datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
@@ -463,7 +464,7 @@ async def export_assessment_results_bulk(
 
         # Return ZIP file
         import re as _re
-        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        timestamp = tz_now().strftime('%Y%m%d_%H%M%S')
         jd_safe = _re.sub(r'[^a-zA-Z0-9_]', '_', zip_jd_title or 'Assessment')
         zip_filename = f"{jd_safe}_Reports_{timestamp}.zip"
         return StreamingResponse(
@@ -568,7 +569,7 @@ async def export_assessments_bulk(
             BytesIO(zip_bytes),
             media_type="application/zip",
             headers={
-                "Content-Disposition": f"attachment; filename=Assessment_Reports_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.zip"
+                "Content-Disposition": f"attachment; filename=Assessment_Reports_{tz_now().strftime('%Y%m%d_%H%M%S')}.zip"
             }
         )
 

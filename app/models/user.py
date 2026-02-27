@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Enum
 from sqlalchemy.dialects.postgresql import UUID, ENUM as PG_ENUM
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -123,6 +124,31 @@ class User(Base):
     can_view_usage_granular = Column(Boolean, default=False)  # Separate from legacy
     can_manage_usage = Column(Boolean, default=False)
 
+    # Granular Billing/Settings View Permissions
+    can_view_current_plan = Column(Boolean, default=False)
+    can_view_payment_methods = Column(Boolean, default=False)
+    can_view_billing_history = Column(Boolean, default=False)
+    can_view_refund_history = Column(Boolean, default=False)
+    can_view_dispute_history = Column(Boolean, default=False)
+    can_view_general_settings = Column(Boolean, default=False)
+    can_view_permissions_roles = Column(Boolean, default=False)
+    can_view_api_management = Column(Boolean, default=False)
+    can_view_branding = Column(Boolean, default=False)
+    can_view_security_settings = Column(Boolean, default=False)
+
+    # Granular Action Permissions — Billing
+    can_upgrade_plan = Column(Boolean, default=False)         # Current Plan + Usage: Upgrade
+    can_export_usage = Column(Boolean, default=False)         # Usage & Quotas: Export
+    can_add_payment_method = Column(Boolean, default=False)   # Payment Methods: Add
+    can_edit_payment_method = Column(Boolean, default=False)  # Payment Methods: Edit / Set Default
+    can_delete_payment_method = Column(Boolean, default=False) # Payment Methods: Delete
+
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles = Column(Boolean, default=False)  # Permissions & Roles: Manage
+    can_manage_api_management = Column(Boolean, default=False)     # API Management: Manage
+    can_manage_branding = Column(Boolean, default=False)           # Branding & White Label: Manage
+    can_manage_security_settings = Column(Boolean, default=False)  # Security Settings: Manage
+
     # ========================================================================
     # FEATURE FLAGS - Control access to advanced features
     # ========================================================================
@@ -141,8 +167,8 @@ class User(Base):
     can_view_dashboard = Column(Boolean, default=True)  # Default enabled for all users
     can_view_support = Column(Boolean, default=True)    # Default enabled for all users
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     @property
     def permissions(self):
@@ -221,6 +247,31 @@ class User(Base):
             # Usage & Quotas
             'can_view_usage_granular': self.can_view_usage_granular,
             'can_manage_usage': self.can_manage_usage,
+
+            # Granular Billing/Settings View Permissions
+            'can_view_current_plan': self.can_view_current_plan,
+            'can_view_payment_methods': self.can_view_payment_methods,
+            'can_view_billing_history': self.can_view_billing_history,
+            'can_view_refund_history': self.can_view_refund_history,
+            'can_view_dispute_history': self.can_view_dispute_history,
+            'can_view_general_settings': self.can_view_general_settings,
+            'can_view_permissions_roles': self.can_view_permissions_roles,
+            'can_view_api_management': self.can_view_api_management,
+            'can_view_branding': self.can_view_branding,
+            'can_view_security_settings': self.can_view_security_settings,
+
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan': self.can_upgrade_plan,
+            'can_export_usage': self.can_export_usage,
+            'can_add_payment_method': self.can_add_payment_method,
+            'can_edit_payment_method': self.can_edit_payment_method,
+            'can_delete_payment_method': self.can_delete_payment_method,
+
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles': self.can_manage_permissions_roles,
+            'can_manage_api_management': self.can_manage_api_management,
+            'can_manage_branding': self.can_manage_branding,
+            'can_manage_security_settings': self.can_manage_security_settings,
 
             # ========== Feature Flags ==========
             'can_view_scoring': self.can_view_scoring,
@@ -322,6 +373,31 @@ class User(Base):
             self.can_view_usage_granular = True
             self.can_manage_usage = True
 
+            # Granular Billing/Settings View Permissions
+            self.can_view_current_plan = True
+            self.can_view_payment_methods = True
+            self.can_view_billing_history = True
+            self.can_view_refund_history = True
+            self.can_view_dispute_history = True
+            self.can_view_general_settings = True
+            self.can_view_permissions_roles = True
+            self.can_view_api_management = True
+            self.can_view_branding = True
+            self.can_view_security_settings = True
+
+            # Granular Action Permissions — Billing
+            self.can_upgrade_plan = True
+            self.can_export_usage = True
+            self.can_add_payment_method = True
+            self.can_edit_payment_method = True
+            self.can_delete_payment_method = True
+
+            # Granular Action Permissions — Settings
+            self.can_manage_permissions_roles = True
+            self.can_manage_api_management = True
+            self.can_manage_branding = True
+            self.can_manage_security_settings = True
+
             # Feature Flags - ALL TRUE for tenant admin
             self.can_view_scoring = True
             self.can_run_scoring = True
@@ -420,6 +496,31 @@ class User(Base):
         self.can_view_usage_granular = False
         self.can_manage_usage = False
 
+        # Granular Billing/Settings View Permissions
+        self.can_view_current_plan = False
+        self.can_view_payment_methods = False
+        self.can_view_billing_history = False
+        self.can_view_refund_history = False
+        self.can_view_dispute_history = False
+        self.can_view_general_settings = False
+        self.can_view_permissions_roles = False
+        self.can_view_api_management = False
+        self.can_view_branding = False
+        self.can_view_security_settings = False
+
+        # Granular Action Permissions — Billing
+        self.can_upgrade_plan = False
+        self.can_export_usage = False
+        self.can_add_payment_method = False
+        self.can_edit_payment_method = False
+        self.can_delete_payment_method = False
+
+        # Granular Action Permissions — Settings
+        self.can_manage_permissions_roles = False
+        self.can_manage_api_management = False
+        self.can_manage_branding = False
+        self.can_manage_security_settings = False
+
         # ========== Feature Flags ==========
         self.can_view_scoring = False
         self.can_run_scoring = False
@@ -450,7 +551,7 @@ class UserSession(Base):
     device_info = Column(Text)
     ip_address = Column(String(50))
     expires_at = Column(DateTime, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     user = relationship("User", back_populates="sessions")

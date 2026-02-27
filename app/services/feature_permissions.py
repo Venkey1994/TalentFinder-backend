@@ -9,6 +9,7 @@ from sqlalchemy import select, text
 from typing import Dict, List, Optional, Any, Tuple, Set
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from enum import Enum
 
 
@@ -469,7 +470,7 @@ class FeaturePermissionService:
             "plan_id": plan_id,
             "plan_name": PLAN_FEATURES.get(plan_id, {}).get("name", "Unknown"),
             "features": features,
-            "last_updated": datetime.utcnow().isoformat(),
+            "last_updated": tz_now().isoformat(),
         }
 
     async def assign_feature_flag(

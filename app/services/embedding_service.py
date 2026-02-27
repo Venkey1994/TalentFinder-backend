@@ -12,6 +12,7 @@ Author: TalentFlow RMS
 """
 from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime
+from app.utils.tz import tz_now
 from dataclasses import dataclass
 
 from sentence_transformers import SentenceTransformer
@@ -246,7 +247,7 @@ class EmbeddingService:
             model_name=self.model_config.model_id,
             model_version=self.model_config.model_version,
             dimension=self.model_config.dimension,
-            created_at=datetime.utcnow(),
+            created_at=tz_now(),
             index_name=self.get_index_name("resume"),
         )
 
@@ -269,7 +270,7 @@ class EmbeddingService:
             model_name=self.model_config.model_id,
             model_version=self.model_config.model_version,
             dimension=self.model_config.dimension,
-            created_at=datetime.utcnow(),
+            created_at=tz_now(),
             index_name=self.get_index_name("resume"),
         )
 

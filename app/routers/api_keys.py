@@ -5,6 +5,7 @@ Handles API key management for tenant access
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List
 from pydantic import BaseModel
 from uuid import UUID
@@ -196,7 +197,7 @@ async def create_api_key(
             expires_at = None
             if key_data.expires_in_days:
                 from datetime import timedelta
-                expires_at = datetime.utcnow() + timedelta(days=key_data.expires_in_days)
+                expires_at = tz_now() + timedelta(days=key_data.expires_in_days)
 
             # Insert the key
             sql = text("""

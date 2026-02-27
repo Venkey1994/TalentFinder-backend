@@ -8,6 +8,7 @@ Team-Level Usage Visibility:
 from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Table
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.database import Base
@@ -20,7 +21,7 @@ team_members = Table(
     Base.metadata,
     Column('team_id', UUID(as_uuid=True), ForeignKey('teams.id', ondelete='CASCADE'), primary_key=True),
     Column('user_id', UUID(as_uuid=True), primary_key=True),  # User ID reference (no FK)
-    Column('added_at', DateTime, default=datetime.utcnow),
+    Column('added_at', DateTime, default=tz_now),
 )
 
 
@@ -45,7 +46,7 @@ class TeamMembershipHistory(Base):
     event_type = Column(String(20), nullable=False)  # JOINED, LEFT
 
     # Timestamp of the event
-    event_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    event_at = Column(DateTime, default=tz_now, nullable=False)
 
     # Actor who made the change (for audit)
     changed_by = Column(UUID(as_uuid=True))  # User ID who made the change (no FK)
@@ -70,8 +71,8 @@ class Team(Base):
     # Tracking
     is_active = Column(Boolean, default=True)
     created_by = Column(UUID(as_uuid=True))  # User ID reference (no FK)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # NOTE: No SQLAlchemy relationships since users are in a different database
 

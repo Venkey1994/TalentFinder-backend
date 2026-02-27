@@ -9,6 +9,7 @@ Endpoints for:
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
@@ -583,7 +584,7 @@ async def get_usage_summary(
             }
         )
 
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     service = UnitPoolService(db)
@@ -787,7 +788,7 @@ async def get_usage_transparency_summary(
     if visibility == VisibilityLevel.OWN_AND_TEAM:
         user_filter = current_user.id
 
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     service = UnitPoolService(db)
@@ -952,7 +953,7 @@ async def export_consumption_history(
             ])
 
         output.seek(0)
-        filename = f"consumption_history_{dt.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"consumption_history_{dt.tz_now().strftime('%Y%m%d_%H%M%S')}.csv"
 
         return StreamingResponse(
             iter([output.getvalue()]),
@@ -1025,7 +1026,7 @@ async def export_consumption_history(
         wb.save(output)
         output.seek(0)
 
-        filename = f"consumption_history_{dt.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"consumption_history_{dt.tz_now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
         return StreamingResponse(
             iter([output.getvalue()]),
@@ -1079,7 +1080,7 @@ async def export_usage_summary(
             detail="Standard users cannot export tenant-wide usage summary."
         )
 
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     service = UnitPoolService(db)
@@ -1139,7 +1140,7 @@ async def export_usage_summary(
             ])
 
         output.seek(0)
-        filename = f"usage_summary_{dt.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        filename = f"usage_summary_{dt.tz_now().strftime('%Y%m%d_%H%M%S')}.csv"
 
         return StreamingResponse(
             iter([output.getvalue()]),
@@ -1216,7 +1217,7 @@ async def export_usage_summary(
         wb.save(output)
         output.seek(0)
 
-        filename = f"usage_summary_{dt.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"usage_summary_{dt.tz_now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
         return StreamingResponse(
             iter([output.getvalue()]),
@@ -1462,7 +1463,7 @@ async def admin_initialize_pool(
 
     service = UnitPoolService(db)
 
-    now = datetime.utcnow()
+    now = tz_now()
     billing_end = now + timedelta(days=data.billing_cycle_days)
 
     try:
@@ -1539,7 +1540,7 @@ async def admin_allocate_monthly_units(
     from uuid import uuid4
 
     service = UnitPoolService(db)
-    now = datetime.utcnow()
+    now = tz_now()
     billing_end = now + timedelta(days=data.billing_cycle_days)
 
     try:
@@ -1591,7 +1592,7 @@ async def admin_allocate_annual_units(
     from uuid import uuid4
 
     service = UnitPoolService(db)
-    now = datetime.utcnow()
+    now = tz_now()
     plan_end = now + timedelta(days=data.plan_duration_days)
 
     try:
@@ -1635,7 +1636,7 @@ async def admin_expire_annual_units(
     Sets all remaining units to 0 with audit logging.
     """
     service = UnitPoolService(db)
-    now = datetime.utcnow()
+    now = tz_now()
 
     try:
         expired_counts = await service.expire_annual_units(
@@ -1904,7 +1905,7 @@ async def admin_expire_addon_units(
     All unused add-on units are expired and removed from the pool.
     """
     service = UnitPoolService(db)
-    now = datetime.utcnow()
+    now = tz_now()
 
     try:
         expired_counts = await service.expire_addon_units(
@@ -2313,7 +2314,7 @@ async def get_team_usage_summary(
         )
 
     # Get team usage summary
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     summary = await get_team_consumption_summary(
@@ -2388,7 +2389,7 @@ async def get_all_teams_usage_summary(
         )
 
     # Get all teams usage
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     summaries = await get_all_teams_consumption_summary(
@@ -2492,7 +2493,7 @@ async def get_my_teams_usage_summary(
         }
 
     # Get usage for each team
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     summaries = []
@@ -2585,7 +2586,7 @@ async def get_team_members_usage(
         )
 
     # Get team member usage from consumption logs
-    end_date = datetime.utcnow()
+    end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
     from sqlalchemy import text

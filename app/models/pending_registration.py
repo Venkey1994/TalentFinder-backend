@@ -5,6 +5,7 @@ Stores registration data temporarily until email verification is complete
 from sqlalchemy import Column, String, DateTime, Boolean, Text
 from sqlalchemy.dialects.postgresql import UUID
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 import uuid
 
 from app.database import Base
@@ -36,18 +37,18 @@ class PendingRegistration(Base):
     user_agent = Column(String(500), nullable=True)
 
     # Timestamps
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     expires_at = Column(DateTime, nullable=False)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         # Set expiration to 24 hours from creation
         if not self.expires_at:
-            self.expires_at = datetime.utcnow() + timedelta(hours=24)
+            self.expires_at = tz_now() + timedelta(hours=24)
 
     def is_expired(self) -> bool:
         """Check if registration data has expired"""
-        return datetime.utcnow() > self.expires_at
+        return tz_now() > self.expires_at
 
     def __repr__(self):
         return f"<PendingRegistration {self.email} company={self.company_name}>"

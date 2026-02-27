@@ -8,6 +8,7 @@ import httpx
 from pydantic import BaseModel
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -261,7 +262,11 @@ async def create_addon_order(
     if total_price <= 0:
         raise HTTPException(status_code=400, detail="Addon has no price set")
 
-    amount_paise = int(total_price * 100)
+    GST_RATE = 0.18
+    base_amount = total_price
+    gst_amount = round(base_amount * GST_RATE, 2)
+    total_with_gst = round(base_amount + gst_amount, 2)
+    amount_paise = int(total_with_gst * 100)
     currency = "INR"
     receipt = f"addon_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
@@ -288,6 +293,10 @@ async def create_addon_order(
         "currency": currency,
         "key_id": rz.key_id,
         "addon_name": addon_name,
+        "base_amount": base_amount,
+        "gst_amount": gst_amount,
+        "total_amount": total_with_gst,
+        "gst_rate": 18,
     }
 
 
@@ -400,7 +409,7 @@ async def purchase_addon(
                             "error_message": f"Addon {request.addon_id} not found",
                             "http_status": 404,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -436,6 +445,14 @@ async def purchase_addon(
 
             payment_ref = request.razorpay_payment_id
 
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(request.razorpay_payment_id)
+                print(f"[ADDON-PURCHASE] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[ADDON-PURCHASE] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
+
             purchase_payload = {
                 "purchases": [
                     {
@@ -444,7 +461,14 @@ async def purchase_addon(
                     }
                 ],
                 "payment_reference": payment_ref,
-                "source": "PURCHASE"
+                "source": "PURCHASE",
+                "payment_method": "razorpay",
+                "payment_status": "captured",
+                "razorpay_payment_id": payment_ref,
+                "razorpay_order_id": request.razorpay_order_id,
+                "razorpay_payment_details": razorpay_payment_details,
+                "payment_amount": total_price,
+                "payment_currency": "INR",
             }
 
             print(f"[ADDON-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")
@@ -519,7 +543,7 @@ async def purchase_addon(
                                 }),
                                 "units_consumed": total_credits,
                                 "unit_type": addon["credit_type"],
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -556,7 +580,7 @@ async def purchase_addon(
                         "expires_on": purchase_info.get("expires_on"),
                         "days_until_expiry": purchase_info.get("days_until_expiry"),
                         "remaining": purchase_info.get("remaining"),
-                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                        "purchased_at": tz_now().isoformat() + "Z",
                     }
                 }
             elif response.status_code == 403:
@@ -611,7 +635,7 @@ async def purchase_addon(
                                     "error_message": "Addon purchases are only available for paid plans",
                                     "http_status": 403,
                                 }),
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -680,7 +704,7 @@ async def purchase_addon(
                                     "error_message": str(error_detail),
                                     "http_status": response.status_code,
                                 }),
-                                "created_at": datetime.utcnow(),
+                                "created_at": tz_now(),
                             }
                         )
                         await db.commit()
@@ -740,7 +764,7 @@ async def purchase_addon(
                             "error_message": str(e),
                             "http_status": 503,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -798,7 +822,7 @@ async def purchase_addon(
                             "error_message": str(e),
                             "http_status": 500,
                         }),
-                        "created_at": datetime.utcnow(),
+                        "created_at": tz_now(),
                     }
                 )
                 await db.commit()
@@ -939,6 +963,14 @@ async def purchase_seats(
 
             payment_ref = request.razorpay_payment_id
 
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(request.razorpay_payment_id)
+                print(f"[SEAT-PURCHASE] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[SEAT-PURCHASE] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
+
             purchase_payload = {
                 "purchases": [
                     {
@@ -947,7 +979,13 @@ async def purchase_seats(
                     }
                 ],
                 "payment_reference": payment_ref,
-                "source": "PURCHASE"
+                "source": "PURCHASE",
+                "payment_method": "razorpay",
+                "payment_status": "captured",
+                "razorpay_payment_id": payment_ref,
+                "razorpay_order_id": request.razorpay_order_id,
+                "razorpay_payment_details": razorpay_payment_details,
+                "payment_currency": "INR",
             }
 
             print(f"[SEAT-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")
@@ -1013,7 +1051,7 @@ async def purchase_seats(
                         "payment_reference": result.get("payment_reference", payment_ref),
                         "new_total": purchase_info.get("remaining"),
                         "expires_on": purchase_info.get("expires_on"),
-                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                        "purchased_at": tz_now().isoformat() + "Z",
                     }
                 }
             elif response.status_code == 403:

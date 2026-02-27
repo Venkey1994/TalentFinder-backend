@@ -13,6 +13,7 @@ This module implements the Candidate Consent Logging backlog requirements:
 from sqlalchemy import Column, String, Boolean, DateTime, Text, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -87,7 +88,7 @@ class CandidateConsentLog(Base):
     consent_text_snapshot = Column(Text)  # The actual consent text shown
 
     # Timestamps (immutable - created_at only)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=tz_now, nullable=False, index=True)
 
     # Note: No updated_at field - records are immutable
 
@@ -132,7 +133,7 @@ class ConsentAuditLog(Base):
     details = Column(JSONB, default={})  # Any additional context
 
     # Timestamp (immutable)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=tz_now, nullable=False, index=True)
 
     __table_args__ = (
         Index('ix_consent_audit_tenant_date', 'tenant_id', 'created_at'),

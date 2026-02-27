@@ -5,6 +5,7 @@ Seeds company_settings for new tenants with trial defaults
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from uuid import UUID
 import logging
 
@@ -43,7 +44,7 @@ async def seed_company_settings(
             return True
 
         # Calculate dates
-        trial_start = datetime.utcnow()
+        trial_start = tz_now()
         trial_end = trial_start + timedelta(days=trial_days)
 
         # Insert default settings

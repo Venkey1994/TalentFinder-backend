@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import text, select
 import logging
 import os
@@ -407,7 +408,7 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             violation = {
                 "event_type": event_type,
                 "severity": severity,
-                "timestamp": (data.timestamp or datetime.utcnow()).isoformat(),
+                "timestamp": (data.timestamp or tz_now()).isoformat(),
                 "details": data.details or {},
             }
 

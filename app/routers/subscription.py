@@ -29,6 +29,7 @@ from app.services.notification import NotificationService
 from app.services.websocket_manager import ws_manager
 from app.config import settings
 import logging
+from app.utils.tz import tz_now
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ async def get_free_trial_settings(
                         trial_end_date = trial_end.date() if hasattr(trial_end, 'date') else trial_end
                     else:
                         trial_end_date = trial_end
-                    days_remaining = max(0, (trial_end_date - datetime.utcnow().date()).days)
+                    days_remaining = max(0, (trial_end_date - tz_now().date()).days)
                 except Exception as e:
                     print(f"[QUOTA-STATUS] Error calculating trial days remaining: {e}")
                     days_remaining = 0
@@ -301,7 +302,7 @@ async def get_usage_summary(
 
     # Get usage for each quota type
     from datetime import datetime, timedelta
-    period_start = datetime.utcnow() - timedelta(days=30)
+    period_start = tz_now() - timedelta(days=30)
 
     ru_count = await usage_service.get_usage_count(current_user.tenant_id, QuotaType.RESUME_UPLOAD, period_start)
     rs_count = await usage_service.get_usage_count(current_user.tenant_id, QuotaType.RESUME_SCORING, period_start)
@@ -575,11 +576,14 @@ async def create_subscription_order(
     if not plan_data:
         raise HTTPException(status_code=404, detail=f"Plan with ID {request.plan_id} not found")
 
-    total_amount = int(plan_data["base_price"])
-    if total_amount <= 0:
+    GST_RATE = 0.18
+    base_amount = int(plan_data["base_price"])
+    if base_amount <= 0:
         raise HTTPException(status_code=400, detail="Plan has no price set")
 
-    amount_paise = total_amount * 100
+    gst_amount = round(base_amount * GST_RATE, 2)
+    total_amount = round(base_amount + gst_amount, 2)
+    amount_paise = int(total_amount * 100)
     currency = plan_data.get("currency", "INR")
     receipt = f"upgrade_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
@@ -606,6 +610,10 @@ async def create_subscription_order(
         "key_id": rz.key_id,
         "plan_name": plan_data.get("plan_name"),
         "plan_id": request.plan_id,
+        "base_amount": base_amount,
+        "gst_amount": gst_amount,
+        "total_amount": total_amount,
+        "gst_rate": 18,
     }
 
 
@@ -709,7 +717,7 @@ async def select_plan(
 
                     # Has active paid plan if: plan_id > 1 (not trial), status is active, and not expired
                     if current_plan_id and current_plan_id > 1 and subscription_status == 'active':
-                        if plan_expiry_date and plan_expiry_date > datetime.utcnow():
+                        if plan_expiry_date and plan_expiry_date > tz_now():
                             has_active_paid_plan = True
                             print(f"[SELECT-PLAN] Tenant has active plan: {current_plan_name} (ID: {current_plan_id}), expires: {plan_expiry_date}")
         except Exception as e:
@@ -819,9 +827,11 @@ async def select_plan(
                 detail=f"Plan with ID {request.plan_id} not found"
             )
 
-        # Use price directly from Admin API - no calculations
-        total_amount = int(plan_data["base_price"])
-        print(f"[SELECT-PLAN] Using price from Admin API: {total_amount} {plan_data.get('currency', 'INR')}")
+        # Use price from Admin API + add 18% GST
+        base_amount_raw = int(plan_data["base_price"])
+        gst_amount_raw = round(base_amount_raw * 0.18, 2)
+        total_amount = round(base_amount_raw + gst_amount_raw, 2)
+        print(f"[SELECT-PLAN] Price from Admin API: {base_amount_raw} + GST {gst_amount_raw} = {total_amount} {plan_data.get('currency', 'INR')}")
 
         # Razorpay payment verification
         razorpay_payment_id = request.razorpay_payment_id
@@ -843,16 +853,25 @@ async def select_plan(
                 )
             payment_ref = razorpay_payment_id
             print(f"[SELECT-PLAN] Razorpay signature verified: {razorpay_payment_id}")
+
+            # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
+            try:
+                razorpay_payment_details = rz.fetch_payment(razorpay_payment_id)
+                print(f"[SELECT-PLAN] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[SELECT-PLAN] Could not fetch payment details: {fetch_err}")
+                razorpay_payment_details = None
         else:
             # Free plan, trial, or backward compatibility
             payment_ref = f"pay_{uuid.uuid4().hex[:24]}"
             razorpay_order_id = None
+            razorpay_payment_details = None
             print(f"[SELECT-PLAN] No Razorpay fields, using generated ref: {payment_ref}")
 
         # Generate transaction IDs
         subscription_ref = f"sub_{uuid.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-        now = datetime.utcnow()
+        now = tz_now()
 
         # ================================================================
         # QUEUE LOGIC: If tenant has active paid plan, queue the upgrade
@@ -948,8 +967,13 @@ async def select_plan(
                                     "notes": f"Payment: {payment_ref}, Billing: {request.billing_interval}",
                                     "acknowledged_features": list(plan_data.get("quotas", {}).keys()) if plan_data.get("quotas") else None,
                                     # Payment details for the queued upgrade
+                                    "payment_method": "razorpay",
+                                    "payment_status": "captured",
+                                    "razorpay_payment_details": razorpay_payment_details,
                                     "payment_amount": total_amount,
                                     "payment_currency": plan_data.get("currency", "INR"),
+                                    "razorpay_payment_id": payment_ref,
+                                    "razorpay_order_id": razorpay_order_id,
                                     "billing_interval": request.billing_interval,
                                     "invoice_number": invoice_number,
                                     # Isolation type details
@@ -1431,9 +1455,14 @@ async def select_plan(
                         "schema_per_tenant": request.schema_per_tenant,
                         "database_per_tenant": request.database_per_tenant,
                         "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
-                        "external_transaction_id": payment_ref,
+                        "payment_method": "razorpay",
+                        "payment_status": "captured",
+                        "razorpay_payment_id": payment_ref,
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_details": razorpay_payment_details,
                         "total_amount": total_amount,
                         "currency": plan_data["currency"],
+                        "invoice_number": invoice_number,
                         "plan_start_date": now.isoformat() + "Z",
                         "plan_end_date": plan_end.isoformat() + "Z",
                         "subscription_status": "active",
@@ -1881,7 +1910,7 @@ async def apply_queued_upgrade(
             detail="You must accept the terms and conditions to apply this upgrade immediately. Remaining credits on your current plan will be forfeited."
         )
 
-    now = datetime.utcnow()
+    now = tz_now()
     tenant_id = str(current_user.tenant_id)
 
     # STEP 1: Get pending upgrade from admin API (source of truth)
@@ -2277,7 +2306,7 @@ async def cancel_queued_upgrade(
     from datetime import datetime
     from app.tenant_db import TenantDatabaseManager
 
-    now = datetime.utcnow()
+    now = tz_now()
     cancellation_reason = reason or "Cancelled by user"
 
     # FIRST: Cancel in admin API (source of truth)
@@ -2399,6 +2428,7 @@ class UpgradePlanRequest(BaseModel):
     new_plan_id: int
     billing_interval: str = "ANNUAL"  # MONTHLY or ANNUAL
     external_transaction_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
 
 
 @router.post("/{tenant_id}/upgrade")
@@ -2526,7 +2556,18 @@ async def upgrade_plan(
         # Generate transaction IDs
         payment_ref = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
-        now = datetime.utcnow()
+        now = tz_now()
+
+        # Fetch full payment details from Razorpay if payment_ref is a real Razorpay ID
+        razorpay_payment_details = None
+        if payment_ref and payment_ref.startswith("pay_"):
+            try:
+                from app.services.razorpay_service import get_razorpay_service
+                rz = get_razorpay_service()
+                razorpay_payment_details = rz.fetch_payment(payment_ref)
+                print(f"[PS05] Payment method: {razorpay_payment_details.get('method')}")
+            except Exception as fetch_err:
+                print(f"[PS05] Could not fetch payment details: {fetch_err}")
 
         # Get tenant DB session for updating company_settings
         tenant_db_session = None
@@ -2663,6 +2704,14 @@ async def upgrade_plan(
                         "external_transaction_id": payment_ref,
                         "subscription_status": "active",
                         "upgrade_type": "immediate",
+                        "payment_method": "razorpay",
+                        "payment_status": "captured",
+                        "razorpay_payment_id": payment_ref,
+                        "razorpay_order_id": request.razorpay_order_id,
+                        "razorpay_payment_details": razorpay_payment_details,
+                        "payment_amount": plan_data.get("base_price", 0),
+                        "payment_currency": plan_data.get("currency", "INR"),
+                        "invoice_number": invoice_number,
                     }
                     response = await client.post(
                         f"{ADMIN_API_URL}/subscriptions/{tenant_id}/upgrade",

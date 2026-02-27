@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import json
@@ -201,8 +202,8 @@ class TenantRepairService:
                     """),
                     {
                         "tenant_id": tenant_id,
-                        "now": datetime.utcnow(),
-                        "onboarding_data": json.dumps({"repaired_at": datetime.utcnow().isoformat()}),
+                        "now": tz_now(),
+                        "onboarding_data": json.dumps({"repaired_at": tz_now().isoformat()}),
                     },
                 )
                 await self.db.commit()

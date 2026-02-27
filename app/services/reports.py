@@ -2,6 +2,7 @@
 Reports Service
 """
 from datetime import datetime, date, timedelta
+from app.utils.tz import tz_now
 from typing import Any, Dict, Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,7 +61,7 @@ class ReportService:
         total_resumes = resume_count.scalar() or 0
 
         # Resumes this week
-        week_ago = datetime.utcnow() - timedelta(days=7)
+        week_ago = tz_now() - timedelta(days=7)
         resume_week_count = await self.db.execute(
             select(func.count())
             .select_from(Resume)
@@ -159,7 +160,7 @@ class ReportService:
         activities = []
         for row in rows:
             # Calculate time ago
-            time_diff = datetime.utcnow() - row.created_at
+            time_diff = tz_now() - row.created_at
             if time_diff.days > 0:
                 time_ago = f"{time_diff.days}d ago"
             elif time_diff.seconds >= 3600:
@@ -240,7 +241,7 @@ class ReportService:
         activities = []
         for row in rows:
             # Calculate time ago
-            time_diff = datetime.utcnow() - row.created_at
+            time_diff = tz_now() - row.created_at
             if time_diff.days > 0:
                 time_ago = f"{time_diff.days}d ago"
             elif time_diff.seconds >= 3600:
@@ -291,9 +292,9 @@ class ReportService:
     ) -> dict:
         """Get detailed analytics"""
         if not start_date:
-            start_date = datetime.utcnow().date() - timedelta(days=30)
+            start_date = tz_now().date() - timedelta(days=30)
         if not end_date:
-            end_date = datetime.utcnow().date()
+            end_date = tz_now().date()
 
         # JDs created over time
         jd_by_date = await self.db.execute(
@@ -379,15 +380,15 @@ class ReportService:
         from app.models.unit_pool import UnitConsumptionLog
 
         if period == "week":
-            start_date = datetime.utcnow() - timedelta(days=7)
+            start_date = tz_now() - timedelta(days=7)
         elif period == "month":
-            start_date = datetime.utcnow() - timedelta(days=30)
+            start_date = tz_now() - timedelta(days=30)
         elif period == "quarter":
-            start_date = datetime.utcnow() - timedelta(days=90)
+            start_date = tz_now() - timedelta(days=90)
         else:
-            start_date = datetime.utcnow() - timedelta(days=30)
+            start_date = tz_now() - timedelta(days=30)
 
-        end_date = datetime.utcnow()
+        end_date = tz_now()
 
         # Resume Scoring Usage Logging: Query UnitConsumptionLog as sole source
         # Get RS (Resume Scoring) units consumed
@@ -789,7 +790,7 @@ class ReportService:
             'tenant_name': tenant_name or 'Unknown Organization',
             'tenant_id': str(tenant_id),
             'generated_by': 'System',
-            'generated_at': datetime.utcnow(),
+            'generated_at': tz_now(),
             'report_id': str(assessment_id)[:8],
             'result_timestamp': format_ist(primary_result.evaluated_at),
 
@@ -870,7 +871,7 @@ class ReportService:
 
         # Generate PDF using template
         template = AssessmentPDFTemplate(tenant_config={
-            'footer_text': f'© {datetime.utcnow().year} {tenant_name or "TalentFlow"}. All rights reserved.'
+            'footer_text': f'© {tz_now().year} {tenant_name or "TalentFlow"}. All rights reserved.'
         })
 
         print(f"[PDF GENERATION] Generating PDF for assessment {assessment_id}...")
@@ -890,7 +891,7 @@ class ReportService:
         # Include result ID suffix when generating per-candidate PDFs for uniqueness
         candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
         jd_title_safe = (jd_title if jd_title != 'N/A' else 'Assessment').replace(' ', '_').replace('/', '_')
-        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        timestamp = tz_now().strftime('%Y%m%d_%H%M%S')
 
         # Add result ID suffix for bulk exports to ensure unique filenames
         if result_id:

@@ -13,6 +13,7 @@ This module implements the Tenant Agreement Acceptance Logging backlog requireme
 from sqlalchemy import Column, String, Boolean, DateTime, Text, Index, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -104,7 +105,7 @@ class TenantAgreementLog(Base):
     agreement_text_snapshot = Column(Text)  # Full text or summary of what was accepted
 
     # Timestamps (immutable - created_at only)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=tz_now, nullable=False, index=True)
 
     # Note: No updated_at field - records are immutable
 
@@ -149,7 +150,7 @@ class AgreementAuditLog(Base):
     details = Column(JSONB, default={})
 
     # Timestamp (immutable)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=tz_now, nullable=False, index=True)
 
     __table_args__ = (
         Index('ix_agreement_audit_tenant_date', 'tenant_id', 'created_at'),
@@ -188,7 +189,7 @@ class AgreementVersion(Base):
 
     # Metadata
     created_by = Column(UUID(as_uuid=True))  # Admin who published
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     __table_args__ = (
         Index('ix_agreement_version_type_active', 'agreement_type', 'is_active'),

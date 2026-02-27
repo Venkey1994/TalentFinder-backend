@@ -2,6 +2,7 @@
 Authentication Service
 """
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional
 from uuid import UUID
 from jose import jwt, JWTError
@@ -51,7 +52,7 @@ class AuthService:
         isolation_type: str = None,
         permission_version: int = None,
     ) -> str:
-        expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+        expire = tz_now() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
         payload = {
             "sub": str(user_id),
             "tenant_id": str(tenant_id),
@@ -77,7 +78,7 @@ class AuthService:
         isolation_type: str = None,
         permission_version: int = None,
     ) -> str:
-        expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
+        expire = tz_now() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
         payload = {
             "sub": str(user_id),
             "tenant_id": str(tenant_id),
@@ -694,24 +695,11 @@ class AuthService:
                 try:
                     await tenant_db.execute(
                         text("UPDATE users SET last_login = :now WHERE id = :id"),
-                        {"now": datetime.utcnow(), "id": user_id}
+                        {"now": tz_now(), "id": user_id}
                     )
                     await tenant_db.commit()
                 except Exception:
                     pass
-
-                # Check if user must reset password (invite flow)
-                must_reset_password = False
-                try:
-                    mrp_result = await tenant_db.execute(
-                        text("SELECT must_reset_password FROM users WHERE id = :uid"),
-                        {"uid": user_id},
-                    )
-                    mrp_row = mrp_result.fetchone()
-                    if mrp_row and mrp_row[0]:
-                        must_reset_password = True
-                except Exception:
-                    must_reset_password = False  # column may not exist yet on older tenant DBs
 
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
@@ -839,7 +827,7 @@ class AuthService:
                     # Check for pending payment - tenant has paid plan but status is PENDING
                     pending_payment=self._check_pending_payment(tenant),
                     pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
-                    must_reset_password=must_reset_password,
+                    must_reset_password=False,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")
@@ -932,7 +920,7 @@ class AuthService:
         new_session = UserSession(
             user_id=user.id,
             refresh_token=new_refresh_token,
-            expires_at=datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
+            expires_at=tz_now() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
         )
         self.db.add(new_session)
         await self.db.commit()

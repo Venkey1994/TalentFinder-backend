@@ -5,6 +5,7 @@ AS-25: Template-driven, extensible PDF generation
 import json
 from io import BytesIO
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Dict, List, Any, Optional
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -239,7 +240,7 @@ class AssessmentPDFTemplate:
         ]))
 
         # Meta line below banner: Generated timestamp + Tenant ID
-        ts = data.get('generated_at', datetime.utcnow())
+        ts = data.get('generated_at', tz_now())
         if isinstance(ts, datetime):
             ts = ts.strftime('%B %d, %Y  %H:%M UTC')
         tenant_id = data.get('tenant_id', '')

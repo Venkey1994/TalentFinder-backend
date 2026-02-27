@@ -23,6 +23,7 @@ import json
 import logging
 import os
 from datetime import datetime
+from app.utils.tz import tz_now
 
 # ============================================================
 # FILE LOGGING SETUP
@@ -804,7 +805,7 @@ Include ALL candidates. Return valid JSON only."""
                         jd.embedding_model_version = embedding_service.model_version
                     else:
                         jd.embedding_model_version = "1.5"
-                    jd.embedding_created_at = datetime.utcnow()
+                    jd.embedding_created_at = tz_now()
                     jd.embedding_text_hash = current_text_hash
                     await self.db.commit()
                     log_match(f"JD Embedding GENERATED and STORED for future reuse (model: {jd.embedding_model_name} v{jd.embedding_model_version})")
@@ -860,7 +861,7 @@ Include ALL candidates. Return valid JSON only."""
             if not stage1_candidates:
                 session.status = "completed"
                 session.total_matches = 0
-                session.completed_at = datetime.utcnow()
+                session.completed_at = tz_now()
                 await self.db.commit()
                 return session
             log_match(f"========== STAGE 2: SCORE NORMALIZATION ==========")
@@ -922,7 +923,7 @@ Include ALL candidates. Return valid JSON only."""
 
             session.status = "completed"
             session.total_matches = len(all_candidates)
-            session.completed_at = datetime.utcnow()
+            session.completed_at = tz_now()
 
             # Build results list BEFORE commit (to avoid schema isolation issues)
             results_list = []
@@ -1067,7 +1068,7 @@ Include ALL candidates. Return valid JSON only."""
             return None
 
         match_result.status = status
-        match_result.updated_at = datetime.utcnow()
+        match_result.updated_at = tz_now()
 
         # Update session counts
         session = await self.get_session_by_id(match_result.session_id, tenant_id)

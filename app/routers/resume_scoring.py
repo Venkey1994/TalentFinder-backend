@@ -20,6 +20,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
 from app.config import settings
+from app.utils.tz import tz_now
 
 router = APIRouter()
 
@@ -1925,7 +1926,7 @@ async def export_scored_resumes_excel(
         )
 
         # Generate filename with timestamp
-        filename = f"Resume_Scores_{jd_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"Resume_Scores_{jd_id}_{tz_now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
         return StreamingResponse(
             BytesIO(excel_bytes),
