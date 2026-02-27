@@ -1,11 +1,10 @@
-"""DeepAgent (LangChain) wrapper for AI Interview — drop-in replacement for AgnoInterviewAgent."""
+"""DeepAgent (OpenAI) wrapper for AI Interview — uses AsyncOpenAI directly for low-latency streaming."""
 
 import json
 import re
 from typing import AsyncIterator, Optional, List, Dict, Any
 
-from langchain_groq import ChatGroq
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from openai import AsyncOpenAI
 
 from app.ai_engine.prompts import (
     build_evaluation_prompt,
@@ -17,58 +16,44 @@ from app.ai_engine.prompts import (
 
 class DeepInterviewAgent:
     """
-    LangChain DeepAgent wrapper for the interview pipeline.
+    OpenAI gpt-4o-mini based interview agent.
 
-    Drop-in replacement for AgnoInterviewAgent — same 3 public methods,
-    same signatures, same return types. Uses ChatGroq (LangChain) instead
-    of Agno's Agent + Groq model.
+    Uses AsyncOpenAI directly (no LangChain wrapper) for minimal latency
+    during real-time voice streaming. Same 3 public methods as before:
+    stream_response, evaluate_response, generate_interview_summary.
     """
 
     def __init__(
         self,
-        groq_api_key: str,
-        model_id: str = "llama-3.3-70b-versatile",
+        openai_api_key: str,
+        model_id: str = "gpt-4o-mini",
         max_tokens: int = 300,
         temperature: float = 0.7,
+        # Legacy Groq params accepted but ignored
+        groq_api_key: str = None,
+        **kwargs,
     ):
-        self.groq_api_key = groq_api_key
+        self.client = AsyncOpenAI(api_key=openai_api_key)
         self.model_id = model_id
         self.max_tokens = max_tokens
         self.temperature = temperature
-
-    def _create_llm(
-        self,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-    ) -> ChatGroq:
-        """Create a ChatGroq LLM instance with the given overrides."""
-        return ChatGroq(
-            model=self.model_id,
-            api_key=self.groq_api_key,
-            max_tokens=max_tokens or self.max_tokens,
-            temperature=temperature if temperature is not None else self.temperature,
-        )
 
     def _build_messages(
         self,
         conversation_history: List[Dict[str, Any]],
         system_prompt: Optional[str] = None,
     ) -> list:
-        """Convert conversation_history dicts to LangChain message objects."""
+        """Convert conversation_history dicts to OpenAI message format."""
         messages = []
 
         if system_prompt:
-            messages.append(SystemMessage(content=system_prompt))
+            messages.append({"role": "system", "content": system_prompt})
 
         for msg in conversation_history:
-            role = msg["role"]
-            content = msg["content"]
-            if role == "user":
-                messages.append(HumanMessage(content=content))
-            elif role == "assistant":
-                messages.append(AIMessage(content=content))
-            elif role == "system":
-                messages.append(SystemMessage(content=content))
+            role = msg.get("role")
+            content = msg.get("content", "")
+            if role in ("user", "assistant", "system"):
+                messages.append({"role": role, "content": content})
 
         return messages
 
@@ -77,13 +62,21 @@ class DeepInterviewAgent:
         conversation_history: List[Dict[str, Any]],
         system_prompt: Optional[str] = None,
     ) -> AsyncIterator[str]:
-        """Stream LLM response tokens via LangChain ChatGroq."""
-        llm = self._create_llm()
+        """Stream LLM response tokens via OpenAI streaming API."""
         messages = self._build_messages(conversation_history, system_prompt)
 
-        async for chunk in llm.astream(messages):
-            if chunk.content:
-                yield chunk.content
+        stream = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=messages,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            stream=True,
+        )
+
+        async for chunk in stream:
+            delta = chunk.choices[0].delta
+            if delta.content:
+                yield delta.content
 
     async def evaluate_turn(
         self,
@@ -169,19 +162,7 @@ class DeepInterviewAgent:
         round_type: str = "general",
         experience_level: str = "",
     ) -> Dict[str, Any]:
-        """Evaluate a candidate's response.
-
-        The evaluator determines what dimensions matter based on the
-        question itself — no hardcoded criteria per round type.
-        """
-        llm = self._create_llm(max_tokens=400, temperature=0.3)
-
-        system_msg = SystemMessage(content=(
-            "You are an expert interview evaluator. Evaluate the candidate's "
-            "response objectively based on the criteria provided. "
-            "Return ONLY valid JSON, no other text."
-        ))
-
+        """Evaluate a candidate's response."""
         eval_prompt = build_evaluation_prompt(
             question=question,
             response=response,
@@ -190,8 +171,23 @@ class DeepInterviewAgent:
             experience_level=experience_level,
         )
 
-        result = await llm.ainvoke([system_msg, HumanMessage(content=eval_prompt)])
-        return self._parse_json_response(result.content)
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert interview evaluator. Evaluate the candidate's "
+                        "response objectively based on the criteria provided. "
+                        "Return ONLY valid JSON, no other text."
+                    ),
+                },
+                {"role": "user", "content": eval_prompt},
+            ],
+            max_tokens=400,
+            temperature=0.3,
+        )
+        return self._parse_json_response(result.choices[0].message.content)
 
     async def generate_interview_summary(
         self,
@@ -205,14 +201,6 @@ class DeepInterviewAgent:
         candidate_skills: list = None,
     ) -> Dict[str, Any]:
         """Generate post-interview summary with hiring recommendation."""
-        llm = self._create_llm(max_tokens=600, temperature=0.3)
-
-        system_msg = SystemMessage(content=(
-            "You are a senior hiring manager evaluating interview performance. "
-            "Provide an objective, thorough assessment based on the data provided. "
-            "Return ONLY valid JSON, no other text."
-        ))
-
         summary_prompt = build_interview_summary_prompt(
             position=position,
             experience_level=experience_level,
@@ -224,21 +212,34 @@ class DeepInterviewAgent:
             candidate_skills=candidate_skills,
         )
 
-        result = await llm.ainvoke([system_msg, HumanMessage(content=summary_prompt)])
-        return self._parse_json_response(result.content)
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a senior hiring manager evaluating interview performance. "
+                        "Provide an objective, thorough assessment based on the data provided. "
+                        "Return ONLY valid JSON, no other text."
+                    ),
+                },
+                {"role": "user", "content": summary_prompt},
+            ],
+            max_tokens=600,
+            temperature=0.3,
+        )
+        return self._parse_json_response(result.choices[0].message.content)
 
     def _parse_json_response(self, content: str) -> Dict[str, Any]:
         """Parse JSON from LLM response, handling common formatting issues."""
         if not content:
             return {"error": "Empty response", "raw": ""}
 
-        # Try direct parse first
         try:
             return json.loads(content)
         except json.JSONDecodeError:
             pass
 
-        # Try extracting JSON from markdown code blocks
         json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', content)
         if json_match:
             try:
@@ -246,7 +247,6 @@ class DeepInterviewAgent:
             except json.JSONDecodeError:
                 pass
 
-        # Try finding JSON object in the text
         brace_match = re.search(r'\{[\s\S]*\}', content)
         if brace_match:
             try:

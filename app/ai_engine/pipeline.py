@@ -51,11 +51,11 @@ class StreamingPipeline:
         )
         await self.tts.load()
 
-        # Initialize LLM client (DeepAgent)
-        print(f"Initializing DeepAgent: {self.settings.AI_LLM_MODEL_GROQ}")
+        # Initialize LLM client (DeepAgent — OpenAI gpt-4o-mini)
+        print(f"Initializing DeepAgent: {self.settings.AI_LLM_MODEL_OPENAI}")
         self.llm = DeepInterviewAgent(
-            groq_api_key=self.settings.GROQ_API_KEY,
-            model_id=self.settings.AI_LLM_MODEL_GROQ,
+            openai_api_key=self.settings.OPENAI_API_KEY,
+            model_id=self.settings.AI_LLM_MODEL_OPENAI,
             max_tokens=self.settings.AI_LLM_MAX_TOKENS,
             temperature=self.settings.AI_LLM_TEMPERATURE,
         )
