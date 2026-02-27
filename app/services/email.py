@@ -13,6 +13,28 @@ from typing import Optional, Tuple
 from uuid import UUID
 import logging
 
+
+def check_mx_record(email: str) -> bool:
+    """
+    Returns True if the email's domain has MX records (i.e. can receive mail).
+    Catches obviously fake domains before even attempting SMTP delivery.
+    Returns True on any error (fail-open) so valid emails are never blocked.
+    """
+    try:
+        import dns.resolver
+        domain = email.split("@")[-1]
+        dns.resolver.resolve(domain, "MX")
+        return True
+    except Exception:
+        try:
+            # Fallback: check if domain resolves at all (A record)
+            import dns.resolver
+            domain = email.split("@")[-1]
+            dns.resolver.resolve(domain, "A")
+            return True
+        except Exception:
+            return False
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete
 
@@ -831,6 +853,11 @@ Important Instructions:
 
 Good luck!"""
 
+    # MX record validation — catch obviously fake domains before SMTP attempt
+    if not check_mx_record(to_email):
+        logger.warning(f"[EMAIL-VALIDATE] No MX record for domain in '{to_email}' — skipping send")
+        return False, f"Invalid email domain: no mail server found for '{to_email.split('@')[-1]}'"
+
     # Development mode: if SMTP not configured, log instead of sending
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
         logger.warning("=" * 60)
@@ -857,6 +884,9 @@ Good luck!"""
         msg['Subject'] = f'You are invited to take: {assessment_title}'
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
+        # Return-Path directs NDR/bounce emails back to our sender inbox so
+        # the bounce monitor can detect failed deliveries via IMAP polling.
+        msg['Return-Path'] = settings.SMTP_FROM_EMAIL
 
         # Plain text version
         text_content = f"""

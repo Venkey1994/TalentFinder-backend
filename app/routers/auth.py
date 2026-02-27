@@ -477,9 +477,20 @@ async def login(
         )
 
         # Return user-friendly error message based on error code
+        # When logging into a specific org (subdomain set) and the user simply
+        # doesn't exist in that org — tell them they're not authorized, not
+        # "invalid password" (which implies they have the wrong credentials).
+        error_message = result.message
+        if subdomain and result.code in (
+            LoginErrorCode.USER_NOT_FOUND,
+            LoginErrorCode.TENANT_NOT_FOUND,
+            LoginErrorCode.ACCOUNT_INACTIVE,
+        ):
+            error_message = "You are not authorized to access this organization. Please contact your administrator."
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=result.message,
+            detail=error_message,
         )
 
     # Log successful login to tenant database

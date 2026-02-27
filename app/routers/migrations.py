@@ -505,7 +505,12 @@ MIGRATION_TABLES = {
             refund_processed_at TIMESTAMP,
             refund_rejection_reason TEXT,
             unit_consumed BOOLEAN DEFAULT FALSE,
+            units_consumed_amount NUMERIC(3,1) DEFAULT 0,
             errors JSONB DEFAULT '[]',
+            email_read_at TIMESTAMP,
+            bounced_at TIMESTAMP,
+            candidate_seq_no INTEGER,
+            candidate_display_id VARCHAR(20),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
