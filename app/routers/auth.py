@@ -520,6 +520,10 @@ async def login(
         print(f"[AUDIT] Failed to log login: {e}")
         import traceback
         traceback.print_exc()
+        try:
+            await db.rollback()
+        except Exception:
+            pass
 
     # Check if user has 2FA enabled BEFORE logging successful login
     # We need to get tenant info to query user_settings
@@ -576,6 +580,10 @@ async def login(
         print(f"[2FA] Error checking 2FA status: {e}")
         import traceback
         traceback.print_exc()
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         # Continue with normal login if 2FA check fails
 
     # Create session record for the user
@@ -610,6 +618,10 @@ async def login(
                 )
     except Exception as e:
         print(f"[SESSION] Failed to create session record: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         # Don't fail login if session creation fails
 
     # Log activity to control plane (fire-and-forget)

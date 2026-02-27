@@ -40,7 +40,7 @@ async def get_current_terms():
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/tenant/terms-and-conditions/current"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/current"
             print(f"[TERMS-PROXY] Fetching current terms: {url}")
             response = await client.get(url)
 
@@ -85,7 +85,7 @@ async def get_acceptance_status(
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/tenant/terms-and-conditions/status?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/status?tenant_id={current_user.tenant_id}"
             print(f"[TERMS-PROXY] Fetching acceptance status: {url}")
             response = await client.get(url)
 
@@ -126,7 +126,7 @@ async def accept_terms(
         user_agent = request.headers.get("User-Agent", "unknown")
 
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/tenant/terms-and-conditions/accept?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/accept?tenant_id={current_user.tenant_id}"
             print(f"[TERMS-PROXY] Accepting terms: {url}")
             response = await client.post(
                 url,
@@ -173,7 +173,7 @@ async def get_acceptance_history(
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/tenant/terms-and-conditions/history?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/history?tenant_id={current_user.tenant_id}"
             print(f"[TERMS-PROXY] Fetching acceptance history: {url}")
             response = await client.get(url)
 

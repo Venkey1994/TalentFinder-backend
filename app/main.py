@@ -542,7 +542,7 @@ app.include_router(teams.router, prefix="/api/v1/teams", tags=["Team Management"
 app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
-app.include_router(terms.router, prefix="/api/v1/tenant/terms-and-conditions", tags=["Terms & Conditions"])
+app.include_router(terms.router, prefix="/api/v1/public/terms-and-conditions", tags=["Terms & Conditions"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
 app.include_router(audit_enforcement.router, prefix="/api/v1", tags=["Audit Enforcement & Immutability"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])

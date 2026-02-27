@@ -997,10 +997,21 @@ async def select_plan(
                                     except Exception:
                                         error_detail = queue_response.text or error_detail
                                     print(f"[SELECT-PLAN] Admin API queue validation error: {error_detail}")
-                                    raise HTTPException(
-                                        status_code=status.HTTP_400_BAD_REQUEST,
-                                        detail=error_detail
+                                    # If error looks like an internal SQLAlchemy/async error from the
+                                    # admin API, treat it as a non-fatal sync failure — the local
+                                    # queue was already committed and is sufficient.
+                                    _internal_error_signals = (
+                                        "greenlet_spawn", "await_only", "sqlalchemy",
+                                        "internal server error", "unexpected place",
                                     )
+                                    _detail_lower = (error_detail or "").lower()
+                                    if any(sig in _detail_lower for sig in _internal_error_signals):
+                                        print(f"[SELECT-PLAN] Warning: Admin API returned internal error, ignoring: {error_detail}")
+                                    else:
+                                        raise HTTPException(
+                                            status_code=status.HTTP_400_BAD_REQUEST,
+                                            detail=error_detail
+                                        )
                                 else:
                                     print(f"[SELECT-PLAN] Warning: Admin API queue sync failed: {queue_response.text}")
                         except HTTPException:

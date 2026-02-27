@@ -889,6 +889,11 @@ async def complete_registration(
             print(f"[SIGNUP] Error setting up tenant: {e}")
             print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
             # Don't fail the registration if setup fails - tenant can manually trigger migration
+            # Reset the db session so the cleanup delete below can still run
+            try:
+                await db.rollback()
+            except Exception:
+                pass
 
         # Clean up pending registration ONLY after successful registration
         from sqlalchemy import delete
