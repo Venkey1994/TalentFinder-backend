@@ -2597,6 +2597,92 @@ async def resend_invitation(
     )
 
 
+class UpdateInvitationEmailRequest(BaseModel):
+    new_email: str
+
+
+@router.patch("/{assessment_id}/invitations/{invitation_id}/update-email", response_model=InvitationResponse)
+async def update_invitation_email(
+    assessment_id: UUID,
+    invitation_id: UUID,
+    body: UpdateInvitationEmailRequest,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Update the candidate email on a failed invitation and resend.
+    Resets email_read_at so tracking starts fresh for the new address.
+    """
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentInvitation, InvitationStatus
+    from app.services.email import send_assessment_invitation_email
+    from app.config import settings as _settings
+
+    new_email = body.new_email.strip().lower()
+
+    result = await db.execute(
+        select(AssessmentInvitation).where(
+            AssessmentInvitation.id == invitation_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.tenant_id == current_user.tenant_id,
+        )
+    )
+    invitation = result.scalar_one_or_none()
+    if not invitation:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    # Update email and reset tracking
+    invitation.candidate_email = new_email
+    invitation.email_read_at = None
+
+    origin = http_request.headers.get("origin", "http://localhost:3000")
+    import re as _re
+    assessment_title_for_email = _re.sub(r' - Version \d+$', '', assessment.title)
+
+    success, _ = send_assessment_invitation_email(
+        to_email=new_email,
+        candidate_name=invitation.candidate_name,
+        assessment_title=assessment_title_for_email,
+        invitation_link=invitation.invitation_link or f"/assessment/take/{invitation.invitation_token}",
+        expires_at=invitation.expires_at,
+        frontend_url=origin,
+        invitation_token=str(invitation.invitation_token),
+        backend_url=_settings.BACKEND_URL or "http://localhost:8000",
+    )
+
+    invitation.status = InvitationStatus.SENT if success else InvitationStatus.FAILED
+    invitation.sent_at = tz_now() if success else invitation.sent_at
+    await db.commit()
+    await db.refresh(invitation)
+
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
+        candidate_display_id=invitation.candidate_display_id,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=invitation.invitation_link,
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        email_read_at=invitation.email_read_at,
+        expires_at=invitation.expires_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        created_at=invitation.created_at,
+    )
+
+
 @router.get("/{assessment_id}/version-history", response_model=AssessmentVersionHistoryListResponse)
 async def get_assessment_version_history(
     assessment_id: UUID,
