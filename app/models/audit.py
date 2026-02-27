@@ -163,9 +163,11 @@ class AuditAction(str, enum.Enum):
     SUBSCRIPTION_ACTIVATION_FAILED = "subscription_activation_failed"
     RESOURCE_PROVISIONING = "resource_provisioning"
     RESOURCE_PROVISIONING_FAILED = "resource_provisioning_failed"
+    PAYMENT_ORDER_CREATED = "payment_order_created"
     PAYMENT_CONFIRMED = "payment_confirmed"
     PAYMENT_FAILED = "payment_failed"
     PAYMENT_PROCESSING_ERROR = "payment_processing_error"
+    PAYMENT_REFUNDED = "payment_refunded"
     ACTIVATION_FAILED = "activation_failed"
     ACTIVATION_ALERT_SENT = "activation_alert_sent"
 

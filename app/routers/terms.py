@@ -3,12 +3,12 @@ Terms & Conditions Router
 Proxy endpoints to Admin API (Control Plane) for T&C management.
 
 Endpoints:
-- GET  /current  - Get current T&C content (public, no auth)
-- GET  /status   - Get acceptance status for current tenant
-- POST /accept   - Accept current terms
-- GET  /history  - Get acceptance history for current tenant
+- GET  /current              - Get current published document (public, no auth)
+- GET  /status               - Get acceptance status for current tenant
+- POST /accept               - Accept a document version
+- GET  /history              - Get acceptance history for current tenant
 """
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from pydantic import BaseModel
 import httpx
 
@@ -29,19 +29,21 @@ class AcceptTermsRequest(BaseModel):
 # ============================================================
 
 @router.get("/current")
-async def get_current_terms():
+async def get_current_terms(
+    document_type: str = Query("TERMS_AND_CONDITIONS", description="TERMS_AND_CONDITIONS, PRIVACY_POLICY, or COOKIES_POLICY"),
+):
     """
-    Get current T&C content.
+    Get current published document content.
     Public endpoint - no auth required (used during signup).
-    Proxies to Admin API: GET /terms-and-conditions/current
+    Proxies to Admin API: GET /public/terms-and-conditions/current?document_type=...
     """
     if not ADMIN_API_URL:
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/public/terms-and-conditions/current"
-            print(f"[TERMS-PROXY] Fetching current terms: {url}")
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/current?document_type={document_type}"
+            print(f"[TERMS-PROXY] Fetching current document: {url}")
             response = await client.get(url)
 
             if response.status_code == 200:
@@ -49,19 +51,19 @@ async def get_current_terms():
             elif response.status_code == 404:
                 raise HTTPException(
                     status_code=404,
-                    detail="No published terms and conditions found"
+                    detail=f"No published {document_type} document found"
                 )
             else:
                 print(f"[TERMS-PROXY] Admin API error: {response.status_code} - {response.text}")
                 raise HTTPException(
                     status_code=response.status_code,
-                    detail="Failed to fetch terms and conditions"
+                    detail="Failed to fetch document"
                 )
 
     except HTTPException:
         raise
     except httpx.TimeoutException:
-        print("[TERMS-PROXY] Admin API timeout fetching current terms")
+        print("[TERMS-PROXY] Admin API timeout fetching current document")
         raise HTTPException(status_code=504, detail="Terms service temporarily unavailable")
     except httpx.RequestError as e:
         print(f"[TERMS-PROXY] Connection error: {e}")
@@ -74,18 +76,19 @@ async def get_current_terms():
 
 @router.get("/status")
 async def get_acceptance_status(
+    document_type: str = Query("TERMS_AND_CONDITIONS", description="TERMS_AND_CONDITIONS, PRIVACY_POLICY, or COOKIES_POLICY"),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Get T&C acceptance status for current tenant.
-    Proxies to Admin API: GET /terms-and-conditions/status?tenant_id=...
+    Get acceptance status for current tenant.
+    Proxies to Admin API: GET /public/terms-and-conditions/tenant/{tenant_id}/status?document_type=...
     """
     if not ADMIN_API_URL:
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/public/terms-and-conditions/status?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/status?document_type={document_type}"
             print(f"[TERMS-PROXY] Fetching acceptance status: {url}")
             response = await client.get(url)
 
@@ -115,30 +118,22 @@ async def accept_terms(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Accept current terms for the tenant.
-    Proxies to Admin API: POST /terms-and-conditions/accept
+    Accept a document version for the tenant.
+    Proxies to Admin API: POST /public/terms-and-conditions/tenant/{tenant_id}/accept?email=...&name=...
     """
     if not ADMIN_API_URL:
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
-        ip_address = get_client_ip(request)
-        user_agent = request.headers.get("User-Agent", "unknown")
-
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/public/terms-and-conditions/accept?tenant_id={current_user.tenant_id}"
-            print(f"[TERMS-PROXY] Accepting terms: {url}")
+            url = (
+                f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/accept"
+                f"?email={current_user.email}&name={current_user.name or ''}"
+            )
+            print(f"[TERMS-PROXY] Accepting document: {url}")
             response = await client.post(
                 url,
-                json={
-                    "terms_id": body.terms_id,
-                    "accepted_by": current_user.name,
-                    "accepted_by_email": current_user.email,
-                },
-                headers={
-                    "X-Forwarded-For": ip_address,
-                    "User-Agent": user_agent,
-                },
+                json={"terms_id": body.terms_id},
             )
 
             if response.status_code == 200:
@@ -147,13 +142,13 @@ async def accept_terms(
                 print(f"[TERMS-PROXY] Admin API error: {response.status_code} - {response.text}")
                 raise HTTPException(
                     status_code=response.status_code,
-                    detail="Failed to accept terms"
+                    detail="Failed to accept document"
                 )
 
     except HTTPException:
         raise
     except httpx.TimeoutException:
-        print("[TERMS-PROXY] Admin API timeout accepting terms")
+        print("[TERMS-PROXY] Admin API timeout accepting document")
         raise HTTPException(status_code=504, detail="Terms service temporarily unavailable")
     except httpx.RequestError as e:
         print(f"[TERMS-PROXY] Connection error: {e}")
@@ -162,18 +157,19 @@ async def accept_terms(
 
 @router.get("/history")
 async def get_acceptance_history(
+    document_type: str = Query("TERMS_AND_CONDITIONS", description="TERMS_AND_CONDITIONS, PRIVACY_POLICY, or COOKIES_POLICY"),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Get T&C acceptance history for current tenant.
-    Proxies to Admin API: GET /terms-and-conditions/history?tenant_id=...
+    Get acceptance history for current tenant.
+    Proxies to Admin API: GET /public/terms-and-conditions/tenant/{tenant_id}/history?document_type=...
     """
     if not ADMIN_API_URL:
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/public/terms-and-conditions/history?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/history?document_type={document_type}"
             print(f"[TERMS-PROXY] Fetching acceptance history: {url}")
             response = await client.get(url)
 

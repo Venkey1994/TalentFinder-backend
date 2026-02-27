@@ -9,6 +9,7 @@ import logging
 from typing import Optional
 
 import razorpay
+from fastapi import HTTPException
 
 from app.config import settings
 
@@ -60,7 +61,11 @@ class RazorpayService:
         if notes:
             order_data["notes"] = notes
 
-        order = self.client.order.create(data=order_data)
+        try:
+            order = self.client.order.create(data=order_data)
+        except razorpay.errors.BadRequestError as e:
+            logger.error(f"[RAZORPAY] Order creation failed: {e}")
+            raise HTTPException(status_code=400, detail=str(e))
         logger.info(
             f"[RAZORPAY] Created order {order['id']} for {amount_paise} {currency}"
         )

@@ -21,6 +21,8 @@ import httpx
 
 from app.dependencies import get_current_user, CurrentUser, block_billing_manager_write
 from app.database import get_db
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
 from app.services.unit_pool import UnitPoolService
@@ -589,17 +591,61 @@ async def create_subscription_order(
 
     from app.services.razorpay_service import get_razorpay_service
     rz = get_razorpay_service()
-    order = rz.create_order(
-        amount_paise=amount_paise,
-        currency=currency,
-        receipt=receipt,
-        notes={
-            "tenant_id": tenant_id,
-            "plan_id": str(request.plan_id),
-            "billing_interval": request.billing_interval,
-            "flow": "upgrade",
-        },
-    )
+    try:
+        order = rz.create_order(
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt=receipt,
+            notes={
+                "tenant_id": tenant_id,
+                "plan_id": str(request.plan_id),
+                "billing_interval": request.billing_interval,
+                "flow": "upgrade",
+            },
+        )
+    except HTTPException as e:
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.PAYMENT_FAILED,
+                entity_type="subscription_order",
+                details={
+                    "error_code": "ORDER_CREATION_FAILED",
+                    "error_message": e.detail,
+                    "plan_id": request.plan_id,
+                    "billing_interval": request.billing_interval,
+                    "amount_paise": amount_paise,
+                    "currency": currency,
+                    "flow": "upgrade",
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise
+
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.PAYMENT_ORDER_CREATED,
+            entity_type="subscription_order",
+            details={
+                "razorpay_order_id": order["id"],
+                "plan_id": request.plan_id,
+                "billing_interval": request.billing_interval,
+                "amount_paise": amount_paise,
+                "total_amount_inr": total_amount,
+                "currency": currency,
+                "flow": "upgrade",
+            },
+            auto_commit=True,
+        )
+    except Exception:
+        pass
 
     print(f"[SUBSCRIPTION-ORDER] Created order {order['id']} for {amount_paise} paise")
 
@@ -847,6 +893,24 @@ async def select_plan(
                 signature=razorpay_signature,
             )
             if not is_valid:
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.PAYMENT_FAILED,
+                        entity_type="subscription",
+                        details={
+                            "error_code": "SIGNATURE_VERIFICATION_FAILED",
+                            "razorpay_order_id": razorpay_order_id,
+                            "razorpay_payment_id": razorpay_payment_id,
+                            "plan_id": request.plan_id,
+                            "flow": "select_plan",
+                        },
+                        auto_commit=True,
+                    )
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Payment verification failed. Signature is invalid."
