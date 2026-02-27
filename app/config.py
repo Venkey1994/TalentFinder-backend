@@ -128,6 +128,10 @@ class Settings(BaseSettings):
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
 
+    # Public-facing backend URL (used for email tracking pixels, etc.)
+    # Set this in .env to your actual API domain, e.g. https://api.yourdomain.com
+    BACKEND_URL: str = "http://localhost:8000"
+
     # SMTP Email Configuration - All credentials MUST come from environment
     SMTP_HOST: str = ""  # Required: Set in .env (e.g., "smtp.gmail.com")
     SMTP_PORT: int = 587

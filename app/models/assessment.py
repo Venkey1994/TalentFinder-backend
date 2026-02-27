@@ -306,6 +306,7 @@ class AssessmentInvitation(Base):
 
     # Timestamps
     sent_at = Column(DateTime)
+    email_read_at = Column(DateTime)  # Set when tracking pixel fires (email opened in client)
     opened_at = Column(DateTime)
     started_at = Column(DateTime)
     completed_at = Column(DateTime)

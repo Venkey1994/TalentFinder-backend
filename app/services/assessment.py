@@ -960,6 +960,7 @@ class AssessmentService:
         assessment_title_for_email = re.sub(r' - Version \d+$', '', assessment_title)
 
         # Send invitation email first
+        from app.config import settings as _settings
         success, message = send_assessment_invitation_email(
             to_email=candidate_email,
             candidate_name=candidate_name,
@@ -970,6 +971,8 @@ class AssessmentService:
             custom_message=custom_message,  # Pass custom message
             assessment_duration=f"{assessment.duration_minutes} minutes" if assessment else None,
             question_count=None,  # Will be calculated by email function from assessment
+            invitation_token=token,
+            backend_url=_settings.BACKEND_URL or "http://localhost:8000",
         )
 
         # Generate candidate display ID (sequential per assessment, e.g. CID-01, CID-02, ...)

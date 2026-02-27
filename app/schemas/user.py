@@ -204,6 +204,17 @@ class UserUpdate(BaseModel):
     can_create_internal_db: Optional[bool] = None
     can_update_internal_db: Optional[bool] = None
     can_delete_internal_db: Optional[bool] = None
+    # Granular Action Permissions — Billing
+    can_upgrade_plan: Optional[bool] = None
+    can_export_usage: Optional[bool] = None
+    can_add_payment_method: Optional[bool] = None
+    can_edit_payment_method: Optional[bool] = None
+    can_delete_payment_method: Optional[bool] = None
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles: Optional[bool] = None
+    can_manage_api_management: Optional[bool] = None
+    can_manage_branding: Optional[bool] = None
+    can_manage_security_settings: Optional[bool] = None
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: Optional[bool] = None
     can_view_support: Optional[bool] = None

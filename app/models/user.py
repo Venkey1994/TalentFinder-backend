@@ -136,6 +136,19 @@ class User(Base):
     can_view_branding = Column(Boolean, default=False)
     can_view_security_settings = Column(Boolean, default=False)
 
+    # Granular Action Permissions — Billing
+    can_upgrade_plan = Column(Boolean, default=False)         # Current Plan + Usage: Upgrade
+    can_export_usage = Column(Boolean, default=False)         # Usage & Quotas: Export
+    can_add_payment_method = Column(Boolean, default=False)   # Payment Methods: Add
+    can_edit_payment_method = Column(Boolean, default=False)  # Payment Methods: Edit / Set Default
+    can_delete_payment_method = Column(Boolean, default=False) # Payment Methods: Delete
+
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles = Column(Boolean, default=False)  # Permissions & Roles: Manage
+    can_manage_api_management = Column(Boolean, default=False)     # API Management: Manage
+    can_manage_branding = Column(Boolean, default=False)           # Branding & White Label: Manage
+    can_manage_security_settings = Column(Boolean, default=False)  # Security Settings: Manage
+
     # ========================================================================
     # FEATURE FLAGS - Control access to advanced features
     # ========================================================================
@@ -246,6 +259,19 @@ class User(Base):
             'can_view_api_management': self.can_view_api_management,
             'can_view_branding': self.can_view_branding,
             'can_view_security_settings': self.can_view_security_settings,
+
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan': self.can_upgrade_plan,
+            'can_export_usage': self.can_export_usage,
+            'can_add_payment_method': self.can_add_payment_method,
+            'can_edit_payment_method': self.can_edit_payment_method,
+            'can_delete_payment_method': self.can_delete_payment_method,
+
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles': self.can_manage_permissions_roles,
+            'can_manage_api_management': self.can_manage_api_management,
+            'can_manage_branding': self.can_manage_branding,
+            'can_manage_security_settings': self.can_manage_security_settings,
 
             # ========== Feature Flags ==========
             'can_view_scoring': self.can_view_scoring,
@@ -359,6 +385,19 @@ class User(Base):
             self.can_view_branding = True
             self.can_view_security_settings = True
 
+            # Granular Action Permissions — Billing
+            self.can_upgrade_plan = True
+            self.can_export_usage = True
+            self.can_add_payment_method = True
+            self.can_edit_payment_method = True
+            self.can_delete_payment_method = True
+
+            # Granular Action Permissions — Settings
+            self.can_manage_permissions_roles = True
+            self.can_manage_api_management = True
+            self.can_manage_branding = True
+            self.can_manage_security_settings = True
+
             # Feature Flags - ALL TRUE for tenant admin
             self.can_view_scoring = True
             self.can_run_scoring = True
@@ -468,6 +507,19 @@ class User(Base):
         self.can_view_api_management = False
         self.can_view_branding = False
         self.can_view_security_settings = False
+
+        # Granular Action Permissions — Billing
+        self.can_upgrade_plan = False
+        self.can_export_usage = False
+        self.can_add_payment_method = False
+        self.can_edit_payment_method = False
+        self.can_delete_payment_method = False
+
+        # Granular Action Permissions — Settings
+        self.can_manage_permissions_roles = False
+        self.can_manage_api_management = False
+        self.can_manage_branding = False
+        self.can_manage_security_settings = False
 
         # ========== Feature Flags ==========
         self.can_view_scoring = False

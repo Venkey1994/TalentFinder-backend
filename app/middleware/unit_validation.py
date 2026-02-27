@@ -835,7 +835,7 @@ async def log_scoring_log_access(
     """
     try:
         from datetime import datetime
-from app.utils.tz import tz_now
+        from app.utils.tz import tz_now
         from sqlalchemy import text
         import json
 

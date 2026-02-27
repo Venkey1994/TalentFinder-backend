@@ -69,7 +69,8 @@ async def websocket_notifications(
                 message = await websocket.receive()
 
                 if message["type"] == "websocket.disconnect":
-                    print(f"[WebSocket] Received disconnect from user {user_id}")
+                    close_code = message.get("code", "unknown")
+                    print(f"[WebSocket] Received disconnect from user {user_id} — close code: {close_code}")
                     break
 
                 if message["type"] == "websocket.receive":
