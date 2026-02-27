@@ -10,6 +10,8 @@ import logging
 from app.database import get_db
 from app.services.dispute import DisputeService
 from app.services.notification import NotificationService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.config import settings
 
 router = APIRouter()
@@ -201,6 +203,21 @@ async def razorpay_webhook(
             rz = get_razorpay_service()
             if not rz.verify_webhook_signature(body, signature):
                 logger.warning("[RAZORPAY-WEBHOOK] Signature verification failed")
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=None,
+                        user_id=None,
+                        action=AuditAction.PAYMENT_FAILED,
+                        entity_type="webhook",
+                        details={
+                            "error_code": "WEBHOOK_SIGNATURE_INVALID",
+                            "source": "razorpay",
+                        },
+                        auto_commit=True,
+                    )
+                except Exception:
+                    pass
                 return {"status": "error", "message": "Invalid signature"}
         except Exception as sig_err:
             logger.warning(f"[RAZORPAY-WEBHOOK] Signature check error: {sig_err}")
@@ -241,6 +258,33 @@ async def razorpay_webhook(
             await db.commit()
             logger.info(f"[RAZORPAY-WEBHOOK] Confirmed payment for order {order_id}")
 
+            # Look up tenant for audit
+            tenant_row = await db.execute(
+                sql_text("SELECT tenant_id FROM billing_transactions WHERE razorpay_order_id = :order_id LIMIT 1"),
+                {"order_id": order_id}
+            )
+            tenant_row = tenant_row.fetchone()
+            webhook_tenant_id = tenant_row[0] if tenant_row else None
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=webhook_tenant_id,
+                    user_id=None,
+                    action=AuditAction.PAYMENT_CONFIRMED,
+                    entity_type="payment",
+                    details={
+                        "event": "payment.captured",
+                        "razorpay_order_id": order_id,
+                        "razorpay_payment_id": payment_id,
+                        "amount_paise": payment_entity.get("amount"),
+                        "currency": payment_entity.get("currency"),
+                        "method": payment_entity.get("method"),
+                    },
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.captured audit: {audit_err}")
+
         elif event == "payment.failed" and order_id:
             await db.execute(
                 sql_text("""
@@ -255,6 +299,33 @@ async def razorpay_webhook(
             await db.commit()
             logger.info(f"[RAZORPAY-WEBHOOK] Marked payment failed for order {order_id}")
 
+            # Look up tenant for audit
+            tenant_row = await db.execute(
+                sql_text("SELECT tenant_id FROM billing_transactions WHERE razorpay_order_id = :order_id LIMIT 1"),
+                {"order_id": order_id}
+            )
+            tenant_row = tenant_row.fetchone()
+            webhook_tenant_id = tenant_row[0] if tenant_row else None
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=webhook_tenant_id,
+                    user_id=None,
+                    action=AuditAction.PAYMENT_FAILED,
+                    entity_type="payment",
+                    details={
+                        "event": "payment.failed",
+                        "razorpay_order_id": order_id,
+                        "razorpay_payment_id": payment_id,
+                        "error_code": payment_entity.get("error_code"),
+                        "error_description": payment_entity.get("error_description"),
+                        "error_reason": payment_entity.get("error_reason"),
+                    },
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.failed audit: {audit_err}")
+
         elif event == "refund.created":
             refund_entity = payload.get("payload", {}).get("refund", {}).get("entity", {})
             refund_payment_id = refund_entity.get("payment_id")
@@ -263,7 +334,32 @@ async def razorpay_webhook(
                 f"[RAZORPAY-WEBHOOK] Refund created: payment={refund_payment_id}, "
                 f"amount={refund_amount}"
             )
-            # Refund tracking can be expanded here
+
+            # Look up tenant for audit
+            tenant_row = await db.execute(
+                sql_text("SELECT tenant_id FROM billing_transactions WHERE external_transaction_id = :payment_id LIMIT 1"),
+                {"payment_id": refund_payment_id}
+            )
+            tenant_row = tenant_row.fetchone()
+            webhook_tenant_id = tenant_row[0] if tenant_row else None
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=webhook_tenant_id,
+                    user_id=None,
+                    action=AuditAction.PAYMENT_REFUNDED,
+                    entity_type="payment",
+                    details={
+                        "event": "refund.created",
+                        "razorpay_payment_id": refund_payment_id,
+                        "refund_id": refund_entity.get("id"),
+                        "refund_amount_paise": refund_amount,
+                        "currency": refund_entity.get("currency"),
+                    },
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                logger.error(f"[RAZORPAY-WEBHOOK] Failed to log refund.created audit: {audit_err}")
 
         else:
             logger.info(f"[RAZORPAY-WEBHOOK] Unhandled event: {event}")

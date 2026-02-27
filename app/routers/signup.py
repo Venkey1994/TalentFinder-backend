@@ -889,6 +889,11 @@ async def complete_registration(
             print(f"[SIGNUP] Error setting up tenant: {e}")
             print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
             # Don't fail the registration if setup fails - tenant can manually trigger migration
+            # Reset the db session so the cleanup delete below can still run
+            try:
+                await db.rollback()
+            except Exception:
+                pass
 
         # Clean up pending registration ONLY after successful registration
         from sqlalchemy import delete
@@ -1077,17 +1082,53 @@ async def create_signup_order(
         # Create Razorpay order
         from app.services.razorpay_service import get_razorpay_service
         rz = get_razorpay_service()
-        order = rz.create_order(
-            amount_paise=amount_paise,
-            currency=currency,
-            receipt=receipt,
-            notes={
-                "tenant_id": tenant_id,
-                "plan_id": str(plan_id),
-                "billing_interval": request_body.billing_interval,
-                "flow": "signup",
-            },
-        )
+        try:
+            order = rz.create_order(
+                amount_paise=amount_paise,
+                currency=currency,
+                receipt=receipt,
+                notes={
+                    "tenant_id": tenant_id,
+                    "plan_id": str(plan_id),
+                    "billing_interval": request_body.billing_interval,
+                    "flow": "signup",
+                },
+            )
+        except HTTPException as e:
+            try:
+                await log_signup_audit(
+                    db=db,
+                    action=AuditAction.PAYMENT_FAILED,
+                    tenant_id=tenant_id,
+                    details={
+                        "error_code": "ORDER_CREATION_FAILED",
+                        "error_message": e.detail,
+                        "plan_id": plan_id,
+                        "billing_interval": request_body.billing_interval,
+                        "amount_paise": amount_paise,
+                        "flow": "signup",
+                    },
+                )
+            except Exception:
+                pass
+            raise
+
+        try:
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.PAYMENT_ORDER_CREATED,
+                tenant_id=tenant_id,
+                details={
+                    "razorpay_order_id": order["id"],
+                    "plan_id": plan_id,
+                    "billing_interval": request_body.billing_interval,
+                    "amount_paise": amount_paise,
+                    "total_amount_inr": total_amount,
+                    "flow": "signup",
+                },
+            )
+        except Exception:
+            pass
 
         print(f"[SIGNUP-ORDER] Created order {order['id']} for {amount_paise} paise")
 

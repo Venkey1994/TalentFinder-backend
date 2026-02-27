@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_user, CurrentUser, get_tenant_db
+from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.notification import notify_addon_purchase
@@ -192,6 +193,7 @@ class CreateAddonOrderRequest(BaseModel):
 async def create_addon_order(
     request: CreateAddonOrderRequest,
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Create a Razorpay order for an addon purchase.
@@ -271,19 +273,65 @@ async def create_addon_order(
     receipt = f"addon_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
 
     from app.services.razorpay_service import get_razorpay_service
+    from uuid import UUID as _UUID
     rz = get_razorpay_service()
-    order = rz.create_order(
-        amount_paise=amount_paise,
-        currency=currency,
-        receipt=receipt,
-        notes={
-            "tenant_id": tenant_id,
-            "addon_id": str(request.addon_id) if request.addon_id else None,
-            "credit_type": request.credit_type,
-            "quantity": str(request.quantity),
-            "flow": "addon",
-        },
-    )
+    try:
+        order = rz.create_order(
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt=receipt,
+            notes={
+                "tenant_id": tenant_id,
+                "addon_id": str(request.addon_id) if request.addon_id else None,
+                "credit_type": request.credit_type,
+                "quantity": str(request.quantity),
+                "flow": "addon",
+            },
+        )
+    except HTTPException as e:
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.PAYMENT_FAILED,
+                entity_type="addon_order",
+                details={
+                    "error_code": "ORDER_CREATION_FAILED",
+                    "error_message": e.detail,
+                    "addon_id": request.addon_id,
+                    "credit_type": request.credit_type,
+                    "quantity": request.quantity,
+                    "amount_paise": amount_paise,
+                    "flow": "addon",
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise
+
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.PAYMENT_ORDER_CREATED,
+            entity_type="addon_order",
+            details={
+                "razorpay_order_id": order["id"],
+                "addon_id": request.addon_id,
+                "addon_name": addon_name,
+                "credit_type": request.credit_type,
+                "quantity": request.quantity,
+                "amount_paise": amount_paise,
+                "total_amount_inr": total_with_gst,
+                "flow": "addon",
+            },
+            auto_commit=True,
+        )
+    except Exception:
+        pass
 
     print(f"[ADDON-ORDER] Created order {order['id']} for {amount_paise} paise ({addon_name})")
 
@@ -438,6 +486,25 @@ async def purchase_addon(
             from app.services.razorpay_service import get_razorpay_service
             rz = get_razorpay_service()
             if not rz.verify_payment_signature(request.razorpay_order_id, request.razorpay_payment_id, request.razorpay_signature):
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.PAYMENT_FAILED,
+                        entity_type="addon_purchase",
+                        details={
+                            "error_code": "SIGNATURE_VERIFICATION_FAILED",
+                            "razorpay_order_id": request.razorpay_order_id,
+                            "razorpay_payment_id": request.razorpay_payment_id,
+                            "addon_id": request.addon_id,
+                            "quantity": request.quantity,
+                            "flow": "addon",
+                        },
+                        auto_commit=True,
+                    )
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=400,
                     detail="Payment verification failed. Signature mismatch."
@@ -956,6 +1023,24 @@ async def purchase_seats(
             from app.services.razorpay_service import get_razorpay_service
             rz = get_razorpay_service()
             if not rz.verify_payment_signature(request.razorpay_order_id, request.razorpay_payment_id, request.razorpay_signature):
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.PAYMENT_FAILED,
+                        entity_type="seat_purchase",
+                        details={
+                            "error_code": "SIGNATURE_VERIFICATION_FAILED",
+                            "razorpay_order_id": request.razorpay_order_id,
+                            "razorpay_payment_id": request.razorpay_payment_id,
+                            "quantity": request.quantity,
+                            "flow": "seats",
+                        },
+                        auto_commit=True,
+                    )
+                except Exception:
+                    pass
                 raise HTTPException(
                     status_code=400,
                     detail="Payment verification failed. Signature mismatch."
