@@ -1381,6 +1381,10 @@ async def upload_bulk_resumes(
     # If some files were invalid, continue with valid ones but inform user
     # This will be included in the batch response below
 
+    # These are set inside the advisory lock block; initialize defaults here.
+    _files_to_process = valid_files  # files that will get Celery tasks + consume quota
+    _quota_exceeded_files: list = []  # files that cannot be processed due to insufficient quota
+
     # Check quota before bulk upload — atomically reserve all N units under an advisory lock
     # to prevent concurrent requests from over-consuming the shared quota (TOCTOU race condition fix).
     # The advisory lock is held on the main DB (not the tenant DB) using a stable hash of tenant_id:RU.
@@ -1416,34 +1420,22 @@ async def upload_bulk_resumes(
 
         _is_unlimited = quota_check.get("is_unlimited", False) or quota_check.get("remaining", 0) == -1
         remaining = quota_check.get("remaining", 0)
-        if not _is_unlimited and remaining < len(valid_files):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error": "QUOTA_INSUFFICIENT",
-                    "quota_type": "RU",
-                    "quota_name": "Resume Upload",
-                    "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
-                    "used": quota_check.get('used', 0),
-                    "limit": quota_check.get('limit', 0),
-                    "remaining": remaining,
-                    "required": len(valid_files),
-                    "rejected_count": len(validation_errors),
-                    "action_required": "upgrade_or_addon",
-                    "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
-                    "upgrade_url": "/subscription/current-plan",
-                    "addon_url": "/subscription/addons"
-                }
-            )
 
-        # Pre-consume all N units atomically while holding the advisory lock.
+        # Partial quota: process as many files as quota allows; mark the rest as quota-exceeded.
+        # This handles the case where a concurrent single upload consumed some units between
+        # the bulk quota check and pre-consume (e.g. 2 units, 1 consumed concurrently → 1 processed, 1 fails).
+        if not _is_unlimited and remaining < len(valid_files):
+            _files_to_process = valid_files[:remaining]
+            _quota_exceeded_files = valid_files[remaining:]
+
+        # Pre-consume units only for files that will actually be processed (atomically under the advisory lock).
         # Celery tasks will refund units for files that do not create a new unique resume
         # (duplicates, versioned holds, parse errors).
-        if not _is_unlimited:
+        if not _is_unlimited and _files_to_process:
             _pre_consume_result = await _track_usage_external(
                 api_key=str(current_user.tenant_id),
                 quota_type="RU",
-                amount=len(valid_files),
+                amount=len(_files_to_process),
                 operation_type="bulk_upload_reservation",
                 tenant_id=str(current_user.tenant_id),
             )
@@ -1454,7 +1446,7 @@ async def upload_bulk_resumes(
                         "error": "QUOTA_RESERVATION_FAILED",
                         "quota_type": "RU",
                         "message": "Failed to reserve upload quota. Please try again.",
-                        "required": len(valid_files),
+                        "required": len(_files_to_process),
                     }
                 )
             _bulk_pre_consumed = True
@@ -1544,7 +1536,7 @@ async def upload_bulk_resumes(
     # "pending" forever.
     pending_celery_tasks = []  # collect task kwargs; dispatch after db.commit()
 
-    for file in valid_files:
+    for file in _files_to_process:
         # Read file content
         file_content = await file.read()
 
@@ -1601,7 +1593,23 @@ async def upload_bulk_resumes(
 
         print(f"[BULK-UPLOAD] Staged: {file.filename}")
 
-    # All files queued - batch.pending is set from total_files
+    # Add quota-exceeded files as immediate error items — these won't get Celery tasks.
+    # Adjust batch.pending so it only counts files that actually have tasks, ensuring
+    # the batch reaches pending==0 (completed) when those tasks finish.
+    if _quota_exceeded_files:
+        for _qe_file in _quota_exceeded_files:
+            _qe_item = ResumeUploadItem(
+                batch_id=batch.id,
+                file_name=_qe_file.filename,
+                status="error",
+                error_message="QUOTA_EXHAUSTED: Insufficient resume upload quota for this file. Another upload consumed the remaining unit(s) concurrently. Please upgrade your plan or purchase addon credits.",
+            )
+            db.add(_qe_item)
+        batch.pending = max(0, batch.pending - len(_quota_exceeded_files))
+        batch.errors += len(_quota_exceeded_files)
+        print(f"[BULK-UPLOAD] {len(_quota_exceeded_files)} file(s) marked as quota-exceeded (batch.pending adjusted to {batch.pending})")
+
+    # All processable files queued - batch.pending now reflects only files with Celery tasks
 
     # AC7: Log successful upload attempts for valid files
     for result in all_validation_results:
