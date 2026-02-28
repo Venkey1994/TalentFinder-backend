@@ -1064,13 +1064,19 @@ async def select_plan(
                                     # If error looks like an internal SQLAlchemy/async error from the
                                     # admin API, treat it as a non-fatal sync failure — the local
                                     # queue was already committed and is sufficient.
+                                    # Also treat "cannot upgrade to the same plan" as non-fatal:
+                                    # this happens on renewals where the tenant selects the same plan
+                                    # (e.g. EXPIRED tenant re-subscribing). The admin API's upgrade
+                                    # endpoint doesn't support same-plan renewals, but the local queue
+                                    # handles it correctly.
                                     _internal_error_signals = (
                                         "greenlet_spawn", "await_only", "sqlalchemy",
                                         "internal server error", "unexpected place",
+                                        "cannot upgrade to the same plan",
                                     )
                                     _detail_lower = (error_detail or "").lower()
                                     if any(sig in _detail_lower for sig in _internal_error_signals):
-                                        print(f"[SELECT-PLAN] Warning: Admin API returned internal error, ignoring: {error_detail}")
+                                        print(f"[SELECT-PLAN] Warning: Admin API sync skipped (non-fatal): {error_detail}")
                                     else:
                                         raise HTTPException(
                                             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1123,6 +1129,8 @@ async def select_plan(
                     )
                     await tenant_db.commit()
 
+            except HTTPException:
+                raise
             except Exception as queue_err:
                 print(f"[SELECT-PLAN] Error queueing upgrade: {queue_err}")
                 import traceback

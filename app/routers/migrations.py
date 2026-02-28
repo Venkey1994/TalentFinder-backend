@@ -5884,6 +5884,53 @@ NEW_AUDIT_ACTION_VALUES = [
     "parent_permission_enabled",
     "dependent_permissions_enabled",
     "dependency_chain_resolved",
+    # PS02: Payment flow
+    "payment_order_created",
+    "payment_refunded",
+    # JD failures
+    "jd_create_failed",
+    "jd_publish_failed",
+    # Resume bulk operations
+    "resume_bulk_uploaded",
+    # Scoring failures
+    "scoring_failed",
+    # Duplicate detection & resolution
+    "duplicate_detected",
+    "duplicate_resolved",
+    "resume_batch_retried",
+    "resume_batch_cancelled",
+    # Failed operations
+    "resume_upload_failed",
+    "resume_move_failed",
+    "search_failed",
+    "folder_create_failed",
+    "folder_update_failed",
+    "folder_delete_failed",
+    "quota_exhausted",
+    # AI Match failures
+    "ai_match_failed",
+    # Assessment lifecycle
+    "assessment_exit",
+    "assessment_error",
+    # AI Interview
+    "ai_interview_create",
+    "ai_interview_update",
+    "ai_interview_delete",
+    "ai_interview_publish",
+    "ai_interview_archive",
+    "ai_interview_unarchive",
+    "ai_interview_clone",
+    "ai_interview_invite",
+    "ai_interview_start",
+    "ai_interview_complete",
+    "ai_interview_exit",
+    "ai_interview_error",
+    # Addon & Usage
+    "addon_approve",
+    "addon_reject",
+    "seats_purchase",
+    "unit_consume",
+    "invoice_generated",
 ]
 
 
