@@ -4,6 +4,7 @@ Resume Router
 import hashlib
 import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request, Body
+from app.utils.tz import tz_now
 
 logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -727,7 +728,7 @@ async def upload_single_resume(
             }
         )
 
-    from app.services.usage_tracking import check_quota_external, track_resume_upload
+    from app.services.usage_tracking import track_usage_external, track_resume_upload
 
     # AC4: Pre-processing validation
     validation_result = await validate_single_upload(file)
@@ -758,6 +759,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "validation_failed",
                     "file_name": validation_result.file_name,
                     "error": validation_result.error.error_message if validation_result.error else "Validation failed",
@@ -784,16 +786,23 @@ async def upload_single_resume(
             }
         )
 
-    # Check quota before upload
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
+    # ATOMIC QUOTA DEDUCTION — deduct-first pattern prevents race conditions.
+    # Reserve the unit BEFORE upload so concurrent requests cannot both pass a
+    # read-only check and then both upload, exceeding the quota.
+    _ru_deduction = await track_usage_external(
+        api_key=str(current_user.tenant_id),
         quota_type="RU",
+        amount=1,
+        operation_type="resume_upload",
+        tenant_id=str(current_user.tenant_id),
+        metadata={"file_name": file.filename},
     )
 
-    if not quota_check.get("allowed"):
+    if _ru_deduction.get("error") == "QUOTA_EXHAUSTED":
         # Log quota exhausted to audit trail
         from app.models.audit import AuditAction
         try:
+            _detail = _ru_deduction.get("detail", {})
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
@@ -805,10 +814,8 @@ async def upload_single_resume(
                     "quota_type": "RU",
                     "quota_name": "Resume Upload",
                     "file_name": file.filename,
-                    "used": quota_check.get('used', 0),
-                    "limit": quota_check.get('limit', 0),
-                    "balance_before": quota_check.get('remaining', 0),
-                    "balance_after": quota_check.get('remaining', 0),
+                    "used": _detail.get('used', 0),
+                    "limit": _detail.get('limit', 0),
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
@@ -817,18 +824,23 @@ async def upload_single_resume(
             )
         except Exception:
             pass
+        _detail = _ru_deduction.get("detail", {})
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "error": "QUOTA_EXHAUSTED",
                 "quota_type": "RU",
                 "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
+                "message": f"Resume upload quota exhausted. You have used {_detail.get('used', 0)} out of {_detail.get('limit', 0)} available uploads.",
+                "used": _detail.get('used', 0),
+                "limit": _detail.get('limit', 0),
                 "remaining": 0,
             }
         )
+
+    # Capture consumption_id for local audit linkage; None if external call failed
+    _ru_consumption_id = _ru_deduction.get("consumption_id")
+    _ru_remaining = _ru_deduction.get("remaining_units")
 
     # Read file content
     file_content = await file.read()
@@ -844,6 +856,7 @@ async def upload_single_resume(
                 action=AuditAction.RESUME_UPLOAD_FAILED,
                 entity_type="resume",
                 details={
+                    "status": "failed",
                     "reason": "empty_file",
                     "file_name": file.filename,
                     "error": "Empty file - no content to process",
@@ -891,6 +904,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "invalid_resume",
                         "file_name": file.filename,
                         "error": "The uploaded file does not appear to be a valid resume",
@@ -931,6 +945,7 @@ async def upload_single_resume(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "reason": "missing_email",
                         "file_name": file.filename,
                         "candidate_name": parsed_data.candidate_name,
@@ -1002,28 +1017,9 @@ async def upload_single_resume(
                 except Exception as version_err:
                     print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
 
-                # Audit log: duplicate detected
-                try:
-                    await log_audit(
-                        db=db,
-                        tenant_id=current_user.tenant_id,
-                        user_id=current_user.id,
-                        action=AuditAction.DUPLICATE_DETECTED,
-                        entity_type="resume",
-                        entity_id=existing.id,
-                        details={
-                            "candidate_name": existing.candidate_name,
-                            "candidate_email": candidate_email,
-                            "existing_resume_id": str(existing.id),
-                            "new_file_name": file.filename,
-                            "existing_file_name": existing.file_name,
-                            "is_exact_duplicate": is_exact_duplicate,
-                        },
-                        ip_address=get_client_ip(request),
-                        auto_commit=True,
-                    )
-                except Exception as audit_err:
-                    logger.warning(f"[AUDIT] Failed to log duplicate detected: {audit_err}")
+                # NOTE: Duplicate detection is NOT logged to audit trail here.
+                # Only the resolution (discard/overwrite/version) is logged as DUPLICATE_RESOLVED
+                # to avoid cluttering audit logs with detection-only entries.
 
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
@@ -1072,6 +1068,7 @@ async def upload_single_resume(
         pass
 
     # NO DUPLICATE - Process resume synchronously
+    # Unit already deducted above. If upload fails, we refund it.
     try:
         resume_dict, resume_id = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
@@ -1085,134 +1082,8 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
         )
-
-        # Track usage (use main_db for usage tracking in landlord database)
-        await track_resume_upload(
-            db=main_db,  # FIX: Use main_db instead of db (tenant db)
-            tenant_id=current_user.tenant_id,
-            resume_id=str(resume_id),
-            user_id=current_user.id,
-            file_size_kb=len(file_content) // 1024,
-        )
-
-        # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
-        try:
-            from app.services.unit_pool import UnitPoolService
-            from app.database import get_db as _get_main_db
-            from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
-            from app.middleware.unit_visibility import get_user_team
-
-            # FIX: unit_consumption_logs is in landlord DB, so use main_db session
-            pool_service = UnitPoolService(main_db)
-            # Team-Level Usage Visibility: Look up user's team
-            _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
-            await pool_service._log_consumption(
-                tenant_id=current_user.tenant_id,
-                unit_type="RU",
-                units_consumed=1,
-                status="SUCCESS",
-                user_id=current_user.id,
-                user_email=current_user.email,
-                user_name=current_user.name,
-                team_id=_user_team["team_id"] if _user_team else None,
-                team_name=_user_team["team_name"] if _user_team else None,
-                entity_type="resume",
-                entity_id=resume_id,
-                entity_name=resume_dict.get("candidate_name", file.filename),
-                balance_before=quota_check.get("remaining", None),
-                balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
-                ip_address=get_client_ip(request),
-            )
-        except Exception as consumption_err:
-            print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-
-        # Log activity to control plane (fire-and-forget) with comprehensive details
-        log_resume_uploaded(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=resume_dict.get("candidate_name", file.filename),
-            file_name=file.filename,
-            validation_status="Success",
-            duplicate_check_result="No Duplicate",
-            version_decision=None,
-            candidate_email=resume_dict.get("candidate_email"),
-            file_size_kb=len(file_content) // 1024,
-            existing_resume_id=None,
-        )
-
-        # Log to local audit trail for dashboard
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD,
-                entity_type="resume",
-                entity_id=resume_id,
-                details={
-                    "candidate_name": resume_dict.get("candidate_name", file.filename),
-                    "file_name": file.filename,
-                    "file_size_kb": len(file_content) // 1024,
-                    "balance_before": quota_check.get("remaining", None),
-                    "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=1,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception as e:
-            print(f"[AUDIT] Failed to log resume upload: {e}")
-
-        # Return batch-like response with completed status (no polling needed)
-        return {
-            "id": str(resume_id),
-            "total_files": 1,
-            "completed": 1,
-            "pending": 0,
-            "duplicates": 0,
-            "versions": 0,
-            "errors": 0,
-            "status": "completed",
-            "items": [{
-                "file_name": file.filename,
-                "status": "completed",
-                "resume_id": str(resume_id),
-                "candidate_name": resume_dict.get("candidate_name"),
-            }],
-        }
-
-    except ValueError as e:
-        error_msg = str(e)
-        # Log upload failure to audit trail
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
-                details={
-                    "reason": "duplicate" if error_msg.startswith("DUPLICATE:") else "validation_error",
-                    "file_name": file.filename,
-                    "error": error_msg[:500],
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=0,
-                unit_type="RU",
-                auto_commit=True,
-            )
-        except Exception:
-            pass
-        # Check if it's a duplicate error from service
+    except ValueError as _val_err:
+        error_msg = str(_val_err)
         if error_msg.startswith("DUPLICATE:"):
             parts = error_msg.split("|")
             raise HTTPException(
@@ -1224,41 +1095,155 @@ async def upload_single_resume(
                     "candidate_name": parts[2] if len(parts) > 2 else None,
                 }
             )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": "UPLOAD_FAILED", "message": error_msg}
-        )
-    except Exception as e:
-        import traceback
-        error_details = traceback.format_exc()
-        print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
-        print(f"[UPLOAD-ERROR] Traceback: {error_details}")
-        logger.error(f"Resume upload failed: {e}\n{error_details}")
-        # Log upload failure to audit trail
-        from app.models.audit import AuditAction
+        from app.models.audit import AuditAction as _AuditAction
         try:
             await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
-                details={
-                    "reason": "system_error",
-                    "file_name": file.filename,
-                    "error": str(e)[:500],
-                },
-                ip_address=get_client_ip(request),
-                units_consumed=0,
-                unit_type="RU",
-                auto_commit=True,
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
+                details={"status": "failed", "reason": "validation_error", "file_name": file.filename, "error": error_msg[:500]},
+                ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": "UPLOAD_FAILED", "message": error_msg})
+    except Exception as _upload_err:
+        # REFUND: upload failed — return the unit we deducted before upload
+        if _ru_deduction.get("status") != "error":
+            try:
+                await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RU",
+                    amount=-1,
+                    operation_type="resume_upload_refund",
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={"reason": "upload_failed", "file_name": file.filename},
+                )
+                print(f"[RU-REFUND] Refunded 1 RU unit for tenant={current_user.tenant_id} after upload failure")
+            except Exception as _refund_err:
+                print(f"[RU-REFUND] WARNING: Refund call failed: {_refund_err}")
+        import traceback as _tb
+        logger.error(f"Resume upload failed: {_upload_err}\n{_tb.format_exc()}")
+        from app.models.audit import AuditAction as _AuditAction
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
+                details={"status": "failed", "reason": "system_error", "file_name": file.filename, "error": str(_upload_err)[:500]},
+                ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
             )
         except Exception:
             pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error": "UPLOAD_FAILED", "message": str(e)}
+            detail={"error": "UPLOAD_FAILED", "message": str(_upload_err)}
         )
+
+    # Track local usage record (skip_external=True — unit already deducted above)
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume_id),
+        user_id=current_user.id,
+        file_size_kb=len(file_content) // 1024,
+        skip_external=True,
+        pre_deducted_consumption_id=_ru_consumption_id,
+    )
+
+    # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+    try:
+        from app.services.unit_pool import UnitPoolService
+        from app.middleware.unit_visibility import get_user_team
+
+        pool_service = UnitPoolService(main_db)
+        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
+        # Extract remaining balance from deduction response (dict keyed by quota type or plain value)
+        _remaining_raw = _ru_remaining.get("RU", _ru_remaining) if isinstance(_ru_remaining, dict) else _ru_remaining
+        _balance_after = int(_remaining_raw) if _remaining_raw is not None else None
+        _balance_before = (_balance_after + 1) if _balance_after is not None else None
+        await pool_service._log_consumption(
+            tenant_id=current_user.tenant_id,
+            unit_type="RU",
+            units_consumed=1,
+            status="SUCCESS",
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=current_user.name,
+            team_id=_user_team["team_id"] if _user_team else None,
+            team_name=_user_team["team_name"] if _user_team else None,
+            entity_type="resume",
+            entity_id=resume_id,
+            entity_name=resume_dict.get("candidate_name", file.filename),
+            balance_before=_balance_before,
+            balance_after=_balance_after,
+            ip_address=get_client_ip(request),
+        )
+    except Exception as consumption_err:
+        print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+    # Log activity to control plane (fire-and-forget) with comprehensive details
+    log_resume_uploaded(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=resume_dict.get("candidate_name", file.filename),
+        file_name=file.filename,
+        validation_status="Success",
+        duplicate_check_result="No Duplicate",
+        version_decision=None,
+        candidate_email=resume_dict.get("candidate_email"),
+        file_size_kb=len(file_content) // 1024,
+        existing_resume_id=None,
+    )
+
+    # Log to local audit trail for dashboard
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_UPLOAD,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "status": "completed",
+                "candidate_name": resume_dict.get("candidate_name", file.filename),
+                "file_name": file.filename,
+                "file_size_kb": len(file_content) // 1024,
+                "balance_before": quota_check.get("remaining", None),
+                "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+            },
+            ip_address=get_client_ip(request),
+            units_consumed=1,
+            unit_type="RU",
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log resume upload: {e}")
+
+    # Return batch-like response with completed status (no polling needed)
+    return {
+        "id": str(resume_id),
+        "total_files": 1,
+        "completed": 1,
+        "pending": 0,
+        "duplicates": 0,
+        "versions": 0,
+        "errors": 0,
+        "status": "completed",
+        "items": [{
+            "file_name": file.filename,
+            "status": "completed",
+            "resume_id": str(resume_id),
+            "candidate_name": resume_dict.get("candidate_name"),
+        }],
+    }
+
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
@@ -1365,6 +1350,7 @@ async def upload_bulk_resumes(
                     action=AuditAction.RESUME_UPLOAD_FAILED,
                     entity_type="resume",
                     details={
+                        "status": "failed",
                         "file_name": result.file_name,
                         "error_type": result.error.error_type if result.error else "unknown",
                         "error_message": result.error.error_message if result.error else "Validation failed",
@@ -1825,6 +1811,355 @@ async def delete_completed_batches(
         )
 
 
+@router.post("/upload/batch/{batch_id}/retry")
+async def retry_stuck_batch_items(
+    batch_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Retry pending/error items in a batch that are stuck.
+    Units are NOT re-deducted — they were already pre-consumed at upload time.
+    """
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    # Find items that are stuck (pending or error) and have a file_path to re-process
+    items_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.batch_id == batch_id,
+            ResumeUploadItem.status.in_(["pending", "error"]),
+            ResumeUploadItem.file_path.isnot(None),
+        )
+    )
+    items = items_result.scalars().all()
+
+    if not items:
+        raise HTTPException(status_code=400, detail="No retryable items found in this batch")
+
+    error_items = [i for i in items if i.status == "error"]
+    pending_items = [i for i in items if i.status == "pending"]
+
+    # Reset error items back to pending and clear error message
+    for item in error_items:
+        item.status = "pending"
+        item.error_message = None
+        item.processed_at = None
+
+    # Update batch counters: move errors back to pending
+    batch.errors = max(0, batch.errors - len(error_items))
+    batch.pending = (batch.pending or 0) + len(error_items)
+    batch.status = "processing"
+
+    await db.commit()
+
+    # Dispatch Celery tasks with pre_consumed=True — no new unit deduction
+    dispatched = 0
+    for item in items:
+        process_resume_task.delay(
+            batch_id=str(batch.id),
+            batch_item_id=str(item.id),
+            tenant_id=str(current_user.tenant_id),
+            user_id=str(current_user.id),
+            file_path=item.file_path,
+            file_name=item.file_name,
+            folder_id=None,
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            store_in_internal_db=True,
+            pre_consumed=True,  # Units already deducted — do NOT charge again
+        )
+        dispatched += 1
+
+    print(f"[RETRY] Dispatched {dispatched} Celery tasks for batch {batch_id} (pre_consumed=True)")
+
+    # Audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_RETRIED,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "batch_id": str(batch_id),
+                "retried_count": dispatched,
+                "note": "No additional units deducted — pre-consumed at upload time",
+            },
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log batch retry: {e}")
+
+    return {
+        "batch_id": str(batch_id),
+        "retried": dispatched,
+        "message": f"Retrying {dispatched} item(s). No additional units deducted.",
+    }
+
+
+@router.post("/upload/batch/{batch_id}/cancel")
+async def cancel_batch(
+    batch_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Cancel all pending items in a batch and refund units for them.
+    """
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.services.usage_tracking import track_usage_external
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    # Find all still-pending items
+    items_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.batch_id == batch_id,
+            ResumeUploadItem.status == "pending",
+        )
+    )
+    pending_items = items_result.scalars().all()
+
+    if not pending_items:
+        raise HTTPException(status_code=400, detail="No pending items to cancel")
+
+    cancel_count = len(pending_items)
+
+    # Mark items as cancelled
+    for item in pending_items:
+        item.status = "cancelled"
+        item.error_message = "Cancelled by user"
+
+    # Update batch counters
+    batch.pending = 0
+    batch.errors = (batch.errors or 0) + cancel_count
+    batch.status = "completed"
+
+    await db.commit()
+
+    # Refund units for cancelled items (they were pre-consumed but never processed)
+    try:
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=-cancel_count,
+            operation_type="bulk_upload_cancel_refund",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "cancelled_count": cancel_count},
+        )
+        print(f"[CANCEL] Refunded {cancel_count} RU units for cancelled batch {batch_id}")
+    except Exception as e:
+        print(f"[CANCEL] WARNING: Refund failed for batch {batch_id}: {e}")
+
+    # Audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_CANCELLED,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "batch_id": str(batch_id),
+                "cancelled_count": cancel_count,
+                "refunded_units": cancel_count,
+            },
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log batch cancel: {e}")
+
+    return {
+        "batch_id": str(batch_id),
+        "cancelled": cancel_count,
+        "refunded_units": cancel_count,
+        "message": f"Cancelled {cancel_count} pending item(s). {cancel_count} unit(s) refunded.",
+    }
+
+
+@router.post("/upload/batch/{batch_id}/item/{item_id}/retry")
+async def retry_single_item(
+    batch_id: UUID,
+    item_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Retry a single stuck/failed item. Units are NOT re-deducted."""
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    item_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.id == item_id,
+            ResumeUploadItem.batch_id == batch_id,
+        )
+    )
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if item.status not in ("pending", "error"):
+        raise HTTPException(status_code=400, detail=f"Item is not retryable (status: {item.status})")
+    if not item.file_path:
+        raise HTTPException(status_code=400, detail="Item has no file path — cannot retry")
+
+    # Reset error item back to pending
+    was_error = item.status == "error"
+    item.status = "pending"
+    item.error_message = None
+    item.processed_at = None
+
+    if was_error:
+        batch.errors = max(0, (batch.errors or 0) - 1)
+        batch.pending = (batch.pending or 0) + 1
+    batch.status = "processing"
+
+    await db.commit()
+
+    process_resume_task.delay(
+        batch_id=str(batch.id),
+        batch_item_id=str(item.id),
+        tenant_id=str(current_user.tenant_id),
+        user_id=str(current_user.id),
+        file_path=item.file_path,
+        file_name=item.file_name,
+        folder_id=None,
+        database_name=current_user.database_name,
+        schema_name=current_user.schema_name,
+        store_in_internal_db=True,
+        pre_consumed=True,
+    )
+
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_RETRIED,
+            entity_type="resume_batch_item",
+            entity_id=item.id,
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name},
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log item retry: {e}")
+
+    return {"item_id": str(item_id), "message": f"Retrying '{item.file_name}'. No additional units deducted."}
+
+
+@router.post("/upload/batch/{batch_id}/item/{item_id}/cancel")
+async def cancel_single_item(
+    batch_id: UUID,
+    item_id: UUID,
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Cancel a single pending (queued) item and refund its unit."""
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+    from app.services.usage_tracking import track_usage_external
+
+    result = await db.execute(
+        select(ResumeUploadBatch).where(
+            ResumeUploadBatch.id == batch_id,
+            ResumeUploadBatch.tenant_id == current_user.tenant_id,
+        )
+    )
+    batch = result.scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    item_result = await db.execute(
+        select(ResumeUploadItem).where(
+            ResumeUploadItem.id == item_id,
+            ResumeUploadItem.batch_id == batch_id,
+        )
+    )
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    if item.status != "pending":
+        raise HTTPException(status_code=400, detail="Only queued (pending) items can be cancelled")
+
+    item.status = "cancelled"
+    item.error_message = "Cancelled by user"
+    batch.pending = max(0, (batch.pending or 0) - 1)
+    batch.errors = (batch.errors or 0) + 1
+    if batch.pending == 0:
+        batch.status = "completed"
+
+    await db.commit()
+
+    try:
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=-1,
+            operation_type="upload_item_cancel_refund",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name},
+        )
+    except Exception as e:
+        print(f"[CANCEL] WARNING: Refund failed for item {item_id}: {e}")
+
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_BATCH_CANCELLED,
+            entity_type="resume_batch_item",
+            entity_id=item.id,
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name, "refunded_units": 1},
+            ip_address=get_client_ip(request),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log item cancel: {e}")
+
+    return {"item_id": str(item_id), "message": f"'{item.file_name}' cancelled. 1 unit refunded."}
+
+
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
@@ -1986,55 +2321,19 @@ async def resolve_duplicate_and_upload(
 
         return existing
 
-    # For overwrite and version, check quota
-    from app.services.usage_tracking import check_quota_external
+    from app.services.usage_tracking import track_usage_external
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RU",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "RU",
-                "quota_name": "Resume Upload",
-                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
-    # Read file content
+    # Read file content first so we can check version limits BEFORE deducting
     file_content = await file.read()
     file_size_kb = len(file_content) // 1024
 
-    if action == 'overwrite':
-        # Update existing resume in-place (same row, new content, incremented version)
-        resume_data, resume_id = await resume_service.update_resume_content(
-            resume_id=existing_resume_id,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            file_name=file.filename,
-            file_content=file_content,
-            folder_id=folder_id or existing.folder_id,
-            database_name=current_user.database_name,
-        )
-
-    elif action == 'version':
-        # Check version limit before uploading new version
+    # For 'version': enforce version limit BEFORE deducting a unit so we never
+    # have to refund a limit-exceeded rejection.
+    if action == 'version':
         existing_versions = await resume_service.get_resume_versions(
             resume_id=existing_resume_id,
             tenant_id=current_user.tenant_id,
         )
-
         version_count = len(existing_versions)
         if version_count >= MAX_VERSIONS_PER_RESUME:
             raise HTTPException(
@@ -2048,58 +2347,102 @@ async def resolve_duplicate_and_upload(
                 }
             )
 
-        # Fetch tenant name for readable MinIO folder naming
-        _version_company_name = None
-        try:
-            from app.models.tenant import Tenant as _T
-            _tn3 = await main_db.execute(
-                select(_T.name).where(_T.id == current_user.tenant_id)
-            )
-            _version_company_name = _tn3.scalar_one_or_none()
-        except Exception:
-            pass
+    # ATOMIC QUOTA DEDUCTION — deduct-first pattern (same as single upload).
+    # Unit is reserved NOW; if the upload fails we refund it immediately.
+    _rv_deduction = await track_usage_external(
+        api_key=str(current_user.tenant_id),
+        quota_type="RU",
+        amount=1,
+        operation_type=f"resume_upload_{action}",
+        tenant_id=str(current_user.tenant_id),
+        metadata={"file_name": file.filename, "action": action},
+    )
 
-        # Upload as new version (linked to existing resume)
-        resume_data, resume_id = await resume_service.upload_resume_version(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            file_name=file.filename,
-            file_content=file_content,
-            parent_resume_id=existing_resume_id,
-            folder_id=folder_id or existing.folder_id,
-            database_name=current_user.database_name,
-            tenant_name=_version_company_name,
+    if _rv_deduction.get("error") == "QUOTA_EXHAUSTED":
+        _rv_detail = _rv_deduction.get("detail", {})
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Resume upload quota exhausted. You have used {_rv_detail.get('used', 0)} out of {_rv_detail.get('limit', 0)} available uploads.",
+                "used": _rv_detail.get('used', 0),
+                "limit": _rv_detail.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons",
+            }
         )
 
-    # Track usage (already using main_db - correct)
+    _rv_consumption_id = _rv_deduction.get("consumption_id")
+    _rv_remaining = _rv_deduction.get("remaining_units")
+
+    # Upload — wrapped so a failure triggers an immediate refund of the reserved unit
+    try:
+        if action == 'overwrite':
+            resume_data, resume_id = await resume_service.update_resume_content(
+                resume_id=existing_resume_id,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                file_name=file.filename,
+                file_content=file_content,
+                folder_id=folder_id or existing.folder_id,
+                database_name=current_user.database_name,
+            )
+        elif action == 'version':
+            # Fetch tenant name for readable MinIO folder naming
+            _version_company_name = None
+            try:
+                from app.models.tenant import Tenant as _T
+                _tn3 = await main_db.execute(
+                    select(_T.name).where(_T.id == current_user.tenant_id)
+                )
+                _version_company_name = _tn3.scalar_one_or_none()
+            except Exception:
+                pass
+
+            resume_data, resume_id = await resume_service.upload_resume_version(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                file_name=file.filename,
+                file_content=file_content,
+                parent_resume_id=existing_resume_id,
+                folder_id=folder_id or existing.folder_id,
+                database_name=current_user.database_name,
+                tenant_name=_version_company_name,
+            )
+    except Exception as _rv_upload_err:
+        # REFUND: upload failed — return the unit we deducted before upload
+        if _rv_deduction.get("status") != "error":
+            try:
+                await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RU",
+                    amount=-1,
+                    operation_type=f"resume_upload_{action}_refund",
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={"reason": "upload_failed", "file_name": file.filename},
+                )
+                print(f"[RU-REFUND] Refunded 1 RU for tenant={current_user.tenant_id} after {action} upload failure")
+            except Exception as _rv_refund_err:
+                print(f"[RU-REFUND] WARNING: Refund call failed: {_rv_refund_err}")
+        raise _rv_upload_err
+
+    # Track local usage record (skip_external=True — unit already deducted above).
+    # Note: the previous code called track_resume_upload() AND track_usage_external()
+    # which caused a double deduction. The deduct-first pattern fixes both bugs at once.
     await track_resume_upload(
         db=main_db,
         tenant_id=current_user.tenant_id,
         resume_id=str(resume_id),
         user_id=current_user.id,
         file_size_kb=file_size_kb,
+        skip_external=True,
+        pre_deducted_consumption_id=_rv_consumption_id,
     )
-
-    # Track usage via external API
-    try:
-        from app.services.usage_tracking import track_usage_external
-
-        await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="RU",
-            amount=1,
-            operation_type=f"resume_upload_{action}",
-            resource_id=str(resume_id),
-            tenant_id=str(current_user.tenant_id),
-            metadata={
-                "file_name": file.filename,
-                "file_size_kb": file_size_kb,
-                "action": action,
-                "existing_resume_id": str(existing_resume_id),
-            }
-        )
-    except Exception as e:
-        print(f"[USAGE-RESUME] Usage tracking error: {e}")
 
     # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
     try:
@@ -2295,7 +2638,7 @@ async def archive_resume(
 
     # Update archive status
     resume.is_archived = is_archived
-    resume.archived_at = datetime.utcnow() if is_archived else None
+    resume.archived_at = tz_now() if is_archived else None
     await db.commit()
 
     action = "archived" if is_archived else "unarchived"

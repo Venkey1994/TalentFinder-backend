@@ -53,6 +53,7 @@ python-dotenv==1.0.0
 celery==5.3.6
 redis==5.0.1
 user-agents==2.2.0
+dnspython>=2.4.0  # MX record lookup for email validation before sending
 
 # Payment Gateway
 razorpay>=2.0.0

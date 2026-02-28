@@ -8,6 +8,7 @@ from sqlalchemy import select, func, and_, distinct
 from typing import Optional
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.database import get_db
 from app.schemas.assessment import (
@@ -100,7 +101,7 @@ async def get_proctoring_settings(
 
         # Create default settings if none exist
         new_id = uuid.uuid4()
-        now = datetime.utcnow()
+        now = tz_now()
         print(f"[PROCTORING] Creating new settings with id: {new_id}")
 
         await db.execute(
@@ -194,7 +195,7 @@ async def update_proctoring_settings(
     for field, value in update_data.items():
         setattr(settings, field, value)
 
-    settings.updated_at = datetime.utcnow()
+    settings.updated_at = tz_now()
     await db.commit()
     await db.refresh(settings)
 
@@ -367,7 +368,7 @@ async def review_proctoring_event(
 
     event.reviewed = True
     event.reviewed_by = current_user.id
-    event.reviewed_at = datetime.utcnow()
+    event.reviewed_at = tz_now()
     event.review_notes = request.review_notes
 
     await db.commit()

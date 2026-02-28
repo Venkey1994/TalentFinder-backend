@@ -47,7 +47,6 @@ from app.routers import (
     plan_queue,
     tenant_lifecycle,
     tenant_admin,
-    billing_manager,
     viewer,
     unit_pool,
     candidate,
@@ -70,6 +69,7 @@ from app.routers import (
     ai_interview,
     candidate_ai_interview,
     ai_interview_ws,
+    terms,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -290,6 +290,14 @@ async def lifespan(app: FastAPI):
                 import traceback
                 traceback.print_exc()
 
+        # Always run lightweight column-add migrations regardless of SKIP_TENANT_MIGRATIONS.
+        # These are idempotent (IF NOT EXISTS) and required for core features like bounce tracking.
+        try:
+            from app.startup.add_bounced_at_column import migrate_all_tenants_bounced_at
+            await migrate_all_tenants_bounced_at()
+        except Exception as e:
+            print(f"[STARTUP] Warning: bounced_at migration failed: {e}")
+
         # Step 4.6: Validate all active tenant schemas (non-blocking)
         if not settings.SKIP_TENANT_MIGRATIONS:
             print("[STARTUP] Step 4.6: Validating tenant schemas...")
@@ -329,10 +337,24 @@ async def lifespan(app: FastAPI):
             print("[STARTUP] Step 5.5: AI Interview disabled (AI_INTERVIEW_ENABLED=false)")
             app.state.ai_pipeline = None
 
-        print("[STARTUP] Step 6: About to yield (start serving requests)...")
+        # Step 6: Start email bounce monitor background task
+        print("[STARTUP] Step 6: Starting email bounce monitor...")
+        try:
+            from app.services.bounce_monitor import bounce_monitor_loop
+            _bounce_task = asyncio.create_task(bounce_monitor_loop())
+            app.state.bounce_task = _bounce_task
+            print("[STARTUP] Step 6 complete: Bounce monitor running")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Bounce monitor failed to start: {e}")
+
+        print("[STARTUP] Step 7: About to yield (start serving requests)...")
         print("[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!")
         yield
         print("[STARTUP] Shutdown: Application shutting down...")
+
+        # Shutdown bounce monitor
+        if hasattr(app.state, 'bounce_task') and app.state.bounce_task:
+            app.state.bounce_task.cancel()
 
         # Shutdown AI Interview Pipeline
         if hasattr(app.state, 'ai_pipeline') and app.state.ai_pipeline:
@@ -535,7 +557,6 @@ app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
 app.include_router(plan_queue.router, prefix="/api/v1/plan-queue", tags=["Plan Queue"])
 app.include_router(tenant_lifecycle.router, prefix="/api/v1/tenant-lifecycle", tags=["Tenant Lifecycle (PS03)"])
 app.include_router(tenant_admin.router, prefix="/api/v1/tenant-admin", tags=["Tenant Admin (RBAC02)"])
-app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags=["Billing Manager (RBAC03)"])
 app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
 app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
 app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
@@ -543,6 +564,7 @@ app.include_router(teams.router, prefix="/api/v1/teams", tags=["Team Management"
 app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
+app.include_router(terms.router, prefix="/api/v1/public/terms-and-conditions", tags=["Terms & Conditions"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
 app.include_router(audit_enforcement.router, prefix="/api/v1", tags=["Audit Enforcement & Immutability"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])

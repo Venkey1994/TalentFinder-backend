@@ -5,6 +5,7 @@ from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -125,8 +126,8 @@ class AIInterviewSession(Base):
     started_at = Column(DateTime)
     completed_at = Column(DateTime)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     job_description = relationship("JobDescription")
@@ -147,7 +148,7 @@ class AIInterviewInvitation(Base):
     email_sent_at = Column(DateTime)
     sent_by = Column(UUID(as_uuid=True))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
 
 class AIInterviewVersionHistory(Base):
@@ -175,7 +176,7 @@ class AIInterviewVersionHistory(Base):
     changed_by = Column(UUID(as_uuid=True), nullable=True)
     changed_by_name = Column(String(255), nullable=True)
     change_summary = Column(String(500), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
 
 class AIInterviewSettings(Base):
@@ -190,5 +191,5 @@ class AIInterviewSettings(Base):
     send_reminders = Column(Boolean, default=True)
     ai_sentiment_analysis = Column(Boolean, default=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)

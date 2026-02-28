@@ -4,6 +4,7 @@ Activity Log Model for tenant-specific activity tracking
 from sqlalchemy import Column, String, DateTime, Text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 
 from app.models.tenant_user import TenantBase
@@ -22,4 +23,4 @@ class ActivityLog(TenantBase):
     details = Column(JSONB, default={})
     ip_address = Column(String(50))
     user_agent = Column(Text)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=tz_now)

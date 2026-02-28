@@ -3,6 +3,7 @@ Assessment Service
 """
 import asyncio
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,16 +32,19 @@ from app.models.user import User
 from app.services.jd_analyzer import JDAnalyzerService
 
 
-async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID) -> Tuple[int, str]:
+async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID, assessment_id: UUID) -> Tuple[int, str]:
     """
-    Generate the next candidate display ID (CID-01, CID-02, ...) for a tenant.
+    Generate the next candidate display ID (CID-01, CID-02, ...) scoped per assessment.
     Uses pg_advisory_xact_lock to prevent race conditions.
     """
-    lock_key = abs(hash(str(tenant_id))) % (2**31)
+    lock_key = abs(hash(str(tenant_id) + str(assessment_id))) % (2**31)
     await db.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
     result = await db.execute(
         select(func.coalesce(func.max(AssessmentInvitation.candidate_seq_no), 0))
-        .where(AssessmentInvitation.tenant_id == tenant_id)
+        .where(
+            AssessmentInvitation.tenant_id == tenant_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+        )
     )
     next_seq = result.scalar() + 1
     return next_seq, f"CID-{next_seq:02d}"
@@ -440,7 +444,7 @@ class AssessmentService:
                 published_at_time = None
                 if request_status == ASStatus.PUBLISHED or request_status == "published":
                     from datetime import datetime
-                    published_at_time = datetime.utcnow()
+                    published_at_time = tz_now()
 
                 # 🔍 DEBUG: Log topics being saved
                 print(f"[ASSESSMENT-CREATE] 🔍 Topics from request:")
@@ -545,7 +549,7 @@ class AssessmentService:
                         changed_by=user_id,
                         changed_by_name=user_name,
                         change_summary=change_summary,
-                        created_at=assessment.created_at or datetime.utcnow(),
+                        created_at=assessment.created_at or tz_now(),
                     )
                     self.db.add(version_history)
                     print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
@@ -736,7 +740,7 @@ class AssessmentService:
 
         # Passed all validations - publish
         assessment.status = "published"
-        assessment.published_at = datetime.utcnow()
+        assessment.published_at = tz_now()
         await self.db.commit()
         return assessment
 
@@ -933,7 +937,7 @@ class AssessmentService:
 
         token = str(uuid4())
         # Use expiry_days parameter (0 means no expiry)
-        expires_at = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
+        expires_at = None if expiry_days == 0 else tz_now() + timedelta(days=expiry_days)
 
         # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
@@ -956,6 +960,7 @@ class AssessmentService:
         assessment_title_for_email = re.sub(r' - Version \d+$', '', assessment_title)
 
         # Send invitation email first
+        from app.config import settings as _settings
         success, message = send_assessment_invitation_email(
             to_email=candidate_email,
             candidate_name=candidate_name,
@@ -966,7 +971,12 @@ class AssessmentService:
             custom_message=custom_message,  # Pass custom message
             assessment_duration=f"{assessment.duration_minutes} minutes" if assessment else None,
             question_count=None,  # Will be calculated by email function from assessment
+            invitation_token=token,
+            backend_url=_settings.BACKEND_URL or "http://localhost:8000",
         )
+
+        # Generate candidate display ID (sequential per assessment, e.g. CID-01, CID-02, ...)
+        seq_no, display_id = await generate_candidate_display_id(self.db, tenant_id, assessment_id)
 
         # Create invitation with all fields set at once
         # Normalize email to lowercase for consistent duplicate checking
@@ -983,7 +993,9 @@ class AssessmentService:
             invitation_link=invitation_link,
             expires_at=expires_at,
             status=InvitationStatus.SENT if success else InvitationStatus.PENDING,
-            sent_at=datetime.utcnow() if success else None,
+            sent_at=tz_now() if success else None,
+            candidate_seq_no=seq_no,
+            candidate_display_id=display_id,
         )
         self.db.add(invitation)
         await self.db.flush()
@@ -1086,7 +1098,7 @@ class AssessmentService:
                 AssessmentInvitation.invitation_token == token,
                 or_(
                     AssessmentInvitation.expires_at.is_(None),  # No expiry
-                    AssessmentInvitation.expires_at > datetime.utcnow()  # Not yet expired
+                    AssessmentInvitation.expires_at > tz_now()  # Not yet expired
                 )
             )
         )
@@ -1133,13 +1145,13 @@ class AssessmentService:
         # Create attempt
         attempt = AssessmentAttempt(
             invitation_id=invitation.id,
-            started_at=datetime.utcnow(),
+            started_at=tz_now(),
         )
         self.db.add(attempt)
 
         # Update invitation status
         invitation.status = InvitationStatus.STARTED
-        invitation.started_at = datetime.utcnow()
+        invitation.started_at = tz_now()
 
         await self.db.flush()
 
@@ -1238,7 +1250,7 @@ class AssessmentService:
         )
         attempt = attempt_result.scalar_one_or_none()
         if attempt:
-            attempt.auto_saved_at = datetime.utcnow()
+            attempt.auto_saved_at = tz_now()
 
         await self.db.commit()
         return question
@@ -1258,7 +1270,7 @@ class AssessmentService:
             return None
 
         question.candidate_answer_text = answer
-        question.answered_at = datetime.utcnow()
+        question.answered_at = tz_now()
         question.status = "answered"
         question.is_locked = True  # Lock the answer
 
@@ -1344,7 +1356,7 @@ class AssessmentService:
             logger.warning(f"[SCORE_CALC] No questions found for overall score calculation")
 
         attempt.overall_score = overall_score
-        attempt.completed_at = datetime.utcnow()
+        attempt.completed_at = tz_now()
 
         # Determine pass/fail
         passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
@@ -1359,7 +1371,7 @@ class AssessmentService:
         invitation = invitation_result.scalar_one_or_none()
         if invitation:
             invitation.status = InvitationStatus.COMPLETED
-            invitation.completed_at = datetime.utcnow()
+            invitation.completed_at = tz_now()
 
         await self.db.commit()
         return attempt
@@ -1874,7 +1886,7 @@ class AssessmentService:
             jd_title = "N/A"
 
         # Get current export timestamp (datetime already imported at top of file)
-        export_timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        export_timestamp = tz_now().strftime("%Y-%m-%d %H:%M:%S UTC")
 
         # Build query with filters - Include ALL statuses (completed, in-progress, pending)
         query = (
@@ -2983,7 +2995,7 @@ class AssessmentService:
         invitation.refund_status = RefundStatus.REQUESTED
         invitation.refund_reason = reason
         invitation.refund_requested_by = user_id
-        invitation.refund_requested_at = datetime.utcnow()
+        invitation.refund_requested_at = tz_now()
 
         await self.db.commit()
         return invitation
@@ -3011,17 +3023,57 @@ class AssessmentService:
         if action == "approve":
             invitation.refund_status = RefundStatus.APPROVED
             invitation.refund_processed_by = user_id
-            invitation.refund_processed_at = datetime.utcnow()
-            invitation.unit_consumed = False  # Restore the unit
+            invitation.refund_processed_at = tz_now()
+            invitation.unit_consumed = False
+            units_to_refund = float(invitation.units_consumed_amount or 1)
+            invitation.units_consumed_amount = 0
             units_restored = 1
-            # TODO: Update tenant quota (add 1 unit back)
+
+            # Restore unit to the landlord pool
+            try:
+                from app.database import AsyncSessionLocal
+                from app.services.unit_pool import UnitPoolService
+                from app.services.usage_tracking import track_usage_external
+
+                async with AsyncSessionLocal() as landlord_db:
+                    pool_service = UnitPoolService(landlord_db)
+                    await pool_service.refund_units(
+                        tenant_id=invitation.tenant_id,
+                        unit_type="AS",
+                        units=units_to_refund,
+                        user_id=user_id,
+                        reason="Manual refund approved",
+                        entity_type="assessment_invitation",
+                        entity_id=invitation.id,
+                    )
+
+                # Sync refund with external quota API
+                try:
+                    await track_usage_external(
+                        api_key=str(invitation.tenant_id),
+                        quota_type="AS",
+                        amount=-units_to_refund,
+                        operation_type="assessment_manual_refund_approved",
+                        resource_id=str(invitation.id),
+                        tenant_id=str(invitation.tenant_id),
+                        metadata={
+                            "invitation_id": str(invitation.id),
+                            "processed_by": str(user_id),
+                            "units_refunded": units_to_refund,
+                        },
+                    )
+                except Exception as ext_err:
+                    print(f"[REFUND] External quota sync failed (manual approval): {ext_err}")
+
+            except Exception as pool_err:
+                print(f"[REFUND] ERROR restoring unit to pool (manual approval): {pool_err}")
 
         elif action == "reject":
             if not rejection_reason:
                 raise ValueError("Rejection reason is required")
             invitation.refund_status = RefundStatus.REJECTED
             invitation.refund_processed_by = user_id
-            invitation.refund_processed_at = datetime.utcnow()
+            invitation.refund_processed_at = tz_now()
             invitation.refund_rejection_reason = rejection_reason
 
         await self.db.commit()

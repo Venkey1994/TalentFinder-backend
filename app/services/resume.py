@@ -5,6 +5,7 @@ With parsing and embedding support
 import json
 import hashlib
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List, Dict, Any
 from uuid import UUID, uuid4
 import os
@@ -939,7 +940,7 @@ class ResumeService:
         resume.file_type = file_ext.lstrip(".")
         resume.file_hash = file_hash
         resume.version = new_version
-        resume.updated_at = datetime.utcnow()
+        resume.updated_at = tz_now()
         resume.status = "processing"
 
         # Update folder if provided
@@ -1152,7 +1153,7 @@ class ResumeService:
         except Exception as e:
             print(f"Error generating embedding: {e}")
 
-        resume.updated_at = datetime.utcnow()
+        resume.updated_at = tz_now()
         await self.db.commit()
         await self.db.refresh(resume)
 
@@ -1162,7 +1163,7 @@ class ResumeService:
         self, tenant_id: UUID, user_id: UUID, file_count: int
     ) -> ResumeUploadBatch:
         batch_id = uuid4()
-        now = datetime.utcnow()
+        now = tz_now()
         batch = ResumeUploadBatch(
             id=batch_id,
             tenant_id=tenant_id,
@@ -1377,7 +1378,7 @@ class ResumeService:
             existing.file_size = version_info.get("file_size")
             existing.file_type = version_info.get("file_type")
             existing.file_hash = version_info.get("file_hash")
-            existing.updated_at = datetime.utcnow()
+            existing.updated_at = tz_now()
 
             # Update parsed fields if available
             if parsed_data:
@@ -1635,7 +1636,7 @@ class ResumeService:
         # Batch is complete when no pending and no versioned items waiting for resolution
         if pending == 0 and versioned == 0:
             batch.status = "completed"
-            batch.completed_at = datetime.utcnow()
+            batch.completed_at = tz_now()
 
         await self.db.commit()
 
@@ -1653,7 +1654,7 @@ class ResumeService:
 
         old_folder_id = resume.folder_id
         resume.folder_id = folder_id
-        resume.updated_at = datetime.utcnow()
+        resume.updated_at = tz_now()
 
         # Update folder counts
         if old_folder_id:

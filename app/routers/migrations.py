@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.database import get_db, Base
 from app.config import settings
@@ -104,6 +105,8 @@ MIGRATION_TABLES = {
             can_view_jd BOOLEAN DEFAULT FALSE,
             can_update_jd BOOLEAN DEFAULT FALSE,
             can_delete_jd BOOLEAN DEFAULT FALSE,
+            can_archive_jd BOOLEAN DEFAULT FALSE,
+            can_disable_jd BOOLEAN DEFAULT FALSE,
 
             -- Resumes
             can_view_resumes_granular BOOLEAN DEFAULT FALSE,
@@ -502,7 +505,12 @@ MIGRATION_TABLES = {
             refund_processed_at TIMESTAMP,
             refund_rejection_reason TEXT,
             unit_consumed BOOLEAN DEFAULT FALSE,
+            units_consumed_amount NUMERIC(3,1) DEFAULT 0,
             errors JSONB DEFAULT '[]',
+            email_read_at TIMESTAMP,
+            bounced_at TIMESTAMP,
+            candidate_seq_no INTEGER,
+            candidate_display_id VARCHAR(20),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
@@ -3412,7 +3420,7 @@ async def run_database_migrations(
         database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
         tables=table_results,
         message="Migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -3525,7 +3533,7 @@ async def run_migrations_by_subdomain(
         database_name=database_name,
         tables=table_results,
         message="Migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -3875,7 +3883,7 @@ async def apply_migrations_to_database(
             database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
             tables=table_results,
             message="Migration complete - RBAC, master data, and admin user ensured",
-            timestamp=datetime.utcnow()
+            timestamp=tz_now()
         )
 
     print(f"[MIGRATION] Running migrations on database: {database_name}, schema: {schema_name or 'public'}")
@@ -4037,7 +4045,7 @@ async def apply_migrations_to_database(
         database_name=database_name,
         tables=table_results,
         message="Migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -4396,7 +4404,7 @@ async def run_resume_features_migration(
         database_name=database_name,
         tables=all_results,
         message="Resume features migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -4792,7 +4800,7 @@ async def run_master_data_migration(
         database_name=database_name,
         tables=all_results,
         message="Master data migration completed successfully" if success else f"Master data migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -4878,7 +4886,7 @@ async def run_rbac_migration(
         database_name=database_name,
         tables=all_results,
         message="RBAC migration completed successfully" if success else f"RBAC migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -5004,7 +5012,7 @@ async def add_billing_permissions(
         database_name=database_name,
         tables=all_results,
         message="Billing permissions migration completed successfully" if success else f"Billing permissions migration completed with {len(errors)} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -5340,7 +5348,7 @@ async def fix_is_latest_version_column(
         database_name=database_name,
         tables=all_results,
         message="is_latest_version migration completed successfully" if success else f"Migration failed: {errors[0].message if errors else 'Unknown error'}",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -5486,7 +5494,7 @@ async def fix_all_schema_issues(
         database_name=database_name or "unknown",
         tables=all_results,
         message=f"Schema fix completed: {success_count} successful, {error_count} errors",
-        timestamp=datetime.utcnow()
+        timestamp=tz_now()
     )
 
 
@@ -5876,6 +5884,53 @@ NEW_AUDIT_ACTION_VALUES = [
     "parent_permission_enabled",
     "dependent_permissions_enabled",
     "dependency_chain_resolved",
+    # PS02: Payment flow
+    "payment_order_created",
+    "payment_refunded",
+    # JD failures
+    "jd_create_failed",
+    "jd_publish_failed",
+    # Resume bulk operations
+    "resume_bulk_uploaded",
+    # Scoring failures
+    "scoring_failed",
+    # Duplicate detection & resolution
+    "duplicate_detected",
+    "duplicate_resolved",
+    "resume_batch_retried",
+    "resume_batch_cancelled",
+    # Failed operations
+    "resume_upload_failed",
+    "resume_move_failed",
+    "search_failed",
+    "folder_create_failed",
+    "folder_update_failed",
+    "folder_delete_failed",
+    "quota_exhausted",
+    # AI Match failures
+    "ai_match_failed",
+    # Assessment lifecycle
+    "assessment_exit",
+    "assessment_error",
+    # AI Interview
+    "ai_interview_create",
+    "ai_interview_update",
+    "ai_interview_delete",
+    "ai_interview_publish",
+    "ai_interview_archive",
+    "ai_interview_unarchive",
+    "ai_interview_clone",
+    "ai_interview_invite",
+    "ai_interview_start",
+    "ai_interview_complete",
+    "ai_interview_exit",
+    "ai_interview_error",
+    # Addon & Usage
+    "addon_approve",
+    "addon_reject",
+    "seats_purchase",
+    "unit_consume",
+    "invoice_generated",
 ]
 
 
@@ -7386,14 +7441,14 @@ async def seed_company_settings_for_existing_tenants(
             "successful": successful,
             "failed": len(tenants) - successful,
             "results": results,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
     except Exception as e:
         return {
             "success": False,
             "error": str(e),
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
 
@@ -7537,7 +7592,7 @@ async def auto_migrate_on_plan_change(
             "subdomain": subdomain,
             "new_plan_id": new_plan_id,
             "migration_steps": results,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": tz_now().isoformat(),
             "message": "Auto-migration completed" if not has_errors else "Auto-migration completed with some errors"
         }
 
@@ -7546,7 +7601,7 @@ async def auto_migrate_on_plan_change(
             "success": False,
             "error": str(e),
             "tenant_id": tenant_id,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
 
@@ -7848,7 +7903,7 @@ async def migrate_trial_to_paid(
             "target_database": target_database,
             "schema_name": schema_name,
             "migration_steps": results,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": tz_now().isoformat(),
             "message": f"Successfully migrated tenant from {source_database} to {target_database}"
         }
 
@@ -7861,7 +7916,7 @@ async def migrate_trial_to_paid(
             "error": str(e),
             "tenant_id": tenant_id,
             "migration_steps": results,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
 
@@ -7912,7 +7967,7 @@ async def test_rbac_seeding(
             "total_components": len(results),
             "errors_count": len(errors),
             "results": formatted_results,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
     except Exception as e:
@@ -7925,7 +7980,7 @@ async def test_rbac_seeding(
             "error": str(e),
             "database_name": database_name,
             "schema_name": schema_name,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": tz_now().isoformat()
         }
 
 
@@ -8076,7 +8131,7 @@ async def fix_role_permission_constraint_all_tenants(db: AsyncSession = Depends(
             "errors": errors
         },
         "results": results,
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": tz_now().isoformat()
     }
 
 
@@ -8216,7 +8271,7 @@ async def migrate_granular_permissions_to_all_tenants(
             "total_permissions_added": total_added
         },
         "results": results,
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": tz_now().isoformat()
     }
 
 

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import httpx
 from sqlalchemy import text
 
@@ -666,26 +667,27 @@ async def get_quota_status(
                                     sub = ru_quota.get("subscription", {})
                                     if sub:
                                         limit_val = sub.get("limit", 0)
-                                        # Parse limit (could be "unlimited" or number)
-                                        numeric_limit = 0
-                                        if isinstance(limit_val, (int, float)):
-                                            numeric_limit = int(limit_val)
-                                        elif isinstance(limit_val, str) and limit_val.isdigit():
-                                            numeric_limit = int(limit_val)
+                                        numeric_limit = int(limit_val) if isinstance(limit_val, (int, float)) else 0
+                                        is_unlimited_ru = str(limit_val).lower() == "unlimited"
 
+                                        # Only update sub.used — new API has no sub.remaining or sub.percentage
                                         sub["used"] = actual_resume_count
-                                        if numeric_limit > 0:
-                                            sub["remaining"] = max(0, numeric_limit - actual_resume_count)
-                                            sub["percentage"] = round((actual_resume_count / numeric_limit) * 100, 1)
-                                        elif str(limit_val).lower() == "unlimited":
-                                            sub["remaining"] = "unlimited"
-                                            sub["percentage"] = 0
-                                        ru_quota["total_remaining"] = sub["remaining"]
-                                        if ru_quota.get("addon"):
-                                            addon_remaining = ru_quota["addon"].get("remaining", 0)
-                                            if isinstance(sub["remaining"], (int, float)) and isinstance(addon_remaining, (int, float)):
-                                                ru_quota["total_remaining"] = sub["remaining"] + addon_remaining
-                                        print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}")
+
+                                        # Recalculate top-level fields to match new API format
+                                        addon_purchased = (ru_quota.get("addon") or {}).get("total_purchased", 0) or 0
+                                        addon_consumed = (ru_quota.get("addon") or {}).get("total_consumed", 0) or 0
+                                        addon_remaining = max(0, addon_purchased - addon_consumed)
+                                        if is_unlimited_ru:
+                                            ru_quota["total_remaining"] = "unlimited"
+                                            ru_quota["percentage"] = 0
+                                            ru_quota["remain_percentage"] = 100
+                                        else:
+                                            total_capacity = numeric_limit + int(addon_purchased)
+                                            total_remaining = max(0, total_capacity - actual_resume_count)
+                                            ru_quota["total_remaining"] = total_remaining
+                                            ru_quota["percentage"] = round((actual_resume_count / total_capacity) * 100, 2) if total_capacity > 0 else 0
+                                            ru_quota["remain_percentage"] = round(100 - ru_quota["percentage"], 2)
+                                        print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}, total_remaining={ru_quota['total_remaining']}")
                             except Exception as ru_err:
                                 print(f"[USAGE] RU count override failed: {ru_err}")
                                 await tenant_db.rollback()
@@ -701,21 +703,31 @@ async def get_quota_status(
                                     sub = seats_quota.get("subscription", {})
                                     if sub:
                                         limit_val = sub.get("limit", 0)
-                                        numeric_limit = 0
-                                        if isinstance(limit_val, (int, float)):
-                                            numeric_limit = int(limit_val)
-                                        elif isinstance(limit_val, str) and limit_val.isdigit():
-                                            numeric_limit = int(limit_val)
+                                        numeric_limit = int(limit_val) if isinstance(limit_val, (int, float)) else 0
+                                        is_unlimited_seats = str(limit_val).lower() == "unlimited"
 
+                                        # Only update sub.used — new API has no sub.remaining or sub.percentage
                                         sub["used"] = actual_user_count
-                                        if numeric_limit > 0:
-                                            sub["remaining"] = max(0, numeric_limit - actual_user_count)
-                                            sub["percentage"] = round((actual_user_count / numeric_limit) * 100, 1)
-                                        elif str(limit_val).lower() == "unlimited":
-                                            sub["remaining"] = "unlimited"
-                                            sub["percentage"] = 0
-                                        seats_quota["total_remaining"] = sub["remaining"]
-                                        print(f"[USAGE] max_seats override: used={actual_user_count}, limit={limit_val}")
+
+                                        # Recalculate top-level fields to match new API format
+                                        addon_purchased = (seats_quota.get("addon") or {}).get("total_purchased", 0) or 0
+                                        addon_consumed = (seats_quota.get("addon") or {}).get("total_consumed", 0) or 0
+                                        addon_remaining = max(0, addon_purchased - addon_consumed)
+                                        if is_unlimited_seats:
+                                            seats_quota["total_remaining"] = "unlimited"
+                                            seats_quota["percentage"] = 0
+                                            seats_quota["remain_percentage"] = 100
+                                            seats_quota["status"] = "OK"
+                                        else:
+                                            total_capacity = numeric_limit + int(addon_purchased)
+                                            total_remaining = max(0, total_capacity - actual_user_count)
+                                            seats_quota["total_remaining"] = total_remaining
+                                            seats_quota["percentage"] = round((actual_user_count / total_capacity) * 100, 2) if total_capacity > 0 else 0
+                                            seats_quota["remain_percentage"] = round(100 - seats_quota["percentage"], 2)
+                                            # Fix status if addon covers the overage
+                                            if total_remaining > 0 and seats_quota.get("status") == "EXCEEDED":
+                                                seats_quota["status"] = "OK"
+                                        print(f"[USAGE] max_seats override: used={actual_user_count}, limit={limit_val}, addon_remaining={addon_remaining}, total_remaining={seats_quota['total_remaining']}")
                             except Exception as seats_err:
                                 print(f"[USAGE] max_seats count override failed: {seats_err}")
 
@@ -738,7 +750,7 @@ async def get_quota_status(
                         "status": "success",
                         "data": api_data,
                         "meta": {
-                            "timestamp": datetime.utcnow().isoformat() + "Z",
+                            "timestamp": tz_now().isoformat() + "Z",
                             "source": "admin_api",
                         }
                     }

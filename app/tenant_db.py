@@ -1209,7 +1209,7 @@ class TenantDatabaseManager:
             # This eliminates the need to manually add ALTER TABLE statements
             try:
                 async with engine.begin() as sync_conn:
-                    await sync_conn.execute(text("SET lock_timeout = '10s'"))
+                    await sync_conn.execute(text("SET lock_timeout = '5s'"))
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=None)
                     tables_created = sync_result.get('total_tables_created', 0)
                     columns_added = sync_result.get('total_columns_added', 0)
@@ -2071,110 +2071,110 @@ class TenantDatabaseManager:
         try:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
-            async with engine.begin() as conn:
-                # Set lock_timeout to prevent indefinite waits on ALTER TABLE / CREATE INDEX
-                # If a lock can't be acquired within 10 seconds, the statement fails gracefully
-                # instead of blocking all subsequent queries on the same table
-                await conn.execute(text("SET lock_timeout = '10s'"))
+            # DDL: Run each statement in its own transaction so AccessExclusiveLock
+            # is held for only one statement at a time (milliseconds), preventing
+            # concurrent auth queries from hitting lock_timeout.
+            _DDL_LOCK_TIMEOUT = "SET lock_timeout = '5s'"
 
-                # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
-                # so that individual failures don't abort the entire PostgreSQL transaction.
-
-                # Run CREATE TABLE statements
-                create_success = 0
-                for stmt in CREATE_TABLE_STATEMENTS:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(stmt))
-                        create_success += 1
-                    except Exception:
-                        pass  # Table may already exist
-
-                if create_success > 0:
-                    print(f"[AUTO-MIGRATION] Executed {create_success} CREATE TABLE statements for schema {schema_name}")
-
-                # Run INDEX statements
-                for stmt in INDEX_STATEMENTS:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(stmt))
-                    except Exception:
-                        pass
-
-                # Run ALTER statements to add missing columns
-                alter_success = 0
-                for stmt in ALTER_STATEMENTS:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(stmt))
-                        alter_success += 1
-                    except Exception:
-                        pass  # Column may already exist or table doesn't exist
-
-                if alter_success > 0:
-                    print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
-
-                # Run FIX statements (fix column types)
-                for stmt in FIX_STATEMENTS:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(stmt))
-                    except Exception:
-                        pass  # May fail if column doesn't exist or is already correct type
-
-                # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
+            # Run CREATE TABLE statements
+            create_success = 0
+            for stmt in CREATE_TABLE_STATEMENTS:
                 try:
-                    async with conn.begin_nested():
-                        has_users_table = await conn.execute(text(f"""
-                            SELECT EXISTS (
-                                SELECT FROM information_schema.tables
-                                WHERE table_schema = '{schema_name}' AND table_name = 'users'
-                            )
+                    async with engine.begin() as conn:
+                        await conn.execute(text(_DDL_LOCK_TIMEOUT))
+                        await conn.execute(text(stmt))
+                    create_success += 1
+                except Exception:
+                    pass  # Table may already exist
+
+            if create_success > 0:
+                print(f"[AUTO-MIGRATION] Executed {create_success} CREATE TABLE statements for schema {schema_name}")
+
+            # Run INDEX statements
+            for stmt in INDEX_STATEMENTS:
+                try:
+                    async with engine.begin() as conn:
+                        await conn.execute(text(_DDL_LOCK_TIMEOUT))
+                        await conn.execute(text(stmt))
+                except Exception:
+                    pass
+
+            # Run ALTER statements to add missing columns
+            alter_success = 0
+            for stmt in ALTER_STATEMENTS:
+                try:
+                    async with engine.begin() as conn:
+                        await conn.execute(text(_DDL_LOCK_TIMEOUT))
+                        await conn.execute(text(stmt))
+                    alter_success += 1
+                except Exception:
+                    pass  # Column may already exist or table doesn't exist
+
+            if alter_success > 0:
+                print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
+
+            # Run FIX statements (fix column types)
+            for stmt in FIX_STATEMENTS:
+                try:
+                    async with engine.begin() as conn:
+                        await conn.execute(text(_DDL_LOCK_TIMEOUT))
+                        await conn.execute(text(stmt))
+                except Exception:
+                    pass  # May fail if column doesn't exist or is already correct type
+
+            # DATA MIGRATION: Grant view permissions — DML only, no DDL locks
+            try:
+                async with engine.begin() as conn:
+                    has_users_table = await conn.execute(text(f"""
+                        SELECT EXISTS (
+                            SELECT FROM information_schema.tables
+                            WHERE table_schema = '{schema_name}' AND table_name = 'users'
+                        )
+                    """))
+                    if has_users_table.scalar():
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_scoring = true, can_view_ai_match = true
+                            WHERE role = 'tenant_admin'
+                            AND (can_view_scoring = false OR can_view_ai_match = false)
                         """))
-                        if has_users_table.scalar():
-                            result = await conn.execute(text(f"""
-                                UPDATE "{schema_name}".users
-                                SET can_view_scoring = true, can_view_ai_match = true
-                                WHERE role = 'tenant_admin'
-                                AND (can_view_scoring = false OR can_view_ai_match = false)
-                            """))
-                            admin_count = result.rowcount
+                        admin_count = result.rowcount
 
-                            result = await conn.execute(text(f"""
-                                UPDATE "{schema_name}".users
-                                SET can_view_scoring = true
-                                WHERE can_run_scoring = true AND can_view_scoring = false
-                            """))
-                            scoring_count = result.rowcount
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_scoring = true
+                            WHERE can_run_scoring = true AND can_view_scoring = false
+                        """))
+                        scoring_count = result.rowcount
 
-                            result = await conn.execute(text(f"""
-                                UPDATE "{schema_name}".users
-                                SET can_view_ai_match = true
-                                WHERE can_run_ai_match = true AND can_view_ai_match = false
-                            """))
-                            match_count = result.rowcount
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_ai_match = true
+                            WHERE can_run_ai_match = true AND can_view_ai_match = false
+                        """))
+                        match_count = result.rowcount
 
-                            result = await conn.execute(text(f"""
-                                UPDATE "{schema_name}".users
-                                SET permissions = permissions ||
-                                    jsonb_build_object(
-                                        'can_view_scoring', can_view_scoring,
-                                        'can_view_ai_match', can_view_ai_match
-                                    )
-                                WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
-                            """))
-                            jsonb_count = result.rowcount
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET permissions = permissions ||
+                                jsonb_build_object(
+                                    'can_view_scoring', can_view_scoring,
+                                    'can_view_ai_match', can_view_ai_match
+                                )
+                            WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+                        """))
+                        jsonb_count = result.rowcount
 
-                            if admin_count > 0 or scoring_count > 0 or match_count > 0:
-                                print(f"[AUTO-MIGRATION] Schema {schema_name}: Granted view permissions to {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
-                            if jsonb_count > 0:
-                                print(f"[AUTO-MIGRATION] Schema {schema_name}: Synced JSONB for {jsonb_count} users")
-                except Exception as e:
-                    print(f"[AUTO-MIGRATION] Permission grant warning for {schema_name} (non-fatal): {e}")
+                        if admin_count > 0 or scoring_count > 0 or match_count > 0:
+                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Granted view permissions to {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
+                        if jsonb_count > 0:
+                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Synced JSONB for {jsonb_count} users")
+            except Exception as e:
+                print(f"[AUTO-MIGRATION] Permission grant warning for {schema_name} (non-fatal): {e}")
 
-                # CRITICAL: Drop ALL problematic FK constraints for SCHEMA isolation
-                # These FKs fail because they may reference wrong schema's tables
-                FK_CONSTRAINTS_TO_DROP = [
+            # CRITICAL: Drop ALL problematic FK constraints for SCHEMA isolation
+            # These FKs fail because they may reference wrong schema's tables
+            FK_CONSTRAINTS_TO_DROP = [
                     # job_descriptions
                     ("job_descriptions", "job_descriptions_created_by_fkey"),
                     ("job_descriptions", "job_descriptions_tenant_id_fkey"),
@@ -2240,25 +2240,26 @@ class TenantDatabaseManager:
                     ("scoring_batches", "scoring_batches_tenant_id_fkey"),
                     ("scoring_batches", "scoring_batches_created_by_fkey"),
                 ]
-                fk_dropped = 0
-                for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(
-                                f'ALTER TABLE IF EXISTS "{schema_name}".{table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
-                            ))
-                        fk_dropped += 1
-                    except Exception:
-                        pass  # Constraint may not exist
+            fk_dropped = 0
+            for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
+                try:
+                    async with engine.begin() as conn:
+                        await conn.execute(text(_DDL_LOCK_TIMEOUT))
+                        await conn.execute(text(
+                            f'ALTER TABLE IF EXISTS "{schema_name}".{table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                        ))
+                    fk_dropped += 1
+                except Exception:
+                    pass  # Constraint may not exist
 
-                if fk_dropped > 0:
-                    print(f"[AUTO-MIGRATION] Dropped {fk_dropped} FK constraints in schema {schema_name}")
+            if fk_dropped > 0:
+                print(f"[AUTO-MIGRATION] Dropped {fk_dropped} FK constraints in schema {schema_name}")
 
             # AUTO-SYNC: Automatically sync any new columns from SQLAlchemy models
             # This eliminates the need to manually add ALTER TABLE statements
             try:
                 async with engine.begin() as sync_conn:
-                    await sync_conn.execute(text("SET lock_timeout = '10s'"))
+                    await sync_conn.execute(text("SET lock_timeout = '5s'"))
                     # Set search_path for schema isolation before sync
                     await sync_conn.execute(text(f'SET search_path TO "{schema_name}", public'))
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=schema_name)

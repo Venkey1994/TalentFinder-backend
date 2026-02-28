@@ -13,6 +13,7 @@ Key Features:
 from typing import Optional, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import json
@@ -63,7 +64,7 @@ class PlanUpgradeService:
 
         Returns: (success, message, upgrade_details)
         """
-        now = datetime.utcnow()
+        now = tz_now()
         upgrade_details = {}
 
         try:
@@ -361,7 +362,7 @@ class PlanUpgradeService:
         payment_intent_id: str = None,
     ) -> None:
         """Update company_settings in tenant database with new plan limits."""
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Check if company_settings exists
         result = await tenant_db.execute(
@@ -496,7 +497,7 @@ class PlanUpgradeService:
                 },
                 "payment_intent_id": payment_intent_id,
                 "invoice_number": invoice_number,
-                "upgrade_timestamp": datetime.utcnow().isoformat(),
+                "upgrade_timestamp": tz_now().isoformat(),
                 "upgraded_by_id": str(upgraded_by) if upgraded_by else None,
             }
 
@@ -545,7 +546,7 @@ class PlanUpgradeService:
                 "previous_limits": previous_limits,
                 "new_limits": new_limits,
                 "increases": increases,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": tz_now().isoformat(),
             }
 
             await log_audit(
@@ -579,7 +580,7 @@ class PlanUpgradeService:
                 "event": "plan_upgrade_failed",
                 "attempted_plan_id": new_plan_id,
                 "error_message": error_message,
-                "failure_timestamp": datetime.utcnow().isoformat(),
+                "failure_timestamp": tz_now().isoformat(),
             }
 
             await log_audit(

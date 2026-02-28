@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, desc
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import List, Optional
 from pydantic import BaseModel
 from uuid import UUID
@@ -91,7 +92,7 @@ class DashboardResponse(BaseModel):
 
 def get_time_ago(dt: datetime) -> str:
     """Convert datetime to human-readable time ago string"""
-    now = datetime.utcnow()
+    now = tz_now()
     # Handle timezone-aware datetimes by stripping timezone
     if dt.tzinfo is not None:
         dt = dt.replace(tzinfo=None)
@@ -161,7 +162,7 @@ async def get_dashboard(
     - Recently created/updated JDs
     """
     tenant_id = current_user.tenant_id
-    now = datetime.utcnow()
+    now = tz_now()
     week_ago = now - timedelta(days=7)
 
     # Get resume stats (filtered by tenant_id for data isolation)

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, text
 from typing import Optional, List
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from uuid import UUID
 from pydantic import BaseModel
 
@@ -114,7 +115,7 @@ async def log_viewer_access(
                 "resource_type": resource_type,
                 "action": action,
                 "viewer_role": True,
-                "accessed_at": datetime.utcnow().isoformat(),
+                "accessed_at": tz_now().isoformat(),
             },
             ip_address=ip_address,
         )
@@ -157,7 +158,7 @@ async def log_viewer_blocked_action(
             details={
                 "action_attempted": action_attempted,
                 "action_type": action_type,
-                "blocked_at": datetime.utcnow().isoformat(),
+                "blocked_at": tz_now().isoformat(),
                 "reason": "Viewer role is read-only",
             },
             ip_address=ip_address,
@@ -280,7 +281,7 @@ async def get_dashboard_summary(
             total_assessments=total_assessments,
             pending_assessments=pending_assessments,
             completed_assessments=completed_assessments,
-            last_updated=datetime.utcnow(),
+            last_updated=tz_now(),
         )
 
     except Exception as e:
@@ -292,7 +293,7 @@ async def get_dashboard_summary(
             total_assessments=0,
             pending_assessments=0,
             completed_assessments=0,
-            last_updated=datetime.utcnow(),
+            last_updated=tz_now(),
         )
 
 
@@ -308,7 +309,7 @@ async def get_recruitment_metrics(
     Read-only endpoint - no data modification.
     """
     try:
-        now = datetime.utcnow()
+        now = tz_now()
         week_ago = now - timedelta(days=7)
         month_ago = now - timedelta(days=30)
 
@@ -480,7 +481,7 @@ async def get_hiring_pipeline_report(
 
         return ReportData(
             report_type="hiring_pipeline",
-            generated_at=datetime.utcnow(),
+            generated_at=tz_now(),
             data=pipeline_data,
         )
 
@@ -488,7 +489,7 @@ async def get_hiring_pipeline_report(
         print(f"[RBAC05] Hiring pipeline report error: {e}")
         return ReportData(
             report_type="hiring_pipeline",
-            generated_at=datetime.utcnow(),
+            generated_at=tz_now(),
             data={"error": "Failed to generate report"},
         )
 
@@ -562,7 +563,7 @@ async def get_assessment_summary_report(
 
         return ReportData(
             report_type="assessment_summary",
-            generated_at=datetime.utcnow(),
+            generated_at=tz_now(),
             data=assessment_data,
         )
 
@@ -570,7 +571,7 @@ async def get_assessment_summary_report(
         print(f"[RBAC05] Assessment summary report error: {e}")
         return ReportData(
             report_type="assessment_summary",
-            generated_at=datetime.utcnow(),
+            generated_at=tz_now(),
             data={"error": "Failed to generate report"},
         )
 

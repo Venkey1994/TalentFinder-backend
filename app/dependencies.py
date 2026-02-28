@@ -11,6 +11,7 @@ from typing import Callable, Optional
 from uuid import UUID
 from dataclasses import dataclass
 from datetime import datetime
+from app.utils.tz import tz_now
 
 from app.database import get_db
 from app.config import settings
@@ -102,6 +103,8 @@ class CurrentUser:
     can_view_jd: bool = False
     can_update_jd: bool = False
     can_delete_jd: bool = False
+    can_archive_jd: bool = False
+    can_disable_jd: bool = False
     # Granular permissions - Resumes
     can_view_resumes_granular: bool = False
     can_create_resumes: bool = False
@@ -154,6 +157,29 @@ class CurrentUser:
     can_bulk_operations: bool = False
     can_export: bool = False
     can_api_access: bool = False
+    # Granular View Permissions — Billing & Settings sidebar visibility
+    can_view_current_plan: bool = False
+    can_view_payment_methods: bool = False
+    can_view_billing_history: bool = False
+    can_view_refund_history: bool = False
+    can_view_dispute_history: bool = False
+    can_view_permissions_roles: bool = False
+    can_view_api_management: bool = False
+    can_view_branding: bool = False
+    can_view_security_settings: bool = False
+    # Granular Action Permissions — Billing
+    can_upgrade_plan: bool = False
+    can_export_usage: bool = False
+    can_add_payment_method: bool = False
+    can_edit_payment_method: bool = False
+    can_delete_payment_method: bool = False
+    # Granular View Permissions — Settings sidebar
+    can_view_general_settings: bool = False
+    # Granular Action Permissions — Settings
+    can_manage_permissions_roles: bool = False
+    can_manage_api_management: bool = False
+    can_manage_branding: bool = False
+    can_manage_security_settings: bool = False
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None
@@ -296,7 +322,7 @@ async def log_blocked_access_audit(
             "tenant_status": tenant_status,
             "action_attempted": action_attempted or request_path,
             "request_path": request_path,
-            "blocked_at": datetime.utcnow().isoformat(),
+            "blocked_at": tz_now().isoformat(),
             "reason": f"Access denied due to tenant status: {tenant_status}",
         }
 
@@ -319,7 +345,7 @@ async def log_blocked_access_audit(
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -723,6 +749,8 @@ async def get_current_user(
             can_view_jd=True,
             can_update_jd=True,
             can_delete_jd=True,
+            can_archive_jd=True,
+            can_disable_jd=True,
             # Granular permissions - Resumes
             can_view_resumes_granular=True,
             can_create_resumes=True,
@@ -775,6 +803,28 @@ async def get_current_user(
             can_bulk_operations=True,
             can_export=True,
             can_api_access=True,
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=True,
+            can_view_payment_methods=True,
+            can_view_billing_history=True,
+            can_view_refund_history=True,
+            can_view_dispute_history=True,
+            can_view_permissions_roles=True,
+            can_view_api_management=True,
+            can_view_branding=True,
+            can_view_security_settings=True,
+            can_view_general_settings=True,
+            # Granular Action Permissions — Billing
+            can_upgrade_plan=True,
+            can_export_usage=True,
+            can_add_payment_method=True,
+            can_edit_payment_method=True,
+            can_delete_payment_method=True,
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=True,
+            can_manage_api_management=True,
+            can_manage_branding=True,
+            can_manage_security_settings=True,
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -910,6 +960,8 @@ async def get_current_user(
             can_view_jd=get_permission('can_view_jd'),
             can_update_jd=get_permission('can_update_jd'),
             can_delete_jd=get_permission('can_delete_jd'),
+            can_archive_jd=get_permission('can_archive_jd'),
+            can_disable_jd=get_permission('can_disable_jd'),
             # Granular permissions - Resumes - tenant_admin gets ALL
             can_view_resumes_granular=get_permission('can_view_resumes_granular'),
             can_create_resumes=get_permission('can_create_resumes'),
@@ -962,6 +1014,29 @@ async def get_current_user(
             can_bulk_operations=get_permission('can_bulk_operations'),
             can_export=get_permission('can_export'),
             can_api_access=get_permission('can_api_access'),
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=get_permission('can_view_current_plan'),
+            can_view_payment_methods=get_permission('can_view_payment_methods'),
+            can_view_billing_history=get_permission('can_view_billing_history'),
+            can_view_refund_history=get_permission('can_view_refund_history'),
+            can_view_dispute_history=get_permission('can_view_dispute_history'),
+            can_view_permissions_roles=get_permission('can_view_permissions_roles'),
+            can_view_api_management=get_permission('can_view_api_management'),
+            can_view_branding=get_permission('can_view_branding'),
+            can_view_security_settings=get_permission('can_view_security_settings'),
+            # Granular Action Permissions — Billing
+            can_upgrade_plan=get_permission('can_upgrade_plan'),
+            can_export_usage=get_permission('can_export_usage'),
+            can_add_payment_method=get_permission('can_add_payment_method'),
+            can_edit_payment_method=get_permission('can_edit_payment_method'),
+            can_delete_payment_method=get_permission('can_delete_payment_method'),
+            # Granular View Permissions — Settings sidebar
+            can_view_general_settings=get_permission('can_view_general_settings'),
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=get_permission('can_manage_permissions_roles'),
+            can_manage_api_management=get_permission('can_manage_api_management'),
+            can_manage_branding=get_permission('can_manage_branding'),
+            can_manage_security_settings=get_permission('can_manage_security_settings'),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1075,7 +1150,7 @@ async def log_permission_denied_audit(
         details = {
             "permission_required": permission,
             "request_path": request_path,
-            "denied_at": datetime.utcnow().isoformat(),
+            "denied_at": tz_now().isoformat(),
             "reason": f"User lacks required permission: {permission}",
         }
 
@@ -1096,7 +1171,7 @@ async def log_permission_denied_audit(
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
-                "created_at": datetime.utcnow(),
+                "created_at": tz_now(),
             }
         )
         await db.commit()
@@ -1703,10 +1778,12 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
             # Use tenant database for RBAC checks
             if current_user.database_name:
-                async with TenantDatabaseManager.get_tenant_session(
-                    current_user.database_name,
-                    current_user.database_host,
-                    current_user.database_port
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
                 ) as tenant_db:
                     # Check if user has this permission via RBAC
                     has_permission = await RBACService.check_user_permission(
@@ -1886,6 +1963,8 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
         "jd:read": ["can_view_jd", "can_manage_jd"],
         "jd:update": ["can_update_jd", "can_manage_jd"],
         "jd:delete": ["can_delete_jd", "can_manage_jd"],
+        "jd:archive": ["can_archive_jd"],
+        "jd:disable": ["can_disable_jd"],
         # Resumes - Check granular first, then legacy
         "resumes:create": ["can_create_resumes", "can_upload_resumes"],
         "resumes:read": ["can_view_resumes_granular", "can_view_resumes"],

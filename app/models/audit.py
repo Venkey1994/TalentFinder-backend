@@ -4,6 +4,7 @@ Audit Log Model
 from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -56,6 +57,8 @@ class AuditAction(str, enum.Enum):
     JD_DELETE = "jd_delete"
     JD_PUBLISH = "jd_publish"
     JD_ARCHIVE = "jd_archive"
+    JD_CREATE_FAILED = "jd_create_failed"
+    JD_PUBLISH_FAILED = "jd_publish_failed"
 
     # Resume
     RESUME_UPLOAD = "resume_upload"
@@ -86,6 +89,8 @@ class AuditAction(str, enum.Enum):
     # Duplicate detection & resolution
     DUPLICATE_DETECTED = "duplicate_detected"
     DUPLICATE_RESOLVED = "duplicate_resolved"
+    RESUME_BATCH_RETRIED = "resume_batch_retried"
+    RESUME_BATCH_CANCELLED = "resume_batch_cancelled"
 
     # Failed operations
     RESUME_UPLOAD_FAILED = "resume_upload_failed"
@@ -120,6 +125,10 @@ class AuditAction(str, enum.Enum):
     AI_INTERVIEW_UNARCHIVE = "ai_interview_unarchive"
     AI_INTERVIEW_CLONE = "ai_interview_clone"
     AI_INTERVIEW_INVITE = "ai_interview_invite"
+    AI_INTERVIEW_START = "ai_interview_start"
+    AI_INTERVIEW_COMPLETE = "ai_interview_complete"
+    AI_INTERVIEW_EXIT = "ai_interview_exit"
+    AI_INTERVIEW_ERROR = "ai_interview_error"
 
     # Master Data
     MASTER_CREATE = "master_create"
@@ -154,9 +163,11 @@ class AuditAction(str, enum.Enum):
     SUBSCRIPTION_ACTIVATION_FAILED = "subscription_activation_failed"
     RESOURCE_PROVISIONING = "resource_provisioning"
     RESOURCE_PROVISIONING_FAILED = "resource_provisioning_failed"
+    PAYMENT_ORDER_CREATED = "payment_order_created"
     PAYMENT_CONFIRMED = "payment_confirmed"
     PAYMENT_FAILED = "payment_failed"
     PAYMENT_PROCESSING_ERROR = "payment_processing_error"
+    PAYMENT_REFUNDED = "payment_refunded"
     ACTIVATION_FAILED = "activation_failed"
     ACTIVATION_ALERT_SENT = "activation_alert_sent"
 
@@ -305,7 +316,7 @@ class AuditLog(Base):
     units_consumed = Column(Integer, default=0)
     unit_type = Column(String(50))  # resume_scoring, assessment
 
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=tz_now)
 
 
 # =============================================================================
@@ -353,7 +364,7 @@ class AuditModificationAttempt(Base):
     details = Column(JSONB, default={})
 
     # Timestamp (immutable)
-    attempted_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    attempted_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
 class AuditCorrection(Base):
@@ -404,7 +415,7 @@ class AuditCorrection(Base):
     approval_notes = Column(Text)
 
     # Timestamp (immutable - no updated_at)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
 class ComplianceMetadata(Base):
@@ -443,4 +454,4 @@ class ComplianceMetadata(Base):
     export_count = Column(Integer, default=0)
 
     # Timestamp (immutable)
-    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)

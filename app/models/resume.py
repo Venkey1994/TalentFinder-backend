@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -35,8 +36,8 @@ class Folder(Base):
     name = Column(String(255), nullable=False)
     parent_id = Column(UUID(as_uuid=True), ForeignKey("folders.id", ondelete="CASCADE"))
     resume_count = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     parent = relationship("Folder", remote_side=[id], backref="children")
@@ -125,8 +126,8 @@ class Resume(Base):
     is_archived = Column(Boolean, default=False)
     archived_at = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     folder = relationship("Folder", back_populates="resumes")
@@ -150,7 +151,7 @@ class ResumeUploadBatch(Base):
     errors = Column(Integer, default=0)
     source = Column(String(50))  # my-resumes, internal-db
     status = Column(String(20), default="processing")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     completed_at = Column(DateTime)
 
 class ResumeUploadItem(Base):
@@ -167,7 +168,7 @@ class ResumeUploadItem(Base):
     candidate_email = Column(String(255))  # Track email for batch-level duplicate detection
     existing_location = Column(Text)
     version_info = Column(Text)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     processed_at = Column(DateTime)
 
 
@@ -229,4 +230,4 @@ class ResumeUploadAttempt(Base):
     # Tenant status at time of upload (AC8)
     tenant_status = Column(String(20))  # ACTIVE, SUSPENDED, EXPIRED
 
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=tz_now, index=True)

@@ -760,6 +760,33 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_bulk_operations": get_bool('can_bulk_operations'),
             "can_export": get_bool('can_export'),
             "can_api_access": get_bool('can_api_access'),
+
+            # Granular billing section view permissions
+            "can_view_current_plan": get_bool('can_view_current_plan'),
+            "can_view_payment_methods": get_bool('can_view_payment_methods'),
+            "can_view_billing_history": get_bool('can_view_billing_history'),
+            "can_view_refund_history": get_bool('can_view_refund_history'),
+            "can_view_dispute_history": get_bool('can_view_dispute_history'),
+
+            # Granular settings section view permissions
+            "can_view_general_settings": get_bool('can_view_general_settings'),
+            "can_view_permissions_roles": get_bool('can_view_permissions_roles'),
+            "can_view_api_management": get_bool('can_view_api_management'),
+            "can_view_branding": get_bool('can_view_branding'),
+            "can_view_security_settings": get_bool('can_view_security_settings'),
+
+            # Granular Action Permissions — Billing
+            "can_upgrade_plan": get_bool('can_upgrade_plan'),
+            "can_export_usage": get_bool('can_export_usage'),
+            "can_add_payment_method": get_bool('can_add_payment_method'),
+            "can_edit_payment_method": get_bool('can_edit_payment_method'),
+            "can_delete_payment_method": get_bool('can_delete_payment_method'),
+
+            # Granular Action Permissions — Settings
+            "can_manage_permissions_roles": get_bool('can_manage_permissions_roles'),
+            "can_manage_api_management": get_bool('can_manage_api_management'),
+            "can_manage_branding": get_bool('can_manage_branding'),
+            "can_manage_security_settings": get_bool('can_manage_security_settings'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -2377,8 +2404,7 @@ async def create_user(
         import secrets, string as _string
         alphabet = _string.ascii_letters + _string.digits + "!@#$%"
         request.password = ''.join(secrets.choice(alphabet) for _ in range(12))
-        # Flag must_reset_password atomically in the INSERT (via create_user)
-        request.must_reset_password = True
+        # No forced reset — user logs in with temp password and changes via Settings
 
     temp_password_plain = request.password  # keep plain copy for invite email before hashing
 
@@ -3064,6 +3090,27 @@ async def update_user(
         request.can_bulk_operations = False
         request.can_export = False
         request.can_api_access = False
+        # Granular View Permissions — Billing & Settings sidebar visibility
+        request.can_view_current_plan = False
+        request.can_view_payment_methods = False
+        request.can_view_billing_history = False
+        request.can_view_refund_history = False
+        request.can_view_dispute_history = False
+        request.can_view_permissions_roles = False
+        request.can_view_api_management = False
+        request.can_view_branding = False
+        request.can_view_security_settings = False
+        # Granular Action Permissions — Billing
+        request.can_upgrade_plan = False
+        request.can_export_usage = False
+        request.can_add_payment_method = False
+        request.can_edit_payment_method = False
+        request.can_delete_payment_method = False
+        # Granular Action Permissions — Settings
+        request.can_manage_permissions_roles = False
+        request.can_manage_api_management = False
+        request.can_manage_branding = False
+        request.can_manage_security_settings = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
@@ -3248,6 +3295,44 @@ async def update_user(
                 request.can_export = True
             elif perm_code == 'api:access':
                 request.can_api_access = True
+
+            # ========== Granular Billing & Settings View/Action Permissions ==========
+            elif perm_code == 'current_plan:read':
+                request.can_view_current_plan = True
+            elif perm_code == 'payment_methods:read':
+                request.can_view_payment_methods = True
+            elif perm_code == 'billing_history:read':
+                request.can_view_billing_history = True
+            elif perm_code == 'refund_history:read':
+                request.can_view_refund_history = True
+            elif perm_code == 'dispute_history:read':
+                request.can_view_dispute_history = True
+            elif perm_code == 'permissions_roles:read':
+                request.can_view_permissions_roles = True
+            elif perm_code == 'api_management:read':
+                request.can_view_api_management = True
+            elif perm_code == 'branding:read':
+                request.can_view_branding = True
+            elif perm_code == 'security_settings:read':
+                request.can_view_security_settings = True
+            elif perm_code == 'billing:upgrade':
+                request.can_upgrade_plan = True
+            elif perm_code == 'usage:export':
+                request.can_export_usage = True
+            elif perm_code == 'payment_methods:create':
+                request.can_add_payment_method = True
+            elif perm_code == 'payment_methods:update':
+                request.can_edit_payment_method = True
+            elif perm_code == 'payment_methods:delete':
+                request.can_delete_payment_method = True
+            elif perm_code == 'settings:permissions_roles':
+                request.can_manage_permissions_roles = True
+            elif perm_code == 'settings:api_management':
+                request.can_manage_api_management = True
+            elif perm_code == 'settings:branding':
+                request.can_manage_branding = True
+            elif perm_code == 'support:security_settings':
+                request.can_manage_security_settings = True
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations

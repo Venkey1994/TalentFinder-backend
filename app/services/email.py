@@ -8,9 +8,32 @@ import string
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Tuple
 from uuid import UUID
 import logging
+
+
+def check_mx_record(email: str) -> bool:
+    """
+    Returns True if the email's domain has MX records (i.e. can receive mail).
+    Catches obviously fake domains before even attempting SMTP delivery.
+    Returns True on any error (fail-open) so valid emails are never blocked.
+    """
+    try:
+        import dns.resolver
+        domain = email.split("@")[-1]
+        dns.resolver.resolve(domain, "MX")
+        return True
+    except Exception:
+        try:
+            # Fallback: check if domain resolves at all (A record)
+            import dns.resolver
+            domain = email.split("@")[-1]
+            dns.resolver.resolve(domain, "A")
+            return True
+        except Exception:
+            return False
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete
@@ -60,7 +83,7 @@ class EmailVerificationService:
             email=email_lower,
             otp_code=otp,
             full_name=full_name,
-            expires_at=datetime.utcnow() + timedelta(minutes=expires_minutes),
+            expires_at=tz_now() + timedelta(minutes=expires_minutes),
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -97,7 +120,7 @@ class EmailVerificationService:
             return False, "No verification code found. Please request a new code."
 
         # Check if expired
-        if datetime.utcnow() > verification.expires_at:
+        if tz_now() > verification.expires_at:
             verification.is_expired = True
             await self.db.commit()
             return False, "Verification code has expired. Please request a new code."
@@ -117,7 +140,7 @@ class EmailVerificationService:
 
         # Success - mark as verified
         verification.is_verified = True
-        verification.verified_at = datetime.utcnow()
+        verification.verified_at = tz_now()
         await self.db.commit()
 
         logger.info(f"Email verified successfully: {email_lower}")
@@ -140,14 +163,14 @@ class EmailVerificationService:
             select(EmailVerification).where(
                 EmailVerification.email == email_lower,
                 EmailVerification.is_verified == True,
-                EmailVerification.verified_at >= datetime.utcnow() - timedelta(days=7),
+                EmailVerification.verified_at >= tz_now() - timedelta(days=7),
             ).order_by(EmailVerification.verified_at.desc()).limit(1)
         )
         return result.scalar_one_or_none() is not None
 
     async def cleanup_expired(self, days: int = 7) -> int:
         """Delete verification records older than specified days"""
-        cutoff = datetime.utcnow() - timedelta(days=days)
+        cutoff = tz_now() - timedelta(days=days)
         result = await self.db.execute(
             delete(EmailVerification).where(
                 EmailVerification.created_at < cutoff
@@ -636,7 +659,7 @@ async def send_password_reset_otp(
             otp_code=otp,
             verification_type='password_reset',
             full_name=full_name,
-            expires_at=datetime.utcnow() + timedelta(minutes=10),
+            expires_at=tz_now() + timedelta(minutes=10),
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -687,7 +710,7 @@ async def verify_password_reset_otp(
         return False, "No password reset code found. Please request a new code."
 
     # Check if expired
-    if datetime.utcnow() > verification.expires_at:
+    if tz_now() > verification.expires_at:
         verification.is_expired = True
         await db.commit()
         return False, "Verification code has expired. Please request a new code."
@@ -707,7 +730,7 @@ async def verify_password_reset_otp(
 
     # Success - mark as verified
     verification.is_verified = True
-    verification.verified_at = datetime.utcnow()
+    verification.verified_at = tz_now()
     await db.commit()
 
     logger.info(f"Password reset OTP verified successfully: {email_lower}")
@@ -726,7 +749,7 @@ def store_otp(email: str, otp: str, expires_minutes: int = 10) -> None:
     """Store OTP with expiry time (DEPRECATED - use database)"""
     otp_storage[email.lower()] = {
         "otp": otp,
-        "expires_at": datetime.utcnow() + timedelta(minutes=expires_minutes),
+        "expires_at": tz_now() + timedelta(minutes=expires_minutes),
         "attempts": 0
     }
 
@@ -744,7 +767,7 @@ def verify_otp(email: str, otp: str) -> Tuple[bool, str]:
     stored = otp_storage[email_lower]
 
     # Check if expired
-    if datetime.utcnow() > stored["expires_at"]:
+    if tz_now() > stored["expires_at"]:
         del otp_storage[email_lower]
         return False, "Verification code has expired. Please request a new code."
 
@@ -798,6 +821,8 @@ def send_assessment_invitation_email(
     custom_message: Optional[str] = None,
     assessment_duration: Optional[str] = None,
     question_count: Optional[int] = None,
+    invitation_token: Optional[str] = None,
+    backend_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Send assessment invitation email to candidate.
@@ -828,6 +853,11 @@ Important Instructions:
 
 Good luck!"""
 
+    # MX record validation — catch obviously fake domains before SMTP attempt
+    if not check_mx_record(to_email):
+        logger.warning(f"[EMAIL-VALIDATE] No MX record for domain in '{to_email}' — skipping send")
+        return False, f"Invalid email domain: no mail server found for '{to_email.split('@')[-1]}'"
+
     # Development mode: if SMTP not configured, log instead of sending
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
         logger.warning("=" * 60)
@@ -854,6 +884,9 @@ Good luck!"""
         msg['Subject'] = f'You are invited to take: {assessment_title}'
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
+        # Return-Path directs NDR/bounce emails back to our sender inbox so
+        # the bounce monitor can detect failed deliveries via IMAP polling.
+        msg['Return-Path'] = settings.SMTP_FROM_EMAIL
 
         # Plain text version
         text_content = f"""
@@ -927,6 +960,7 @@ Best regards,
             </div>
         </div>
     </div>
+    {f'<img src="{backend_url}/api/v1/candidate/track/email/{invitation_token}/open" width="1" height="1" style="display:none" alt="" />' if invitation_token and backend_url else ''}
 </body>
 </html>
 """
@@ -1182,7 +1216,7 @@ def send_activation_failure_alert(
     Returns (success, message)
     """
     if not timestamp:
-        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        timestamp = tz_now().strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # Development mode
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
@@ -1504,16 +1538,37 @@ def send_expiry_warning_email(
 
     try:
         msg = MIMEMultipart('alternative')
-        msg['Subject'] = f'Your {plan_name} Plan Expires in {days_remaining} Days - {company_name}'
+
+        # Build subject and display text based on days remaining
+        if days_remaining <= 0:
+            subject = f'Your {plan_name} Trial Expiring Today - {company_name}'
+            heading = "Trial Expiring Today"
+            days_display = "Today"
+            days_subtitle = "Your trial expires today"
+            body_text = f"Your {plan_name} subscription for {company_name} expires today ({expiry_str})."
+        elif days_remaining == 1:
+            subject = f'Your {plan_name} Plan Expires Tomorrow - {company_name}'
+            heading = "Plan Expiring Tomorrow"
+            days_display = "1"
+            days_subtitle = "day remaining"
+            body_text = f"Your {plan_name} subscription for {company_name} will expire tomorrow ({expiry_str})."
+        else:
+            subject = f'Your {plan_name} Plan Expires in {days_remaining} Days - {company_name}'
+            heading = "Plan Expiring Soon"
+            days_display = str(days_remaining)
+            days_subtitle = "days remaining"
+            body_text = f"Your {plan_name} subscription for {company_name} will expire on {expiry_str}."
+
+        msg['Subject'] = subject
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
 
         text_content = f"""
 Hi {admin_name},
 
-Your {plan_name} subscription for {company_name} will expire on {expiry_str}.
+{body_text}
 
-Days remaining: {days_remaining}
+Days remaining: {days_display}
 
 To avoid any interruption to your service, please renew your subscription:
 {renew_link}
@@ -1527,6 +1582,20 @@ Best regards,
 The TalentFlow Team
 """
 
+        # Build the countdown box content based on days
+        if days_remaining <= 0:
+            countdown_html = f"""
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 24px; font-weight: bold; color: #991B1B;">Expiring Today</p>
+                    <p style="margin: 4px 0 0; color: #B91C1C;">Renew now to avoid interruption</p>
+                </div>"""
+        else:
+            countdown_html = f"""
+                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 32px; font-weight: bold; color: #92400E;">{days_display}</p>
+                    <p style="margin: 4px 0 0; color: #B45309;">{days_subtitle}</p>
+                </div>"""
+
         html_content = f"""
 <!DOCTYPE html>
 <html>
@@ -1534,18 +1603,15 @@ The TalentFlow Team
 <body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
     <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
         <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
-            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
-                <div style="font-size: 48px; margin-bottom: 16px;">⏰</div>
-                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Plan Expiring Soon</h1>
-                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{days_remaining} days remaining</p>
+            <div style="background: linear-gradient(135deg, {'#EF4444' if days_remaining <= 0 else '#F59E0B'} 0%, {'#DC2626' if days_remaining <= 0 else '#D97706'} 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">{'🔴' if days_remaining <= 0 else '⏰'}</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">{heading}</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{days_subtitle}</p>
             </div>
             <div style="padding: 40px 32px;">
                 <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
-                <p style="color: #374151;">Your <strong>{plan_name}</strong> subscription will expire on <strong>{expiry_str}</strong>.</p>
-                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
-                    <p style="margin: 0; font-size: 32px; font-weight: bold; color: #92400E;">{days_remaining}</p>
-                    <p style="margin: 4px 0 0; color: #B45309;">days remaining</p>
-                </div>
+                <p style="color: #374151;">{body_text}</p>
+                {countdown_html}
                 <div style="text-align: center;">
                     <a href="{renew_link}" style="display: inline-block; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Renew Now</a>
                 </div>

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing_extensions import Annotated
 
 from app.database import get_db
@@ -199,7 +200,7 @@ async def create_user_session(
             "ip_address": ip_address,
             "location": location,
             "user_agent": user_agent[:500] if user_agent else None,
-            "expires_at": expires_at or (datetime.utcnow() + timedelta(days=30)),
+            "expires_at": expires_at or (tz_now() + timedelta(days=30)),
         })
         await tenant_db.commit()
         print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
@@ -335,7 +336,7 @@ def create_temp_2fa_token(user_id: str, tenant_id: str, email: str, login_respon
     from datetime import datetime, timedelta
     from app.config import settings
 
-    expire = datetime.utcnow() + timedelta(minutes=5)  # 5 minute expiry
+    expire = tz_now() + timedelta(minutes=5)  # 5 minute expiry
     payload = {
         "sub": user_id,
         "tenant_id": tenant_id,
@@ -476,9 +477,20 @@ async def login(
         )
 
         # Return user-friendly error message based on error code
+        # When logging into a specific org (subdomain set) and the user simply
+        # doesn't exist in that org — tell them they're not authorized, not
+        # "invalid password" (which implies they have the wrong credentials).
+        error_message = result.message
+        if subdomain and result.code in (
+            LoginErrorCode.USER_NOT_FOUND,
+            LoginErrorCode.TENANT_NOT_FOUND,
+            LoginErrorCode.ACCOUNT_INACTIVE,
+        ):
+            error_message = "You are not authorized to access this organization. Please contact your administrator."
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=result.message,
+            detail=error_message,
         )
 
     # Log successful login to tenant database
@@ -519,6 +531,10 @@ async def login(
         print(f"[AUDIT] Failed to log login: {e}")
         import traceback
         traceback.print_exc()
+        try:
+            await db.rollback()
+        except Exception:
+            pass
 
     # Check if user has 2FA enabled BEFORE logging successful login
     # We need to get tenant info to query user_settings
@@ -575,6 +591,10 @@ async def login(
         print(f"[2FA] Error checking 2FA status: {e}")
         import traceback
         traceback.print_exc()
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         # Continue with normal login if 2FA check fails
 
     # Create session record for the user
@@ -609,6 +629,10 @@ async def login(
                 )
     except Exception as e:
         print(f"[SESSION] Failed to create session record: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         # Don't fail login if session creation fails
 
     # Log activity to control plane (fire-and-forget)
@@ -1059,6 +1083,8 @@ async def get_current_user_info(
             can_view_jd=getattr(current_user, 'can_view_jd', False),
             can_update_jd=getattr(current_user, 'can_update_jd', False),
             can_delete_jd=getattr(current_user, 'can_delete_jd', False),
+            can_archive_jd=getattr(current_user, 'can_archive_jd', False),
+            can_disable_jd=getattr(current_user, 'can_disable_jd', False),
             # Granular permissions - Resumes
             can_view_resumes_granular=getattr(current_user, 'can_view_resumes_granular', False),
             can_create_resumes=getattr(current_user, 'can_create_resumes', False),
@@ -1111,9 +1137,32 @@ async def get_current_user_info(
             can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
             can_export=getattr(current_user, 'can_export', False),
             can_api_access=getattr(current_user, 'can_api_access', False),
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan=getattr(current_user, 'can_view_current_plan', False),
+            can_view_payment_methods=getattr(current_user, 'can_view_payment_methods', False),
+            can_view_billing_history=getattr(current_user, 'can_view_billing_history', False),
+            can_view_refund_history=getattr(current_user, 'can_view_refund_history', False),
+            can_view_dispute_history=getattr(current_user, 'can_view_dispute_history', False),
+            can_view_general_settings=getattr(current_user, 'can_view_general_settings', False),
+            can_view_permissions_roles=getattr(current_user, 'can_view_permissions_roles', False),
+            can_view_api_management=getattr(current_user, 'can_view_api_management', False),
+            can_view_branding=getattr(current_user, 'can_view_branding', False),
+            can_view_security_settings=getattr(current_user, 'can_view_security_settings', False),
+            # Granular Action Permissions — Billing
+            # tenant_admin bypasses all — use computed value for upgrade/billing
+            can_upgrade_plan=can_upgrade_plan,
+            can_export_usage=getattr(current_user, 'can_export_usage', False),
+            can_add_payment_method=getattr(current_user, 'can_add_payment_method', False),
+            can_edit_payment_method=getattr(current_user, 'can_edit_payment_method', False),
+            can_delete_payment_method=getattr(current_user, 'can_delete_payment_method', False),
+            # Granular Action Permissions — Settings
+            can_manage_permissions_roles=getattr(current_user, 'can_manage_permissions_roles', False),
+            can_manage_api_management=getattr(current_user, 'can_manage_api_management', False),
+            can_manage_branding=getattr(current_user, 'can_manage_branding', False),
+            can_manage_security_settings=getattr(current_user, 'can_manage_security_settings', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
-        created_at=datetime.utcnow(),  # Placeholder
+        created_at=tz_now(),  # Placeholder
         plan_id=plan_id,
         is_trial=is_trial,
         can_upgrade_plan=can_upgrade_plan,

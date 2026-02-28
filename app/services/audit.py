@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, or_, desc
 from sqlalchemy.orm import selectinload
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 import logging
@@ -726,7 +727,7 @@ class AuditService:
         """
         Get all activity for a specific user within the last N days.
         """
-        start_date = datetime.utcnow() - timedelta(days=days)
+        start_date = tz_now() - timedelta(days=days)
         return await self.get_audit_logs(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -745,7 +746,7 @@ class AuditService:
         """
         from sqlalchemy import text
 
-        start_date = datetime.utcnow() - timedelta(days=days)
+        start_date = tz_now() - timedelta(days=days)
 
         # Total actions in period - use explicit UUID cast
         total_result = await self.db.execute(

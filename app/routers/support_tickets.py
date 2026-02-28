@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid as uuid_module
 import math
 import httpx
@@ -84,7 +85,7 @@ async def forward_to_superadmin(
 
 def generate_ticket_number() -> str:
     """Generate a unique ticket number"""
-    now = datetime.utcnow()
+    now = tz_now()
     return f"TF-{now.year}-{uuid_module.uuid4().hex[:6].upper()}"
 
 
@@ -444,7 +445,7 @@ async def update_ticket(
     if request.assigned_agent is not None:
         ticket.assigned_agent = request.assigned_agent
 
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -533,7 +534,7 @@ async def add_response(
     db.add(response)
 
     # Update ticket's updated_at
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -594,7 +595,7 @@ async def close_ticket(
         )
 
     ticket.status = "closed"
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)
@@ -653,7 +654,7 @@ async def reopen_ticket(
         )
 
     ticket.status = "open"
-    ticket.updated_at = datetime.utcnow()
+    ticket.updated_at = tz_now()
 
     await db.commit()
     await db.refresh(ticket)

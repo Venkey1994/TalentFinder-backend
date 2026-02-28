@@ -2,6 +2,7 @@
 Chat Router - API endpoints for team chat functionality
 """
 from datetime import datetime
+from app.utils.tz import tz_now
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 import logging
@@ -313,7 +314,7 @@ async def create_message(
                                 "entity_type": "chat_message",
                                 "entity_id": str(message.id),
                                 "is_read": False,
-                                "created_at": datetime.utcnow().isoformat(),
+                                "created_at": tz_now().isoformat(),
                                 "time_ago": "just now"
                             }
                         )

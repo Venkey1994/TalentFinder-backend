@@ -20,6 +20,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
 from app.config import settings
+from app.utils.tz import tz_now
 
 router = APIRouter()
 
@@ -244,6 +245,7 @@ async def score_resume(
                 action=AuditAction.SCORING_FAILED,
                 entity_type="resume_score",
                 details={
+                    "status": "failed",
                     "reason": "blocked",
                     "resume_id": str(request.resume_id),
                     "jd_id": str(request.jd_id),
@@ -324,6 +326,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "jd_not_found",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -402,6 +405,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "duplicate_resume",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -427,7 +431,10 @@ async def score_resume(
             from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
             from app.utils.scoring_errors import create_timeout_error
 
-            score = await asyncio.wait_for(
+            # score_resume() returns (score, was_freshly_scored).
+            # was_freshly_scored=False means a concurrent request already scored+paid;
+            # this request must NOT deduct another unit.
+            score, was_freshly_scored = await asyncio.wait_for(
                 scoring_service.score_resume(
                     tenant_id=current_user.tenant_id,
                     jd_id=request.jd_id,
@@ -452,22 +459,38 @@ async def score_resume(
             score_weaknesses = score.weaknesses
             score_created_at = score.created_at
 
-            # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
-            unit_consumed, remaining_units = await consume_unit_on_success(
-                db=main_db,
-                tenant_id=current_user.tenant_id,
-                unit_type="RS",
-                user_id=current_user.id,
-                user_email=current_user.email,
-                user_name=current_user.name,
-                entity_type="resume_score",
-                entity_id=score_id,
-                entity_name=f"Resume {request.resume_id}",
-                job_description_id=request.jd_id,
-                scoring_status="SUCCESS",
-                score_id=score_id,
-                overall_score=score_overall_score,
-            )
+            # UN03 AC1 & AC4: Consume unit ONLY after successful scoring, and ONLY if this
+            # request actually ran the LLM (not a race-condition cache hit).
+            if was_freshly_scored:
+                unit_consumed, remaining_units = await consume_unit_on_success(
+                    db=main_db,
+                    tenant_id=current_user.tenant_id,
+                    unit_type="RS",
+                    user_id=current_user.id,
+                    user_email=current_user.email,
+                    user_name=current_user.name,
+                    entity_type="resume_score",
+                    entity_id=score_id,
+                    entity_name=f"Resume {request.resume_id}",
+                    job_description_id=request.jd_id,
+                    scoring_status="SUCCESS",
+                    score_id=score_id,
+                    overall_score=score_overall_score,
+                )
+                if not unit_consumed:
+                    # Local pool deduction failed — likely the local tenant_unit_pools table is
+                    # out of sync with the control plane (e.g. pool never initialized for this tenant).
+                    # The pre-validation already confirmed quota via the external API (remaining=available).
+                    # Do NOT raise 402 here: the external track_usage_external() call below is the
+                    # authoritative billing deduction and will handle it.
+                    print(f"[UN03 WARNING] Local pool deduction failed after successful scoring "
+                          f"(local pool may be uninitialized - will deduct via external API). "
+                          f"score_id={score_id} tenant={current_user.tenant_id}")
+            else:
+                # Race-condition path: concurrent request already scored and paid.
+                unit_consumed = False
+                remaining_units = available_units
+                print(f"[UN03] Race-condition hit for score_id={score_id}: returning existing score, no unit deducted.")
 
             # UN03 AC6: Log successful scoring attempt with match_result
             await log_scoring_attempt(
@@ -504,6 +527,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "interrupted",
                         "reason": "timeout",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -513,6 +537,18 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                )
+            except Exception:
+                pass
+            # Log to consumption logs as INTERRUPTED
+            try:
+                from app.middleware.unit_validation import log_interrupted_action
+                await log_interrupted_action(
+                    db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                    unit_type="RS", entity_type="resume_score",
+                    entity_id=request.resume_id,
+                    reason=f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
+                    job_description_id=request.jd_id,
                 )
             except Exception:
                 pass
@@ -542,6 +578,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "validation_error",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -574,7 +611,12 @@ async def score_resume(
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
             from app.utils.scoring_errors import categorize_exception
             import json
+            import traceback
             from pydantic import ValidationError
+
+            # Print full traceback so we can diagnose 500 errors
+            print(f"[SCORING-ERROR] Exception type: {type(e).__name__}: {str(e)}")
+            traceback.print_exc()
 
             await log_scoring_attempt(
                 db=main_db,
@@ -595,6 +637,7 @@ async def score_resume(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "reason": "system_error",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
@@ -757,6 +800,7 @@ async def score_resume(
             entity_type="resume_score",
             entity_id=score_id,
             details={
+                "status": "completed",
                 "resume_id": str(request.resume_id),
                 "jd_id": str(request.jd_id),
                 "overall_score": score_overall_score,
@@ -1257,6 +1301,7 @@ async def bulk_score_resumes(
                 action=AuditAction.SCORING_COMPLETE,
                 entity_type="resume_score",
                 details={
+                    "status": "completed",
                     "resume_id": str(resume_id),
                     "jd_id": str(request.jd_id),
                     "jd_title": jd.title,
@@ -1881,7 +1926,7 @@ async def export_scored_resumes_excel(
         )
 
         # Generate filename with timestamp
-        filename = f"Resume_Scores_{jd_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"Resume_Scores_{jd_id}_{tz_now().strftime('%Y%m%d_%H%M%S')}.xlsx"
 
         return StreamingResponse(
             BytesIO(excel_bytes),
@@ -2042,6 +2087,7 @@ async def score_resume_enhanced(
                     entity_type="resume_score",
                     entity_id=score.id,
                     details={
+                        "status": "completed",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
                         "overall_score": float(score.overall_score) if score.overall_score else 0,
@@ -2078,6 +2124,7 @@ async def score_resume_enhanced(
                     action=AuditAction.SCORING_FAILED,
                     entity_type="resume_score",
                     details={
+                        "status": "failed",
                         "resume_id": str(request.resume_id),
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:200],

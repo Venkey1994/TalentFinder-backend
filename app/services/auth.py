@@ -2,6 +2,7 @@
 Authentication Service
 """
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional
 from uuid import UUID
 from jose import jwt, JWTError
@@ -51,7 +52,7 @@ class AuthService:
         isolation_type: str = None,
         permission_version: int = None,
     ) -> str:
-        expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+        expire = tz_now() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
         payload = {
             "sub": str(user_id),
             "tenant_id": str(tenant_id),
@@ -77,7 +78,7 @@ class AuthService:
         isolation_type: str = None,
         permission_version: int = None,
     ) -> str:
-        expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
+        expire = tz_now() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
         payload = {
             "sub": str(user_id),
             "tenant_id": str(tenant_id),
@@ -465,6 +466,7 @@ class AuthService:
                     # For regular users, we need password to verify
                     if is_tenant_admin_login:
                         # Tenant admin - just get user info + boolean permission columns
+                        # Note: no is_active filter — we check it explicitly below to give the right error
                         sql = text(f"""
                             SELECT id, email, full_name, avatar_url, phone,
                                    role, is_active, last_login, created_at,
@@ -481,9 +483,10 @@ class AuthService:
                                    can_view_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
-                                   can_export, can_api_access
+                                   can_export, can_api_access,
+                                   can_archive_jd, can_disable_jd
                             FROM users
-                            WHERE email = :email AND is_active = true
+                            WHERE email = :email
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -492,6 +495,7 @@ class AuthService:
                             print(f"[DEBUG] Login - Found tenant admin user record in {tenant.database_name}.{tenant.schema_name or 'public'}")
                     else:
                         # Regular user - need to verify password + get boolean permission columns
+                        # Note: no is_active filter — we check it explicitly below to give the right error
                         pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
                         print(f"[DEBUG] Login - Using password column: {pwd_column}")
 
@@ -511,9 +515,10 @@ class AuthService:
                                    can_view_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
-                                   can_export, can_api_access
+                                   can_export, can_api_access,
+                                   can_archive_jd, can_disable_jd
                             FROM users
-                            WHERE email = :email AND is_active = true
+                            WHERE email = :email
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -529,6 +534,16 @@ class AuthService:
                     return LoginError(
                         code=LoginErrorCode.USER_NOT_FOUND,
                         message="Invalid email or password"
+                    )
+
+                # Check if user is blocked/deactivated in this organization
+                # is_active is at index 6 for tenant admin path, index 7 for regular user path
+                _is_active_idx = 6 if is_tenant_admin_login else 7
+                if not user_row[_is_active_idx]:
+                    print(f"[DEBUG] Login - User is deactivated/blocked in this organization")
+                    return LoginError(
+                        code=LoginErrorCode.ACCOUNT_INACTIVE,
+                        message="Your account has been blocked. You are not authorized to access this organization. Please contact your administrator."
                     )
 
                 # Verify password (skip if already authenticated as tenant admin)
@@ -603,6 +618,9 @@ class AuthService:
                     can_bulk_operations = user_row[45]
                     can_export = user_row[46]
                     can_api_access = user_row[47]
+                    # JD action permissions
+                    can_archive_jd = user_row[48]
+                    can_disable_jd = user_row[49]
                 else:
                     # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
@@ -656,6 +674,9 @@ class AuthService:
                     can_bulk_operations = user_row[46]
                     can_export = user_row[47]
                     can_api_access = user_row[48]
+                    # JD action permissions
+                    can_archive_jd = user_row[49]
+                    can_disable_jd = user_row[50]
 
                 # ✅ NEW: Get permission version for cache invalidation
                 permission_version = await self.get_user_permission_version(tenant_db, user_id)
@@ -686,24 +707,11 @@ class AuthService:
                 try:
                     await tenant_db.execute(
                         text("UPDATE users SET last_login = :now WHERE id = :id"),
-                        {"now": datetime.utcnow(), "id": user_id}
+                        {"now": tz_now(), "id": user_id}
                     )
                     await tenant_db.commit()
                 except Exception:
                     pass
-
-                # Check if user must reset password (invite flow)
-                must_reset_password = False
-                try:
-                    mrp_result = await tenant_db.execute(
-                        text("SELECT must_reset_password FROM users WHERE id = :uid"),
-                        {"uid": user_id},
-                    )
-                    mrp_row = mrp_result.fetchone()
-                    if mrp_row and mrp_row[0]:
-                        must_reset_password = True
-                except Exception:
-                    must_reset_password = False  # column may not exist yet on older tenant DBs
 
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
@@ -735,6 +743,8 @@ class AuthService:
                             can_view_jd=can_view_jd or False,
                             can_update_jd=can_update_jd or False,
                             can_delete_jd=can_delete_jd or False,
+                            can_archive_jd=can_archive_jd or False,
+                            can_disable_jd=can_disable_jd or False,
                             # Legacy field for backward compatibility
                             can_manage_jd=(can_update_jd or can_delete_jd) or False,
 
@@ -829,7 +839,7 @@ class AuthService:
                     # Check for pending payment - tenant has paid plan but status is PENDING
                     pending_payment=self._check_pending_payment(tenant),
                     pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
-                    must_reset_password=must_reset_password,
+                    must_reset_password=False,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")
@@ -922,7 +932,7 @@ class AuthService:
         new_session = UserSession(
             user_id=user.id,
             refresh_token=new_refresh_token,
-            expires_at=datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
+            expires_at=tz_now() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
         )
         self.db.add(new_session)
         await self.db.commit()

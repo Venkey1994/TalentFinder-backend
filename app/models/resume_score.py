@@ -6,6 +6,7 @@ from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, T
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
+from app.utils.tz import tz_now
 import uuid
 import enum
 
@@ -54,8 +55,8 @@ class ResumeScore(Base):
     scored_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     scoring_model = Column(String(100))
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
     # Relationships
     job_description = relationship("JobDescription", back_populates="resume_scores")
@@ -125,7 +126,7 @@ class BulkScoringJob(Base):
     failed = Column(Integer, default=0)
     status = Column(String(20), default="queued")
     estimated_completion = Column(DateTime)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     completed_at = Column(DateTime)
 
     # Relationships
@@ -141,7 +142,7 @@ class BulkScoringItem(Base):
     score_id = Column(UUID(as_uuid=True), ForeignKey("resume_scores.id"))
     status = Column(String(20), default="queued")
     error_message = Column(Text)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
     processed_at = Column(DateTime)
 
     # Relationships
@@ -174,7 +175,7 @@ class ResumeScoreDetail(Base):
     evidence = Column(JSONB, default={})  # Specific evidence from resume
     skill_breakdown = Column(JSONB, default={})  # Detailed skill-by-skill scores
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=tz_now)
 
     # Relationships
     resume_score = relationship("ResumeScore", back_populates="score_details")

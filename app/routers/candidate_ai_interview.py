@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy import text, select
 import logging
 import os
@@ -20,6 +21,8 @@ import json
 
 from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
 from app.services.ai_interview import AIInterviewService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.tenant_db import TenantDatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -297,7 +300,48 @@ async def start_interview(token: str):
             )
         except ValueError as e:
             logger.error(f"[START] Failed for interview {interview.id}: {e}")
+            # Log AI interview start failure
+            try:
+                await log_audit(
+                    db=db, tenant_id=interview.tenant_id, user_id=None,
+                    action=AuditAction.AI_INTERVIEW_ERROR,
+                    entity_type="ai_interview_session", entity_id=interview.id,
+                    details={"status": "failed", "error": str(e)[:500], "phase": "start"},
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            # Log AI interview start error
+            try:
+                await log_audit(
+                    db=db, tenant_id=interview.tenant_id, user_id=None,
+                    action=AuditAction.AI_INTERVIEW_ERROR,
+                    entity_type="ai_interview_session", entity_id=interview.id,
+                    details={"status": "failed", "error": str(e)[:500], "phase": "start"},
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+            raise
+
+        # Log successful AI interview start
+        try:
+            await log_audit(
+                db=db, tenant_id=interview.tenant_id, user_id=None,
+                action=AuditAction.AI_INTERVIEW_START,
+                entity_type="ai_interview_session", entity_id=result.id,
+                details={
+                    "status": "completed",
+                    "candidate_name": result.candidate_name,
+                    "position": result.position,
+                    "interview_type": str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
 
         return CandidateInterviewInfo(
             id=str(result.id),
@@ -410,7 +454,7 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             violation = {
                 "event_type": event_type,
                 "severity": severity,
-                "timestamp": (data.timestamp or datetime.utcnow()).isoformat(),
+                "timestamp": (data.timestamp or tz_now()).isoformat(),
                 "details": data.details or {},
             }
 

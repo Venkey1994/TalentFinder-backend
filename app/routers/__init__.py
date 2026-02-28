@@ -27,6 +27,7 @@ from app.routers import (
     chat,
     notifications,
     ai_interview,
+    terms,
 )
 
 __all__ = [
@@ -55,4 +56,5 @@ __all__ = [
     "chat",
     "notifications",
     "ai_interview",
+    "terms",
 ]

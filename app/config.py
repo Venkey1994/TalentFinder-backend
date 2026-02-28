@@ -131,6 +131,10 @@ class Settings(BaseSettings):
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
 
+    # Public-facing backend URL (used for email tracking pixels, etc.)
+    # Set this in .env to your actual API domain, e.g. https://api.yourdomain.com
+    BACKEND_URL: str = "http://localhost:8000"
+
     # SMTP Email Configuration - All credentials MUST come from environment
     SMTP_HOST: str = ""  # Required: Set in .env (e.g., "smtp.gmail.com")
     SMTP_PORT: int = 587
@@ -138,6 +142,14 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""  # Required: Set in .env (use app password for Gmail)
     SMTP_FROM_NAME: str = "TalentFlow"
     SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
+
+    # IMAP Bounce Monitor — defaults to Gmail IMAP using same credentials as SMTP
+    # Set IMAP_HOST="" to disable bounce monitoring entirely
+    IMAP_HOST: str = "imap.gmail.com"
+    IMAP_PORT: int = 993
+    IMAP_USER: str = ""   # Defaults to SMTP_USER if blank
+    IMAP_PASSWORD: str = ""  # Defaults to SMTP_PASSWORD if blank
+    BOUNCE_POLL_INTERVAL: int = 300  # Seconds between bounce mailbox checks (default 5 min)
 
     # Razorpay Payment Gateway
     RAZORPAY_KEY_ID: str = ""  # Required: Set in .env (rzp_test_* or rzp_live_*)

@@ -6,6 +6,7 @@ Uses raw SQL to handle varying schemas across different tenant databases
 from typing import Optional, List, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
+from app.utils.tz import tz_now
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import json
@@ -305,6 +306,17 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
+            'can_view_refund_history', 'can_view_dispute_history',
+            'can_view_permissions_roles', 'can_view_api_management',
+            'can_view_branding', 'can_view_security_settings',
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan', 'can_export_usage',
+            'can_add_payment_method', 'can_edit_payment_method', 'can_delete_payment_method',
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles', 'can_manage_api_management',
+            'can_manage_branding', 'can_manage_security_settings',
         ]
 
         sql_parts = []
@@ -863,7 +875,7 @@ class TenantUserService:
         print(f"[DEBUG] Role: {role_value}")
 
         user_id = uuid4()
-        now = datetime.utcnow()
+        now = tz_now()
 
         # Build SQL based on which columns exist
         if has_password_col and has_password_hash_col:
@@ -1357,6 +1369,17 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Granular View Permissions — Billing & Settings sidebar visibility
+            'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
+            'can_view_refund_history', 'can_view_dispute_history',
+            'can_view_permissions_roles', 'can_view_api_management',
+            'can_view_branding', 'can_view_security_settings',
+            # Granular Action Permissions — Billing
+            'can_upgrade_plan', 'can_export_usage',
+            'can_add_payment_method', 'can_edit_payment_method', 'can_delete_payment_method',
+            # Granular Action Permissions — Settings
+            'can_manage_permissions_roles', 'can_manage_api_management',
+            'can_manage_branding', 'can_manage_security_settings',
         ]
 
         # Get existing permissions from JSONB column (handle string or dict)
@@ -1394,7 +1417,7 @@ class TenantUserService:
             params["permissions"] = json.dumps(current_perms)
 
         set_clauses.append("updated_at = :updated_at")
-        params["updated_at"] = datetime.utcnow()
+        params["updated_at"] = tz_now()
 
         # Capture the current schema BEFORE the commit so we can restore it after.
         # asyncpg can reset search_path when a transaction ends and the underlying

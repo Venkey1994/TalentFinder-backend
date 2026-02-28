@@ -3,6 +3,7 @@ Password Reset Service
 Handles password reset functionality for both tenant admins and regular users
 """
 from datetime import datetime, timedelta
+from app.utils.tz import tz_now
 from typing import Optional, Tuple, Dict
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +25,7 @@ class PasswordResetService:
         Check if email has exceeded rate limit (3 requests per hour).
         Returns (is_allowed, error_message)
         """
-        now = datetime.utcnow()
+        now = tz_now()
         one_hour_ago = now - timedelta(hours=1)
 
         # Find existing rate limit record for this email
@@ -60,7 +61,7 @@ class PasswordResetService:
 
     async def cleanup_old_rate_limits(self):
         """Clean up rate limit records older than 24 hours"""
-        cutoff = datetime.utcnow() - timedelta(hours=24)
+        cutoff = tz_now() - timedelta(hours=24)
         await self.db.execute(
             delete(PasswordResetRateLimit)
             .where(PasswordResetRateLimit.created_at < cutoff)
@@ -240,7 +241,7 @@ class PasswordResetService:
         """
         Create a short-lived JWT token for password reset (15 minutes).
         """
-        expire = datetime.utcnow() + timedelta(minutes=15)
+        expire = tz_now() + timedelta(minutes=15)
         payload = {
             "email": email,
             "type": "password_reset",

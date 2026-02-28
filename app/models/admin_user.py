@@ -4,6 +4,7 @@ For managing cross-tenant operations like unit pool adjustments
 """
 from sqlalchemy import Column, String, Boolean, Integer, DateTime, Enum as SQLEnum
 from datetime import datetime
+from app.utils.tz import tz_now
 import enum
 
 from app.database import Base
@@ -43,5 +44,5 @@ class AdminUser(Base):
     session_timeout_hours = Column(Integer, default=8, nullable=False)
     mfa_enabled = Column(Boolean, default=False, nullable=False)
 
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=tz_now, nullable=False)
+    updated_at = Column(DateTime, default=tz_now, onupdate=tz_now, nullable=False)

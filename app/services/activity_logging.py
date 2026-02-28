@@ -8,6 +8,7 @@ import httpx
 from typing import Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime
+from app.utils.tz import tz_now
 from enum import Enum
 
 try:
@@ -395,7 +396,7 @@ def log_activity_async(
         "metadata": metadata or {},
         "ip_address": ip_address,
         "user_agent": user_agent,
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": tz_now().isoformat() + "Z",
     }
 
     # Fire and forget - create background task
@@ -459,7 +460,7 @@ def log_activity_with_failure(
         "error_code": error_code,
         "error_message": error_message,
         "refund_eligible": refund_eligible,
-        "failure_logged_at": datetime.utcnow().isoformat() + "Z",
+        "failure_logged_at": tz_now().isoformat() + "Z",
         **(metadata or {})
     }
 
