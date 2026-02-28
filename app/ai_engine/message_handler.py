@@ -358,6 +358,18 @@ class MessageHandler:
         # Add user message to history
         self.session.add_user_message(final_transcript)
 
+        # Check round start (first user response triggers HR round)
+        round_start_msg = self.session.on_user_message_received()
+        if round_start_msg:
+            self.session.add_system_message(round_start_msg)
+            print(f"[Round] Injected: {round_start_msg[:80]}...")
+
+        # Check round milestones (transition / 2-min warning)
+        round_msg = self.session.check_round_milestones()
+        if round_msg:
+            self.session.add_system_message(round_msg)
+            print(f"[Round] Injected: {round_msg[:80]}...")
+
         # Inject time milestone if needed
         time_message = self.session.check_time_milestones()
         if time_message:
@@ -626,9 +638,27 @@ class MessageHandler:
             except Exception as e:
                 print(f"[Summary] Error: {e}")
 
+            # Build round tracking data for evaluation output
+            round_tracking = None
+            if session.round_budgets:
+                round_tracking = [
+                    {
+                        "type": rb["type"],
+                        "display_name": rb["display_name"],
+                        "budget_minutes": rb["budget_minutes"],
+                        "effective_budget_minutes": round(rb["effective_budget_minutes"], 1),
+                        "actual_duration_minutes": round(rb["actual_duration_minutes"], 1),
+                        "planned_questions": rb["planned_questions"],
+                        "actual_questions_asked": rb["actual_questions_asked"],
+                        "completed": rb["completed"],
+                    }
+                    for rb in session.round_budgets
+                ]
+
             ai_evaluation = {
                 "evaluations": evaluations,
                 "round_scores": round_scores if round_scores else None,
+                "round_tracking": round_tracking,
                 "interview_summary": interview_summary,
                 "sentiment_summary": session.get_sentiment_averages() or None,
                 "sentiment_timeline": session.get_sentiment_timeline() or None,

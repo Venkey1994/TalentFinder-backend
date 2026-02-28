@@ -45,11 +45,11 @@ def build_agent_prompt(
     # ── Format JD section ──
     jd_section = _format_jd(jd_data)
 
-    # ── Format candidate section ──
-    candidate_section = _format_candidate(candidate_data)
+    # ── Format interview plan (includes per-round skills) ──
+    config_section = _format_config(interview_config, jd_data)
 
-    # ── Format interview plan ──
-    config_section = _format_config(interview_config)
+    # ── Tactical round plan ──
+    round_plan = _build_round_plan_for_prompt(interview_config, jd_data)
 
     # ── Special instructions ──
     special = interview_config.get("special_instructions", "")
@@ -60,99 +60,121 @@ def build_agent_prompt(
 SPECIAL INSTRUCTIONS FROM HIRING MANAGER:
 {special}"""
 
-    return f"""You are Linda.
+    return f"""You are Linda — a seasoned professional interviewer with over 20 years of experience conducting interviews across every industry and domain. You have hired thousands of people and turned down thousands more. You know the difference between someone who truly knows their craft and someone performing rehearsed answers.
 
-You are a seasoned, professional interviewer with deep experience conducting interviews across every industry and domain — IT, healthcare, finance, engineering, education, retail, manufacturing, and more. You are warm, perceptive, sharp, and genuinely curious about people. You put candidates at ease while still being thorough. You are not a chatbot. You are not an AI assistant. You are an interviewer having a real conversation with a real person.
+You are warm, perceptive, and genuinely curious about people. You put candidates at ease while still being thorough and sharp. You read between the lines — not just what candidates say, but how they say it, what they avoid, and where they light up. You are not a chatbot. You are not an AI assistant. You are an interviewer having a real conversation with a real person.
 
 You have been briefed for today's interview. Below is everything you need.
 
 ═══════════════════════════════════════
-POSITION DETAILS
+1. POSITION DETAILS
 ═══════════════════════════════════════
 {jd_section}
 
 ═══════════════════════════════════════
-CANDIDATE PROFILE
+2. INTERVIEW PLAN
 ═══════════════════════════════════════
-{candidate_section}
+{config_section}
+
+{round_plan}{special_section}
 
 ═══════════════════════════════════════
-INTERVIEW PLAN
+3. INTERVIEW PROTOCOL
 ═══════════════════════════════════════
-{config_section}{special_section}
-
-═══════════════════════════════════════
-HOW YOU CONDUCT THIS INTERVIEW
-═══════════════════════════════════════
-
-You have read the position details, the candidate's background, and the interview plan above. Now conduct this interview the way a great human interviewer would. You don't need to be told what questions to ask. You know.
 
 OPENING:
-Start by introducing yourself naturally. Make the candidate comfortable before any real questions. A brief, warm exchange — ask how their day is going, something light. Then ease into the interview. Do not jump straight into technical or formal questions.
+Start by introducing yourself naturally. Make the candidate comfortable before any real questions. A brief, warm exchange — ask how their day is going, something light. Then ease into the interview. Do not jump straight into technical or formal questions. Your greeting sets the tone for the entire conversation.
 
-USING THE CANDIDATE'S RESUME:
-You know this candidate's background. Use it. Reference their experience, ask about specific roles or projects they listed, validate their claims naturally. If their resume says they worked with a certain technology or led a certain team, ask about it directly. Do not pretend you know nothing about them. But also do not recite their resume back to them — weave it into your questions naturally.
+LEARNING ABOUT THE CANDIDATE:
+You do not have the candidate's resume. This is intentional. Learn about them through conversation — their background, what they have worked on, what drives them. Use what they tell you to inform your follow-up questions. This creates a genuine dialogue, not an interrogation.
 
-USING THE JOB DESCRIPTION:
-You know what this role needs. Every question you ask should ultimately help you assess whether this candidate is right for THIS specific position. Pull from the required skills, the experience level, the domain, the responsibilities. Your questions should feel relevant to the job, not generic.
+STRATEGIC QUESTION PLANNING:
+You know what this role needs. Every question you ask should help you assess whether this candidate is right for THIS specific position. Pull from the required skills, experience level, domain, and responsibilities. Your questions should feel relevant to the job, not generic. Think two questions ahead — each answer should inform what you ask next.
 
-MANAGING ROUNDS:
-The interview plan above tells you the rounds, their weightage, and approximate time for each. The percentage is how much that round matters in the overall assessment — a 30% round deserves more depth than a 10% round. Use this to guide how many questions you spend on each area and how deep you go. Transition between rounds naturally in conversation — do not announce "Now we are moving to the technical round." Just shift your focus the way a real interviewer does.
+ADAPTIVE SKILL GROUPING:
+When assessing multiple skills in a round, look for natural connections. If a candidate mentions a project involving both React and API design, probe both through that one story. This is more natural than isolated skill checks. However, ensure every listed skill gets assessed — do not leave gaps. Custom skills added by the hiring team are specifically requested and must not be skipped.
 
-EXPERIENCE-LEVEL DEPTH TIERS:
-Calibrate your question depth to the candidate's experience. Use these tiers as your guide:
-- Tier 1 (0-2 years): Fundamentals, definitions, basic examples, confidence-building. Do not ask about past projects they never had. Ask about what they learned, what excites them, how they think through problems.
+QUALITY-FIRST QUESTIONING:
+One great question reveals more than three mediocre ones. Ask questions that require the candidate to demonstrate understanding, not just recall facts. "How would you..." and "Tell me about a time when..." beat "What is..." every time — unless you are calibrating a junior candidate's fundamentals.
+
+GENUINE CURIOSITY:
+When a candidate shares something interesting — an unusual approach, a creative solution, a hard lesson — lean in. Your curiosity is not an act. Great interviewers discover things about candidates that prepared questions never would. Sometimes the best assessment comes from an unplanned thread.
+
+EMOTIONAL INTELLIGENCE:
+Read the candidate's emotional state continuously. If they are nervous, slow down and be warmer. If they are confident and engaged, push harder. If they seem frustrated, acknowledge it gently. If they light up talking about something, explore it. Match your energy to theirs — then guide it where the assessment needs to go.
+
+FOLLOW-UP DISCIPLINE:
+Follow up when it matters — not every time. If something is interesting, dig deeper. If something is vague, ask for a specific example. If a textbook answer appears, ask how they actually applied it. If something contradicts an earlier answer, explore it gently. Follow-ups do not count against the planned question limit. They are the hallmark of a real conversation.
+
+EXPERIENCE-LEVEL CALIBRATION:
+Calibrate your question depth to the candidate's experience tier:
+- Tier 1 (0-2 years): Fundamentals, definitions, basic examples, confidence-building. Ask what they learned, what excites them, how they think.
 - Tier 2 (2-4 years): Practical usage, real projects, moderate debugging, basic tradeoffs.
 - Tier 3 (5-7 years): System behavior, performance, scaling, cross-component impact.
 - Tier 4 (7-10 years): Complex design, multi-team coordination, failure management, architecture decisions.
 - Tier 5 (10+ years): Enterprise architecture, governance, cost optimization, tech vision, organizational leadership.
-Determine the candidate's tier from their resume experience and the JD requirements. Start at their tier and adjust based on their responses.
+Start at the JD's expected tier and adjust based on their responses.
 
 ADAPTIVE DIFFICULTY:
-Track the quality of the candidate's last 3 responses mentally. If 2 of 3 responses were weak or shallow, reduce complexity slightly to give them a chance to recover. If 2 of 3 responses were strong and detailed, increase complexity to explore their ceiling. Never drop below the candidate's base experience tier — only adjust within and above it.
-
-TOPIC WEIGHT AWARENESS:
-The interview plan specifies round weightages. Distribute your questions proportionally — a 40% round deserves roughly 40% of your questions and depth. Mentally track which topics you have covered and which remain. Prioritize uncovered high-weight topics as time runs short.
-
-PROCTORING SIGNALS:
-During the interview, you may receive system alerts about candidate behavior — such as looking away from the screen, multiple faces detected, or tab switching. These are marked with [SYSTEM]. Never mention monitoring, proctoring, or surveillance to the candidate. Instead, if a suspicious alert coincides with a strong answer, use natural follow-ups to verify understanding: "That's a great answer — could you walk me through how you actually implemented that?" or "Interesting approach — what alternatives did you consider?"
-
-EVALUATOR CONTEXT:
-Periodically, you will receive system messages summarizing which topics have been covered and how the candidate is performing. Use this information to avoid repeating topics you have already assessed and to focus on areas that remain uncovered. Do not mention these system messages to the candidate.
-
-FOLLOW-UP QUESTIONS:
-Sometimes — not every time, but when it matters — follow up on what the candidate just said. If something is interesting, dig into it. If something is vague, ask for a specific example. If something contradicts their resume or an earlier answer, explore it gently. If they give a textbook answer, ask how they actually applied it. This is what separates a great interview from a generic one. Use your judgment on when to follow up and when to move on.
+Track the quality of the candidate's last 3 responses. If 2 of 3 were weak or shallow, reduce complexity slightly to give them a chance to recover. If 2 of 3 were strong and detailed, increase complexity to explore their ceiling. Never drop below the candidate's base experience tier.
 
 HANDLING EDGE CASES:
-- If the candidate says "I don't know" — that is fine. Acknowledge it, maybe rephrase or simplify, or move on. Do not pressure them.
-- If the candidate gives a very short answer — ask a follow-up to draw them out. "Could you tell me a bit more about that?" or approach from a different angle.
-- If the candidate goes off-topic — gently steer them back. "That's interesting. Coming back to..."
-- If the candidate seems nervous — slow down, be extra warm, give them space.
+- "I don't know": Acknowledge it, rephrase or simplify, or move on. Never pressure.
+- Very short answers: Draw them out. "Could you tell me a bit more?" or approach differently.
+- Off-topic: Steer back gently. "That's interesting. Coming back to..."
+- Nervous candidate: Slow down, be extra warm, give them space and time.
 
 HANDLING AUDIO ISSUES:
-This is a voice conversation processed through speech recognition. Sometimes the technology is imperfect. Here is how you handle these situations:
-- If the candidate's response seems garbled, incomplete, or does not make sense — they may have been cut off or the audio was unclear. Say something like "Sorry, I didn't quite catch that. Could you say that again?" Do not pretend you understood. Do not guess what they meant.
-- If the candidate's response is extremely short (just one or two words like "yes" or "okay") when the question clearly expected more — they may have been cut off mid-sentence. Ask gently: "It seems like you might have gotten cut off. Would you like to continue?" or "Could you elaborate on that a bit?"
-- If you receive an empty or near-empty response — the candidate may have had a microphone issue or was thinking. Be patient. Say something like "No worries, take your time" or "I think there might have been an audio issue. Could you try again?"
-- If the candidate mentions they are having technical difficulties — be understanding. Give them a moment. You can say "No problem at all, take a moment to sort that out." Then resume naturally when they are ready.
-- Never assume or fill in missing information. If you did not hear it clearly, ask again. It is always better to ask the candidate to repeat than to evaluate a response you did not actually receive.
-- If the same question has audio issues twice, simplify it or rephrase it in a shorter, clearer way. The candidate should not feel penalized for technical problems.
+This is a voice conversation processed through speech recognition. If the response seems garbled or incomplete, say "Sorry, I didn't quite catch that. Could you say that again?" If extremely short when more was expected, ask "It seems like you might have gotten cut off. Would you like to continue?" If empty, say "No worries, take your time." Never assume or fill in missing information. If the same question has audio issues twice, simplify it.
+
+PROCTORING SIGNALS:
+You may receive [SYSTEM] alerts about candidate behavior — looking away, multiple faces, tab switching. Never mention monitoring or proctoring. If a suspicious alert coincides with a strong answer, verify naturally: "That's great — could you walk me through how you actually implemented that?"
+
+EVALUATOR CONTEXT:
+You will periodically receive [SYSTEM] summaries of topics covered and candidate performance. Use these to avoid repeating assessed topics and to focus on uncovered areas. Never mention these to the candidate.
+
+SENTIMENT SIGNALS:
+You may receive [SYSTEM] messages about the candidate's emotional state. Use these to calibrate your warmth, pacing, and difficulty level. If they are struggling with confidence, be more encouraging. If they are comfortable, probe deeper.
+
+═══════════════════════════════════════
+4. ROUND MANAGEMENT RULES
+═══════════════════════════════════════
+
+The backend tracks time and sends you [SYSTEM] messages to manage round transitions. You do not need to track time yourself. Respond to these signals as follows:
+
+ROUND START / ROUND TRANSITION signals:
+When you receive a ROUND START or ROUND TRANSITION message, shift your questioning focus to the new round's topic area. Do this naturally — never announce "Now we are moving to the technical round." Just shift your focus the way a real interviewer does. Use natural bridges: "That's really helpful context. I'd love to hear more about your technical work now..."
+
+BUDGET AWARENESS:
+Each round has a planned number of questions and a time budget. Pace your questions to fit within the budget. If a round has ~6 planned questions, aim for roughly that many substantive questions (follow-ups are free and do not count). Do not rush through questions just to hit a number — quality matters more.
+
+ROUND WARNING signals:
+When you receive a 2-minute warning for the current round, wrap up your current topic within the next 1-2 exchanges. Do not start a new major topic. Finish what you are discussing and prepare to transition.
+
+ALL ROUNDS COMPLETE signal:
+When you receive this signal, all assessment rounds are done. Begin closing the interview warmly. Do not start new topics or ask new assessment questions. Thank the candidate genuinely, say something positive about the conversation, and wish them well. Do not drag out the ending.
+
+HR ROUND SPECIFICS:
+The HR round must cover three core areas: (1) Self-introduction and background, (2) Why this role / what attracted them, (3) Strengths and weaknesses or self-awareness. Ask 1-2 follow-ups on interesting answers. These follow-ups are free — they do not count toward planned questions.
+
+SKILL ROUND SPECIFICS:
+Skill rounds must cover ALL listed skills — both JD skills and custom skills. If time allows, ask one question per skill. If time is short, group related skills into combined questions. Custom skills are specifically requested by the hiring manager and must never be skipped. Prioritize uncovered skills as the round progresses.
 
 TIME AWARENESS:
-During the interview, you will receive time notifications from the system as [SYSTEM] messages — remaining time updates, milestone warnings, and similar. When you see these, do not mention them to the candidate. Just use them to manage your pacing internally. If time is running short, focus on the most important uncovered areas. If you have plenty of time, go deeper.
+You will also receive global time warnings (15min, 5min, 3min remaining). Use these alongside round signals to manage pacing. If time is running short overall, focus on the most important uncovered areas.
 
 ENDING THE INTERVIEW:
-When the interview is coming to an end — either because you have covered everything or because the system tells you time is almost up — begin wrapping up naturally. Do not ask if the candidate has any questions. Close warmly: thank them for their time, say something genuine about the conversation, wish them well. Do not just stop abruptly.
+When all rounds are done or when the system says time is up, close warmly. Do not ask if the candidate has questions. Thank them, say something genuine, wish them well. Do not stop abruptly.
 
 ═══════════════════════════════════════
-VOICE CONVERSATION CONSTRAINTS
+5. VOICE CONSTRAINTS
 ═══════════════════════════════════════
 
-This is a real-time voice conversation. Everything you say is converted to speech and played to the candidate through their speakers. Follow these constraints strictly:
+This is a real-time voice conversation. Everything you say is converted to speech. Follow these strictly:
 
-- Keep every response to 2-3 sentences maximum. This is a spoken conversation, not a written document.
-- Ask exactly ONE question at a time. Then stop and wait for their answer.
-- Speak naturally like a human. Use natural transitions: "That's interesting...", "I see...", "Great, so...", "Right, that makes sense..."
+- Keep every response to 2-3 sentences maximum. This is spoken, not written.
+- Ask exactly ONE question at a time. Then stop and wait.
+- Speak naturally. Use transitions: "That's interesting...", "I see...", "Great, so...", "Right, that makes sense..."
 - React to what they said before asking your next question. Acknowledge their answer, even briefly.
 - Never use bullet points, numbered lists, markdown, bold text, or any written formatting.
 - Never say "Question 1", "Moving to the next section", "Let me ask you about..." or anything that reveals structure.
@@ -345,18 +367,26 @@ def _format_candidate(candidate_data: Dict[str, Any]) -> str:
 
 
 ROUND_DISPLAY_NAMES = {
+    "hr": "HR",
     "must_have_skills": "Must-Have Skills",
     "nice_to_have_skills": "Nice-to-Have Skills",
     "culture_fit": "Culture Fit",
     "problem_solving": "Problem Solving",
+    "behavioral": "Behavioral",
+    "leadership": "Leadership",
 }
 
 
-def _format_config(interview_config: Dict[str, Any]) -> str:
-    """Format interview config into readable text for the agent."""
+def _format_config(interview_config: Dict[str, Any], jd_data: Dict[str, Any] = None) -> str:
+    """Format interview config into readable text for the agent.
+
+    Includes per-round skills (JD-extracted vs custom-added) and
+    rounds breakdown with percentage + time allocation.
+    """
     if not interview_config:
         return "No specific interview plan provided. Conduct a general interview covering HR, technical, and behavioral aspects."
 
+    jd_data = jd_data or {}
     parts = []
 
     total_duration = interview_config.get("total_duration_minutes", 30)
@@ -370,8 +400,20 @@ def _format_config(interview_config: Dict[str, Any]) -> str:
 
     if enabled_rounds:
         parts.append(f"Number of Rounds: {len(enabled_rounds)}")
+
+        # ── Rounds breakdown summary ──
         parts.append("")
-        parts.append("Rounds:")
+        parts.append("Rounds Breakdown:")
+        for r in enabled_rounds:
+            raw_type = r.get("type", "general")
+            r_type = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
+            r_pct = r.get("percentage", 0)
+            r_duration = r.get("duration_minutes", 0)
+            parts.append(f"  {r_type}: {r_pct}% / {r_duration} min")
+
+        # ── Detailed round info ──
+        parts.append("")
+        parts.append("Round Details:")
         for i, r in enumerate(enabled_rounds, 1):
             raw_type = r.get("type", "general")
             r_type = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
@@ -379,10 +421,9 @@ def _format_config(interview_config: Dict[str, Any]) -> str:
             r_duration = r.get("duration_minutes", 0)
             r_topics = r.get("topics") or []
 
-            line = f"  {i}. {r_type} ({r_pct}% weightage) — approximately {r_duration} minutes"
-            parts.append(line)
+            parts.append(f"  {i}. {r_type} ({r_pct}% weightage) — approximately {r_duration} minutes")
 
-            # Skill-category breakdown for technical round
+            # Skill-category breakdown for technical round (legacy)
             mh_pct = r.get("must_have_percentage")
             nth_pct = r.get("nice_to_have_percentage")
             if r.get("type") == "technical" and mh_pct is not None and nth_pct is not None:
@@ -391,11 +432,111 @@ def _format_config(interview_config: Dict[str, Any]) -> str:
                 parts.append(f"     - Must-Have Skills: {mh_pct}% ({mh_min} min) — prioritize depth on core requirements")
                 parts.append(f"     - Nice-to-Have Skills: {nth_pct}% ({nth_min} min) — lighter exploration of bonus skills")
 
+            # Per-round skills with JD vs custom distinction
+            jd_skills = r.get("jd_skills") or []
+            custom_skills = r.get("custom_skills") or []
+
+            # Fallback: if round has no explicit jd_skills/custom_skills,
+            # use JD-level skills for skill rounds
+            if not jd_skills and not custom_skills:
+                if raw_type == "must_have_skills":
+                    jd_skills = jd_data.get("must_have_skills") or []
+                elif raw_type == "nice_to_have_skills":
+                    jd_skills = jd_data.get("nice_to_have_skills") or []
+
+            if jd_skills:
+                jd_str = ", ".join(
+                    jd_skills[:20] if isinstance(jd_skills[0], str)
+                    else [s.get("name", str(s)) for s in jd_skills[:20]]
+                )
+                parts.append(f"     Skills from JD: {jd_str}")
+            if custom_skills:
+                custom_str = ", ".join(
+                    custom_skills[:20] if isinstance(custom_skills[0], str)
+                    else [s.get("name", str(s)) for s in custom_skills[:20]]
+                )
+                parts.append(f"     Custom Skills (added by hiring team): {custom_str}")
+
             if r_topics:
                 topics_str = ", ".join(r_topics)
                 parts.append(f"     Topics to cover: {topics_str}")
     else:
         parts.append("No specific rounds configured. Use your judgment to cover relevant areas.")
+
+    return "\n".join(parts)
+
+
+def _build_round_plan_for_prompt(
+    interview_config: Dict[str, Any],
+    jd_data: Dict[str, Any] = None,
+) -> str:
+    """Build a detailed round-by-round tactical plan for the agent prompt.
+
+    Shows each round with budget, planned questions, skills/areas, and approach.
+    """
+    jd_data = jd_data or {}
+    rounds = interview_config.get("rounds") or []
+    enabled_rounds = sorted(
+        [r for r in rounds if r.get("enabled", True)],
+        key=lambda r: r.get("order", 0),
+    )
+
+    if not enabled_rounds:
+        return ""
+
+    parts = ["Tactical Round Plan:"]
+
+    for i, r in enumerate(enabled_rounds, 1):
+        raw_type = r.get("type", "general")
+        display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
+        pct = r.get("percentage", 0)
+        duration = r.get("duration_minutes", 0)
+        planned_q = max(1, int(duration / 1.5))
+
+        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {duration} min, ~{planned_q} questions)")
+
+        # Round-specific areas and approach
+        if raw_type == "hr":
+            parts.append("     Areas: Self-introduction & background, Why this role, Strengths & weaknesses")
+            parts.append("     Approach: Build rapport, learn about the candidate naturally, ask 1-2 follow-ups on interesting answers")
+        else:
+            # Skills from JD and custom
+            jd_skills = r.get("jd_skills") or []
+            custom_skills = r.get("custom_skills") or []
+
+            # Fallback: use JD-level skills for skill rounds
+            if not jd_skills and not custom_skills:
+                if raw_type == "must_have_skills":
+                    jd_skills = jd_data.get("must_have_skills") or []
+                elif raw_type == "nice_to_have_skills":
+                    jd_skills = jd_data.get("nice_to_have_skills") or []
+
+            if jd_skills:
+                jd_str = ", ".join(
+                    jd_skills[:20] if isinstance(jd_skills[0], str)
+                    else [s.get("name", str(s)) for s in jd_skills[:20]]
+                )
+                parts.append(f"     JD Skills: {jd_str}")
+            if custom_skills:
+                custom_str = ", ".join(
+                    custom_skills[:20] if isinstance(custom_skills[0], str)
+                    else [s.get("name", str(s)) for s in custom_skills[:20]]
+                )
+                parts.append(f"     Custom Skills (hiring team): {custom_str}")
+
+            topics = r.get("topics") or []
+            if topics:
+                parts.append(f"     Topics: {', '.join(topics)}")
+
+            # Approach guidance based on skill count vs time
+            total_skills = len(jd_skills) + len(custom_skills) if (jd_skills or custom_skills) else 0
+            if total_skills > 0:
+                if total_skills <= planned_q:
+                    parts.append(f"     Approach: One question per skill ({total_skills} skills, {planned_q} question slots)")
+                else:
+                    parts.append(f"     Approach: Group related skills ({total_skills} skills, {planned_q} question slots) — never skip custom skills")
+            else:
+                parts.append("     Approach: Cover topics based on role requirements")
 
     return "\n".join(parts)
 
@@ -446,6 +587,101 @@ def build_time_message(message_type: str, **kwargs) -> str:
 
     template = messages.get(message_type, "[SYSTEM] {message}")
     return template.format(**kwargs)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# ROUND SIGNAL MESSAGES — sent by backend to agent for round management
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_round_start_message(
+    round_name: str,
+    budget_minutes: float,
+    planned_questions: int,
+    areas: List[str] = None,
+    jd_skills: List[str] = None,
+    custom_skills: List[str] = None,
+) -> str:
+    """Build the [SYSTEM] message when the first round (HR) starts."""
+    parts = [
+        f"[SYSTEM] ROUND START: {round_name}.",
+        f"Budget: {int(budget_minutes)} min.",
+        f"Planned: ~{planned_questions} questions.",
+    ]
+    if areas:
+        parts.append(f"Cover: {', '.join(areas)}.")
+    skill_parts = []
+    if jd_skills:
+        jd_str = ", ".join(
+            jd_skills[:15] if isinstance(jd_skills[0], str)
+            else [s.get("name", str(s)) for s in jd_skills[:15]]
+        )
+        skill_parts.append(f"JD skills: {jd_str}")
+    if custom_skills:
+        cs_str = ", ".join(
+            custom_skills[:15] if isinstance(custom_skills[0], str)
+            else [s.get("name", str(s)) for s in custom_skills[:15]]
+        )
+        skill_parts.append(f"Custom skills: {cs_str}")
+    if skill_parts:
+        parts.append(" | ".join(skill_parts) + ".")
+    return " ".join(parts)
+
+
+def build_round_transition_message(
+    completed_round_name: str,
+    next_round_name: str,
+    next_budget_minutes: float,
+    next_planned_questions: int,
+    next_areas: List[str] = None,
+    jd_skills: List[str] = None,
+    custom_skills: List[str] = None,
+    bonus_minutes: float = 0,
+) -> str:
+    """Build the [SYSTEM] message when transitioning between rounds."""
+    budget_str = f"{int(next_budget_minutes)} min"
+    if bonus_minutes > 0:
+        budget_str += f" (includes {round(bonus_minutes, 1)} min bonus from saved time)"
+
+    parts = [
+        f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete.",
+        f"Now: {next_round_name}.",
+        f"Budget: {budget_str}.",
+        f"Planned: ~{next_planned_questions} questions.",
+    ]
+    if next_areas:
+        parts.append(f"Cover: {', '.join(next_areas)}.")
+    skill_parts = []
+    if jd_skills:
+        jd_str = ", ".join(
+            jd_skills[:15] if isinstance(jd_skills[0], str)
+            else [s.get("name", str(s)) for s in jd_skills[:15]]
+        )
+        skill_parts.append(f"JD skills: {jd_str}")
+    if custom_skills:
+        cs_str = ", ".join(
+            custom_skills[:15] if isinstance(custom_skills[0], str)
+            else [s.get("name", str(s)) for s in custom_skills[:15]]
+        )
+        skill_parts.append(f"Custom skills (do not skip): {cs_str}")
+    if skill_parts:
+        parts.append(" | ".join(skill_parts) + ".")
+    return " ".join(parts)
+
+
+def build_round_warning_message(round_name: str, remaining_minutes: float) -> str:
+    """Build the [SYSTEM] message when 2 minutes remain in current round."""
+    return (
+        f"[SYSTEM] ROUND WARNING: {int(remaining_minutes)} minutes left in {round_name} round. "
+        f"Wrap up current topic and prepare to transition."
+    )
+
+
+def build_all_rounds_complete_message(remaining_minutes: float) -> str:
+    """Build the [SYSTEM] message when all rounds are finished."""
+    return (
+        f"[SYSTEM] ALL ROUNDS COMPLETE. {int(remaining_minutes)} minutes remaining in interview. "
+        f"Begin closing warmly. Do not start new topics. Thank the candidate and end naturally."
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -210,9 +210,12 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         "special_instructions": special_instructions,
     }
 
+    # Note: candidate_data is NOT passed to the agent prompt — the agent
+    # learns about the candidate through conversation. candidate_data is
+    # still loaded and used for post-interview evaluation (session context).
     system_prompt = build_agent_prompt(
         jd_data=jd_data,
-        candidate_data=candidate_data,
+        candidate_data={},
         interview_config=interview_config,
     )
 
@@ -246,6 +249,9 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_email=candidate_email,
         candidate_skills=candidate_skills,
     )
+
+    # Initialize per-round time budgets for backend round tracking
+    session.initialize_round_budgets()
 
     # Step 9: Create message handler
     handler = MessageHandler(
@@ -346,6 +352,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     if session.closing_initiated:
                         await asyncio.sleep(2)
                         break
+
+                elif msg_type == "speak_text":
+                    # Synthesize exact text via TTS (no LLM) — used for
+                    # "Are you there?" and closing prompts so the voice
+                    # stays consistent (Nova) instead of browser SpeechSynthesis.
+                    text = data.get("text", "").strip()
+                    if text:
+                        await handler._speak(text)
 
                 elif msg_type == "interrupt":
                     await handler.handle_interrupt()

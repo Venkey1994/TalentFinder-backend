@@ -907,6 +907,29 @@ class AIInterviewService:
         interview.status = AIInterviewStatus.PUBLISHED
         interview.version = (interview.version or 1) + 1
         interview.updated_at = datetime.utcnow()
+
+        # Auto-delete other draft configs for the same JD
+        if interview.jd_id:
+            other_drafts = await self.db.execute(
+                select(AIInterviewSession).where(
+                    and_(
+                        AIInterviewSession.tenant_id == tenant_id,
+                        AIInterviewSession.jd_id == interview.jd_id,
+                        AIInterviewSession.config_id.is_(None),
+                        AIInterviewSession.status == AIInterviewStatus.DRAFT,
+                        AIInterviewSession.id != interview_id,
+                    )
+                )
+            )
+            drafts_to_delete = other_drafts.scalars().all()
+            for draft in drafts_to_delete:
+                await self.db.delete(draft)
+            if drafts_to_delete:
+                logger.info(
+                    f"[AI-Interview] Auto-deleted {len(drafts_to_delete)} duplicate "
+                    f"draft config(s) for JD '{interview.jd_title}' on publish"
+                )
+
         await self.db.commit()
 
         await self._create_version_history(interview, None, "Config published")
