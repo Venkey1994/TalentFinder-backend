@@ -323,9 +323,9 @@ async def get_audit_log(
     from app.models.user import User
     user = None
     if log.user_id:
-        user_query = select(User).where(User.id == log.user_id)
+        user_query = select(User.id, User.full_name).where(User.id == log.user_id)
         user_result = await db.execute(user_query)
-        user = user_result.scalar_one_or_none()
+        user = user_result.one_or_none()
 
     return AuditLogResponse(
         id=str(log.id),

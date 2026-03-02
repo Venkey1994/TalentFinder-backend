@@ -83,6 +83,8 @@ class UserCreate(BaseModel):
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: bool = True
     can_view_support: bool = True
+    # Teams
+    can_view_teams: bool = False
     must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
     @field_validator('email', mode='before')
@@ -218,6 +220,8 @@ class UserUpdate(BaseModel):
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: Optional[bool] = None
     can_view_support: Optional[bool] = None
+    # Teams
+    can_view_teams: Optional[bool] = None
 
     @field_validator('role', mode='before')
     @classmethod

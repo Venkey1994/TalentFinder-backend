@@ -159,6 +159,9 @@ class PermissionsResponse(BaseModel):
     can_manage_branding: Optional[bool] = False
     can_manage_security_settings: Optional[bool] = False
 
+    # Teams
+    can_view_teams: Optional[bool] = False
+
 
 class UserResponse(BaseModel):
     id: UUID

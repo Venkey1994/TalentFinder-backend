@@ -727,7 +727,7 @@ async def get_current_user(
             id=tenant.id,
             tenant_id=tenant.id,
             email=tenant.admin_email,
-            name=tenant.admin_name or tenant.name,
+            name=tenant.admin_name,
             role="tenant_admin",
             is_tenant_admin=True,
             # Legacy permissions - tenant admin has all
@@ -922,8 +922,8 @@ async def get_current_user(
         # print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
         # print(f"{'='*80}\n")
 
-        # Determine if user is tenant_admin (gets full access)
-        is_tenant_admin = (role_str == "tenant_admin")
+        # Determine if user is tenant_admin (gets full access); 'admin' is a legacy alias
+        is_tenant_admin = role_str in ("tenant_admin", "admin")
 
         # For tenant_admin: ALL permissions = True (bypass RBAC)
         # For other roles: Read permissions from database columns (RBAC-controlled)
