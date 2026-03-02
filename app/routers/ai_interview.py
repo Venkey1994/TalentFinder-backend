@@ -2,11 +2,13 @@
 AI Interview Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import FileResponse, Response as RawResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from uuid import UUID
 import logging
 import math
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +294,63 @@ async def get_interview(
         raise HTTPException(status_code=404, detail="Interview not found")
     user_names = await _resolve_user_names(db, [interview.created_by] if interview.created_by else [])
     return _enrich_config(interview, user_names)
+
+
+@router.get("/{interview_id}/recording")
+async def get_interview_recording(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Stream the interview recording (WebM video)."""
+    from app.config import settings
+    from app.utils.storage_helper import get_storage_helper
+
+    service = AIInterviewService(db)
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    if not interview.recording_file_path:
+        raise HTTPException(status_code=404, detail="No recording available")
+
+    file_path = interview.recording_file_path
+
+    # MinIO / S3 path
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type="video/webm",
+            headers={
+                "Content-Disposition": "inline",
+                "Content-Type": "video/webm",
+                "Accept-Ranges": "bytes",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    # Local filesystem — build absolute path if needed
+    if not os.path.isabs(file_path):
+        file_path = os.path.join(settings.UPLOAD_DIR, file_path)
+
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Recording file not found on disk")
+
+    file_size = os.path.getsize(file_path)
+
+    return FileResponse(
+        file_path,
+        media_type="video/webm",
+        headers={
+            "Content-Disposition": "inline",
+            "Content-Type": "video/webm",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 
 @router.put("/{interview_id}", response_model=AIInterviewResponse)

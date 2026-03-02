@@ -29,6 +29,8 @@ google-genai>=1.0.0
 #sentence-transformers==2.7.0
 #numpy==1.26.3
 agno>=2.0.0
+langchain-groq>=0.3.0
+langgraph>=0.2.0
 pypdf>=4.0.0
 
 # File Processing
@@ -92,6 +94,8 @@ numpy>=1.26.3
 sentence-transformers==2.7.0
 numpy==1.26.3
 agno>=2.0.0
+langchain-groq>=0.3.0
+langgraph>=0.2.0
 pypdf>=4.0.0
 
 # File Processing
@@ -114,6 +118,9 @@ user-agents==2.2.0
 pytest==7.4.4
 pytest-asyncio==0.23.3
 olefile>=0.46
+
+# Noise Suppression
+deepfilternet>=0.5
 
 # S3 Object Storage
 minio==7.2.9

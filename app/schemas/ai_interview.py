@@ -14,17 +14,20 @@ _VALID_STATUSES = {
 }
 
 _VALID_ROUND_TYPES = {
-    "hr", "technical", "behavioral", "culture_fit", "leadership", "problem_solving",
+    "hr", "technical", "behavioral", "culture_fit", "leadership",
+    "problem_solving", "must_have_skills", "nice_to_have_skills",
 }
 
 
 class AIInterviewRoundConfig(BaseModel):
-    type: str = Field(..., description="Round type: hr, technical, behavioral, culture_fit, leadership, problem_solving")
+    type: str = Field(..., description="Round type: hr, must_have_skills, nice_to_have_skills, behavioral, culture_fit, leadership, problem_solving (technical kept for backward compat)")
     percentage: int = Field(ge=0, le=100)
     duration_minutes: int = Field(ge=0, le=60)
     topics: List[str] = []
+    topic_weights: Optional[dict] = None  # Optional: {topic_name: weight_percentage}
     enabled: bool = True
     order: int = 1
+    # Deprecated: kept for backward compat with old "technical" round configs only
     must_have_percentage: Optional[int] = Field(None, ge=0, le=100)
     nice_to_have_percentage: Optional[int] = Field(None, ge=0, le=100)
 

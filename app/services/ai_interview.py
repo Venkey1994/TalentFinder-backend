@@ -29,6 +29,66 @@ class AIInterviewService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    @staticmethod
+    def _migrate_legacy_rounds(rounds_config: list) -> list:
+        """Convert old 'technical' rounds with sub-percentages to separate
+        'must_have_skills' + 'nice_to_have_skills' rounds at read-time.
+        Does NOT modify the DB — purely an in-memory transformation."""
+        if not rounds_config:
+            return rounds_config
+
+        migrated = []
+        for r in rounds_config:
+            if r.get("type") != "technical":
+                migrated.append(r)
+                continue
+
+            mh_pct = r.get("must_have_percentage")
+            nth_pct = r.get("nice_to_have_percentage")
+
+            # Only migrate if sub-percentages are present
+            if mh_pct is None and nth_pct is None:
+                migrated.append(r)
+                continue
+
+            base_order = r.get("order", 1)
+            topics = r.get("topics") or []
+            enabled = r.get("enabled", True)
+            total_duration = r.get("duration_minutes", 0)
+            total_pct = r.get("percentage", 0)
+
+            # Must-Have Skills round
+            mh_pct = mh_pct or 0
+            nth_pct = nth_pct or 0
+
+            if mh_pct > 0:
+                mh_duration = round(mh_pct * total_duration / total_pct) if total_pct else 0
+                migrated.append({
+                    "type": "must_have_skills",
+                    "percentage": mh_pct,
+                    "duration_minutes": mh_duration,
+                    "topics": list(topics),
+                    "enabled": enabled,
+                    "order": base_order,
+                })
+
+            if nth_pct > 0:
+                nth_duration = round(nth_pct * total_duration / total_pct) if total_pct else 0
+                migrated.append({
+                    "type": "nice_to_have_skills",
+                    "percentage": nth_pct,
+                    "duration_minutes": nth_duration,
+                    "topics": [],
+                    "enabled": enabled,
+                    "order": base_order + 1,
+                })
+
+            # If both were 0, keep the original technical round
+            if mh_pct == 0 and nth_pct == 0:
+                migrated.append(r)
+
+        return migrated
+
     async def _ensure_tables(self):
         """Ensure AI interview tables exist in the current schema (cached per schema)."""
         global _tables_ensured
@@ -287,7 +347,10 @@ class AIInterviewService:
                 )
             )
         )
-        return result.scalar_one_or_none()
+        session = result.scalar_one_or_none()
+        if session and session.rounds_config:
+            session.rounds_config = self._migrate_legacy_rounds(session.rounds_config)
+        return session
 
     async def create(
         self,
@@ -374,20 +437,14 @@ class AIInterviewService:
                             f"Enabled round percentages must total 100%. Current total: {total_pct}%"
                         )
 
-                # Validate technical round sub-percentages
-                for r in enabled_rounds:
-                    if r.get("type") == "technical":
-                        mh = r.get("must_have_percentage")
-                        nth = r.get("nice_to_have_percentage")
-                        if mh is not None and nth is not None:
-                            if mh + nth != r.get("percentage", 0):
-                                raise ValueError(
-                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
-                                    f"the round total ({r.get('percentage', 0)}%)"
-                                )
-
-            # Calculate totals from rounds
-            duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
+            # Use the explicitly configured duration (from data payload) rather
+            # than summing individually-rounded per-round durations, which can
+            # exceed the total due to rounding accumulation (e.g., 31 instead of 30).
+            configured_duration = data.get("duration_minutes")
+            if configured_duration:
+                duration_minutes = configured_duration
+            else:
+                duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
             # Proportional question count based on percentage (min 2 per round)
             total_questions = sum(max(2, round(r.get("percentage", 0) / 10)) for r in enabled_rounds)
 
@@ -534,7 +591,10 @@ class AIInterviewService:
                 AIInterviewSession.interview_token == interview_token
             )
         )
-        return result.scalar_one_or_none()
+        session = result.scalar_one_or_none()
+        if session and session.rounds_config:
+            session.rounds_config = self._migrate_legacy_rounds(session.rounds_config)
+        return session
 
     async def record_consent(
         self,
@@ -578,7 +638,12 @@ class AIInterviewService:
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
         passed_values = ("granted", "stable", "ready", "good", "normal")
-        failed_checks = {k: v for k, v in check_data.items() if v not in passed_values}
+        # Only check status fields (strings), skip metric fields (numbers, None, etc.)
+        status_fields = ("camera", "microphone", "network", "ai_engine", "lighting", "noise")
+        failed_checks = {
+            k: v for k, v in check_data.items()
+            if k in status_fields and v not in passed_values
+        }
         all_passed = len(failed_checks) == 0
 
         if all_passed:
@@ -606,18 +671,23 @@ class AIInterviewService:
             logger.warning(f"[START-INTERVIEW] Interview not found: {interview_id}")
             return None
 
-        if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+        # Allow resuming an already in-progress interview
+        if interview.status == AIInterviewStatus.IN_PROGRESS:
+            logger.info(f"[START-INTERVIEW] Interview {interview_id} already in progress, returning as-is")
+            return interview
+
+        # Block only terminal states
+        terminal_states = (
+            AIInterviewStatus.COMPLETED,
+            AIInterviewStatus.CANCELLED,
+            AIInterviewStatus.EXPIRED,
+            AIInterviewStatus.ARCHIVED,
+        )
+        if interview.status in terminal_states:
             logger.warning(
-                f"[START-INTERVIEW] Interview {interview_id} in wrong state: {interview.status.value} "
-                f"(expected: system_check)"
+                f"[START-INTERVIEW] Interview {interview_id} in terminal state: {interview.status.value}"
             )
             raise ValueError(f"Cannot start interview: interview is in '{interview.status.value}' state")
-        if not interview.system_check_passed:
-            logger.warning(
-                f"[START-INTERVIEW] Interview {interview_id} — system check not passed. "
-                f"Check results: {interview.system_check_results}"
-            )
-            raise ValueError("Cannot start interview: system check has not passed")
 
         interview.status = AIInterviewStatus.IN_PROGRESS
         interview.started_at = tz_now()
@@ -638,6 +708,8 @@ class AIInterviewService:
         if not interview:
             return None
 
+        if interview.status == AIInterviewStatus.COMPLETED:
+            return interview  # Already completed — idempotent
         if interview.status != AIInterviewStatus.IN_PROGRESS:
             raise ValueError(f"Cannot complete interview: interview is in '{interview.status.value}' state")
 
@@ -714,8 +786,16 @@ class AIInterviewService:
         nice_to_have = jd.nice_to_have_skills or []
         description = jd.description or ""
 
-        if round_type == "technical":
-            # Use must_have + nice_to_have skills directly
+        if round_type == "must_have_skills":
+            # Return JD's must_have_skills directly
+            suggested = list(must_have)
+            source = "jd_skills" if must_have else "generic"
+        elif round_type == "nice_to_have_skills":
+            # Return JD's nice_to_have_skills directly
+            suggested = list(nice_to_have)
+            source = "jd_skills" if nice_to_have else "generic"
+        elif round_type == "technical":
+            # Use must_have + nice_to_have skills directly (legacy)
             suggested = list(must_have) + list(nice_to_have)
             source = "jd_skills"
         elif round_type == "hr":
@@ -768,11 +848,13 @@ class AIInterviewService:
 
     async def _next_display_id(self, tenant_id: UUID) -> str:
         """Generate the next sequential display ID (AI-001, AI-002, ...) for a tenant."""
+        # Count published configs (those that have or will have a display_id)
         result = await self.db.execute(
             select(func.count()).where(
                 and_(
                     AIInterviewSession.tenant_id == tenant_id,
-                    AIInterviewSession.display_id.isnot(None),
+                    AIInterviewSession.config_id.is_(None),
+                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
                 )
             )
         )
@@ -819,25 +901,36 @@ class AIInterviewService:
                 if total_pct != 100:
                     raise ValueError(f"Enabled round percentages must total 100%. Current: {total_pct}%")
 
-                # Validate technical round sub-percentages
-                for r in enabled_rounds:
-                    if r.get("type") == "technical":
-                        mh = r.get("must_have_percentage")
-                        nth = r.get("nice_to_have_percentage")
-                        if mh is not None and nth is not None:
-                            if mh + nth != r.get("percentage", 0):
-                                raise ValueError(
-                                    f"Technical round sub-percentages ({mh}% + {nth}%) must equal "
-                                    f"the round total ({r.get('percentage', 0)}%)"
-                                )
-
         # Assign sequential display_id if not already set
         if not interview.display_id:
             interview.display_id = await self._next_display_id(tenant_id)
 
         interview.status = AIInterviewStatus.PUBLISHED
         interview.version = (interview.version or 1) + 1
-        interview.updated_at = tz_now()
+        interview.updated_at = datetime.utcnow()
+
+        # Auto-delete other draft configs for the same JD
+        if interview.jd_id:
+            other_drafts = await self.db.execute(
+                select(AIInterviewSession).where(
+                    and_(
+                        AIInterviewSession.tenant_id == tenant_id,
+                        AIInterviewSession.jd_id == interview.jd_id,
+                        AIInterviewSession.config_id.is_(None),
+                        AIInterviewSession.status == AIInterviewStatus.DRAFT,
+                        AIInterviewSession.id != interview_id,
+                    )
+                )
+            )
+            drafts_to_delete = other_drafts.scalars().all()
+            for draft in drafts_to_delete:
+                await self.db.delete(draft)
+            if drafts_to_delete:
+                logger.info(
+                    f"[AI-Interview] Auto-deleted {len(drafts_to_delete)} duplicate "
+                    f"draft config(s) for JD '{interview.jd_title}' on publish"
+                )
+
         await self.db.commit()
 
         await self._create_version_history(interview, None, "Config published")
@@ -880,7 +973,47 @@ class AIInterviewService:
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
-        configs = result.scalars().all()
+        configs = list(result.scalars().all())
+
+        # Backfill: assign display_id to published configs that don't have one
+        # Must process oldest-first so IDs follow creation order (AI-001 = oldest)
+        needs_commit = False
+        unassigned = [c for c in configs if c.status == AIInterviewStatus.PUBLISHED and not getattr(c, 'display_id', None)]
+        if unassigned:
+            # Fetch ALL published configs ordered by created_at ASC, reassign sequentially
+            all_published_result = await self.db.execute(
+                select(AIInterviewSession).where(
+                    and_(
+                        AIInterviewSession.tenant_id == tenant_id,
+                        AIInterviewSession.config_id.is_(None),
+                        AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                    )
+                ).order_by(AIInterviewSession.created_at.asc())  # oldest first
+            )
+            all_published = list(all_published_result.scalars().all())
+            for idx, config in enumerate(all_published):
+                correct_id = f"AI-{idx + 1:03d}"
+                if getattr(config, 'display_id', None) != correct_id:
+                    config.display_id = correct_id
+                    needs_commit = True
+
+        # Backfill jd_version if missing
+        for config in configs:
+            if config.jd_id and not getattr(config, 'jd_version', None):
+                try:
+                    from app.models.job_description import JobDescription
+                    jd_result = await self.db.execute(
+                        select(JobDescription.current_version).where(JobDescription.id == config.jd_id)
+                    )
+                    jd_ver = jd_result.scalar_one_or_none()
+                    if jd_ver:
+                        config.jd_version = jd_ver
+                        needs_commit = True
+                except Exception:
+                    pass
+        if needs_commit:
+            await self.db.commit()
+
         return configs, total
 
     async def get_config_stats(self, tenant_id: UUID) -> Dict[str, Any]:
@@ -1111,6 +1244,7 @@ class AIInterviewService:
                 "nice_to_have_skills": jd.nice_to_have_skills or [],
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
+                "education_requirements": getattr(jd, 'education_requirements', None) or {},
                 "coding_required": getattr(jd, 'coding_required', False) or False,
                 "created_at": jd.created_at.isoformat() if jd.created_at else None,
                 "published_at": jd.published_at.isoformat() if getattr(jd, 'published_at', None) else None,

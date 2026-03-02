@@ -43,6 +43,7 @@ class OpenAIASR:
         self.language = language
         self.client = None
         self._loaded = False
+        self.noise_filter = None  # Set by pipeline when noise suppression is enabled
 
         self._audio_buffer = np.array([], dtype=np.float32)
 
@@ -139,7 +140,15 @@ class OpenAIASR:
             audio = self._bytes_to_array(audio_bytes)
             self._audio_buffer = np.concatenate([self._audio_buffer, audio])
 
-        text = await self._transcribe_audio(self._audio_buffer)
+        # Denoise before transcription if noise filter is available
+        buffer_to_transcribe = self._audio_buffer
+        if self.noise_filter and self.noise_filter._loaded:
+            print(f"ASR: Denoising {len(buffer_to_transcribe)/self.sample_rate:.2f}s of audio...")
+            buffer_to_transcribe = await self.noise_filter.denoise_async(
+                buffer_to_transcribe, self.sample_rate
+            )
+
+        text = await self._transcribe_audio(buffer_to_transcribe)
 
         self._audio_buffer = np.array([], dtype=np.float32)
 

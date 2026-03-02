@@ -474,6 +474,7 @@ def get_tenant_models():
     from app.models.user import User, UserSession
     from app.models.tenant_user import TenantUser  # Note: TenantUserRole is an Enum, not a model
     from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
+    from app.models.ai_interview import AIInterviewSession, AIInterviewInvitation, AIInterviewVersionHistory, AIInterviewSettings
     from app.models.agreement import TenantAgreementLog, AgreementAuditLog, AgreementVersion
     from app.models.consent import CandidateConsentLog, ConsentAuditLog
     from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
@@ -518,6 +519,12 @@ def get_tenant_models():
         # AI Talent Match
         AITalentMatchSession,
         AITalentMatchResult,
+
+        # AI Interview
+        AIInterviewSession,
+        AIInterviewInvitation,
+        AIInterviewVersionHistory,
+        AIInterviewSettings,
 
         # Assessments
         Assessment,

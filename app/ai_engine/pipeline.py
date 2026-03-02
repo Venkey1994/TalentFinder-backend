@@ -2,7 +2,7 @@
 
 from typing import Optional, Any
 
-from app.ai_engine.models.agno_agent import AgnoInterviewAgent
+from app.ai_engine.models.deep_agent import DeepInterviewAgent
 
 
 class StreamingPipeline:
@@ -16,8 +16,9 @@ class StreamingPipeline:
     def __init__(self, settings):
         self.settings = settings
         self.asr: Optional[Any] = None
-        self.llm: Optional[AgnoInterviewAgent] = None
+        self.llm: Optional[DeepInterviewAgent] = None
         self.tts: Optional[Any] = None
+        self.noise_filter: Optional[Any] = None
         self._initialized = False
 
     async def initialize(self) -> None:
@@ -50,14 +51,29 @@ class StreamingPipeline:
         )
         await self.tts.load()
 
-        # Initialize LLM client (Agno Agent)
-        print(f"Initializing Agno Agent: {self.settings.AI_LLM_MODEL_GROQ}")
-        self.llm = AgnoInterviewAgent(
-            groq_api_key=self.settings.GROQ_API_KEY,
-            model_id=self.settings.AI_LLM_MODEL_GROQ,
+        # Initialize LLM client (DeepAgent — OpenAI gpt-4o-mini)
+        print(f"Initializing DeepAgent: {self.settings.AI_LLM_MODEL_OPENAI}")
+        self.llm = DeepInterviewAgent(
+            openai_api_key=self.settings.OPENAI_API_KEY,
+            model_id=self.settings.AI_LLM_MODEL_OPENAI,
             max_tokens=self.settings.AI_LLM_MAX_TOKENS,
             temperature=self.settings.AI_LLM_TEMPERATURE,
         )
+
+        # Initialize Noise Filter (DeepFilterNet) — optional, non-fatal
+        if getattr(self.settings, 'AI_NOISE_SUPPRESSION_ENABLED', False):
+            try:
+                from app.ai_engine.models.noise_filter import DeepFilterNoise
+                print("Loading DeepFilterNet noise suppression...")
+                self.noise_filter = DeepFilterNoise(sample_rate=self.settings.AI_ASR_SAMPLE_RATE)
+                await self.noise_filter.load()
+                if self.noise_filter._loaded:
+                    self.asr.noise_filter = self.noise_filter
+                else:
+                    self.noise_filter = None
+            except Exception as e:
+                print(f"[Pipeline] Noise suppression unavailable: {e}")
+                self.noise_filter = None
 
         self._initialized = True
         print("AI Interview pipeline ready!")
@@ -66,6 +82,8 @@ class StreamingPipeline:
         """Cleanup and release resources."""
         print("Shutting down AI Interview pipeline...")
 
+        if self.noise_filter:
+            await self.noise_filter.unload()
         if self.asr:
             await self.asr.unload()
         if self.tts:

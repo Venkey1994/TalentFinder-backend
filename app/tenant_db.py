@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 17  # Bumped to 17 for candidate_seq_no and candidate_display_id columns
+SCHEMA_VERSION = 18  # Bumped to 18 for AI Interview tables (ai_interview_sessions, invitations, etc.)
 
 
 class TenantDatabaseManager:

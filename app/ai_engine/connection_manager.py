@@ -8,7 +8,16 @@ from collections import deque
 from datetime import datetime
 from app.utils.tz import tz_now
 
-from app.ai_engine.prompts import build_time_message
+from app.ai_engine.prompts import (
+    build_time_message,
+    build_evaluator_summary_context,
+    build_sentiment_summary_context,
+    build_round_start_message,
+    build_round_transition_message,
+    build_round_warning_message,
+    build_all_rounds_complete_message,
+    ROUND_DISPLAY_NAMES,
+)
 
 
 @dataclass
@@ -72,13 +81,41 @@ class InterviewSession:
     rounds_config: List[Dict] = field(default_factory=list)
 
     # Time milestone tracking — system sends these to agent during interview
-    _last_progress_minutes: int = 0       # Last progress message sent at N minutes
+    _warned_15min: bool = False
     _warned_5min: bool = False
-    _warned_2min: bool = False
+    _warned_3min: bool = False
     _time_up_sent: bool = False
+
+    # Round-level time tracking — backend tracks per-round budgets and signals
+    _greeting_delivered: bool = False
+    _first_user_response_received: bool = False
+    current_round_index: int = -1          # -1 = greeting phase
+    round_start_time: Optional[datetime] = None
+    round_question_count: int = 0
+    round_budgets: List[Dict] = field(default_factory=list)
+    _warned_round_2min: bool = False
+    _all_rounds_completed: bool = False
 
     # Evaluation scores (populated after interview ends)
     evaluations: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Evaluator state (per-turn background evaluator)
+    evaluator_results: List[Dict] = field(default_factory=list)
+    topics_covered: List[str] = field(default_factory=list)
+    last_context_injection_at_question: int = 0
+
+    # Sentiment state (per-turn background sentiment analyzer)
+    sentiment_results: List[Dict] = field(default_factory=list)
+    last_sentiment_injection_at_question: int = 0
+
+    # Proctoring state
+    proctoring_alerts: List[Dict] = field(default_factory=list)
+    high_severity_count: int = 0
+    MAX_HIGH_SEVERITY_VIOLATIONS: int = 5
+
+    # Silence tracking
+    last_audio_end_time: Optional[float] = None
+    silence_nudge_sent: bool = False
 
     def add_user_message(self, content: str) -> None:
         """Add a user message to conversation history."""
@@ -89,14 +126,24 @@ class InterviewSession:
         })
 
     def add_assistant_message(self, content: str) -> None:
-        """Add an assistant message to conversation history."""
+        """Add an assistant message to conversation history.
+
+        First assistant message = greeting (does not count as a question).
+        Subsequent messages increment both question_count and round_question_count.
+        """
         self.conversation_history.append({
             "role": "assistant",
             "content": content,
             "timestamp": tz_now().isoformat(),
         })
         self.current_question = content
-        self.question_count += 1
+
+        if not self._greeting_delivered:
+            # First assistant message is the greeting — don't count it
+            self._greeting_delivered = True
+        else:
+            self.question_count += 1
+            self.round_question_count += 1
 
     def add_system_message(self, content: str) -> None:
         """Add a system time message to conversation history.
@@ -154,27 +201,355 @@ class InterviewSession:
             self._time_up_sent = True
             return build_time_message("time_up")
 
-        # Priority 2: 2-minute warning
-        if remaining <= 2 and not self._warned_2min:
-            self._warned_2min = True
-            return build_time_message("warning_2min")
+        # Priority 2: 3-minute warning
+        if remaining <= 3 and not self._warned_3min:
+            self._warned_3min = True
+            return build_time_message("warning_3min")
 
         # Priority 3: 5-minute warning
         if remaining <= 5 and not self._warned_5min:
             self._warned_5min = True
             return build_time_message("warning_5min")
 
-        # Priority 4: Progress update every 10 minutes
-        elapsed_int = int(elapsed)
-        if elapsed_int >= 10 and elapsed_int // 10 > self._last_progress_minutes // 10:
-            self._last_progress_minutes = elapsed_int
-            return build_time_message(
-                "progress",
-                elapsed=elapsed_int,
-                total=self.max_duration_minutes,
+        # Priority 4: 15-minute warning
+        if remaining <= 15 and not self._warned_15min:
+            self._warned_15min = True
+            return build_time_message("warning_15min")
+
+        return None
+
+    def get_remaining_minutes(self) -> int:
+        """Get remaining interview time in whole minutes."""
+        elapsed = self.get_elapsed_minutes()
+        return max(0, int(self.max_duration_minutes - elapsed))
+
+    # ── Round tracking methods ──
+
+    def initialize_round_budgets(self) -> None:
+        """Initialize per-round budgets from enabled rounds config.
+
+        Called once after session creation. Calculates planned questions
+        per round (~1.5 min per Q+A cycle).
+        """
+        enabled_rounds = self.get_enabled_rounds()
+        if not enabled_rounds:
+            return
+
+        jd_data_fallback = {
+            "must_have_skills": self.jd_skills or [],
+        }
+
+        for i, r in enumerate(enabled_rounds):
+            raw_type = r.get("type", "general")
+            duration = r.get("duration_minutes", 0)
+            planned_questions = max(1, int(duration / 1.5))
+            display_name = ROUND_DISPLAY_NAMES.get(
+                raw_type, raw_type.replace("_", " ").title()
+            )
+
+            # Get skills info
+            jd_skills = r.get("jd_skills") or []
+            custom_skills = r.get("custom_skills") or []
+
+            # Fallback: use session-level JD skills for skill rounds
+            if not jd_skills and not custom_skills:
+                if raw_type == "must_have_skills":
+                    jd_skills = self.jd_skills or []
+                elif raw_type == "nice_to_have_skills":
+                    jd_skills = []  # would need nice-to-have from session
+
+            # HR round topics
+            topics = r.get("topics") or []
+            if raw_type == "hr" and not topics:
+                topics = [
+                    "Self-introduction & background",
+                    "Why this role",
+                    "Strengths & weaknesses",
+                ]
+
+            self.round_budgets.append({
+                "round_index": i,
+                "type": raw_type,
+                "display_name": display_name,
+                "budget_minutes": duration,
+                "effective_budget_minutes": float(duration),
+                "planned_questions": planned_questions,
+                "percentage": r.get("percentage", 0),
+                "jd_skills": jd_skills,
+                "custom_skills": custom_skills,
+                "topics": topics,
+                "completed": False,
+                "actual_duration_minutes": 0,
+                "actual_questions_asked": 0,
+            })
+
+        print(
+            f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
+            + ", ".join(
+                f"{b['display_name']}({b['budget_minutes']}min, ~{b['planned_questions']}Q)"
+                for b in self.round_budgets
+            )
+        )
+
+    def on_user_message_received(self) -> Optional[str]:
+        """Handle user message for round tracking.
+
+        On first user response after greeting: starts the HR round
+        and returns a round start message.
+        All subsequent calls return None.
+        """
+        if not self._greeting_delivered:
+            return None
+
+        if self._first_user_response_received:
+            return None
+
+        self._first_user_response_received = True
+
+        if not self.round_budgets:
+            return None
+
+        # Start first round
+        self.current_round_index = 0
+        self.round_start_time = datetime.utcnow()
+        self.round_question_count = 0
+        self._warned_round_2min = False
+
+        budget = self.round_budgets[0]
+        msg = build_round_start_message(
+            round_name=budget["display_name"],
+            budget_minutes=budget["effective_budget_minutes"],
+            planned_questions=budget["planned_questions"],
+            areas=budget.get("topics") or [],
+            jd_skills=budget.get("jd_skills") or [],
+            custom_skills=budget.get("custom_skills") or [],
+        )
+        print(f"[Rounds] Started round 0: {budget['display_name']}")
+        return msg
+
+    def check_round_milestones(self) -> Optional[str]:
+        """Check if a round transition or warning should fire.
+
+        Called each turn after the user message. Returns a [SYSTEM]
+        message string or None.
+
+        Logic:
+        1. If round_question_count >= planned_questions OR round time exhausted
+           → transition to next round
+        2. Else if <= 2 min remaining and not warned → 2-min warning
+        3. Else → None
+        """
+        if self.current_round_index < 0 or self._all_rounds_completed:
+            return None
+
+        if not self.round_budgets or self.current_round_index >= len(self.round_budgets):
+            return None
+
+        current = self.round_budgets[self.current_round_index]
+
+        # Calculate elapsed time in this round
+        if self.round_start_time:
+            elapsed = (datetime.utcnow() - self.round_start_time).total_seconds() / 60.0
+        else:
+            elapsed = 0
+
+        round_remaining = current["effective_budget_minutes"] - elapsed
+
+        # Check if round should transition (questions done OR time exhausted)
+        if self.round_question_count >= current["planned_questions"] or round_remaining <= 0:
+            return self._transition_to_next_round()
+
+        # Check 2-minute warning
+        if round_remaining <= 2 and not self._warned_round_2min:
+            self._warned_round_2min = True
+            print(
+                f"[Rounds] 2-min warning for {current['display_name']} "
+                f"({round(round_remaining, 1)} min left)"
+            )
+            return build_round_warning_message(
+                round_name=current["display_name"],
+                remaining_minutes=round(round_remaining, 1),
             )
 
         return None
+
+    def _transition_to_next_round(self) -> str:
+        """Transition from current round to next, redistributing saved time.
+
+        Returns a [SYSTEM] transition or all-rounds-complete message.
+        """
+        current = self.round_budgets[self.current_round_index]
+
+        # Record actual duration and questions
+        if self.round_start_time:
+            actual_duration = (datetime.utcnow() - self.round_start_time).total_seconds() / 60.0
+        else:
+            actual_duration = 0
+
+        current["completed"] = True
+        current["actual_duration_minutes"] = round(actual_duration, 2)
+        current["actual_questions_asked"] = self.round_question_count
+
+        # Calculate saved time
+        saved_time = max(0, current["effective_budget_minutes"] - actual_duration)
+
+        print(
+            f"[Rounds] Completed {current['display_name']}: "
+            f"{actual_duration:.1f}min actual vs {current['effective_budget_minutes']:.1f}min budget, "
+            f"{self.round_question_count}Q asked, {saved_time:.1f}min saved"
+        )
+
+        # Find remaining (uncompleted) rounds after current
+        remaining_rounds = [
+            b for b in self.round_budgets
+            if not b["completed"] and b["round_index"] > self.current_round_index
+        ]
+
+        if not remaining_rounds:
+            # All rounds done
+            self._all_rounds_completed = True
+            overall_remaining = self.max_duration_minutes - self.get_elapsed_minutes()
+            print(f"[Rounds] All rounds complete. {overall_remaining:.1f}min remaining overall")
+            return build_all_rounds_complete_message(round(max(0, overall_remaining), 1))
+
+        # Redistribute saved time equally to remaining rounds
+        bonus_per_round = 0.0
+        if saved_time > 0:
+            bonus_per_round = saved_time / len(remaining_rounds)
+            for rb in remaining_rounds:
+                rb["effective_budget_minutes"] += bonus_per_round
+                rb["planned_questions"] = max(1, int(rb["effective_budget_minutes"] / 1.5))
+
+        # Move to next round
+        next_budget = remaining_rounds[0]
+        self.current_round_index = next_budget["round_index"]
+        self.round_start_time = datetime.utcnow()
+        self.round_question_count = 0
+        self._warned_round_2min = False
+
+        print(
+            f"[Rounds] Started round {self.current_round_index}: {next_budget['display_name']} "
+            f"({next_budget['effective_budget_minutes']:.1f}min, ~{next_budget['planned_questions']}Q"
+            f"{f', +{bonus_per_round:.1f}min bonus' if bonus_per_round > 0 else ''})"
+        )
+
+        return build_round_transition_message(
+            completed_round_name=current["display_name"],
+            next_round_name=next_budget["display_name"],
+            next_budget_minutes=round(next_budget["effective_budget_minutes"], 1),
+            next_planned_questions=next_budget["planned_questions"],
+            next_areas=next_budget.get("topics") or [],
+            jd_skills=next_budget.get("jd_skills") or [],
+            custom_skills=next_budget.get("custom_skills") or [],
+            bonus_minutes=round(bonus_per_round, 1) if bonus_per_round > 0 else 0,
+        )
+
+    # ── Evaluator helpers ──
+
+    def add_evaluator_result(self, result: Dict) -> None:
+        """Add a per-turn evaluator result. Thread-safe via append."""
+        self.evaluator_results.append(result)
+        topic = result.get("topic", "")
+        if topic and topic not in self.topics_covered:
+            self.topics_covered.append(topic)
+
+    def should_inject_evaluator_context(self) -> bool:
+        """True every 3 questions since last injection."""
+        if not self.evaluator_results:
+            return False
+        questions_since = self.question_count - self.last_context_injection_at_question
+        return questions_since >= 3
+
+    def get_evaluator_summary(self) -> str:
+        """Build evaluator summary string for injection into Linda's conversation."""
+        self.last_context_injection_at_question = self.question_count
+        return build_evaluator_summary_context(
+            self.evaluator_results,
+            self.question_count,
+        )
+
+    # ── Sentiment helpers ──
+
+    def add_sentiment_result(self, result: Dict) -> None:
+        """Add a per-turn sentiment result. Thread-safe via append."""
+        result["turn_number"] = self.question_count
+        self.sentiment_results.append(result)
+
+    def get_latest_sentiment(self) -> Optional[Dict]:
+        """Get the most recent sentiment result, or None."""
+        return self.sentiment_results[-1] if self.sentiment_results else None
+
+    def should_inject_sentiment_context(self) -> bool:
+        """True every 3 questions since last sentiment injection."""
+        if not self.sentiment_results:
+            return False
+        questions_since = self.question_count - self.last_sentiment_injection_at_question
+        return questions_since >= 3
+
+    def get_sentiment_summary(self) -> str:
+        """Build sentiment summary string for injection into Linda's conversation."""
+        self.last_sentiment_injection_at_question = self.question_count
+        return build_sentiment_summary_context(
+            self.sentiment_results,
+            self.question_count,
+        )
+
+    def get_sentiment_timeline(self) -> List[Dict]:
+        """Build sentiment timeline for final evaluation storage."""
+        return [
+            {
+                "turn": r.get("turn_number", i + 1),
+                "confidence": r.get("confidence", 3),
+                "nervousness": r.get("nervousness", 3),
+                "engagement": r.get("engagement", 3),
+                "dominant_emotion": r.get("dominant_emotion", "neutral"),
+                "brief_note": r.get("brief_note", ""),
+            }
+            for i, r in enumerate(self.sentiment_results)
+        ]
+
+    def get_sentiment_averages(self) -> Dict:
+        """Calculate average sentiment scores across the interview."""
+        if not self.sentiment_results:
+            return {}
+        n = len(self.sentiment_results)
+        return {
+            "avg_confidence": round(sum(r.get("confidence", 3) for r in self.sentiment_results) / n, 2),
+            "avg_nervousness": round(sum(r.get("nervousness", 3) for r in self.sentiment_results) / n, 2),
+            "avg_engagement": round(sum(r.get("engagement", 3) for r in self.sentiment_results) / n, 2),
+            "total_turns_analyzed": n,
+        }
+
+    # ── Proctoring helpers ──
+
+    def add_proctoring_alert(self, alert: Dict) -> Optional[str]:
+        """Record a proctoring alert. Returns [SYSTEM] message for medium/high severity."""
+        self.proctoring_alerts.append(alert)
+        severity = alert.get("severity", "low")
+
+        if severity == "high":
+            self.high_severity_count += 1
+
+        if severity in ("medium", "high"):
+            alert_type = alert.get("alert_type", "suspicious activity")
+            duration = alert.get("duration_seconds")
+            alert_text = f"Proctoring alert: {alert_type} detected"
+            if duration:
+                alert_text += f" (duration: {duration}s)"
+            return build_time_message("proctor_alert", alert_text=alert_text)
+
+        return None
+
+    def should_auto_terminate(self) -> bool:
+        """True when high-severity violations exceed threshold."""
+        return self.high_severity_count >= self.MAX_HIGH_SEVERITY_VIOLATIONS
+
+    # ── Silence helpers ──
+
+    def reset_silence_state(self) -> None:
+        """Clear silence flags for next question."""
+        self.last_audio_end_time = None
+        self.silence_nudge_sent = False
 
     def check_closing_conditions(self, user_message: str) -> Optional[str]:
         """Check if interview should close. Returns reason or None.

@@ -164,7 +164,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             duration_minutes = interview.duration_minutes or 30
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
-            rounds_config = interview.rounds_config or []
+            rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             experience_level = getattr(interview, 'jd_experience_level', '') or ""
             jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
             jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
@@ -210,9 +210,12 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         "special_instructions": special_instructions,
     }
 
+    # Note: candidate_data is NOT passed to the agent prompt — the agent
+    # learns about the candidate through conversation. candidate_data is
+    # still loaded and used for post-interview evaluation (session context).
     system_prompt = build_agent_prompt(
         jd_data=jd_data,
-        candidate_data=candidate_data,
+        candidate_data={},
         interview_config=interview_config,
     )
 
@@ -247,6 +250,9 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_skills=candidate_skills,
     )
 
+    # Initialize per-round time budgets for backend round tracking
+    session.initialize_round_budgets()
+
     # Step 9: Create message handler
     handler = MessageHandler(
         websocket=websocket,
@@ -274,7 +280,18 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Step 11: Send agent-generated greeting (via LLM + TTS)
         await handler.send_greeting()
 
-        # Step 12: Enter receive-and-process loop
+        # Step 12: Hard cutoff background task
+        async def enforce_hard_cutoff():
+            """Hard 30-min (or configured) cutoff — ensures interview ends."""
+            await asyncio.sleep(session.max_duration_minutes * 60)
+            if not session.closing_initiated:
+                print(f"[AI-WS] Hard cutoff reached: {session.max_duration_minutes} min")
+                session.initiate_closing("hard_time_limit")
+                await handler.handle_end_interview()
+
+        cutoff_task = asyncio.create_task(enforce_hard_cutoff())
+
+        # Step 13: Enter receive-and-process loop
         while True:
             try:
                 message = await websocket.receive()
@@ -310,11 +327,39 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         await asyncio.sleep(2)
                         break
 
+                elif msg_type == "text_input":
+                    text = data.get("text", "").strip()
+                    if text:
+                        await handler.run_text_pipeline(text)
+                        if session.closing_initiated:
+                            await asyncio.sleep(2)
+                            break
+
                 elif msg_type == "end_interview":
                     if not session.closing_initiated:
                         await handler.handle_end_interview()
                         await asyncio.sleep(2)
                         break
+
+                elif msg_type == "skip_question":
+                    await handler.handle_skip_question(
+                        source=data.get("source", "auto")
+                    )
+
+                elif msg_type == "proctor_alert":
+                    await handler.handle_proctor_alert(data)
+                    # If auto-terminate was triggered, break
+                    if session.closing_initiated:
+                        await asyncio.sleep(2)
+                        break
+
+                elif msg_type == "speak_text":
+                    # Synthesize exact text via TTS (no LLM) — used for
+                    # "Are you there?" and closing prompts so the voice
+                    # stays consistent (Nova) instead of browser SpeechSynthesis.
+                    text = data.get("text", "").strip()
+                    if text:
+                        await handler._speak(text)
 
                 elif msg_type == "interrupt":
                     await handler.handle_interrupt()
@@ -329,5 +374,15 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         import traceback
         traceback.print_exc()
     finally:
+        cutoff_task.cancel()
+        try:
+            await cutoff_task
+        except asyncio.CancelledError:
+            pass
+        # Save data on disconnect (tab close, network drop, etc.)
+        try:
+            await handler.save_on_disconnect()
+        except Exception as save_err:
+            logger.error(f"[AI-WS] Error saving on disconnect: {save_err}")
         await manager.remove_session(session_id)
         print(f"[AI-WS] Session cleaned up: {session_id}")

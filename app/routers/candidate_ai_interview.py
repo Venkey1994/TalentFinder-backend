@@ -5,6 +5,8 @@ Public endpoints for candidates taking AI interviews.
 Authentication is token-based (interview_token UUID), not JWT.
 Follows the same cross-tenant lookup pattern as candidate.py.
 """
+import time
+
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -33,6 +35,7 @@ router = APIRouter(tags=["Candidate AI Interview (Public)"])
 async def find_ai_interview_tenant(token: str):
     """
     Find which tenant owns this interview token by searching all tenant schemas.
+    Uses a lightweight raw query (no auto-migration) to avoid 10-15s startup delays.
     Returns (tenant_db_name, tenant_schema, tenant_host, tenant_port) or None.
     """
     from app.database import AsyncSessionLocal
@@ -46,14 +49,17 @@ async def find_ai_interview_tenant(token: str):
 
         for tenant in tenants:
             try:
-                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                engine = await TenantDatabaseManager.get_engine(
                     tenant.database_name,
-                    tenant.schema_name,
                     tenant.database_host,
                     tenant.database_port,
-                    "SCHEMA" if tenant.schema_name else "DATABASE",
-                ) as tenant_db:
-                    check_result = await tenant_db.execute(
+                )
+                async with engine.connect() as conn:
+                    # Set search_path for SCHEMA isolation tenants
+                    if tenant.schema_name:
+                        await conn.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                    check_result = await conn.execute(
                         text("SELECT id FROM ai_interview_sessions WHERE interview_token = :token"),
                         {"token": token},
                     )
@@ -103,6 +109,19 @@ class CandidateSystemCheckRequest(BaseModel):
     ai_engine: str
     lighting: Optional[str] = None
     noise: Optional[str] = None
+    face_detection: Optional[str] = None
+    face_count: Optional[int] = None
+    video_resolution: Optional[str] = None
+    video_brightness: Optional[float] = None
+    audio_level_db: Optional[float] = None
+    network_latency_ms: Optional[float] = None
+    network_latency_variance_ms: Optional[float] = None
+    ai_engine_latency_ms: Optional[float] = None
+
+
+class AIHealthResponse(BaseModel):
+    status: str  # "ready" | "unavailable"
+    latency_ms: int
 
 
 class AIInterviewProctorEventRequest(BaseModel):
@@ -142,6 +161,28 @@ async def get_interview_info(token: str, request: Request):
             consent_accepted_at=interview.consent_accepted_at.isoformat() if interview.consent_accepted_at else None,
             system_check_passed=interview.system_check_passed or False,
         )
+
+
+@router.get("/ai-interview/{token}/ai-health", response_model=AIHealthResponse)
+async def check_ai_health(token: str, request: Request):
+    """Check AI pipeline health (public, token-validated to prevent abuse)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    start = time.monotonic()
+    try:
+        ai_pipeline = getattr(request.app.state, "ai_pipeline", None)
+        if ai_pipeline and hasattr(ai_pipeline, "is_ready") and ai_pipeline.is_ready():
+            latency_ms = int((time.monotonic() - start) * 1000)
+            return AIHealthResponse(status="ready", latency_ms=latency_ms)
+        else:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            return AIHealthResponse(status="unavailable", latency_ms=latency_ms)
+    except Exception as e:
+        logger.warning(f"[AI-HEALTH] Pipeline check failed: {e}")
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return AIHealthResponse(status="unavailable", latency_ms=latency_ms)
 
 
 @router.post("/ai-interview/{token}/consent", response_model=CandidateInterviewInfo)
@@ -249,11 +290,16 @@ async def start_interview(token: str):
             raise HTTPException(status_code=404, detail="Interview not found")
 
         try:
+            logger.info(
+                f"[START] Attempting start for interview {interview.id}, "
+                f"status={interview.status}, system_check_passed={interview.system_check_passed}"
+            )
             result = await service.start_interview(
                 interview_id=interview.id,
                 tenant_id=interview.tenant_id,
             )
         except ValueError as e:
+            logger.error(f"[START] Failed for interview {interview.id}: {e}")
             # Log AI interview start failure
             try:
                 await log_audit(

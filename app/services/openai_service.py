@@ -259,7 +259,7 @@ Return the output in this exact JSON format:
         "salary_min": null,
         "salary_max": null,
         "salary_currency": "INR",
-        "compensation_type": "monthly",
+        "compensation_type": "yearly",
         "must_have_comments": [],
         "nice_to_have_comments": []
     }}
@@ -315,7 +315,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * "X years mandatory" = experience_mandatory: true
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
-6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
+6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "yearly" unless "monthly", "per month", "hourly", "daily" is explicitly mentioned.
 7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
    - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
    - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
@@ -499,6 +499,21 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                         safe_print(f"[TalentFlow] JD Gen Fallback: Changed 'others' to 'information_technology' (tech keywords detected)")
             else:
                 safe_print(f"[TalentFlow] JD Gen - No industry_type extracted")
+
+            # === SALARY SANITIZATION (matches extract_jd_params guard) ===
+            # Prevent AI from hallucinating salary values when none were mentioned
+            raw_salary = extracted_params.get('salary', '')
+            raw_salary_str = str(raw_salary).strip() if raw_salary else ''
+            has_salary_numbers = bool(re.search(r'\d', raw_salary_str)) if raw_salary_str else False
+
+            if not has_salary_numbers:
+                if extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None:
+                    safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary numbers in prompt (raw: '{raw_salary_str}'), clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
+                extracted_params['salary_min'] = None
+                extracted_params['salary_max'] = None
+                extracted_params['salary'] = None
+            else:
+                safe_print(f"[TalentFlow] JD Gen salary extracted: raw='{raw_salary_str}', min={extracted_params.get('salary_min')}, max={extracted_params.get('salary_max')}")
 
             result['extracted_params'] = extracted_params
             safe_print(f"[TalentFlow] JD Generation complete - industry_type: {extracted_params.get('industry_type')}")
@@ -691,7 +706,7 @@ Return the output in this exact JSON format:
         "salary_min": null,
         "salary_max": null,
         "salary_currency": "INR",
-        "compensation_type": "monthly",
+        "compensation_type": "yearly",
         "must_have_comments": [],
         "nice_to_have_comments": []
     }}
@@ -747,7 +762,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * "X years mandatory" = experience_mandatory: true
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
-6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
+6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "yearly" unless "monthly", "per month", "hourly", "daily" is explicitly mentioned.
 7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
    - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
    - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
@@ -1294,7 +1309,7 @@ Zip code: If any job location specified in the Job Description extract the zip c
 
 Locations: Do NOT extract locations. Always return an empty array [] for locations. Location selection is done manually by the user.
 
-Compensation Type: Fully analyze the job description and extract all specific mentions of salary or compensation type, such as "annually," or "hourly," or "weekly," and ensure they are accurately identified.
+Compensation Type: Fully analyze the job description and extract the compensation period. Return one of these exact values: "yearly", "monthly", "hourly", "daily". Default to "yearly" if not explicitly mentioned. Map "annually"/"per annum"/"LPA" to "yearly", "per month" to "monthly".
 
 vacancy: Extract the number of positions available for the job from the job description.
 
