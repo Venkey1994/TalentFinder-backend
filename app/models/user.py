@@ -14,6 +14,7 @@ from app.database import Base
 
 class UserRole(str, enum.Enum):
     TENANT_ADMIN = "tenant_admin"
+    ADMIN = "admin"  # Legacy alias for tenant_admin — stored in some tenant DBs
     RECRUITER = "recruiter"
     VIEWER = "viewer"
     BILLING_MANAGER = "billing_manager"  # RBAC03
@@ -22,7 +23,8 @@ class UserRole(str, enum.Enum):
 
 # PostgreSQL enum type matching database
 # Note: billing_manager and standard_user roles are stored as string in tenant DB
-user_role_enum = PG_ENUM('tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user', name='user_role', create_type=False)
+# 'admin' is a legacy value present in some tenant schemas (alias for tenant_admin)
+user_role_enum = PG_ENUM('tenant_admin', 'admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user', name='user_role', create_type=False)
 
 
 class User(Base):
@@ -313,7 +315,7 @@ class User(Base):
         """
         role_str = self.role.lower() if isinstance(self.role, str) else self.role.value
 
-        if role_str == "tenant_admin":
+        if role_str in ("tenant_admin", "admin"):
             # Tenant Admin - Full access to EVERYTHING
             # Legacy permissions
             self.can_create_jd = True

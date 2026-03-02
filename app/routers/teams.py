@@ -254,7 +254,7 @@ async def get_team_stats(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get team statistics for the current tenant"""
-    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    is_admin = current_user.is_tenant_admin
     can_view = is_admin or getattr(current_user, 'can_view_teams', False)
     if not can_view:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
@@ -331,7 +331,7 @@ async def get_teams(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get all teams for the current tenant"""
-    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    is_admin = current_user.is_tenant_admin
     can_view = is_admin or getattr(current_user, 'can_view_teams', False)
     if not can_view:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
@@ -398,7 +398,7 @@ async def get_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get a single team by ID"""
-    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    is_admin = current_user.is_tenant_admin
     can_view = is_admin or getattr(current_user, 'can_view_teams', False)
     if not can_view:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
@@ -464,7 +464,7 @@ async def create_team(
     """Create a new team (tenant admin only)"""
     try:
         # Check if user is tenant admin
-        if current_user.role != 'tenant_admin':
+        if not current_user.is_tenant_admin:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only tenant administrators can create teams"
@@ -561,6 +561,8 @@ async def update_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Update a team"""
+    if not current_user.is_tenant_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify teams")
     try:
         # Check team exists
         result = await db.execute(
@@ -679,6 +681,8 @@ async def delete_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Soft delete a team"""
+    if not current_user.is_tenant_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can delete teams")
     try:
         # Check team exists
         result = await db.execute(
@@ -740,6 +744,8 @@ async def add_team_members(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Add members to a team"""
+    if not current_user.is_tenant_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify team members")
     try:
         # Check team exists
         result = await db.execute(
@@ -846,6 +852,8 @@ async def remove_team_member(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Remove a member from a team"""
+    if not current_user.is_tenant_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify team members")
     try:
         # Check team exists
         result = await db.execute(

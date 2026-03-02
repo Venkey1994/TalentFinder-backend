@@ -67,7 +67,7 @@ class Tenant(Base):
 
     # Admin credentials for login
     admin_email = Column(String(255))
-    admin_name = Column(String(255))
+    admin_name = Column(String(255), nullable=False)
     password = Column(String(255))  # For tenant admin login
 
     company_size = Column(String(50))

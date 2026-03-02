@@ -115,6 +115,8 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
     ASSESSMENT_ERROR = "assessment_error"  # Error during assessment (start/submit/complete)
+    ASSESSMENT_EMAIL_BOUNCED = "assessment_email_bounced"  # Invitation email bounced (NDR detected)
+    ASSESSMENT_INVITATION_EMAIL_CHANGED = "assessment_invitation_email_changed"  # Recruiter changed bounced email
 
     # AI Interview
     AI_INTERVIEW_CREATE = "ai_interview_create"
