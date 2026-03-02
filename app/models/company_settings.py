@@ -19,6 +19,7 @@ class SubscriptionStatus(str, enum.Enum):
     EXPIRED = "expired"
     CANCELLED = "cancelled"
     PENDING_PAYMENT = "pending_payment"
+    PLAN_CHANGE_PENDING = "plan_change_pending"
     LOCKED = "locked"
 
 
