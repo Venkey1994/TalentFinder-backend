@@ -167,6 +167,9 @@ class User(Base):
     can_view_dashboard = Column(Boolean, default=True)  # Default enabled for all users
     can_view_support = Column(Boolean, default=True)    # Default enabled for all users
 
+    # Teams
+    can_view_teams = Column(Boolean, default=False)  # View teams (recruiter can see their teams)
+
     created_at = Column(DateTime, default=tz_now)
     updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
 
@@ -286,6 +289,9 @@ class User(Base):
             # ========== Default Permissions ==========
             'can_view_dashboard': self.can_view_dashboard,
             'can_view_support': self.can_view_support,
+
+            # Teams
+            'can_view_teams': self.can_view_teams,
         }
 
     # Relationships (removed back_populates to Tenant since it uses different DB)
@@ -412,6 +418,9 @@ class User(Base):
             self.can_view_dashboard = True
             self.can_view_support = True
 
+            # Teams
+            self.can_view_teams = True
+
         else:
             # All other roles (recruiter, viewer, billing_manager, standard_user):
             # NO AUTOMATIC PERMISSIONS - must be explicitly assigned
@@ -534,6 +543,9 @@ class User(Base):
         # ========== Default Permissions (always TRUE for all users) ==========
         self.can_view_dashboard = True
         self.can_view_support = True
+
+        # Teams - default False for non-admins (must be explicitly granted)
+        self.can_view_teams = False
 
         # ✅ GRANULAR PERMISSIONS: Set 4 default minimum permissions for any role
         self.can_view_jd = True          # View JD (minimum default)

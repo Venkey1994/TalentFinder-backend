@@ -718,11 +718,30 @@ class RBACService:
             "ai_interviews:run": "can_run_ai_interviews",
             "ai_match:run": "can_run_ai_match",
 
+            # Teams
+            "teams:view": "can_view_teams",
+
             # Note: support:read is a mandatory baseline permission but doesn't need
             # a boolean column - Support is accessible to all users by default
         }
 
-        # Build SET clause to update all boolean columns
+        # Get existing columns in users table to avoid SQL errors for missing columns
+        try:
+            schema_result = await db.execute(text("SELECT current_schema()"))
+            current_schema = schema_result.scalar() or "public"
+            col_result = await db.execute(
+                text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'users'
+                """),
+                {"schema": current_schema}
+            )
+            existing_db_columns = {row[0] for row in col_result.fetchall()}
+        except Exception as col_err:
+            print(f"[SYNC] ⚠️  Could not fetch table columns: {col_err}, using all columns")
+            existing_db_columns = set(permission_mapping.values())  # fallback: try all
+
+        # Build SET clause to update all boolean columns — only for columns that exist
         columns_to_set_true = []
         columns_to_set_false = []
 
@@ -730,6 +749,9 @@ class RBACService:
         all_columns = set(permission_mapping.values())
 
         for permission_code, column_name in permission_mapping.items():
+            if column_name not in existing_db_columns:
+                print(f"[SYNC] Skipping column '{column_name}' — does not exist in users table")
+                continue
             if permission_code in permissions:
                 columns_to_set_true.append(column_name)
             elif column_name in all_columns:

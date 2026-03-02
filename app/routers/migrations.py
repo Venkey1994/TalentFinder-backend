@@ -161,13 +161,43 @@ MIGRATION_TABLES = {
             can_view_usage_granular BOOLEAN DEFAULT FALSE,
             can_manage_usage BOOLEAN DEFAULT FALSE,
 
-            -- Feature Flags
+            -- Feature Flags (View + Run)
+            can_view_scoring BOOLEAN DEFAULT FALSE,
             can_run_scoring BOOLEAN DEFAULT FALSE,
+            can_view_ai_match BOOLEAN DEFAULT FALSE,
             can_run_ai_interviews BOOLEAN DEFAULT FALSE,
             can_run_ai_match BOOLEAN DEFAULT FALSE,
             can_bulk_operations BOOLEAN DEFAULT FALSE,
             can_export BOOLEAN DEFAULT FALSE,
-            can_api_access BOOLEAN DEFAULT FALSE
+            can_api_access BOOLEAN DEFAULT FALSE,
+
+            -- Teams
+            can_view_teams BOOLEAN DEFAULT FALSE,
+
+            -- Granular View Permissions — Billing & Settings sidebar visibility
+            can_view_current_plan BOOLEAN DEFAULT FALSE,
+            can_view_payment_methods BOOLEAN DEFAULT FALSE,
+            can_view_billing_history BOOLEAN DEFAULT FALSE,
+            can_view_refund_history BOOLEAN DEFAULT FALSE,
+            can_view_dispute_history BOOLEAN DEFAULT FALSE,
+            can_view_general_settings BOOLEAN DEFAULT FALSE,
+            can_view_permissions_roles BOOLEAN DEFAULT FALSE,
+            can_view_api_management BOOLEAN DEFAULT FALSE,
+            can_view_branding BOOLEAN DEFAULT FALSE,
+            can_view_security_settings BOOLEAN DEFAULT FALSE,
+
+            -- Granular Action Permissions — Billing
+            can_upgrade_plan BOOLEAN DEFAULT FALSE,
+            can_export_usage BOOLEAN DEFAULT FALSE,
+            can_add_payment_method BOOLEAN DEFAULT FALSE,
+            can_edit_payment_method BOOLEAN DEFAULT FALSE,
+            can_delete_payment_method BOOLEAN DEFAULT FALSE,
+
+            -- Granular Action Permissions — Settings
+            can_manage_permissions_roles BOOLEAN DEFAULT FALSE,
+            can_manage_api_management BOOLEAN DEFAULT FALSE,
+            can_manage_branding BOOLEAN DEFAULT FALSE,
+            can_manage_security_settings BOOLEAN DEFAULT FALSE
         )
     """,
 

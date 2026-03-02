@@ -2677,9 +2677,10 @@ async def update_invitation_email(
     if not assessment:
         raise HTTPException(status_code=404, detail="Assessment not found")
 
-    # Update email and reset tracking
+    # Update email and reset tracking (clear bounce so status shows "Sent" after resend)
     invitation.candidate_email = new_email
     invitation.email_read_at = None
+    invitation.bounced_at = None
 
     origin = http_request.headers.get("origin", "http://localhost:3000")
     import re as _re

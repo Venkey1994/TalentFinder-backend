@@ -254,19 +254,46 @@ async def get_team_stats(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get team statistics for the current tenant"""
-    try:
-        # Count total teams
-        result = await db.execute(
-            text("SELECT COUNT(*) FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
-            {"tenant_id": current_user.tenant_id}
-        )
-        total_teams = result.scalar() or 0
+    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    can_view = is_admin or getattr(current_user, 'can_view_teams', False)
+    if not can_view:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
 
-        # Get all team IDs
-        result = await db.execute(
-            text("SELECT id FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
-            {"tenant_id": current_user.tenant_id}
-        )
+    try:
+        # Count total teams (admin sees all, others see only their teams)
+        if is_admin:
+            result = await db.execute(
+                text("SELECT COUNT(*) FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
+                {"tenant_id": current_user.tenant_id}
+            )
+            total_teams = result.scalar() or 0
+
+            result = await db.execute(
+                text("SELECT id FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
+                {"tenant_id": current_user.tenant_id}
+            )
+        else:
+            # Recruiter with can_view_teams: only teams they are a member of
+            result = await db.execute(
+                text("""
+                    SELECT COUNT(DISTINCT t.id) FROM teams t
+                    JOIN team_members tm ON tm.team_id = t.id
+                    WHERE t.tenant_id = :tenant_id AND t.is_active = true
+                    AND tm.user_id = :user_id
+                """),
+                {"tenant_id": current_user.tenant_id, "user_id": current_user.id}
+            )
+            total_teams = result.scalar() or 0
+
+            result = await db.execute(
+                text("""
+                    SELECT DISTINCT t.id FROM teams t
+                    JOIN team_members tm ON tm.team_id = t.id
+                    WHERE t.tenant_id = :tenant_id AND t.is_active = true
+                    AND tm.user_id = :user_id
+                """),
+                {"tenant_id": current_user.tenant_id, "user_id": current_user.id}
+            )
         team_ids = [row[0] for row in result.fetchall()]
 
         # Count total members using parameterized query
@@ -304,17 +331,37 @@ async def get_teams(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get all teams for the current tenant"""
+    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    can_view = is_admin or getattr(current_user, 'can_view_teams', False)
+    if not can_view:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
+
     try:
-        result = await db.execute(
-            text("""
-                SELECT id, tenant_id, name, description, team_lead_id,
-                       is_active, created_by, created_at, updated_at
-                FROM teams
-                WHERE tenant_id = :tenant_id AND is_active = true
-                ORDER BY created_at DESC
-            """),
-            {"tenant_id": current_user.tenant_id}
-        )
+        if is_admin:
+            result = await db.execute(
+                text("""
+                    SELECT id, tenant_id, name, description, team_lead_id,
+                           is_active, created_by, created_at, updated_at
+                    FROM teams
+                    WHERE tenant_id = :tenant_id AND is_active = true
+                    ORDER BY created_at DESC
+                """),
+                {"tenant_id": current_user.tenant_id}
+            )
+        else:
+            # Recruiter with can_view_teams: only teams they are a member of
+            result = await db.execute(
+                text("""
+                    SELECT DISTINCT t.id, t.tenant_id, t.name, t.description, t.team_lead_id,
+                           t.is_active, t.created_by, t.created_at, t.updated_at
+                    FROM teams t
+                    JOIN team_members tm ON tm.team_id = t.id
+                    WHERE t.tenant_id = :tenant_id AND t.is_active = true
+                    AND tm.user_id = :user_id
+                    ORDER BY t.created_at DESC
+                """),
+                {"tenant_id": current_user.tenant_id, "user_id": current_user.id}
+            )
         rows = result.fetchall()
 
         formatted_teams = []
@@ -351,6 +398,11 @@ async def get_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get a single team by ID"""
+    is_admin = str(getattr(current_user, 'role', '')) == 'tenant_admin'
+    can_view = is_admin or getattr(current_user, 'can_view_teams', False)
+    if not can_view:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Teams access not permitted")
+
     try:
         result = await db.execute(
             text("""
@@ -368,6 +420,15 @@ async def get_team(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
+
+        # Non-admin: verify they are a member of this team
+        if not is_admin:
+            member_check = await db.execute(
+                text("SELECT 1 FROM team_members WHERE team_id = :team_id AND user_id = :user_id"),
+                {"team_id": team_id, "user_id": current_user.id}
+            )
+            if not member_check.fetchone():
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a member of this team")
 
         team_dict = {
             'id': row[0],

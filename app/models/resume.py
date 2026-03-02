@@ -170,6 +170,10 @@ class ResumeUploadItem(Base):
     version_info = Column(Text)
     created_at = Column(DateTime, default=tz_now)
     processed_at = Column(DateTime)
+    # Quota tracking: True = 1 RU pre-consumed, False = no unit consumed (quota-exceeded), None = legacy
+    pre_consumed = Column(Boolean, nullable=True)
+    # Stuck-item detection: timestamp when item was last placed in pending queue
+    queued_at = Column(DateTime, nullable=True)
 
 
 class UploadValidationStatus(str, enum.Enum):
