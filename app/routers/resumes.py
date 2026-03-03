@@ -72,6 +72,77 @@ router = APIRouter()
 # Resume version limit
 MAX_VERSIONS_PER_RESUME = 5
 
+# How long a "pending" batch item may sit in the queue before being auto-failed
+STUCK_QUEUE_TIMEOUT_SECONDS = 30
+
+
+async def _auto_fail_stuck_items(
+    db: AsyncSession,
+    batch,
+    items: list,
+) -> int:
+    """
+    Auto-fail any 'pending' batch items whose queued_at is older than
+    STUCK_QUEUE_TIMEOUT_SECONDS (Celery never picked them up).
+
+    For items that had a unit pre-consumed, the unit is refunded and
+    pre_consumed is set to False so a subsequent retry will re-deduct.
+
+    Returns the number of items auto-failed.
+    """
+    from datetime import timedelta
+    from app.services.usage_tracking import track_usage_external as _tu_ext
+
+    now = tz_now()
+    cutoff = now - timedelta(seconds=STUCK_QUEUE_TIMEOUT_SECONDS)
+
+    stuck = [
+        item for item in items
+        if item.status == "pending"
+        and item.queued_at is not None
+        and item.queued_at < cutoff
+    ]
+    if not stuck:
+        return 0
+
+    items_to_refund = [item for item in stuck if item.pre_consumed is True]
+
+    for item in stuck:
+        item.status = "error"
+        item.error_message = (
+            "STUCK_QUEUE_TIMEOUT: File waited in queue for more than "
+            f"{STUCK_QUEUE_TIMEOUT_SECONDS}s without being picked up by a worker. "
+            "The worker may have crashed or been overloaded. Click Retry to requeue."
+        )
+        item.processed_at = now
+        if item.pre_consumed is True:
+            item.pre_consumed = False  # Unit will be refunded below
+
+    batch.pending = max(0, (batch.pending or 0) - len(stuck))
+    batch.errors = (batch.errors or 0) + len(stuck)
+    if batch.pending == 0 and batch.status == "processing":
+        batch.status = "completed"
+        batch.completed_at = now
+
+    await db.commit()
+
+    if items_to_refund:
+        try:
+            await _tu_ext(
+                api_key=str(batch.tenant_id),
+                quota_type="RU",
+                amount=-len(items_to_refund),
+                operation_type="stuck_queue_timeout_refund",
+                tenant_id=str(batch.tenant_id),
+                metadata={"batch_id": str(batch.id), "refunded_count": len(items_to_refund)},
+            )
+            print(f"[AUTO-FAIL] Refunded {len(items_to_refund)} RU units for stuck items in batch {batch.id}")
+        except Exception as _e:
+            print(f"[AUTO-FAIL] WARNING: Refund failed for stuck items in batch {batch.id}: {_e}")
+
+    print(f"[AUTO-FAIL] Auto-failed {len(stuck)} stuck item(s) in batch {batch.id}")
+    return len(stuck)
+
 
 @router.get("/actions/available")
 async def get_available_actions(
@@ -1566,6 +1637,8 @@ async def upload_bulk_resumes(
             file_name=file.filename,
             file_path=file_path,
             status="pending",
+            pre_consumed=_bulk_pre_consumed,
+            queued_at=tz_now(),
         )
         db.add(batch_item)
         await db.flush()
@@ -1597,6 +1670,8 @@ async def upload_bulk_resumes(
                 file_name=_qe_file.filename,
                 status="error",
                 error_message="QUOTA_EXHAUSTED: Insufficient resume upload quota for this file. Another upload consumed the remaining unit(s) concurrently. Please upgrade your plan or purchase addon credits.",
+                pre_consumed=False,  # No unit was consumed — retry will need to deduct
+                queued_at=None,      # Never entered the queue
             )
             db.add(_qe_item)
         batch.pending = max(0, batch.pending - len(_quota_exceeded_files))
@@ -1684,10 +1759,12 @@ async def list_upload_batches(
         only_processing=only_processing,
     )
 
-    # Get items for each batch to provide detailed status
+    # Get items for each batch; auto-fail any pending items stuck >30s before returning
     result = []
     for batch in batches:
         items = await resume_service.get_batch_items(batch.id)
+        # Auto-fail items stuck in queue (Celery never picked them up within timeout)
+        await _auto_fail_stuck_items(db, batch, items)
         result.append({
             "id": str(batch.id),
             "date": batch.created_at.isoformat() if batch.created_at else None,
@@ -1736,8 +1813,9 @@ async def get_upload_batch_status(
             detail="Batch not found",
         )
 
-    # Get individual items with their statuses
+    # Get individual items with their statuses; auto-fail stuck pending items
     items = await resume_service.get_batch_items(batch_id)
+    await _auto_fail_stuck_items(db, batch, items)
 
     return {
         "id": str(batch.id),
@@ -1823,10 +1901,12 @@ async def retry_stuck_batch_items(
 ):
     """
     Retry pending/error items in a batch that are stuck.
-    Units are NOT re-deducted — they were already pre-consumed at upload time.
+    Idempotent: items with pre_consumed=True reuse the existing unit; items
+    with pre_consumed=False (quota-exceeded) deduct a new unit before retrying.
     """
     from app.models.resume import ResumeUploadBatch, ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+    from app.services.usage_tracking import track_usage_external as _tu_ext
 
     result = await db.execute(
         select(ResumeUploadBatch).where(
@@ -1852,13 +1932,42 @@ async def retry_stuck_batch_items(
         raise HTTPException(status_code=400, detail="No retryable items found in this batch")
 
     error_items = [i for i in items if i.status == "error"]
-    pending_items = [i for i in items if i.status == "pending"]
 
-    # Reset error items back to pending and clear error message
+    # Items with pre_consumed=False need a new unit deducted before retrying
+    items_needing_deduction = [i for i in items if i.pre_consumed is False]
+    units_to_deduct = len(items_needing_deduction)
+
+    if units_to_deduct > 0:
+        deduction_result = await _tu_ext(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=units_to_deduct,
+            operation_type="retry_quota_deduction",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "items": units_to_deduct},
+        )
+        if deduction_result.get("error") == "QUOTA_EXHAUSTED":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "message": f"Cannot retry {units_to_deduct} file(s): quota exhausted. Please upgrade or purchase addon credits.",
+                    "required": units_to_deduct,
+                },
+            )
+        # Mark those items as pre_consumed now
+        for item in items_needing_deduction:
+            item.pre_consumed = True
+
+    # Reset error items back to pending
     for item in error_items:
         item.status = "pending"
         item.error_message = None
         item.processed_at = None
+
+    # Update queued_at for all items (both pending and newly-reset errors)
+    for item in items:
+        item.queued_at = tz_now()
 
     # Update batch counters: move errors back to pending
     batch.errors = max(0, batch.errors - len(error_items))
@@ -1867,7 +1976,7 @@ async def retry_stuck_batch_items(
 
     await db.commit()
 
-    # Dispatch Celery tasks with pre_consumed=True — no new unit deduction
+    # Dispatch Celery tasks — all items are now pre_consumed=True
     dispatched = 0
     for item in items:
         process_resume_task.delay(
@@ -1881,11 +1990,11 @@ async def retry_stuck_batch_items(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             store_in_internal_db=True,
-            pre_consumed=True,  # Units already deducted — do NOT charge again
+            pre_consumed=True,
         )
         dispatched += 1
 
-    print(f"[RETRY] Dispatched {dispatched} Celery tasks for batch {batch_id} (pre_consumed=True)")
+    print(f"[RETRY] Dispatched {dispatched} Celery tasks for batch {batch_id} (units_deducted={units_to_deduct})")
 
     # Audit trail
     from app.models.audit import AuditAction
@@ -1900,7 +2009,7 @@ async def retry_stuck_batch_items(
             details={
                 "batch_id": str(batch_id),
                 "retried_count": dispatched,
-                "note": "No additional units deducted — pre-consumed at upload time",
+                "units_deducted": units_to_deduct,
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
@@ -1909,10 +2018,17 @@ async def retry_stuck_batch_items(
     except Exception as e:
         print(f"[AUDIT] Failed to log batch retry: {e}")
 
+    msg = f"Retrying {dispatched} item(s)."
+    if units_to_deduct:
+        msg += f" {units_to_deduct} unit(s) deducted for quota-exceeded files."
+    else:
+        msg += " No additional units deducted."
+
     return {
         "batch_id": str(batch_id),
         "retried": dispatched,
-        "message": f"Retrying {dispatched} item(s). No additional units deducted.",
+        "units_deducted": units_to_deduct,
+        "message": msg,
     }
 
 
@@ -2018,9 +2134,14 @@ async def retry_single_item(
     current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """Retry a single stuck/failed item. Units are NOT re-deducted."""
+    """
+    Retry a single stuck/failed item.
+    Idempotent: if pre_consumed=True, reuses the existing unit (no charge).
+    If pre_consumed=False (quota-exceeded), deducts 1 new unit first.
+    """
     from app.models.resume import ResumeUploadBatch, ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+    from app.services.usage_tracking import track_usage_external as _tu_ext
 
     result = await db.execute(
         select(ResumeUploadBatch).where(
@@ -2046,11 +2167,34 @@ async def retry_single_item(
     if not item.file_path:
         raise HTTPException(status_code=400, detail="Item has no file path — cannot retry")
 
-    # Reset error item back to pending
+    # Deduct a unit only if this item never had one pre-consumed
+    units_deducted = 0
+    if item.pre_consumed is False:
+        deduction_result = await _tu_ext(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=1,
+            operation_type="retry_quota_deduction",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"batch_id": str(batch_id), "item_id": str(item_id)},
+        )
+        if deduction_result.get("error") == "QUOTA_EXHAUSTED":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "message": "Cannot retry: 1 Resume Upload unit required but quota is exhausted.",
+                },
+            )
+        item.pre_consumed = True
+        units_deducted = 1
+
+    # Reset item to pending
     was_error = item.status == "error"
     item.status = "pending"
     item.error_message = None
     item.processed_at = None
+    item.queued_at = tz_now()
 
     if was_error:
         batch.errors = max(0, (batch.errors or 0) - 1)
@@ -2090,7 +2234,13 @@ async def retry_single_item(
     except Exception as e:
         print(f"[AUDIT] Failed to log item retry: {e}")
 
-    return {"item_id": str(item_id), "message": f"Retrying '{item.file_name}'. No additional units deducted."}
+    msg = f"Retrying '{item.file_name}'."
+    msg += f" 1 unit deducted." if units_deducted else " No additional units deducted."
+    return {
+        "item_id": str(item_id),
+        "units_deducted": units_deducted,
+        "message": msg,
+    }
 
 
 @router.post("/upload/batch/{batch_id}/item/{item_id}/cancel")

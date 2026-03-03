@@ -8,7 +8,7 @@ Endpoints for:
 """
 from typing import Optional, List
 from uuid import UUID
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from app.utils.tz import tz_now
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Body
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -324,8 +324,8 @@ async def get_consumption_history(
     request: Request,
     unit_type: Optional[str] = Query(None, description="Filter by unit type"),
     user_id: Optional[str] = Query(None, description="Filter by user ID (Tenant Admin only)"),
-    start_date: Optional[datetime] = Query(None, description="Start date filter"),
-    end_date: Optional[datetime] = Query(None, description="End date filter"),
+    start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
     status: Optional[str] = Query(None, description="Filter by status"),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -381,13 +381,17 @@ async def get_consumption_history(
         user_id = str(current_user.id)
     # Tenant Admin: Can filter by any user_id or view all
 
+    # Convert date → datetime (start of day / end of day)
+    start_dt = datetime.combine(start_date, datetime.min.time()) if start_date else None
+    end_dt = datetime.combine(end_date, datetime.max.time()) if end_date else None
+
     service = UnitPoolService(db)
     history = await service.get_consumption_history(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
         user_id=UUID(user_id) if user_id else None,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=start_dt,
+        end_date=end_dt,
         status=status,
         limit=limit,
         offset=offset,
@@ -623,8 +627,8 @@ async def get_usage_summary(
 async def get_usage_transparency(
     request: Request,
     unit_type: Optional[str] = Query(None, description="Filter by unit type (RS, AS, AIU)"),
-    start_date: Optional[datetime] = Query(None, description="Start date filter"),
-    end_date: Optional[datetime] = Query(None, description="End date filter"),
+    start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
     include_non_deductions: bool = Query(True, description="Include failed/abandoned actions (0 unit)"),
     include_partial_deductions: bool = Query(True, description="Include partial deductions (0.5 AS, etc.)"),
     deduction_category: Optional[str] = Query(None, description="Filter by category: FULL, PARTIAL, NON_DEDUCTION"),
@@ -698,13 +702,17 @@ async def get_usage_transparency(
             detail="Invalid deduction_category. Must be FULL, PARTIAL, or NON_DEDUCTION"
         )
 
+    # Convert date → datetime (start of day / end of day)
+    start_dt = datetime.combine(start_date, datetime.min.time()) if start_date else None
+    end_dt = datetime.combine(end_date, datetime.max.time()) if end_date else None
+
     # Get transparency data from service
     service = UnitPoolService(db)
     data = await service.get_usage_transparency_data(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=start_dt,
+        end_date=end_dt,
         include_non_deductions=include_non_deductions,
         include_partial_deductions=include_partial_deductions,
         deduction_category=deduction_category,
@@ -2507,6 +2515,7 @@ async def get_my_teams_usage_summary(
             start_date=start_date,
             end_date=end_date,
             include_team_name=False,
+            tenant_db=tenant_db,  # Must forward so member_ids can be fetched from tenant schema
         )
         summary["team_name"] = team["team_name"]
         summaries.append(summary)
@@ -2605,29 +2614,38 @@ async def get_team_members_usage(
     )
     team_member_rows = team_members_result.fetchall()
 
-    # Step 2: Get consumption data from landlord DB for these members
+    # Step 2: Get consumption data from tenant DB (audit_logs) for these members
     member_ids = [row[0] for row in team_member_rows]
     member_info = {str(row[0]): {"email": row[1], "name": row[2]} for row in team_member_rows}
 
-    # Query consumption logs (landlord DB) for these team members
+    # Query audit_logs (tenant schema) — unit_consumption_logs (landlord) may be empty.
+    # Use user_id::text = ANY(:list) with string UUIDs to avoid asyncpg type-inference issues.
+    BILLABLE_UNIT_TYPES = ('RS', 'AS', 'AIU', 'RU')
     if member_ids:
-        query = text("""
-            SELECT
-                ucl.user_id,
-                ucl.unit_type,
-                COUNT(ucl.id) as consumption_count,
-                COALESCE(SUM(CAST(ucl.units_consumed AS NUMERIC)), 0) as total_consumed,
-                MAX(ucl.created_at) as last_activity
-            FROM unit_consumption_logs ucl
-            WHERE ucl.user_id = ANY(:member_ids)
-                AND ucl.tenant_id = :tenant_id
-                AND ucl.team_id = :team_id
-                AND ucl.status = 'SUCCESS'
-                AND ucl.created_at >= :start_date
-                AND ucl.created_at <= :end_date
-            GROUP BY ucl.user_id, ucl.unit_type
-            ORDER BY total_consumed DESC
-        """)
+        member_id_strs = [str(uid) for uid in member_ids]
+        where_parts = [
+            "a.user_id::text = ANY(:member_ids)",
+            "a.units_consumed > 0",
+            "a.unit_type IS NOT NULL",
+            "a.action NOT LIKE '%_failed'",
+            "a.action NOT IN ('quota_exhausted', 'user_limit_exceeded')",
+        ]
+        audit_params: dict = {"member_ids": member_id_strs}
+        if start_date:
+            where_parts.append("a.created_at >= :start_date")
+            audit_params["start_date"] = start_date
+        if end_date:
+            where_parts.append("a.created_at <= :end_date")
+            audit_params["end_date"] = end_date
+        audit_query = text(
+            "SELECT a.user_id::text, a.unit_type,"
+            " COUNT(a.id) AS consumption_count,"
+            " COALESCE(SUM(a.units_consumed), 0) AS total_consumed,"
+            " MAX(a.created_at) AS last_activity"
+            " FROM audit_logs a"
+            f" WHERE {' AND '.join(where_parts)}"
+            " GROUP BY a.user_id, a.unit_type"
+        )
 
     # Initialize all members (including zero-usage ones)
     members_usage = {}
@@ -2642,17 +2660,13 @@ async def get_team_members_usage(
             "last_activity": None,
             "jds_created": 0,
             "assessments_created": 0,
+            "seats_used": 0,
         }
 
     if member_ids:
-        result = await db.execute(query, {
-            "member_ids": member_ids,
-            "tenant_id": UUID(tenant_id),
-            "team_id": UUID(team_id),
-            "start_date": start_date,
-            "end_date": end_date,
-        })
+        result = await tenant_db.execute(audit_query, audit_params)
         rows = result.fetchall()
+        print(f"[TEAM-MEMBERS-USAGE] team={team_id} → {len(member_ids)} members, {len(rows)} audit_logs rows")
 
         for row in rows:
             user_id = str(row[0])
@@ -2661,56 +2675,63 @@ async def get_team_members_usage(
             total_consumed = float(row[3])
             last_activity = row[4]
 
-            if user_id in members_usage and unit_type:
+            if user_id not in members_usage or not unit_type:
+                continue
+
+            if unit_type == "max_seats":
+                # Seat usage tracked separately — not counted in billable totals
+                members_usage[user_id]["seats_used"] = consumption_count
+            else:
                 members_usage[user_id]["by_type"][unit_type] = {
                     "consumption_count": consumption_count,
                     "total_consumed": total_consumed,
                 }
-                members_usage[user_id]["total_consumed"] += total_consumed
-                members_usage[user_id]["total_actions"] += consumption_count
+                if unit_type in BILLABLE_UNIT_TYPES:
+                    members_usage[user_id]["total_consumed"] += total_consumed
+                    members_usage[user_id]["total_actions"] += consumption_count
 
-                if last_activity and (
-                    members_usage[user_id]["last_activity"] is None or
-                    last_activity > members_usage[user_id]["last_activity"]
-                ):
-                    members_usage[user_id]["last_activity"] = last_activity
+            if last_activity and (
+                members_usage[user_id]["last_activity"] is None or
+                last_activity > members_usage[user_id]["last_activity"]
+            ):
+                members_usage[user_id]["last_activity"] = last_activity
 
     # Step 3: Get per-user JD and Assessment creation counts from tenant DB
     if member_ids:
         try:
-            # JDs created per user
-            jd_count_query = text("""
-                SELECT created_by, COUNT(*) as cnt
-                FROM job_descriptions
-                WHERE created_by = ANY(:member_ids)
-                    AND created_at >= :start_date
-                    AND created_at <= :end_date
-                GROUP BY created_by
-            """)
-            jd_rows = await tenant_db.execute(jd_count_query, {
-                "member_ids": member_ids,
-                "start_date": start_date,
-                "end_date": end_date,
-            })
+            from sqlalchemy import select as _sel2, func as sqlfunc2, and_ as sqland2
+            from app.models.job_description import JobDescription
+            from app.models.assessment import Assessment as AssessmentModel
+
+            # JDs created per user (ORM — avoids ANY(:list) UUID type issues)
+            jd_query = _sel2(
+                JobDescription.created_by,
+                sqlfunc2.count(JobDescription.id).label("cnt"),
+            ).where(
+                sqland2(
+                    JobDescription.created_by.in_(member_ids),
+                    JobDescription.created_at >= start_date,
+                    JobDescription.created_at <= end_date,
+                )
+            ).group_by(JobDescription.created_by)
+            jd_rows = await tenant_db.execute(jd_query)
             for row in jd_rows.fetchall():
                 uid = str(row[0])
                 if uid in members_usage:
                     members_usage[uid]["jds_created"] = row[1]
 
             # Assessments created per user
-            as_count_query = text("""
-                SELECT created_by, COUNT(*) as cnt
-                FROM assessments
-                WHERE created_by = ANY(:member_ids)
-                    AND created_at >= :start_date
-                    AND created_at <= :end_date
-                GROUP BY created_by
-            """)
-            as_rows = await tenant_db.execute(as_count_query, {
-                "member_ids": member_ids,
-                "start_date": start_date,
-                "end_date": end_date,
-            })
+            as_query = _sel2(
+                AssessmentModel.created_by,
+                sqlfunc2.count(AssessmentModel.id).label("cnt"),
+            ).where(
+                sqland2(
+                    AssessmentModel.created_by.in_(member_ids),
+                    AssessmentModel.created_at >= start_date,
+                    AssessmentModel.created_at <= end_date,
+                )
+            ).group_by(AssessmentModel.created_by)
+            as_rows = await tenant_db.execute(as_query)
             for row in as_rows.fetchall():
                 uid = str(row[0])
                 if uid in members_usage:

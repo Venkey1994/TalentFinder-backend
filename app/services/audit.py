@@ -523,9 +523,9 @@ class AuditService:
         audit_id = uuid_module.uuid4()
         details_json = json.dumps(details or {})
 
-        # Get action value - ensure lowercase for lookup
+        # Get action value as lowercase string (all audit_logs.action columns are now varchar)
         action_str = action.value if hasattr(action, 'value') else str(action)
-        action_str = action_str.lower()  # Ensure lowercase for lookup
+        action_str = action_str.lower()
 
         # AL01: Auto-derive module_type from action if not provided
         if not module_type:
@@ -537,10 +537,7 @@ class AuditService:
         ):
             error_origin = "SYSTEM"
 
-        # Convert to PostgreSQL enum value (uppercase format used in landlord DB)
-        pg_action = get_pg_action(action_str)
-
-        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str} -> pg_action={pg_action}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
 
         # Skip audit logging if no tenant_id - can't track audit without knowing the tenant
         if tenant_id is None:

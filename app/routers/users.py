@@ -788,6 +788,9 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_manage_api_management": get_bool('can_manage_api_management'),
             "can_manage_branding": get_bool('can_manage_branding'),
             "can_manage_security_settings": get_bool('can_manage_security_settings'),
+
+            # Teams
+            "can_view_teams": get_bool('can_view_teams'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -1573,6 +1576,7 @@ async def list_users(
         "bulk_operations:execute": "can_bulk_operations",
         "export:execute": "can_export",
         "api:access": "can_api_access",
+        "teams:view": "can_view_teams",
     }
 
     for user in users:
@@ -1793,6 +1797,7 @@ async def get_user(
                 "bulk_operations:execute": "can_bulk_operations",
                 "export:execute": "can_export",
                 "api:access": "can_api_access",
+                "teams:view": "can_view_teams",
             }
 
             # Update permissions object based on actual permission_ids
@@ -2186,6 +2191,7 @@ async def create_user(
         request.can_bulk_operations = False
         request.can_export = False
         request.can_api_access = False
+        request.can_view_teams = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
@@ -2370,6 +2376,10 @@ async def create_user(
                 request.can_export = True
             elif perm_code == 'api:access':
                 request.can_api_access = True
+
+            # ========== Teams ==========
+            elif perm_code == 'teams:view':
+                request.can_view_teams = True
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
@@ -3084,6 +3094,7 @@ async def update_user(
         request.can_bulk_operations = False
         request.can_export = False
         request.can_api_access = False
+        request.can_view_teams = False
         # Granular View Permissions — Billing & Settings sidebar visibility
         request.can_view_current_plan = False
         request.can_view_payment_methods = False
@@ -3289,6 +3300,10 @@ async def update_user(
                 request.can_export = True
             elif perm_code == 'api:access':
                 request.can_api_access = True
+
+            # ========== Teams ==========
+            elif perm_code == 'teams:view':
+                request.can_view_teams = True
 
             # ========== Granular Billing & Settings View/Action Permissions ==========
             elif perm_code == 'current_plan:read':

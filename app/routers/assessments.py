@@ -2662,9 +2662,13 @@ async def update_invitation_email(
     if not assessment:
         raise HTTPException(status_code=404, detail="Assessment not found")
 
-    # Update email and reset tracking
+    # Capture old email before overwriting (for audit trail)
+    old_email = invitation.candidate_email
+
+    # Update email and reset tracking (clear bounce so status shows "Sent" after resend)
     invitation.candidate_email = new_email
     invitation.email_read_at = None
+    invitation.bounced_at = None
 
     origin = http_request.headers.get("origin", "http://localhost:3000")
     import re as _re
@@ -2685,6 +2689,29 @@ async def update_invitation_email(
     invitation.sent_at = tz_now() if success else invitation.sent_at
     await db.commit()
     await db.refresh(invitation)
+
+    # Audit: record the email change
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_INVITATION_EMAIL_CHANGED,
+            entity_type="assessment_invitation",
+            entity_id=invitation_id,
+            details={
+                "old_email": mask_email(old_email),
+                "new_email": mask_email(new_email),
+                "assessment_id": str(assessment_id),
+                "candidate_name": invitation.candidate_name,
+                "resend_success": success,
+            },
+            ip_address=get_client_ip(http_request),
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as _e:
+        print(f"[AUDIT] Failed to log invitation email change: {_e}")
 
     return InvitationResponse(
         id=invitation.id,

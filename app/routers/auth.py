@@ -1127,6 +1127,8 @@ async def get_current_user_info(
             can_manage_api_management=getattr(current_user, 'can_manage_api_management', False),
             can_manage_branding=getattr(current_user, 'can_manage_branding', False),
             can_manage_security_settings=getattr(current_user, 'can_manage_security_settings', False),
+            # Teams
+            can_view_teams=getattr(current_user, 'can_view_teams', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
         created_at=tz_now(),  # Placeholder
