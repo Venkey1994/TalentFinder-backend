@@ -3014,6 +3014,16 @@ async def list_assessment_results(
                 attempt_status = "pending"
                 pending_count += 1
 
+            # Determine scoring_status: did AI evaluation complete?
+            if attempt is None or not attempt.completed_at:
+                scoring_status_value = attempt_status  # "pending" or "in_progress"
+            elif assessment_result and assessment_result.pass_status == "error":
+                scoring_status_value = "error"
+            elif assessment_result and assessment_result.overall_score is not None:
+                scoring_status_value = "completed"
+            else:
+                scoring_status_value = "processing"  # submitted but AI scoring not done yet
+
             # Apply status filter if provided
             if status_filter and attempt_status != status_filter:
                 continue
@@ -3041,6 +3051,7 @@ async def list_assessment_results(
                 overall_score=overall_score_value,
                 passed=passed_value,
                 status=attempt_status,
+                scoring_status=scoring_status_value,
                 # Marks breakdown
                 hr_marks_earned=hr_marks_earned_value,
                 hr_total_marks=hr_total_marks_value,
@@ -3078,6 +3089,7 @@ async def list_assessment_results(
                 "overall_score": float(item.overall_score) if item.overall_score is not None else None,
                 "passed": item.passed,
                 "status": item.status,
+                "scoring_status": item.scoring_status,
                 # Marks breakdown
                 "hr_marks_earned": float(item.hr_marks_earned) if item.hr_marks_earned is not None else None,
                 "hr_total_marks": float(item.hr_total_marks) if item.hr_total_marks is not None else None,
@@ -3531,8 +3543,10 @@ async def get_result_details(
         "paste_count": 0,
         "window_blur_count": 0,
         "video_violation_count": 0,
+        "camera_obstructed_count": 0,
         "voice_violation_count": 0,
         "multiple_faces_count": 0,
+        "face_not_visible_count": 0,
         "fullscreen_exit_count": 0,
         "other_violation_count": 0,
         "total_violations": 0,
@@ -3553,7 +3567,7 @@ async def get_result_details(
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
-        'voice_detected', 'multiple_voices', 'multiple_faces',
+        'voice_detected', 'multiple_voices', 'multiple_faces', 'face_missing',
         'screenshot_attempt', 'screen_recording_attempt', 'fullscreen_exit',
     ]
 
@@ -3566,10 +3580,14 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type == 'window_blur').label('window_blurs'),
                 # Video violations: camera_disabled, camera_obstructed, microphone_disabled
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
+                # Camera obstructed specifically (subset of video_violations, for display card)
+                func.count().filter(ProctoringEvent.event_type == 'camera_obstructed').label('camera_obstructed_count'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
-                # Face violations: multiple faces detected in camera
+                # Multiple faces only (separate from face_missing)
                 func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('face_violations'),
+                # Face not visible (face_missing) as its own counter
+                func.count().filter(ProctoringEvent.event_type == 'face_missing').label('face_not_visible_count'),
                 # Screen capture attempts (screenshot, screen recording)
                 func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
                 # Fullscreen exit events
@@ -3587,13 +3605,15 @@ async def get_result_details(
         proctoring_stats["paste_count"] = v_counts.paste_attempts or 0
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
+        proctoring_stats["camera_obstructed_count"] = v_counts.camera_obstructed_count or 0  # Subset of video_violations, for display card
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
-        proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0
+        proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0  # multiple_faces only
+        proctoring_stats["face_not_visible_count"] = v_counts.face_not_visible_count or 0  # face_missing only
         proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
         proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
 
-        # Total = sum of every individual bucket (no double-counting, no hardcoded zeros)
+        # Total = all non-overlapping buckets (video_violations already includes camera_obstructed; face_not_visible is separate)
         proctoring_stats["total_violations"] = (
             proctoring_stats["tab_switch_count"] +
             proctoring_stats["copy_count"] +
@@ -3602,6 +3622,7 @@ async def get_result_details(
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
             proctoring_stats["multiple_faces_count"] +
+            proctoring_stats["face_not_visible_count"] +
             proctoring_stats["fullscreen_exit_count"] +
             proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
@@ -4492,75 +4513,13 @@ async def complete_candidate_assessment(
     total_questions = len(attempt.questions) if attempt.questions else 0
     answered_questions = len(attempt.answers) if attempt.answers else 0
 
-    completion_percentage = calculate_completion_percentage(
-        total_questions=total_questions,
-        answered_questions=answered_questions,
-    )
+    # NOTE: Unit already deducted when assessment started (1 AS unit flat rate)
+    # No additional deduction on completion
 
-    # UN04 AC1 & AC2: Determine unit deduction based on TIME percentage
-    # Get time spent and duration for time-based calculation
-    time_spent_seconds = attempt.time_spent_seconds or 0
-    duration_minutes = assessment.duration_minutes if assessment else 30
+    print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
+    print(f"[UNIT] Units already deducted at start (1 AS unit)")
 
-    units_to_deduct = determine_unit_deduction(
-        completion_percentage=completion_percentage,
-        time_spent_seconds=time_spent_seconds,
-        duration_minutes=duration_minutes,
-    )
-
-    print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
-    print(f"[UN04] Units to deduct: {units_to_deduct} AS")
-
-    # Look up assessment creator's team for consumption tracking
-    _as_team_id = None
-    _as_team_name = None
-    try:
-        from app.middleware.unit_visibility import get_user_team
-        from app.tenant_db import TenantDatabaseManager
-        from app.models.tenant import Tenant
-        tenant_info = await db.execute(
-            select(Tenant).where(Tenant.id == assessment.tenant_id)
-        )
-        tenant_obj = tenant_info.scalar_one_or_none()
-        if tenant_obj and tenant_obj.database_name:
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                database_name=tenant_obj.database_name,
-                schema_name=tenant_obj.schema_name,
-                database_host=tenant_obj.database_host,
-                database_port=tenant_obj.database_port,
-                isolation_type=tenant_obj.isolation_type or "DATABASE",
-            ) as tenant_session:
-                user_team = await get_user_team(tenant_session, assessment.tenant_id, assessment.created_by)
-                if user_team:
-                    _as_team_id = user_team["team_id"]
-                    _as_team_name = user_team["team_name"]
-    except Exception as e:
-        print(f"[UN04] Warning: Could not look up team for assessment creator: {e}")
-
-    # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
-    if units_to_deduct > 0:
-        unit_consumed, remaining_units = await consume_assessment_units(
-            db=db,
-            tenant_id=assessment.tenant_id,
-            user_id=assessment.created_by,
-            assessment_id=assessment.id,
-            attempt_id=attempt_id,
-            candidate_id=None,
-            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
-            completion_percentage=completion_percentage,
-            units_to_deduct=units_to_deduct,
-            overall_score=float(result.overall_score) if result.overall_score else None,
-            passed=result.passed,
-            team_id=_as_team_id,
-            team_name=_as_team_name,
-        )
-    else:
-        # UN04 AC4: No deduction on zero completion
-        print(f"[UN04] Zero completion - no units consumed")
-        unit_consumed = True  # Consider it successful (just 0 units)
-        remaining_units = available_units
-
-    # UN04 AC7: Log assessment attempt
+    # Log assessment attempt (units_consumed=0 since already deducted at start)
     await log_assessment_attempt(
         db=db,
         tenant_id=assessment.tenant_id,
@@ -4571,7 +4530,7 @@ async def complete_candidate_assessment(
         candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
         assessment_status="COMPLETED",
         completion_percentage=completion_percentage,
-        units_consumed=units_to_deduct,
+        units_consumed=0,  # Already deducted at start
         overall_score=float(result.overall_score) if result.overall_score else None,
         passed=result.passed,
     )

@@ -579,75 +579,10 @@ async def log_interrupted_action(
 
 
 # ==========================================
-# UN04: ASSESSMENT UNIT CONSUMPTION
+# ASSESSMENT UNIT CONSUMPTION (SIMPLIFIED)
 # ==========================================
-
-def calculate_completion_percentage(
-    total_questions: int,
-    answered_questions: int,
-) -> float:
-    """
-    UN04 AC2: Calculate completion percentage for assessment
-
-    Args:
-        total_questions: Total number of questions in assessment
-        answered_questions: Number of questions answered by candidate
-
-    Returns:
-        Completion percentage (0.0 to 100.0)
-    """
-    if total_questions == 0:
-        return 0.0
-
-    percentage = (answered_questions / total_questions) * 100.0
-    return round(percentage, 2)
-
-
-def determine_unit_deduction(
-    completion_percentage: float,
-    time_spent_seconds: int = 0,
-    duration_minutes: int = 30,
-) -> float:
-    """
-    UN04 AC1 & AC2: Determine AS units to deduct based on TIME percentage
-
-    Time-Based Deduction Model:
-    - < 20% of duration → 0 AS units (quick completion - minimal engagement)
-    - 20-80% of duration → 0.5 AS units (normal completion)
-    - > 80% of duration → 1 AS unit (full time usage)
-
-    Args:
-        completion_percentage: Completion percentage (0.0 to 100.0) - still required for validation
-        time_spent_seconds: Time spent by candidate in seconds
-        duration_minutes: Assessment duration in minutes
-
-    Returns:
-        Units to deduct: 0, 0.5, or 1
-    """
-    # Convert duration to seconds for comparison
-    duration_seconds = duration_minutes * 60
-
-    # Calculate time percentage
-    if duration_seconds <= 0:
-        time_percentage = 0
-    else:
-        time_percentage = (time_spent_seconds / duration_seconds) * 100
-
-    print(f"[UNIT] Time-based calculation: {time_spent_seconds}s / {duration_seconds}s = {time_percentage:.1f}%")
-
-    if time_percentage < 20:
-        # Quick completion (< 20% of time) - no charge
-        print(f"[UNIT] Time < 20% -> 0 units")
-        return 0.0
-    elif time_percentage <= 80:
-        # Normal completion (20-80% of time) - half unit
-        print(f"[UNIT] Time 20-80% -> 0.5 units")
-        return 0.5
-    else:
-        # Full time usage (> 80% of time) - full unit
-        print(f"[UNIT] Time > 80% -> 1 unit")
-        return 1.0
-
+# 1 Assessment = 1 AS Unit (deducted when assessment starts / first question shown)
+# ==========================================
 
 async def consume_assessment_units(
     db: AsyncSession,
@@ -657,31 +592,23 @@ async def consume_assessment_units(
     attempt_id: UUID,
     candidate_id: Optional[UUID],
     candidate_email: str,
-    completion_percentage: float,
-    units_to_deduct: float,
-    overall_score: Optional[float] = None,
-    passed: Optional[bool] = None,
     team_id: Optional[UUID] = None,
     team_name: Optional[str] = None,
 ) -> tuple[bool, float]:
     """
-    UN04 AC3 & AC5: Consume AS units based on assessment completion
-
-    Post-completion evaluation: Units consumed AFTER assessment is evaluated.
-    Variable consumption: 0, 0.5, or 1 units based on completion percentage.
+    Consume 1 AS unit when assessment starts (first question shown).
+    
+    Simple flat-rate model: 1 assessment = 1 unit
+    Deducted upfront when candidate starts the assessment.
 
     Args:
         db: Database session (landlord DB)
         tenant_id: Tenant UUID
-        user_id: User who created the assessment
+        user_id: User who created the assessment (invitation created_by)
         assessment_id: Assessment UUID
         attempt_id: AssessmentAttempt UUID
         candidate_id: Candidate UUID (if available)
         candidate_email: Candidate email
-        completion_percentage: Completion percentage (0-100)
-        units_to_deduct: Units to consume (0, 0.5, or 1)
-        overall_score: Optional overall score
-        passed: Optional pass/fail status
         team_id: User's team ID for team-level usage tracking
         team_name: User's team name for team-level usage tracking
 
@@ -693,13 +620,11 @@ async def consume_assessment_units(
     service = UnitPoolService(db)
 
     try:
-        # UN04 AC5: Atomic deduction & persistence
-        # Note: team_id/team_name must be passed by the caller (looked up from tenant DB)
-        # GDPR/DPDP Compliance: Mask candidate email in unit consumption logs
+        # Consume 1 AS unit upfront
         success, remaining, error_msg = await service.consume_units(
             tenant_id=tenant_id,
             unit_type="AS",
-            units=units_to_deduct,
+            units=1.0,  # Flat rate: 1 assessment = 1 unit
             user_id=user_id,
             team_id=team_id,
             team_name=team_name,
@@ -710,22 +635,22 @@ async def consume_assessment_units(
         )
 
         if not success:
-            # Log error but don't fail since assessment already completed
-            print(f"[UN04 WARNING] Failed to consume {units_to_deduct} AS units: {error_msg}")
-            print(f"[UN04 WARNING] Tenant: {tenant_id}, Attempt: {attempt_id}, Completion: {completion_percentage}%")
+            # Log error but don't fail since assessment already started
+            print(f"[UNIT WARNING] Failed to consume 1 AS unit: {error_msg}")
+            print(f"[UNIT WARNING] Tenant: {tenant_id}, Attempt: {attempt_id}")
             return False, remaining
 
-        # UN04 AC7: Audit logging
-        print(f"[UN04] Consumed {units_to_deduct} AS units - Completion: {completion_percentage}%")
-        print(f"[UN04] Tenant: {tenant_id}, Attempt: {attempt_id}, Remaining: {remaining}")
-        print(f"[UN04] Score: {overall_score}, Passed: {passed}")
+        # Audit logging
+        print(f"[UNIT] Consumed 1 AS unit for assessment start")
+        print(f"[UNIT] Tenant: {tenant_id}, Attempt: {attempt_id}, Remaining: {remaining}")
 
         return True, remaining
 
     except Exception as e:
-        print(f"[UN04 ERROR] Exception during unit consumption: {str(e)}")
-        print(f"[UN04 ERROR] Tenant: {tenant_id}, Attempt: {attempt_id}")
-        return False, 0
+        print(f"[UNIT ERROR] Exception during unit consumption: {str(e)}")
+        print(f"[UNIT ERROR] Tenant: {tenant_id}, Attempt: {attempt_id}")
+        # Return True to not block assessment start (graceful degradation)
+        return True, 0.0
 
 
 async def log_assessment_attempt(
