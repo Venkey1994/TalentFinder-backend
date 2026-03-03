@@ -621,6 +621,7 @@ async def create_subscription_order(
                     "flow": "upgrade",
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -643,6 +644,7 @@ async def create_subscription_order(
                 "flow": "upgrade",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -908,6 +910,7 @@ async def select_plan(
                             "flow": "select_plan",
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception:
                     pass

@@ -1793,6 +1793,7 @@ async def admin_approve_addon_request(
                 units_consumed=int(addon.approved_units) if addon.approved_units else int(addon.requested_units),
                 unit_type=addon.unit_type,
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[UNIT_POOL] Addon approval audit log failed (non-blocking): {audit_err}")
@@ -2060,6 +2061,7 @@ async def consume_units(
             units_consumed=int(data.units),
             unit_type=data.unit_type,
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         # Don't fail the main operation if audit logging fails

@@ -34,7 +34,6 @@ from app.services.tenant_admin import (
     validate_tenant_admin_role_change,
     TenantAdminService,
 )
-from app.services.activity_logging import log_user_created, log_user_updated
 from app.services.websocket_manager import ws_manager
 
 router = APIRouter()
@@ -560,6 +559,7 @@ async def check_user_limit(
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
                 unit_type="max_seats",
+                actor_role=current_user.role,
             )
         except Exception as e:
             print(f"[DEBUG] Failed to log USER_LIMIT_EXCEEDED audit: {e}")
@@ -612,6 +612,7 @@ async def check_user_limit(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
 
             # Send approaching limit notification
@@ -1113,6 +1114,7 @@ async def get_user_limits_status(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -2556,10 +2558,11 @@ async def create_user(
             action=AuditAction.USER_CREATE,
             entity_type="user",
             entity_id=user.get("id"),
-            details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
+            details={"role": request.role.value if request.role else None},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[DEBUG] Failed to log audit for user_create: {e}")
@@ -2600,19 +2603,10 @@ async def create_user(
             units_consumed=1,
             unit_type="max_seats",
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log user creation: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_user_created(
-        tenant_id=current_user.tenant_id,
-        admin_user_id=current_user.id,
-        admin_email=current_user.email,
-        new_user_id=str(user.get("id")),
-        new_user_email=request.email,
-        role=role_str_log,
-    )
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -3566,10 +3560,11 @@ async def update_user(
             action=AuditAction.USER_UPDATE,
             entity_type="user",
             entity_id=user_id,
-            details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
+            details={"updated_fields": list(update_data.keys())},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log user update: {e}")
@@ -3598,20 +3593,11 @@ async def update_user(
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
             print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
         except Exception as e:
             print(f"[AUDIT] Failed to log role change: {e}")
-
-    # Log activity (fire-and-forget, won't block or affect transaction)
-    log_user_updated(
-        tenant_id=current_user.tenant_id,
-        admin_user_id=current_user.id,
-        admin_email=current_user.email,
-        updated_user_id=str(user_id),
-        updated_user_email=user.get("email"),
-        changes=list(update_data.keys()),
-    )
 
     # Fetch updated permission_ids to include in response (like GET endpoint does)
     print(f"[UPDATE USER] Fetching updated permission_ids for response...")
@@ -3705,6 +3691,7 @@ async def deactivate_user_post(
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -3795,6 +3782,7 @@ async def deactivate_user(
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -3868,6 +3856,7 @@ async def activate_user(
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass

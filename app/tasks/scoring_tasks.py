@@ -28,6 +28,12 @@ def log_audit_sync(
     details: dict = None,
     units_consumed: int = 0,
     unit_type: str = None,
+    # AL01 AC2 fields
+    actor_role: str = None,
+    module_type: str = None,
+    error_origin: str = "NONE",
+    error_code: str = None,
+    refund_flag: str = "NO",
 ):
     """
     Synchronous audit log insertion for Celery tasks.
@@ -38,6 +44,11 @@ def log_audit_sync(
 
     audit_id = str(uuid_module.uuid4())
     details_json = json.dumps(details or {})
+
+    # AL01: Auto-derive module_type from action prefix
+    if not module_type:
+        from app.services.audit import get_module_for_action
+        module_type = get_module_for_action(action)
 
     # Determine category
     if "usage" in action or unit_type:
@@ -50,7 +61,9 @@ def log_audit_sync(
             text("""
                 INSERT INTO audit_logs (
                     id, tenant_id, user_id, action, entity_type, entity_id,
-                    details, units_consumed, unit_type, category, created_at
+                    details, units_consumed, unit_type, category,
+                    actor_role, module_type, error_origin, error_code, refund_flag,
+                    created_at
                 ) VALUES (
                     CAST(:audit_id AS uuid),
                     CAST(:tenant_id AS uuid),
@@ -62,6 +75,11 @@ def log_audit_sync(
                     :units_consumed,
                     :unit_type,
                     :category,
+                    :actor_role,
+                    :module_type,
+                    :error_origin,
+                    :error_code,
+                    :refund_flag,
                     CURRENT_TIMESTAMP
                 )
             """),
@@ -76,6 +94,11 @@ def log_audit_sync(
                 "units_consumed": units_consumed or 0,
                 "unit_type": unit_type,
                 "category": category,
+                "actor_role": actor_role,
+                "module_type": module_type,
+                "error_origin": error_origin or "NONE",
+                "error_code": error_code,
+                "refund_flag": refund_flag or "NO",
             }
         )
         db.commit()
@@ -231,12 +254,12 @@ def score_resume_task(
                         "resume_id": resume_id,
                         "jd_id": jd_id,
                         "overall_score": float(score_result.overall_score) if score_result.overall_score else 0,
-                        "candidate_name": resume.candidate_name,
                         "scoring_type": "bulk_async",
                         "batch_id": batch_id,
                     },
                     units_consumed=1,
                     unit_type="RS",
+                    actor_role="system",
                 )
             except Exception as e:
                 print(f"[CELERY-SCORING] Audit logging error: {e}")
@@ -273,12 +296,14 @@ def score_resume_task(
                         "resume_id": resume_id,
                         "jd_id": jd_id,
                         "batch_id": batch_id,
-                        "error": str(e)[:500],
                         "scoring_type": "bulk_async",
                         "retry_attempt": self.request.retries,
                     },
                     units_consumed=0,
                     unit_type="RS",
+                    actor_role="system",
+                    error_origin="SYSTEM",
+                    error_code=type(e).__name__,
                 )
             except Exception:
                 pass

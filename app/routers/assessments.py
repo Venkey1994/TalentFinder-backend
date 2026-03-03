@@ -18,7 +18,6 @@ from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.utils.privacy import mask_email, mask_candidate_name
-from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -1253,21 +1252,10 @@ async def create_assessment(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment creation: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_assessment_created(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        assessment_id=str(assessment.id),
-        title=assessment.title,
-        assessment_number=assessment_number,
-        jd_title=jd_title,
-        jd_number=jd_number,
-    )
 
     # NOTE: Version 1 history is now created automatically in the service layer
     # during assessment creation (same transaction) to avoid foreign key issues
@@ -1410,6 +1398,7 @@ async def update_assessment(
                 "version": assessment.version,  # Include version in audit log
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment update: {e}")
@@ -1517,6 +1506,7 @@ async def publish_assessment(
                 "published_at": assessment.published_at.isoformat() if assessment.published_at else None,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment publish: {e}")
@@ -1671,6 +1661,7 @@ async def close_assessment(
                 "new_status": "closed",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment close: {e}")
@@ -1767,6 +1758,7 @@ async def archive_assessment(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment archive: {e}")
@@ -1863,6 +1855,7 @@ async def unarchive_assessment(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment unarchive: {e}")
@@ -1959,6 +1952,7 @@ async def move_to_draft(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment move to draft: {e}")
@@ -2033,6 +2027,7 @@ async def delete_assessment(
                 "assessment_id": str(assessment_id),
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment delete: {e}")
@@ -2102,6 +2097,7 @@ async def invite_candidate(
                 units_consumed=0,
                 unit_type="AS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -2176,22 +2172,10 @@ async def invite_candidate(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment invite: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    # Generate assessment short ID
-    invite_assessment_number = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else None
-    log_assessment_invite_sent(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        assessment_id=str(assessment_id),
-        candidate_email=invitation.candidate_email,
-        assessment_title=assessment.title,
-        assessment_number=invite_assessment_number,
-    )
 
     # Build proper response with assessment_title
     return InvitationResponse(
@@ -2327,6 +2311,7 @@ async def bulk_invite_candidates(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log bulk invite: {e}")
@@ -4187,6 +4172,8 @@ async def start_candidate_assessment(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role="system",
+                session_start_time=tz_now(),
             )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment start: {e}")
@@ -4231,6 +4218,11 @@ async def save_candidate_answer_draft(
                 entity_id=question.attempt_id,
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
+                actor_role="system",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
+                error_origin="SYSTEM",
+                error_code="time_expired",
             )
         except Exception:
             pass
@@ -4306,6 +4298,11 @@ async def submit_candidate_answer(
                 entity_id=question.attempt_id,
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
+                actor_role="system",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
+                error_origin="SYSTEM",
+                error_code="time_expired",
             )
         except Exception:
             pass
@@ -4614,6 +4611,8 @@ async def complete_candidate_assessment(
             units_consumed=1 if units_to_deduct > 0 else 0,
             unit_type="AS",
             auto_commit=True,
+            actor_role="system",
+            session_end_time=tz_now(),
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment completion: {e}")

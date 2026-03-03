@@ -215,6 +215,7 @@ class RBACService:
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
+                actor_role="system",
             )
 
         return role_dict
@@ -330,6 +331,7 @@ class RBACService:
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
+                actor_role="system",
             )
 
         # ✅ SYNC: Update users.role column for all users with this role
@@ -466,6 +468,7 @@ class RBACService:
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
+                actor_role="system",
             )
 
         return True
@@ -574,6 +577,7 @@ class RBACService:
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
+                actor_role="system",
             )
 
         return new_user_roles

@@ -316,6 +316,17 @@ class AuditLog(Base):
     units_consumed = Column(Integer, default=0)
     unit_type = Column(String(50))  # resume_scoring, assessment
 
+    # AL01 — AC2 mandatory fields
+    actor_role = Column(String(50), nullable=True)
+    module_type = Column(String(50), nullable=True)
+    session_start_time = Column(DateTime(timezone=True), nullable=True)
+    interruption_time = Column(DateTime(timezone=True), nullable=True)
+    session_end_time = Column(DateTime(timezone=True), nullable=True)
+    total_session_duration = Column(Integer, nullable=True)  # seconds
+    error_origin = Column(String(20), nullable=True, default="NONE")
+    error_code = Column(String(100), nullable=True)
+    refund_flag = Column(String(3), nullable=True, default="NO")
+
     created_at = Column(DateTime(timezone=True), default=tz_now)
 
 

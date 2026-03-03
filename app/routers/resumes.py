@@ -52,24 +52,8 @@ from app.dependencies import (
     block_viewer_download
 )
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
 from app.services.plan_downgrade import ReadOnlyModeException
 
-
-def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
-    """Log resume move activity"""
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="RESUME_MOVED",
-        resource_id=resume_id,
-        resource_name=candidate_name,
-        metadata={
-            "folder_id": str(folder_id) if folder_id else None,
-            "folder_name": folder_name or "Root",
-        }
-    )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.email import send_resume_share_email
@@ -265,6 +249,7 @@ async def list_resumes(
                     "error": str(search_err)[:200],
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -616,6 +601,7 @@ async def get_resume(
                 "candidate_name": resume_dict.get("candidate_name", "Unknown"),
                 "source": "internal-db" if (current_user.can_access_internal_db or current_user.can_view_internal_db) else "my-resumes",
             },
+            actor_role=current_user.role,
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume view: {e}")
@@ -769,6 +755,9 @@ async def upload_single_resume(
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
+                error_origin="TENANT",
+                error_code="validation_failed",
             )
         except Exception:
             pass
@@ -821,6 +810,7 @@ async def upload_single_resume(
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -865,6 +855,9 @@ async def upload_single_resume(
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
+                error_origin="TENANT",
+                error_code="empty_file",
             )
         except Exception:
             pass
@@ -913,6 +906,9 @@ async def upload_single_resume(
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    error_origin="TENANT",
+                    error_code="invalid_resume",
                 )
             except Exception:
                 pass
@@ -955,6 +951,9 @@ async def upload_single_resume(
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    error_origin="TENANT",
+                    error_code="missing_email",
                 )
             except Exception:
                 pass
@@ -1100,8 +1099,11 @@ async def upload_single_resume(
             await log_audit(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
-                details={"status": "failed", "reason": "validation_error", "file_name": file.filename, "error": error_msg[:500]},
+                details={"status": "failed", "reason": "validation_error", "error": error_msg[:500]},
                 ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+                actor_role=current_user.role,
+                error_origin="TENANT",
+                error_code="validation_error",
             )
         except Exception:
             pass
@@ -1128,8 +1130,12 @@ async def upload_single_resume(
             await log_audit(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
-                details={"status": "failed", "reason": "system_error", "file_name": file.filename, "error": str(_upload_err)[:500]},
+                details={"status": "failed", "reason": "system_error", "error": str(_upload_err)[:500]},
                 ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+                actor_role=current_user.role,
+                error_origin="SYSTEM",
+                error_code="system_error",
+                refund_flag="YES",
             )
         except Exception:
             pass
@@ -1184,22 +1190,6 @@ async def upload_single_resume(
         except Exception:
             pass
 
-    # Log activity to control plane (fire-and-forget) with comprehensive details
-    log_resume_uploaded(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=resume_dict.get("candidate_name", file.filename),
-        file_name=file.filename,
-        validation_status="Success",
-        duplicate_check_result="No Duplicate",
-        version_decision=None,
-        candidate_email=resume_dict.get("candidate_email"),
-        file_size_kb=len(file_content) // 1024,
-        existing_resume_id=None,
-    )
-
     # Log to local audit trail for dashboard
     from app.models.audit import AuditAction
     try:
@@ -1222,6 +1212,7 @@ async def upload_single_resume(
             units_consumed=1,
             unit_type="RU",
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log resume upload: {e}")
@@ -1360,6 +1351,9 @@ async def upload_bulk_resumes(
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    error_origin="TENANT",
+                    error_code=result.error.error_type if result.error else "validation_failed",
                 )
             except Exception:
                 pass
@@ -1648,6 +1642,7 @@ async def upload_bulk_resumes(
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log bulk upload: {e}")
@@ -1909,6 +1904,7 @@ async def retry_stuck_batch_items(
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log batch retry: {e}")
@@ -2000,6 +1996,8 @@ async def cancel_batch(
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
+            refund_flag="YES",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log batch cancel: {e}")
@@ -2084,9 +2082,10 @@ async def retry_single_item(
             action=AuditAction.RESUME_BATCH_RETRIED,
             entity_type="resume_batch_item",
             entity_id=item.id,
-            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name},
+            details={"batch_id": str(batch_id), "item_id": str(item_id)},
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log item retry: {e}")
@@ -2158,9 +2157,11 @@ async def cancel_single_item(
             action=AuditAction.RESUME_BATCH_CANCELLED,
             entity_type="resume_batch_item",
             entity_id=item.id,
-            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name, "refunded_units": 1},
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "refunded_units": 1},
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
+            refund_flag="YES",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log item cancel: {e}")
@@ -2312,20 +2313,10 @@ async def resolve_duplicate_and_upload(
                     "file_name": file.filename,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
-
-        # Activity log: duplicate skipped/discarded to control plane
-        from app.services.activity_logging import log_resume_duplicate_skipped
-        log_resume_duplicate_skipped(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            existing_resume_id=str(existing_resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-        )
 
         return existing
 
@@ -2500,33 +2491,10 @@ async def resolve_duplicate_and_upload(
             units_consumed=1,
             unit_type="RU",
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
-
-    # Activity log: version created or overwritten to control plane
-    from app.services.activity_logging import log_resume_version_created, log_resume_overwritten
-    if action == 'version':
-        log_resume_version_created(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-            existing_resume_id=str(existing_resume_id),
-            version_number=resume_data.get("version"),
-        )
-    elif action == 'overwrite':
-        log_resume_overwritten(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-            old_file_name=existing.file_name,
-        )
 
     return resume_data
 
@@ -2579,6 +2547,7 @@ async def move_resume_to_folder(
                     "error": "Could not move resume",
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -2602,20 +2571,10 @@ async def move_resume_to_folder(
                 "target_folder_name": folder_name or "Root",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log resume move: {audit_err}")
-
-    # Log activity to control plane
-    log_resume_moved(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=candidate_name,
-        folder_id=folder_id,
-        folder_name=folder_name,
-    )
 
     return {"message": "Resume moved successfully"}
 
@@ -2723,15 +2682,6 @@ async def delete_resume(
         ip_address=get_client_ip(request),
     )
 
-    # Log activity (fire-and-forget, won't block or affect transaction)
-    log_resume_deleted(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=resume_name,
-        file_name=resume_file_name,
-    )
 
 
 @router.get("/{resume_id}/versions")
@@ -2879,6 +2829,7 @@ async def download_resume(
                 "file_name": filename,
                 "file_type": ext,
             },
+            actor_role=current_user.role,
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
@@ -3419,6 +3370,7 @@ async def share_resume(
         entity_type="resume",
         entity_id=resume_id,
         details={"action": "share", "recipient": request.to_email},
+        actor_role=current_user.role,
     )
 
     return {

@@ -15,7 +15,6 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
-from app.services.activity_logging import log_resume_scored, log_bulk_scoring_started, log_bulk_scoring_completed
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
@@ -255,6 +254,7 @@ async def score_resume(
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -336,6 +336,7 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -415,6 +416,7 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -537,6 +539,7 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -588,6 +591,7 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -647,6 +651,7 @@ async def score_resume(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -814,25 +819,13 @@ async def score_resume(
             units_consumed=1 if unit_actually_consumed else 0,
             unit_type="RS",
             auto_commit=True,  # Creates its own transaction
+            actor_role=current_user.role,
         )
         print(f"[AUDIT] Successfully logged scoring for resume {request.resume_id}")
     except Exception as e:
         # Audit logging should not fail the request since scoring already succeeded
         print(f"[AUDIT] Failed to log scoring audit: {type(e).__name__}: {str(e)[:200]}")
         print(f"[AUDIT] Score was saved successfully (ID: {score_id}), only audit log failed")
-
-    # Log activity to control plane (fire-and-forget)
-    log_resume_scored(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(request.resume_id),
-        jd_id=str(request.jd_id),
-        score=score_overall_score,
-        candidate_name=resume_candidate_name,
-        jd_title=jd_title,
-        jd_number=jd_job_id,
-    )
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria
@@ -1210,16 +1203,6 @@ async def bulk_score_resumes(
         "industry_type": jd.industry_type or "",
     }
 
-    # Log bulk scoring started to control plane
-    log_bulk_scoring_started(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(request.jd_id),
-        jd_title=jd.title,
-        resume_count=len(request.resume_ids),
-    )
-
     scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.bulk_score(
         jd_id=request.jd_id,
@@ -1310,20 +1293,10 @@ async def bulk_score_resumes(
                 units_consumed=1 if unit_tracked else 0,
                 unit_type="RS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
-
-    # Log bulk scoring completed to control plane
-    log_bulk_scoring_completed(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(request.jd_id),
-        jd_title=jd.title,
-        resume_count=len(request.resume_ids),
-        total_units_consumed=total_units_consumed,
-    )
 
     return result
 
@@ -1923,6 +1896,7 @@ async def export_scored_resumes_excel(
                     "max_score": max_score,
                 }
             },
+            actor_role=current_user.role,
         )
 
         # Generate filename with timestamp
@@ -2098,6 +2072,7 @@ async def score_resume_enhanced(
                     units_consumed=1,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log enhanced scoring: {audit_err}")
@@ -2133,6 +2108,7 @@ async def score_resume_enhanced(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass

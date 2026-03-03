@@ -306,6 +306,7 @@ async def create_addon_order(
                     "flow": "addon",
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -329,6 +330,7 @@ async def create_addon_order(
                 "flow": "addon",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -429,6 +431,7 @@ async def purchase_addon(
                     "http_status": 404,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -502,6 +505,7 @@ async def purchase_addon(
                             "flow": "addon",
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception:
                     pass
@@ -577,6 +581,7 @@ async def purchase_addon(
                         units_consumed=total_credits,
                         unit_type=addon["credit_type"],
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -672,6 +677,7 @@ async def purchase_addon(
                             "http_status": 403,
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -741,6 +747,7 @@ async def purchase_addon(
                             "http_status": response.status_code,
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -803,6 +810,7 @@ async def purchase_addon(
                     "http_status": 503,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -861,6 +869,7 @@ async def purchase_addon(
                     "http_status": 500,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
@@ -1038,6 +1047,7 @@ async def purchase_seats(
                             "flow": "seats",
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception:
                     pass
@@ -1109,6 +1119,7 @@ async def purchase_seats(
                         units_consumed=request.quantity,
                         unit_type="max_seats",
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
@@ -1160,6 +1171,7 @@ async def purchase_seats(
                             "http_status": 403,
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
@@ -1197,6 +1209,7 @@ async def purchase_seats(
                             "http_status": response.status_code,
                         },
                         auto_commit=True,
+                        actor_role=current_user.role,
                     )
                 except Exception as audit_err:
                     print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
@@ -1226,6 +1239,7 @@ async def purchase_seats(
                     "http_status": 503,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
@@ -1253,6 +1267,7 @@ async def purchase_seats(
                     "http_status": 500,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")

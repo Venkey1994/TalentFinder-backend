@@ -150,6 +150,16 @@ class AuditLogResponse(BaseModel):
     consumption_status: Optional[str] = None  # SUCCESS, FAILED, INSUFFICIENT_UNITS, etc.
     balance_before: Optional[float] = None    # Available units before action
     balance_after: Optional[float] = None     # Available units after action
+    # AL01 AC2 fields
+    actor_role: Optional[str] = None
+    module_type: Optional[str] = None
+    session_start_time: Optional[str] = None
+    interruption_time: Optional[str] = None
+    session_end_time: Optional[str] = None
+    total_session_duration: Optional[int] = None
+    error_origin: Optional[str] = "NONE"
+    error_code: Optional[str] = None
+    refund_flag: Optional[str] = "NO"
     created_at: Optional[str] = None
 
     class Config:

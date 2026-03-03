@@ -225,6 +225,7 @@ async def retry_single_failed_scoring(
                 units_consumed=1 if unit_consumed else 0,
                 unit_type="RS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[AUDIT] Failed to log retry scoring: {audit_err}")
@@ -270,6 +271,7 @@ async def retry_single_failed_scoring(
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -305,6 +307,7 @@ async def retry_single_failed_scoring(
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -487,6 +490,7 @@ async def bulk_retry_failed_scoring(
                     units_consumed=1 if unit_consumed else 0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log bulk retry scoring: {audit_err}")
@@ -534,6 +538,7 @@ async def bulk_retry_failed_scoring(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
@@ -576,6 +581,7 @@ async def bulk_retry_failed_scoring(
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception:
                 pass
