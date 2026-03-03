@@ -781,19 +781,6 @@ Include ALL candidates. Return valid JSON only."""
                     except Exception as log_err:
                         print(f"[AUDIT] Failed to log JD embedding failure: {log_err}")
 
-                    # Log to CONTROL PLANE (activity logging)
-                    from app.services.activity_logging import log_jd_embedding_failed
-                    try:
-                        log_jd_embedding_failed(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            user_email=user_email or "system",
-                            jd_id=str(jd_id) if jd_id else "unknown",
-                            jd_title=jd.title if jd else "Unknown JD",
-                            error_reason="Embedding generation returned None",
-                        )
-                    except Exception as log_err:
-                        print(f"[ACTIVITY] Failed to log JD embedding failure: {log_err}")
                     raise ValueError("Failed to generate embedding")
 
                 # Store new embedding in JD for future reuse
@@ -833,19 +820,6 @@ Include ALL candidates. Return valid JSON only."""
                         )
                     except Exception as log_err:
                         print(f"[AUDIT] Failed to log JD embedding generation: {log_err}")
-
-                    # Log to CONTROL PLANE (activity logging)
-                    from app.services.activity_logging import log_jd_embedding_generated
-                    try:
-                        log_jd_embedding_generated(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            user_email=user_email or "system",
-                            jd_id=str(jd_id),
-                            jd_title=jd.title,
-                        )
-                    except Exception as log_err:
-                        print(f"[ACTIVITY] Failed to log JD embedding generation: {log_err}")
 
             log_match(f"JD Embedding {'reused' if embedding_reused else 'generated'}: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
 

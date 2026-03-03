@@ -18,7 +18,6 @@ from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.utils.privacy import mask_email, mask_candidate_name
-from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -1177,27 +1176,8 @@ async def create_assessment(
             detail="Section percentages must sum to 100%",
         )
 
-    # 🛡️ QUOTA CHECK: Verify AS units availability before creating assessment
-    # COMMENTED OUT: No units deducted on assessment creation
-    # from app.services.usage_tracking import check_quota_external
-
-    # print(f"[ASSESSMENT-CREATE] Checking AS quota for tenant: {current_user.tenant_id}")
-    # quota_check = await check_quota_external(
-    #     tenant_id=str(current_user.tenant_id),
-    #     quota_type="AS",
-    #     amount=1  # 1 unit required to create an assessment
-    # )
-
-    # if not quota_check.get("allowed", False):
-    #     remaining = quota_check.get("remaining", 0)
-    #     print(f"[ASSESSMENT-CREATE] ✗ Insufficient AS units. Remaining: {remaining}")
-    #     raise HTTPException(
-    #         status_code=status.HTTP_402_PAYMENT_REQUIRED,
-    #         detail=f"Insufficient Assessment Units. You have {remaining} AS units remaining. Creating an assessment requires 1 AS unit. Please purchase more units to continue."
-    #     )
-
-    # print(f"[ASSESSMENT-CREATE] ✓ Quota check passed. Remaining: {quota_check.get('remaining', 0)}")
     print(f"[ASSESSMENT-CREATE] Creating assessment (no unit check/deduction on creation)")
+    session_start = tz_now()
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
@@ -1208,18 +1188,55 @@ async def create_assessment(
             data=request,
         )
 
-        # 🔍 DEBUG: Log timezone info
-        from datetime import datetime
-        server_utc_now = tz_now()
-        print(f"[TIMEZONE_DEBUG] Server UTC time NOW: {server_utc_now.isoformat()}")
-        print(f"[TIMEZONE_DEBUG] Assessment created_at (UTC): {assessment.created_at.isoformat() if assessment.created_at else 'None'}")
-        print(f"[TIMEZONE_DEBUG] Expected IST display: {assessment.created_at.isoformat() if assessment.created_at else 'None'} + 5:30")
-
     except ValueError as e:
         # Catch JD validation errors (not found, not published, duplicate assessment)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        # AL11: Log system failure audit for assessment creation
+        try:
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                error_code = "SYSTEM_SERVER_ERROR"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ASSESSMENT_CREATE,
+                entity_type="assessment",
+                details={
+                    "jd_id": str(request.jd_id),
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="ASSESSMENT",
+                units_consumed=0,
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create assessment",
         )
 
     # Fetch JD title and job_id for response
@@ -1234,7 +1251,8 @@ async def create_assessment(
     # Generate assessment short ID (AS-001, AS-002, etc.)
     assessment_number = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else None
 
-    # Log to local audit trail
+    # AL11: Log to local audit trail with AC2 fields
+    session_end = tz_now()
     try:
         await log_audit(
             db=db,
@@ -1244,72 +1262,26 @@ async def create_assessment(
             entity_type="assessment",
             entity_id=assessment.id,
             details={
-                "title": assessment.title,
                 "jd_id": str(assessment.jd_id),
-                "jd_title": jd_title,
-                "jd_number": jd_number,
                 "assessment_number": assessment_number,
             },
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="ASSESSMENT",
+            units_consumed=0,
+            session_start_time=session_start,
+            session_end_time=session_end,
+            total_session_duration=int((session_end - session_start).total_seconds()),
+            error_origin="NONE",
+            error_code=None,
+            refund_flag="NO",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment creation: {e}")
 
-    # Log activity to control plane (fire-and-forget)
-    log_assessment_created(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        assessment_id=str(assessment.id),
-        title=assessment.title,
-        assessment_number=assessment_number,
-        jd_title=jd_title,
-        jd_number=jd_number,
-    )
-
-    # NOTE: Version 1 history is now created automatically in the service layer
-    # during assessment creation (same transaction) to avoid foreign key issues
-
-    # 💰 DEDUCT AS UNIT: Assessment created successfully, deduct 1 AS unit
-    # COMMENTED OUT: No units deducted on assessment creation
-    # Units will be deducted when candidate completes the assessment instead
-    # from app.services.usage_tracking import track_usage_external
-
-    # try:
-    #     print(f"[ASSESSMENT-CREATE] Deducting 1 AS unit for assessment creation")
-    #     deduction_result = await track_usage_external(
-    #         api_key=str(current_user.tenant_id),
-    #         quota_type="AS",
-    #         amount=1,
-    #         operation_type="assessment_creation",
-    #         resource_id=str(assessment.id),
-    #         tenant_id=str(current_user.tenant_id),
-    #         metadata={
-    #             "assessment_id": str(assessment.id),
-    #             "assessment_number": assessment_number,
-    #             "title": assessment.title,
-    #             "jd_id": str(assessment.jd_id),
-    #             "jd_title": jd_title,
-    #             "created_by": str(current_user.id),
-    #             "created_by_email": current_user.email,
-    #         }
-    #     )
-
-    #     if deduction_result.get("status") == "success":
-    #         print(f"[ASSESSMENT-CREATE] ✓ Successfully deducted 1 AS unit. Remaining: {deduction_result.get('remaining_units', 'unknown')}")
-    #     else:
-    #         error_msg = deduction_result.get("error", "Unknown error")
-    #         print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Failed to deduct AS unit from control plane: {error_msg}")
-    #         # Note: We don't fail the request here since assessment is already created
-    #         # This is logged for monitoring purposes
-
-    # except Exception as e:
-    #     print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Exception during AS unit deduction: {e}")
-    #     # Don't fail the request if deduction logging fails
-
-    print(f"[ASSESSMENT-CREATE] ✓ Assessment created successfully (no unit deduction)")
+    print(f"[ASSESSMENT-CREATE] Assessment created successfully (no unit deduction)")
 
     return AssessmentResponse(
         id=assessment.id,
@@ -1410,6 +1382,7 @@ async def update_assessment(
                 "version": assessment.version,  # Include version in audit log
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment update: {e}")
@@ -1517,6 +1490,7 @@ async def publish_assessment(
                 "published_at": assessment.published_at.isoformat() if assessment.published_at else None,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment publish: {e}")
@@ -1671,6 +1645,7 @@ async def close_assessment(
                 "new_status": "closed",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment close: {e}")
@@ -1767,6 +1742,7 @@ async def archive_assessment(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment archive: {e}")
@@ -1863,6 +1839,7 @@ async def unarchive_assessment(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment unarchive: {e}")
@@ -1959,6 +1936,7 @@ async def move_to_draft(
                 "jd_title": jd_title,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment move to draft: {e}")
@@ -2033,6 +2011,7 @@ async def delete_assessment(
                 "assessment_id": str(assessment_id),
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment delete: {e}")
@@ -2102,6 +2081,7 @@ async def invite_candidate(
                 units_consumed=0,
                 unit_type="AS",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -2176,22 +2156,10 @@ async def invite_candidate(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment invite: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    # Generate assessment short ID
-    invite_assessment_number = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else None
-    log_assessment_invite_sent(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        assessment_id=str(assessment_id),
-        candidate_email=invitation.candidate_email,
-        assessment_title=assessment.title,
-        assessment_number=invite_assessment_number,
-    )
 
     # Build proper response with assessment_title
     return InvitationResponse(
@@ -2327,6 +2295,7 @@ async def bulk_invite_candidates(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log bulk invite: {e}")
@@ -4235,6 +4204,8 @@ async def start_candidate_assessment(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role="system",
+                session_start_time=tz_now(),
             )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment start: {e}")
@@ -4279,6 +4250,11 @@ async def save_candidate_answer_draft(
                 entity_id=question.attempt_id,
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
+                actor_role="system",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
+                error_origin="SYSTEM",
+                error_code="time_expired",
             )
         except Exception:
             pass
@@ -4354,6 +4330,11 @@ async def submit_candidate_answer(
                 entity_id=question.attempt_id,
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
+                actor_role="system",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
+                error_origin="SYSTEM",
+                error_code="time_expired",
             )
         except Exception:
             pass
@@ -4600,6 +4581,8 @@ async def complete_candidate_assessment(
             units_consumed=1 if units_to_deduct > 0 else 0,
             unit_type="AS",
             auto_commit=True,
+            actor_role="system",
+            session_end_time=tz_now(),
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment completion: {e}")

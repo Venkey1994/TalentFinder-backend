@@ -215,6 +215,7 @@ async def razorpay_webhook(
                             "source": "razorpay",
                         },
                         auto_commit=True,
+                        actor_role="system",
                     )
                 except Exception:
                     pass
@@ -281,6 +282,7 @@ async def razorpay_webhook(
                         "method": payment_entity.get("method"),
                     },
                     auto_commit=True,
+                    actor_role="system",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.captured audit: {audit_err}")
@@ -322,6 +324,7 @@ async def razorpay_webhook(
                         "error_reason": payment_entity.get("error_reason"),
                     },
                     auto_commit=True,
+                    actor_role="system",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.failed audit: {audit_err}")
@@ -357,6 +360,8 @@ async def razorpay_webhook(
                         "currency": refund_entity.get("currency"),
                     },
                     auto_commit=True,
+                    actor_role="system",
+                    refund_flag="YES",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log refund.created audit: {audit_err}")

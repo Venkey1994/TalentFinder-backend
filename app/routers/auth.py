@@ -35,27 +35,8 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
-from app.services.activity_logging import log_login, log_logout, log_activity_async
 from app.tenant_db import TenantDatabaseManager
 from app.config import settings
-
-
-def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
-    """Log failed login attempt to control plane (fire-and-forget)"""
-    # For failed logins, we don't have tenant_id - use a placeholder UUID
-    from uuid import UUID
-    placeholder_tenant = UUID("00000000-0000-0000-0000-000000000000")
-    log_activity_async(
-        tenant_id=placeholder_tenant,
-        user_id=None,
-        user_email=email,
-        activity_type="USER_LOGIN_FAILED",
-        metadata={
-            "reason": reason,
-            "error_message": error_message,
-        },
-        ip_address=ip_address,
-    )
 from app.models.user import User
 import re
 import json
@@ -458,12 +439,14 @@ async def login(
                 action=AuditAction.LOGIN_FAILED,
                 entity_type="user",
                 details={
-                    "email": request.email,
                     "reason": result.code.value,
                     "error_message": result.message
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role="anonymous",
+                error_origin="TENANT",
+                error_code=result.code.value,
             )
         except Exception:
             pass  # Don't fail login on audit error
@@ -483,6 +466,7 @@ async def login(
         )
 
     # Log successful login to tenant database
+    login_session_start = tz_now()
     try:
         from sqlalchemy import text
         # Get tenant database connection info from landlord DB
@@ -501,17 +485,23 @@ async def login(
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
             ) as tenant_db:
+                login_session_end = tz_now()
                 await log_audit(
                     db=tenant_db,
                     tenant_id=result.user.tenant_id,
                     user_id=result.user.id,
                     action=AuditAction.LOGIN,
-                    entity_type="user",
+                    entity_type="user_session",
                     entity_id=result.user.id,
-                    details={"email": request.email},
+                    details={},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
+                    actor_role=result.user.role,
+                    module_type="AUTHENTICATION",
+                    session_start_time=login_session_start,
+                    session_end_time=login_session_end,
+                    total_session_duration=int((login_session_end - login_session_start).total_seconds()),
                 )
                 print(f"[AUDIT] Successfully logged login for {request.email} to tenant DB")
         else:
@@ -624,13 +614,7 @@ async def login(
             pass
         # Don't fail login if session creation fails
 
-    # Log activity to control plane (fire-and-forget)
-    log_login(
-        tenant_id=result.user.tenant_id,
-        user_id=result.user.id,
-        user_email=result.user.email,
-        ip_address=get_client_ip(req),
-    )
+
 
     return result
 
@@ -678,10 +662,12 @@ async def login_form(
                     action=AuditAction.LOGIN,
                     entity_type="user",
                     entity_id=result.user.id,
-                    details={"email": form_data.username},
+                    details={},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
+                    actor_role=result.user.role,
+                    session_start_time=tz_now(),
                 )
     except Exception as e:
         print(f"[AUDIT] Failed to log form login: {e}")
@@ -778,10 +764,13 @@ async def verify_2fa_login(
                             user_id=user_id,
                             action=AuditAction.LOGIN_FAILED,
                             entity_type="user",
-                            details={"email": email, "reason": "invalid_2fa_code"},
+                            details={"reason": "invalid_2fa_code"},
                             ip_address=get_client_ip(req),
                             user_agent=req.headers.get("user-agent"),
                             auto_commit=True,
+                            actor_role="user",
+                            error_origin="TENANT",
+                            error_code="invalid_2fa_code",
                         )
                     except Exception:
                         pass
@@ -808,10 +797,12 @@ async def verify_2fa_login(
                     action=AuditAction.LOGIN,
                     entity_type="user",
                     entity_id=user_id,
-                    details={"email": email, "2fa_verified": True},
+                    details={"2fa_verified": True},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
+                    actor_role="user",
+                    session_start_time=tz_now(),
                 )
             except Exception as e:
                 print(f"[AUDIT] Failed to log 2FA login: {e}")
@@ -828,14 +819,7 @@ async def verify_2fa_login(
             except Exception as e:
                 print(f"[SESSION] Failed to create session for 2FA login: {e}")
 
-        # Log activity to control plane
         from uuid import UUID
-        log_login(
-            tenant_id=UUID(tenant_id),
-            user_id=UUID(user_id),
-            user_email=email,
-            ip_address=get_client_ip(req),
-        )
 
         # Reconstruct the LoginResponse from stored data
         return LoginResponse(
@@ -910,10 +894,12 @@ async def logout(
                     action=AuditAction.LOGOUT,
                     entity_type="user",
                     entity_id=current_user.id,
-                    details={"email": current_user.email},
+                    details={},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    session_end_time=tz_now(),
                 )
 
                 # Invalidate ALL sessions for the user on logout
@@ -930,12 +916,6 @@ async def logout(
     except Exception as e:
         print(f"[AUDIT] Failed to log logout: {e}")
 
-    # Log activity to control plane (fire-and-forget)
-    log_logout(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-    )
 
     # For tenant users, we just clear the token on client side
     # For main DB users, we can invalidate the session
@@ -1219,9 +1199,10 @@ async def change_password(
             action=AuditAction.PASSWORD_CHANGE,
             entity_type="user",
             entity_id=current_user.id,
-            details={"email": current_user.email},
+            details={},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -1241,6 +1222,9 @@ async def set_password(
     Requires a valid Bearer token (user is already authenticated with temp password).
     Clears the must_reset_password flag after successfully updating the password.
     """
+    # AL05: Capture session start for audit timing
+    session_start = tz_now()
+
     if request.new_password != request.confirm_password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1309,10 +1293,74 @@ async def set_password(
 
             await tenant_db.commit()
 
+            # AL05: Log ACTIVATE_LOGIN audit (success)
+            try:
+                session_end = tz_now()
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.ACTIVATE_LOGIN,
+                    entity_type="user_session",
+                    entity_id=current_user.id,
+                    details={
+                        "activation_status": "ACTIVATED",
+                    },
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="AUTHENTICATION",
+                    session_start_time=session_start,
+                    session_end_time=session_end,
+                    total_session_duration=int((session_end - session_start).total_seconds()),
+                    error_origin="NONE",
+                    error_code=None,
+                    refund_flag="NO",
+                )
+            except Exception as _audit_e:
+                print(f"[AUDIT] Failed to log activate_login audit: {_audit_e}")
+
     except HTTPException:
         raise
     except Exception as e:
         print(f"[SET-PASSWORD] Error: {e}")
+
+        # AL05: Log ACTIVATE_LOGIN failure audit
+        try:
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ACTIVATE_LOGIN,
+                entity_type="user_session",
+                entity_id=current_user.id,
+                details={
+                    "activation_status": "FAILED",
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="AUTHENTICATION",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass  # Don't fail the error response if audit logging fails
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update password. Please try again.",
@@ -1351,9 +1399,10 @@ async def forgot_password(
                 user_id=None,
                 action=AuditAction.PASSWORD_RESET_RATE_LIMITED,
                 entity_type="user",
-                details={"email": email, "reason": "rate_limited"},
+                details={"reason": "rate_limited"},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role="anonymous",
             )
         except Exception:
             pass
@@ -1391,9 +1440,10 @@ async def forgot_password(
                     user_id=user_data.get('user_id'),
                     action=AuditAction.PASSWORD_RESET_OTP_SENT,
                     entity_type="user",
-                    details={"email": email, "user_type": user_type},
+                    details={"user_type": user_type},
                     ip_address=ip_address,
                     user_agent=user_agent,
+                    actor_role="anonymous",
                 )
             except Exception:
                 pass
@@ -1439,9 +1489,10 @@ async def verify_reset_otp(
                 user_id=user_id,
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
-                details={"email": email, "reason": "invalid_otp"},
+                details={"reason": "invalid_otp"},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role="anonymous",
             )
         except Exception:
             pass
@@ -1462,9 +1513,10 @@ async def verify_reset_otp(
             user_id=user_id,
             action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
             entity_type="user",
-            details={"email": email},
+            details={},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role="anonymous",
         )
     except Exception:
         pass
@@ -1555,9 +1607,10 @@ async def reset_password(
                 user_id=user_data.get('user_id'),
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
-                details={"email": email, "reason": "password_update_failed"},
+                details={"reason": "password_update_failed"},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role="anonymous",
             )
         except Exception:
             pass
@@ -1575,9 +1628,10 @@ async def reset_password(
             user_id=user_data.get('user_id'),
             action=AuditAction.PASSWORD_RESET_COMPLETED,
             entity_type="user",
-            details={"email": email, "user_type": user_type},
+            details={"user_type": user_type},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role="anonymous",
         )
     except Exception:
         pass

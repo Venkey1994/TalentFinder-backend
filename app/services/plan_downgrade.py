@@ -668,6 +668,7 @@ class PlanDowngradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.info(f"[PS06] Logged plan downgrade audit: {previous_plan_name} -> {new_plan_name}")
 
@@ -703,6 +704,7 @@ class PlanDowngradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.warning(f"[PS06] Read-only mode enabled for tenant {tenant_id}")
 
@@ -733,6 +735,7 @@ class PlanDowngradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.info(f"[PS06] Compliance restored for tenant {tenant_id}")
 
@@ -771,6 +774,7 @@ async def log_blocked_action_audit(
             entity_id=tenant_id,
             details=audit_details,
             auto_commit=True,
+            actor_role="system",
         )
         logger.warning(f"[PS06] Blocked action logged: tenant={tenant_id}, action={action_attempted}")
 

@@ -132,6 +132,9 @@ async def create_role(
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Create a new role (tenant admin only)"""
+    from app.utils.tz import tz_now
+    session_start = tz_now()
+
     try:
         role_dict = await RBACService.create_role(
             db,
@@ -141,6 +144,8 @@ async def create_role(
             tenant_id=current_user.tenant_id,
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
+            actor_role=current_user.role,
+            session_start_time=session_start,
         )
 
         return RoleResponse(
@@ -164,6 +169,50 @@ async def create_role(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
         )
+    except HTTPException:
+        raise
+    except Exception as e:
+        # AL03: Log system failure audit
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_CREATE,
+                entity_type="role",
+                details={
+                    "role_code": role_data.code,
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass  # Don't fail the error response if audit logging fails
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create role"
+        )
 
 
 @router.put("/roles/{role_id}", response_model=RoleResponse)
@@ -175,57 +224,113 @@ async def update_role(
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Update an existing role (tenant admin only)"""
-    role_dict = await RBACService.update_role(
-        db,
-        role_id,
-        role_data,
-        current_user.id,
-        current_user.name,
-        tenant_id=current_user.tenant_id,
-        ip_address=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-    )
+    from app.utils.tz import tz_now
+    session_start = tz_now()
 
-    if not role_dict:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Role not found"
+    try:
+        role_dict = await RBACService.update_role(
+            db,
+            role_id,
+            role_data,
+            current_user.id,
+            current_user.name,
+            tenant_id=current_user.tenant_id,
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            actor_role=current_user.role,
+            session_start_time=session_start,
         )
 
-    # Reload role with permissions for full response
-    role = await RBACService.get_role_by_id(db, role_id)
+        if not role_dict:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Role not found"
+            )
 
-    permissions = []
-    user_count = 0
-    if role:
-        permissions = [
-            {
-                "id": rp.permission.id,
-                "code": rp.permission.code,
-                "name": rp.permission.name,
-                "module": rp.permission.module,
-                "action": rp.permission.action,
-            }
-            for rp in role.role_permissions
-        ]
-        user_count = len([ur for ur in role.user_roles if ur.is_active])
+        # Reload role with permissions for full response
+        role = await RBACService.get_role_by_id(db, role_id)
 
-    return RoleResponse(
-        id=role_dict["id"],
-        tenant_id=None,
-        code=role_dict["code"],
-        name=role_dict["name"],
-        description=role_dict["description"],
-        is_system=role_dict["is_system"],
-        is_default=role_dict["is_default"],
-        priority=role_dict["priority"],
-        parent_role_id=role_dict["parent_role_id"],
-        created_by=role.created_by if role else None,
-        permissions=permissions,
-        user_count=user_count,
-        created_at=role_dict["created_at"],
-        updated_at=role_dict["updated_at"],
-    )
+        permissions = []
+        user_count = 0
+        if role:
+            permissions = [
+                {
+                    "id": rp.permission.id,
+                    "code": rp.permission.code,
+                    "name": rp.permission.name,
+                    "module": rp.permission.module,
+                    "action": rp.permission.action,
+                }
+                for rp in role.role_permissions
+            ]
+            user_count = len([ur for ur in role.user_roles if ur.is_active])
+
+        return RoleResponse(
+            id=role_dict["id"],
+            tenant_id=None,
+            code=role_dict["code"],
+            name=role_dict["name"],
+            description=role_dict["description"],
+            is_system=role_dict["is_system"],
+            is_default=role_dict["is_default"],
+            priority=role_dict["priority"],
+            parent_role_id=role_dict["parent_role_id"],
+            created_by=role.created_by if role else None,
+            permissions=permissions,
+            user_count=user_count,
+            created_at=role_dict["created_at"],
+            updated_at=role_dict["updated_at"],
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        # AL06: Log system failure audit
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_UPDATE,
+                entity_type="role_permission",
+                entity_id=role_id,
+                details={
+                    "role_id": role_id,
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update role"
+        )
 
 
 @router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -302,47 +407,99 @@ async def assign_user_roles(
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Assign roles to a user (replaces existing roles)"""
-    # ✅ AUTO-SYNC: Role tags are now automatically synced in assign_roles_to_user
-    user_roles = await RBACService.assign_roles_to_user(
-        db,
-        user_id,
-        assignment.role_ids,
-        current_user.id,
-        current_user.name,
-        assignment.expires_at,
-        tenant_id=current_user.tenant_id,
-        ip_address=get_client_ip(request),
-        user_agent=request.headers.get("user-agent"),
-    )
+    from app.utils.tz import tz_now
+    session_start = tz_now()
 
-    # ⚠️ DISABLED: Don't auto-sync permissions from role
-    # The role is just a label/tag, permissions are managed separately
-    # Admins manually select which permissions to enable for each user
-    print(f"\n[ROLE ASSIGNMENT] Role assigned with automatic tag sync")
-    print(f"[ROLE ASSIGNMENT] Permissions must be set manually through Edit User page\n")
-
-    # Reload to get full role data
-    user_roles = await RBACService.get_user_roles(db, user_id)
-    permissions = await RBACService.get_user_permissions(db, user_id)
-
-    roles = [
-        UserRoleResponse(
-            id=ur.id,
-            role_id=ur.role_id,
-            role_code=ur.role.code,
-            role_name=ur.role.name,
-            assigned_at=ur.assigned_at,
-            expires_at=ur.expires_at,
-            is_active=ur.is_active,
+    try:
+        # ✅ AUTO-SYNC: Role tags are now automatically synced in assign_roles_to_user
+        user_roles = await RBACService.assign_roles_to_user(
+            db,
+            user_id,
+            assignment.role_ids,
+            current_user.id,
+            current_user.name,
+            assignment.expires_at,
+            tenant_id=current_user.tenant_id,
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            actor_role=current_user.role,
+            session_start_time=session_start,
         )
-        for ur in user_roles
-    ]
 
-    return UserRolesResponse(
-        user_id=user_id,
-        roles=roles,
-        effective_permissions=list(permissions)
-    )
+        # ⚠️ DISABLED: Don't auto-sync permissions from role
+        # The role is just a label/tag, permissions are managed separately
+        # Admins manually select which permissions to enable for each user
+        print(f"\n[ROLE ASSIGNMENT] Role assigned with automatic tag sync")
+        print(f"[ROLE ASSIGNMENT] Permissions must be set manually through Edit User page\n")
+
+        # Reload to get full role data
+        user_roles = await RBACService.get_user_roles(db, user_id)
+        permissions = await RBACService.get_user_permissions(db, user_id)
+
+        roles = [
+            UserRoleResponse(
+                id=ur.id,
+                role_id=ur.role_id,
+                role_code=ur.role.code,
+                role_name=ur.role.name,
+                assigned_at=ur.assigned_at,
+                expires_at=ur.expires_at,
+                is_active=ur.is_active,
+            )
+            for ur in user_roles
+        ]
+
+        return UserRolesResponse(
+            user_id=user_id,
+            roles=roles,
+            effective_permissions=list(permissions)
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        # AL06: Log system failure audit
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_ROLE_CHANGE,
+                entity_type="user_role_assignment",
+                entity_id=user_id,
+                details={
+                    "target_user_id": str(user_id),
+                    "role_ids": assignment.role_ids,
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to assign roles"
+        )
 
 
 # ============================================

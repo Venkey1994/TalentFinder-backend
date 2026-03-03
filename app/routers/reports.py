@@ -292,6 +292,7 @@ async def export_assessment_report(
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Return PDF as streaming response with enhanced filename
@@ -460,6 +461,7 @@ async def export_assessment_results_bulk(
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Return ZIP file
@@ -562,6 +564,7 @@ async def export_assessments_bulk(
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Return ZIP as streaming response

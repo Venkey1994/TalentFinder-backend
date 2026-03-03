@@ -510,6 +510,7 @@ class PlanUpgradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.info(f"[PS05] Logged plan upgrade audit: {previous_plan_name} -> {new_plan_name}")
 
@@ -558,6 +559,7 @@ class PlanUpgradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.info(f"[PS05] Logged resource increase audit for tenant {tenant_id}")
 
@@ -592,6 +594,7 @@ class PlanUpgradeService:
                 entity_id=tenant_id,
                 details=audit_details,
                 auto_commit=True,
+                actor_role="system",
             )
             logger.error(f"[PS05] Logged upgrade failure audit for tenant {tenant_id}")
 

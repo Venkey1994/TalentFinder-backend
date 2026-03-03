@@ -166,6 +166,7 @@ async def get_consumption_metrics(
             details={"viewed_metrics": list(metrics.keys())},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -254,6 +255,7 @@ async def get_billing_info(
             details={"plan_id": billing.get("plan_id"), "plan_name": billing.get("plan_name")},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -355,6 +357,7 @@ async def create_team(
                 details={"team_name": team_data.name, "reason": error_message},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -398,6 +401,7 @@ async def create_team(
                 details={"team_name": team_data.name},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -455,6 +459,7 @@ async def delete_team(
                 details={},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -558,6 +563,7 @@ async def assign_tenant_admin_role(
                 details={"assigned_by": str(current_user.id)},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -643,6 +649,7 @@ async def revoke_tenant_admin_role(
                 details={"new_role": new_role, "revoked_by": str(current_user.id)},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent") if req else None,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -790,6 +797,7 @@ async def update_user_permissions(
                         },
                         ip_address=get_client_ip(req),
                         user_agent=req.headers.get("user-agent"),
+                        actor_role=current_user.role,
                     )
                 except Exception:
                     pass
@@ -828,6 +836,7 @@ async def update_user_permissions(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception as e:
             print(f"[DEBUG] Failed to log permission update audit: {e}")
@@ -912,6 +921,7 @@ async def assign_billing_manager_role(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1003,6 +1013,7 @@ async def assign_viewer_role(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1095,6 +1106,7 @@ async def assign_standard_user_role(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1252,6 +1264,7 @@ async def get_user_feature_flags(
             details={"viewed_by": str(current_user.id)},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -1333,6 +1346,7 @@ async def assign_user_feature_flag(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1363,6 +1377,7 @@ async def assign_user_feature_flag(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -1418,6 +1433,7 @@ async def bulk_assign_user_feature_flags(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1447,6 +1463,7 @@ async def bulk_assign_user_feature_flags(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -1659,6 +1676,7 @@ async def reset_user_feature_flags(
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
         except Exception:
             pass

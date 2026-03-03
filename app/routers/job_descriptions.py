@@ -42,12 +42,6 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
-from app.services.activity_logging import (
-    log_jd_created,
-    log_jd_published,
-    log_jd_archived,
-    log_jd_deleted,
-)
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import (
@@ -665,6 +659,7 @@ async def create_job_description(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -683,6 +678,7 @@ async def create_job_description(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -707,19 +703,10 @@ async def create_job_description(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         safe_print(f"[AUDIT] Failed to log JD creation: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_jd_created(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(jd_id_val),
-        jd_title=jd_title_str,
-        jd_number=jd_number_str,
-    )
 
     return jd_data
 
@@ -1011,6 +998,7 @@ async def publish_job_description(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -1060,19 +1048,10 @@ async def publish_job_description(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         safe_print(f"[AUDIT] Failed to log JD publish: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_jd_published(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(jd_id),
-        jd_title=jd_title_str,
-        jd_number=jd_number_str,
-    )
 
     return jd
 
@@ -1111,18 +1090,10 @@ async def archive_job_description(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         safe_print(f"[AUDIT] Failed to log JD archive: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_jd_archived(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(jd_id),
-        jd_title=jd_title_str,
-    )
 
     return jd
 
@@ -1210,21 +1181,10 @@ async def republish_job_description(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         safe_print(f"[AUDIT] Failed to log JD republish: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    from app.services.activity_logging import log_jd_republished
-    log_jd_republished(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(jd_id),
-        jd_title=jd_title_str,
-        jd_number=jd_number_str,
-        version=jd_version,
-    )
 
     return jd
 
@@ -1350,17 +1310,10 @@ async def delete_job_description(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         safe_print(f"[AUDIT] Failed to log JD delete: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_jd_deleted(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        jd_id=str(jd_id),
-    )
 
     # Return 204 No Content on success
     return Response(status_code=status.HTTP_204_NO_CONTENT)

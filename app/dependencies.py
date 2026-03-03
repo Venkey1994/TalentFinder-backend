@@ -1480,6 +1480,7 @@ def block_viewer_operation(operation: str, operation_type: str = "operational"):
                                 "reason": "Viewer role does not have permission",
                             },
                             auto_commit=True,
+                            actor_role="system",
                         )
             except Exception:
                 pass  # Don't block the error response if audit fails
@@ -1535,6 +1536,7 @@ def block_viewer_download(export_type: str = "data"):
                                 "reason": "Viewer role cannot export data",
                             },
                             auto_commit=True,
+                            actor_role="system",
                         )
             except Exception:
                 pass
@@ -1806,20 +1808,6 @@ def require_rbac_permission(permission_code: str) -> Callable:
                         if missing_deps:
                             error_msg = get_friendly_error_message(permission_code, missing_deps)
 
-                            # Log permission denied attempt to control plane
-                            from app.services.activity_logging import log_permission_denied
-                            try:
-                                log_permission_denied(
-                                    tenant_id=current_user.tenant_id,
-                                    user_id=current_user.id,
-                                    user_email=current_user.email,
-                                    action_attempted=permission_code,
-                                    resource_type=permission_code.split(":")[0] if ":" in permission_code else None,
-                                    reason=f"Missing dependencies: {', '.join(missing_deps)}",
-                                )
-                            except Exception as log_err:
-                                print(f"[ACTIVITY] Failed to log permission denied: {log_err}")
-
                             raise HTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
                                 detail={
@@ -1839,20 +1827,6 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
                     # If user has RBAC roles but doesn't have permission, deny
                     if user_roles:
-                        # Log permission denied attempt to control plane
-                        from app.services.activity_logging import log_permission_denied
-                        try:
-                            log_permission_denied(
-                                tenant_id=current_user.tenant_id,
-                                user_id=current_user.id,
-                                user_email=current_user.email,
-                                action_attempted=permission_code,
-                                resource_type=permission_code.split(":")[0] if ":" in permission_code else None,
-                                reason="Insufficient permissions",
-                            )
-                        except Exception as log_err:
-                            print(f"[ACTIVITY] Failed to log permission denied: {log_err}")
-
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail=f"Permission denied: {permission_code}",
@@ -1905,19 +1879,6 @@ def require_rbac_permission(permission_code: str) -> Callable:
             if permission_list and permission_value:
                 return current_user
 
-            # Log permission denied attempt to control plane (legacy permission check failed)
-            from app.services.activity_logging import log_permission_denied
-            try:
-                log_permission_denied(
-                    tenant_id=current_user.tenant_id,
-                    user_id=current_user.id,
-                    user_email=current_user.email,
-                    action_attempted=permission_code,
-                    resource_type=permission_code.split(":")[0] if ":" in permission_code else None,
-                    reason="Insufficient permissions (legacy check)",
-                )
-            except Exception as log_err:
-                print(f"[ACTIVITY] Failed to log permission denied: {log_err}")
 
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1929,20 +1890,6 @@ def require_rbac_permission(permission_code: str) -> Callable:
             legacy_permission = _map_rbac_to_legacy_permission(permission_code)
             if legacy_permission and getattr(current_user, legacy_permission, False):
                 return current_user
-
-            # Log permission denied attempt to control plane (RBAC service unavailable)
-            from app.services.activity_logging import log_permission_denied
-            try:
-                log_permission_denied(
-                    tenant_id=current_user.tenant_id,
-                    user_id=current_user.id,
-                    user_email=current_user.email,
-                    action_attempted=permission_code,
-                    resource_type=permission_code.split(":")[0] if ":" in permission_code else None,
-                    reason="Insufficient permissions (RBAC unavailable)",
-                )
-            except Exception as log_err:
-                print(f"[ACTIVITY] Failed to log permission denied: {log_err}")
 
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

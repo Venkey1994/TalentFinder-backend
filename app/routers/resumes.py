@@ -52,24 +52,8 @@ from app.dependencies import (
     block_viewer_download
 )
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
 from app.services.plan_downgrade import ReadOnlyModeException
 
-
-def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
-    """Log resume move activity"""
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="RESUME_MOVED",
-        resource_id=resume_id,
-        resource_name=candidate_name,
-        metadata={
-            "folder_id": str(folder_id) if folder_id else None,
-            "folder_name": folder_name or "Root",
-        }
-    )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.email import send_resume_share_email
@@ -336,6 +320,7 @@ async def list_resumes(
                     "error": str(search_err)[:200],
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -687,6 +672,7 @@ async def get_resume(
                 "candidate_name": resume_dict.get("candidate_name", "Unknown"),
                 "source": "internal-db" if (current_user.can_access_internal_db or current_user.can_view_internal_db) else "my-resumes",
             },
+            actor_role=current_user.role,
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume view: {e}")
@@ -828,18 +814,21 @@ async def upload_single_resume(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
+                entity_type="resume_batch",
                 details={
                     "status": "failed",
                     "reason": "validation_failed",
-                    "file_name": validation_result.file_name,
-                    "error": validation_result.error.error_message if validation_result.error else "Validation failed",
                     "validation_type": validation_result.error.error_type if validation_result.error else None,
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="TENANT",
+                error_code="validation_failed",
+                refund_flag="NO",
             )
         except Exception:
             pass
@@ -892,6 +881,7 @@ async def upload_single_resume(
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -925,17 +915,20 @@ async def upload_single_resume(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.RESUME_UPLOAD_FAILED,
-                entity_type="resume",
+                entity_type="resume_batch",
                 details={
                     "status": "failed",
                     "reason": "empty_file",
-                    "file_name": file.filename,
-                    "error": "Empty file - no content to process",
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="TENANT",
+                error_code="empty_file",
+                refund_flag="NO",
             )
         except Exception:
             pass
@@ -973,17 +966,20 @@ async def upload_single_resume(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.id,
                     action=AuditAction.RESUME_UPLOAD_FAILED,
-                    entity_type="resume",
+                    entity_type="resume_batch",
                     details={
                         "status": "failed",
                         "reason": "invalid_resume",
-                        "file_name": file.filename,
-                        "error": "The uploaded file does not appear to be a valid resume",
                     },
                     ip_address=get_client_ip(request),
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="RESUME_UPLOAD",
+                    error_origin="TENANT",
+                    error_code="invalid_resume",
+                    refund_flag="NO",
                 )
             except Exception:
                 pass
@@ -1014,18 +1010,20 @@ async def upload_single_resume(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.id,
                     action=AuditAction.RESUME_UPLOAD_FAILED,
-                    entity_type="resume",
+                    entity_type="resume_batch",
                     details={
                         "status": "failed",
                         "reason": "missing_email",
-                        "file_name": file.filename,
-                        "candidate_name": parsed_data.candidate_name,
-                        "error": "Resume must contain a valid email address",
                     },
                     ip_address=get_client_ip(request),
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="RESUME_UPLOAD",
+                    error_origin="TENANT",
+                    error_code="missing_email",
+                    refund_flag="NO",
                 )
             except Exception:
                 pass
@@ -1170,9 +1168,14 @@ async def upload_single_resume(
         try:
             await log_audit(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
-                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
-                details={"status": "failed", "reason": "validation_error", "file_name": file.filename, "error": error_msg[:500]},
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume_batch",
+                details={"status": "failed", "reason": "validation_error"},
                 ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="TENANT",
+                error_code="validation_error",
+                refund_flag="NO",
             )
         except Exception:
             pass
@@ -1195,12 +1198,24 @@ async def upload_single_resume(
         import traceback as _tb
         logger.error(f"Resume upload failed: {_upload_err}\n{_tb.format_exc()}")
         from app.models.audit import AuditAction as _AuditAction
+        _up_err_name = type(_upload_err).__name__.lower()
+        if any(kw in _up_err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            _up_error_code = "SYSTEM_DATABASE_FAILURE"
+        elif any(kw in _up_err_name for kw in ("timeout", "connection", "httpx")):
+            _up_error_code = "SYSTEM_SERVER_ERROR"
+        else:
+            _up_error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
         try:
             await log_audit(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
-                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume",
-                details={"status": "failed", "reason": "system_error", "file_name": file.filename, "error": str(_upload_err)[:500]},
+                action=_AuditAction.RESUME_UPLOAD_FAILED, entity_type="resume_batch",
+                details={"status": "failed", "reason": "system_error", "error_classification": _up_error_code},
                 ip_address=get_client_ip(request), units_consumed=0, unit_type="RU", auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="SYSTEM",
+                error_code=_up_error_code,
+                refund_flag="YES",
             )
         except Exception:
             pass
@@ -1255,23 +1270,7 @@ async def upload_single_resume(
         except Exception:
             pass
 
-    # Log activity to control plane (fire-and-forget) with comprehensive details
-    log_resume_uploaded(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=resume_dict.get("candidate_name", file.filename),
-        file_name=file.filename,
-        validation_status="Success",
-        duplicate_check_result="No Duplicate",
-        version_decision=None,
-        candidate_email=resume_dict.get("candidate_email"),
-        file_size_kb=len(file_content) // 1024,
-        existing_resume_id=None,
-    )
-
-    # Log to local audit trail for dashboard
+    # AL10: Log to local audit trail with AC2 fields
     from app.models.audit import AuditAction
     try:
         await log_audit(
@@ -1279,20 +1278,21 @@ async def upload_single_resume(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.RESUME_UPLOAD,
-            entity_type="resume",
+            entity_type="resume_batch",
             entity_id=resume_id,
             details={
                 "status": "completed",
-                "candidate_name": resume_dict.get("candidate_name", file.filename),
-                "file_name": file.filename,
                 "file_size_kb": len(file_content) // 1024,
-                "balance_before": quota_check.get("remaining", None),
-                "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
             },
             ip_address=get_client_ip(request),
-            units_consumed=1,
+            units_consumed=0,
             unit_type="RU",
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="RESUME_UPLOAD",
+            error_origin="NONE",
+            error_code=None,
+            refund_flag="NO",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log resume upload: {e}")
@@ -1419,18 +1419,21 @@ async def upload_bulk_resumes(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.id,
                     action=AuditAction.RESUME_UPLOAD_FAILED,
-                    entity_type="resume",
+                    entity_type="resume_batch",
                     details={
                         "status": "failed",
-                        "file_name": result.file_name,
                         "error_type": result.error.error_type if result.error else "unknown",
-                        "error_message": result.error.error_message if result.error else "Validation failed",
                         "upload_type": "bulk",
                     },
                     ip_address=get_client_ip(request),
                     units_consumed=0,
                     unit_type="RU",
                     auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="RESUME_UPLOAD",
+                    error_origin="TENANT",
+                    error_code=result.error.error_type if result.error else "validation_failed",
+                    refund_flag="NO",
                 )
             except Exception:
                 pass
@@ -1527,6 +1530,8 @@ async def upload_bulk_resumes(
         except Exception:
             pass
 
+    import asyncio as _asyncio_bulk
+
     resume_service = ResumeService(db)
 
     # Clean up previous completed batches:
@@ -1574,175 +1579,251 @@ async def upload_bulk_resumes(
     except Exception as _cleanup_err:
         print(f"[CLEANUP] Non-critical cleanup error: {_cleanup_err}")
 
-    # Create batch
-    batch = await resume_service.create_upload_batch(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        file_count=len(valid_files),
-    )
-
-    # Initialize storage helper (handles both local and MinIO)
-    storage_helper = get_storage_helper()
-
-    # Fetch tenant name for readable MinIO folder naming
-    tenant_company_name = None
     try:
-        from app.models.tenant import Tenant
-        _tn = await main_db.execute(
-            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        # Create batch
+        batch = await resume_service.create_upload_batch(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_count=len(valid_files),
         )
-        tenant_company_name = _tn.scalar_one_or_none()
-    except Exception:
-        pass  # Falls back to tenant_id-only folder
 
-    # Ensure upload directory exists (only needed for local storage)
-    if not settings.USE_MINIO:
-        upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
-        os.makedirs(upload_dir, exist_ok=True)
+        # Initialize storage helper (handles both local and MinIO)
+        storage_helper = get_storage_helper()
 
-    # Create all batch items first, then dispatch Celery tasks after commit.
-    # Dispatching inside the loop (before commit) causes a race condition where
-    # fast Celery workers run update_batch_item before the rows are visible in
-    # the DB (READ COMMITTED), resulting in 0-row updates and items stuck as
-    # "pending" forever.
-    pending_celery_tasks = []  # collect task kwargs; dispatch after db.commit()
+        # Fetch tenant name for readable MinIO folder naming
+        tenant_company_name = None
+        try:
+            from app.models.tenant import Tenant
+            _tn = await main_db.execute(
+                select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_company_name = _tn.scalar_one_or_none()
+        except Exception:
+            pass  # Falls back to tenant_id-only folder
 
-    for file in _files_to_process:
-        # Read file content
-        file_content = await file.read()
+        # Ensure upload directory exists (only needed for local storage)
+        if not settings.USE_MINIO:
+            upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+            os.makedirs(upload_dir, exist_ok=True)
 
-        # Quick check for empty file only
-        if not file_content or len(file_content) == 0:
+        # Create all batch items first, then dispatch Celery tasks after commit.
+        # Dispatching inside the loop (before commit) causes a race condition where
+        # fast Celery workers run update_batch_item before the rows are visible in
+        # the DB (READ COMMITTED), resulting in 0-row updates and items stuck as
+        # "pending" forever.
+        pending_celery_tasks = []  # collect task kwargs; dispatch after db.commit()
+
+        for file in _files_to_process:
+            # Read file content
+            file_content = await file.read()
+
+            # Quick check for empty file only
+            if not file_content or len(file_content) == 0:
+                batch_item = ResumeUploadItem(
+                    batch_id=batch.id,
+                    file_name=file.filename,
+                    status="error",
+                    error_message="Empty file - no content to process",
+                )
+                db.add(batch_item)
+                print(f"[BULK-UPLOAD] Empty file skipped: {file.filename}")
+                continue
+
+            # NOTE: Validation happens in Celery task (process_resume_task)
+            # This keeps bulk upload fast - files are queued immediately
+            # Celery worker validates each file asynchronously
+
+            # Use storage helper to save file (automatically handles local vs MinIO)
+            file_path = storage_helper.save_file(
+                file_content=file_content,
+                tenant_id=str(current_user.tenant_id),
+                file_name=file.filename,
+                tenant_name=tenant_company_name,
+            )
+
+            print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
+
+            # Create batch item with "pending" status
             batch_item = ResumeUploadItem(
                 batch_id=batch.id,
                 file_name=file.filename,
-                status="error",
-                error_message="Empty file - no content to process",
+                file_path=file_path,
+                status="pending",
+                pre_consumed=_bulk_pre_consumed,
+                queued_at=tz_now(),
             )
             db.add(batch_item)
-            print(f"[BULK-UPLOAD] Empty file skipped: {file.filename}")
-            continue
+            await db.flush()
 
-        # NOTE: Validation happens in Celery task (process_resume_task)
-        # This keeps bulk upload fast - files are queued immediately
-        # Celery worker validates each file asynchronously
+            # Collect task kwargs — will be dispatched after db.commit() below
+            pending_celery_tasks.append(dict(
+                batch_id=str(batch.id),
+                batch_item_id=str(batch_item.id),
+                tenant_id=str(current_user.tenant_id),
+                user_id=str(current_user.id),
+                file_path=file_path,
+                file_name=file.filename,
+                folder_id=str(folder_id) if folder_id else None,
+                database_name=current_user.database_name,
+                schema_name=current_user.schema_name,
+                store_in_internal_db=True,
+                pre_consumed=_bulk_pre_consumed,
+            ))
 
-        # Use storage helper to save file (automatically handles local vs MinIO)
-        file_path = storage_helper.save_file(
-            file_content=file_content,
-            tenant_id=str(current_user.tenant_id),
-            file_name=file.filename,
-            tenant_name=tenant_company_name,
-        )
+            print(f"[BULK-UPLOAD] Staged: {file.filename}")
 
-        print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
+        # Add quota-exceeded files as immediate error items — these won't get Celery tasks.
+        # Adjust batch.pending so it only counts files that actually have tasks, ensuring
+        # the batch reaches pending==0 (completed) when those tasks finish.
+        if _quota_exceeded_files:
+            for _qe_file in _quota_exceeded_files:
+                _qe_item = ResumeUploadItem(
+                    batch_id=batch.id,
+                    file_name=_qe_file.filename,
+                    status="error",
+                    error_message="QUOTA_EXHAUSTED: Insufficient resume upload quota for this file. Another upload consumed the remaining unit(s) concurrently. Please upgrade your plan or purchase addon credits.",
+                    pre_consumed=False,  # No unit was consumed — retry will need to deduct
+                    queued_at=None,      # Never entered the queue
+                )
+                db.add(_qe_item)
+            batch.pending = max(0, batch.pending - len(_quota_exceeded_files))
+            batch.errors += len(_quota_exceeded_files)
+            print(f"[BULK-UPLOAD] {len(_quota_exceeded_files)} file(s) marked as quota-exceeded (batch.pending adjusted to {batch.pending})")
 
-        # Create batch item with "pending" status
-        batch_item = ResumeUploadItem(
-            batch_id=batch.id,
-            file_name=file.filename,
-            file_path=file_path,
-            status="pending",
-            pre_consumed=_bulk_pre_consumed,
-            queued_at=tz_now(),
-        )
-        db.add(batch_item)
-        await db.flush()
+        # All processable files queued - batch.pending now reflects only files with Celery tasks
 
-        # Collect task kwargs — will be dispatched after db.commit() below
-        pending_celery_tasks.append(dict(
-            batch_id=str(batch.id),
-            batch_item_id=str(batch_item.id),
-            tenant_id=str(current_user.tenant_id),
-            user_id=str(current_user.id),
-            file_path=file_path,
-            file_name=file.filename,
-            folder_id=str(folder_id) if folder_id else None,
-            database_name=current_user.database_name,
-            schema_name=current_user.schema_name,
-            store_in_internal_db=True,
-            pre_consumed=_bulk_pre_consumed,
-        ))
+        # AC7: Log successful upload attempts for valid files
+        for result in all_validation_results:
+            if result.is_valid:
+                await audit_service.log_validation_result(
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    user_email=current_user.email,
+                    user_name=current_user.name,
+                    upload_type="BULK",
+                    validation_result=result,
+                    batch_id=batch.id,
+                    tenant_status="ACTIVE",
+                    request=request,
+                )
 
-        print(f"[BULK-UPLOAD] Staged: {file.filename}")
-
-    # Add quota-exceeded files as immediate error items — these won't get Celery tasks.
-    # Adjust batch.pending so it only counts files that actually have tasks, ensuring
-    # the batch reaches pending==0 (completed) when those tasks finish.
-    if _quota_exceeded_files:
-        for _qe_file in _quota_exceeded_files:
-            _qe_item = ResumeUploadItem(
-                batch_id=batch.id,
-                file_name=_qe_file.filename,
-                status="error",
-                error_message="QUOTA_EXHAUSTED: Insufficient resume upload quota for this file. Another upload consumed the remaining unit(s) concurrently. Please upgrade your plan or purchase addon credits.",
-                pre_consumed=False,  # No unit was consumed — retry will need to deduct
-                queued_at=None,      # Never entered the queue
-            )
-            db.add(_qe_item)
-        batch.pending = max(0, batch.pending - len(_quota_exceeded_files))
-        batch.errors += len(_quota_exceeded_files)
-        print(f"[BULK-UPLOAD] {len(_quota_exceeded_files)} file(s) marked as quota-exceeded (batch.pending adjusted to {batch.pending})")
-
-    # All processable files queued - batch.pending now reflects only files with Celery tasks
-
-    # AC7: Log successful upload attempts for valid files
-    for result in all_validation_results:
-        if result.is_valid:
-            await audit_service.log_validation_result(
+        # AL10: Log bulk upload batch audit with AC2 fields
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
-                user_email=current_user.email,
-                user_name=current_user.name,
-                upload_type="BULK",
-                validation_result=result,
-                batch_id=batch.id,
-                tenant_status="ACTIVE",
-                request=request,
+                action=AuditAction.RESUME_BULK_UPLOADED,
+                entity_type="resume_batch",
+                entity_id=batch.id,
+                details={
+                    "upload_type": "bulk",
+                    "batch_id": str(batch.id),
+                    "total_files": len(files),
+                    "valid_files": len(valid_files),
+                    "rejected_files": len(validation_errors),
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
+        except Exception as e:
+            print(f"[AUDIT] Failed to log bulk upload: {e}")
 
-    # Log bulk upload batch creation to audit trail
-    # NOTE: No units_consumed here — individual Celery tasks log 1 RU each.
-    # This entry is metadata-only (shows as "—" in the audit trail UI).
-    from app.models.audit import AuditAction
-    try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.RESUME_BULK_UPLOADED,
-            entity_type="resume_batch",
-            entity_id=batch.id,
-            details={
-                "upload_type": "bulk",
-                "batch_id": str(batch.id),
-                "total_files": len(files),
-                "valid_files": len(valid_files),
-                "rejected_files": len(validation_errors),
-                "batch_name": f"Bulk Upload - {len(valid_files)} files",
-            },
-            ip_address=get_client_ip(request),
-            auto_commit=True,
-        )
+        await db.commit()
+
+        # Dispatch Celery tasks NOW — all batch_item rows are committed and visible
+        for task_kwargs in pending_celery_tasks:
+            process_resume_task.delay(**task_kwargs)
+        print(f"[BULK-UPLOAD] Dispatched {len(pending_celery_tasks)} Celery tasks after commit")
+
+        print(f"[BULK-UPLOAD] Batch {batch.id} created: {len(valid_files)} files queued to Celery")
+        print(f"[BULK-UPLOAD] Validation: {len(valid_files)} valid, {len(validation_errors)} rejected")
+
+        # AC5 & AC6: Add validation errors to batch object for user feedback
+        if validation_errors:
+            batch.errors += len(validation_errors)
+
+        # Return batch status with validation error summary
+        return batch
+
+    except _asyncio_bulk.CancelledError:
+        # AL10: TENANT interruption (browser closed / network disconnect / device failure)
+        try:
+            from app.models.audit import AuditAction
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_BULK_UPLOADED,
+                entity_type="resume_batch",
+                details={
+                    "upload_type": "bulk",
+                    "total_files": len(files),
+                    "valid_files": len(valid_files),
+                    "error_classification": "TENANT_BROWSER_CLOSED",
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="TENANT",
+                error_code="TENANT_BROWSER_CLOSED",
+                refund_flag="NO",
+            )
+        except Exception:
+            pass
+        raise
+
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"[AUDIT] Failed to log bulk upload: {e}")
+        # AL10: SYSTEM failure during bulk upload
+        try:
+            from app.models.audit import AuditAction
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                error_code = "SYSTEM_SERVER_ERROR"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-    await db.commit()
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_BULK_UPLOADED,
+                entity_type="resume_batch",
+                details={
+                    "upload_type": "bulk",
+                    "total_files": len(files),
+                    "valid_files": len(valid_files),
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_UPLOAD",
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
 
-    # Dispatch Celery tasks NOW — all batch_item rows are committed and visible
-    for task_kwargs in pending_celery_tasks:
-        process_resume_task.delay(**task_kwargs)
-    print(f"[BULK-UPLOAD] Dispatched {len(pending_celery_tasks)} Celery tasks after commit")
-
-    print(f"[BULK-UPLOAD] Batch {batch.id} created: {len(valid_files)} files queued to Celery")
-    print(f"[BULK-UPLOAD] Validation: {len(valid_files)} valid, {len(validation_errors)} rejected")
-
-    # AC5 & AC6: Add validation errors to batch object for user feedback
-    if validation_errors:
-        batch.errors += len(validation_errors)
-
-    # Return batch status with validation error summary
-    return batch
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to process bulk upload",
+        )
 
 
 @router.get("/upload/batches")
@@ -2018,6 +2099,7 @@ async def retry_stuck_batch_items(
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log batch retry: {e}")
@@ -2116,6 +2198,8 @@ async def cancel_batch(
             },
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
+            refund_flag="YES",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log batch cancel: {e}")
@@ -2228,14 +2312,10 @@ async def retry_single_item(
             action=AuditAction.RESUME_BATCH_RETRIED,
             entity_type="resume_batch_item",
             entity_id=item.id,
-            details={
-                "batch_id": str(batch_id),
-                "item_id": str(item_id),
-                "file_name": item.file_name,
-                "units_deducted": units_deducted,
-            },
+            details={"batch_id": str(batch_id), "item_id": str(item_id)},
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log item retry: {e}")
@@ -2313,9 +2393,11 @@ async def cancel_single_item(
             action=AuditAction.RESUME_BATCH_CANCELLED,
             entity_type="resume_batch_item",
             entity_id=item.id,
-            details={"batch_id": str(batch_id), "item_id": str(item_id), "file_name": item.file_name, "refunded_units": 1},
+            details={"batch_id": str(batch_id), "item_id": str(item_id), "refunded_units": 1},
             ip_address=get_client_ip(request),
             auto_commit=True,
+            actor_role=current_user.role,
+            refund_flag="YES",
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log item cancel: {e}")
@@ -2467,20 +2549,10 @@ async def resolve_duplicate_and_upload(
                     "file_name": file.filename,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
-
-        # Activity log: duplicate skipped/discarded to control plane
-        from app.services.activity_logging import log_resume_duplicate_skipped
-        log_resume_duplicate_skipped(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            existing_resume_id=str(existing_resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-        )
 
         return existing
 
@@ -2655,33 +2727,10 @@ async def resolve_duplicate_and_upload(
             units_consumed=1,
             unit_type="RU",
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
-
-    # Activity log: version created or overwritten to control plane
-    from app.services.activity_logging import log_resume_version_created, log_resume_overwritten
-    if action == 'version':
-        log_resume_version_created(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-            existing_resume_id=str(existing_resume_id),
-            version_number=resume_data.get("version"),
-        )
-    elif action == 'overwrite':
-        log_resume_overwritten(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            resume_id=str(resume_id),
-            candidate_name=existing.candidate_name or "Unknown",
-            file_name=file.filename,
-            old_file_name=existing.file_name,
-        )
 
     return resume_data
 
@@ -2734,6 +2783,7 @@ async def move_resume_to_folder(
                     "error": "Could not move resume",
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -2757,20 +2807,10 @@ async def move_resume_to_folder(
                 "target_folder_name": folder_name or "Root",
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log resume move: {audit_err}")
-
-    # Log activity to control plane
-    log_resume_moved(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=candidate_name,
-        folder_id=folder_id,
-        folder_name=folder_name,
-    )
 
     return {"message": "Resume moved successfully"}
 
@@ -2878,15 +2918,6 @@ async def delete_resume(
         ip_address=get_client_ip(request),
     )
 
-    # Log activity (fire-and-forget, won't block or affect transaction)
-    log_resume_deleted(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=resume_name,
-        file_name=resume_file_name,
-    )
 
 
 @router.get("/{resume_id}/versions")
@@ -3034,6 +3065,7 @@ async def download_resume(
                 "file_name": filename,
                 "file_type": ext,
             },
+            actor_role=current_user.role,
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
@@ -3574,6 +3606,7 @@ async def share_resume(
         entity_type="resume",
         entity_id=resume_id,
         details={"action": "share", "recipient": request.to_email},
+        actor_role=current_user.role,
     )
 
     return {

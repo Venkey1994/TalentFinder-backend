@@ -9,6 +9,7 @@ from uuid import UUID
 import logging
 import math
 import os
+from app.utils.tz import tz_now
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +271,8 @@ async def create_interview(
             db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
             action=AuditAction.AI_INTERVIEW_CREATE,
             entity_type="ai_interview", entity_id=interview.id,
-            details={"description": "AI Interview config created", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+            details={"description": "AI Interview config created", "config_title": interview.jd_title or interview.position},
+            actor_role=current_user.role,
         )
         return interview
     except Exception as e:
@@ -373,7 +375,8 @@ async def update_interview(
             db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
             action=AuditAction.AI_INTERVIEW_UPDATE,
             entity_type="ai_interview", entity_id=interview_id,
-            details={"description": "AI Interview config updated", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+            details={"description": "AI Interview config updated", "config_title": interview.jd_title or interview.position},
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -395,7 +398,8 @@ async def delete_interview(
             db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
             action=AuditAction.AI_INTERVIEW_DELETE,
             entity_type="ai_interview", entity_id=interview_id,
-            details={"description": "AI Interview config deleted", "actor_name": getattr(current_user, 'full_name', None)},
+            details={"description": "AI Interview config deleted"},
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -422,7 +426,8 @@ async def publish_config(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=AuditAction.AI_INTERVIEW_PUBLISH,
                 entity_type="ai_interview", entity_id=interview_id,
-                details={"description": "AI Interview config published", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+                details={"description": "AI Interview config published", "config_title": interview.jd_title or interview.position},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -484,7 +489,8 @@ async def archive_config(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=AuditAction.AI_INTERVIEW_ARCHIVE,
                 entity_type="ai_interview", entity_id=interview_id,
-                details={"description": "AI Interview config archived", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+                details={"description": "AI Interview config archived", "config_title": interview.jd_title or interview.position},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -511,7 +517,8 @@ async def unarchive_config(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=AuditAction.AI_INTERVIEW_UNARCHIVE,
                 entity_type="ai_interview", entity_id=interview_id,
-                details={"description": "AI Interview config unarchived", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+                details={"description": "AI Interview config unarchived", "config_title": interview.jd_title or interview.position},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -563,7 +570,8 @@ async def clone_config(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=AuditAction.AI_INTERVIEW_CLONE,
                 entity_type="ai_interview", entity_id=clone.id,
-                details={"description": f"AI Interview config cloned from {interview_id}", "config_title": clone.jd_title, "original_id": str(interview_id), "actor_name": getattr(current_user, 'full_name', None)},
+                details={"description": f"AI Interview config cloned from {interview_id}", "config_title": clone.jd_title, "original_id": str(interview_id)},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -709,6 +717,8 @@ async def complete_interview(
                 action=AuditAction.AI_INTERVIEW_COMPLETE,
                 entity_type="ai_interview_session", entity_id=interview_id,
                 details={"status": "completed", "score": data.score},
+                actor_role=current_user.role,
+                session_end_time=tz_now(),
             )
         except Exception:
             pass
@@ -724,6 +734,7 @@ async def complete_interview(
                 action=AuditAction.AI_INTERVIEW_ERROR,
                 entity_type="ai_interview_session", entity_id=interview_id,
                 details={"status": "failed", "error": str(e)[:500], "phase": "complete"},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -750,6 +761,9 @@ async def cancel_interview(
                 action=AuditAction.AI_INTERVIEW_EXIT,
                 entity_type="ai_interview_session", entity_id=interview_id,
                 details={"status": "abandoned", "reason": "cancelled_by_user"},
+                actor_role=current_user.role,
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
             )
         except Exception:
             pass
@@ -765,6 +779,7 @@ async def cancel_interview(
                 action=AuditAction.AI_INTERVIEW_ERROR,
                 entity_type="ai_interview_session", entity_id=interview_id,
                 details={"status": "failed", "error": str(e)[:500], "phase": "cancel"},
+                actor_role=current_user.role,
             )
         except Exception:
             pass
