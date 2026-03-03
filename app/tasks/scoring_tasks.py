@@ -154,6 +154,7 @@ def score_resume_task(
     user_id: str,
     database_name: str,
     schema_name: str = None,
+    actor_role: str = None,
 ):
     """
     Score a single resume against a JD asynchronously.
@@ -247,19 +248,22 @@ def score_resume_task(
                     db=db,
                     tenant_id=tenant_id,
                     user_id=user_id,
-                    action="scoring_complete",
-                    entity_type="resume_score",
-                    entity_id=str(score_result.id),
+                    action="bulk_score",
+                    entity_type="scoring_batch",
+                    entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
                         "jd_id": jd_id,
-                        "overall_score": float(score_result.overall_score) if score_result.overall_score else 0,
                         "scoring_type": "bulk_async",
                         "batch_id": batch_id,
                     },
                     units_consumed=1,
                     unit_type="RS",
-                    actor_role="system",
+                    actor_role=actor_role or "system",
+                    module_type="RESUME_SCORING",
+                    error_origin="NONE",
+                    error_code=None,
+                    refund_flag="NO",
                 )
             except Exception as e:
                 print(f"[CELERY-SCORING] Audit logging error: {e}")
@@ -286,24 +290,38 @@ def score_resume_task(
 
             # Log failure to tenant audit logs
             try:
+                err_name = type(e).__name__.lower()
+                if any(kw in err_name for kw in ("database", "sql", "operational")):
+                    _err_code = "SYSTEM_DATABASE_FAILURE"
+                elif any(kw in err_name for kw in ("evaluation", "scoring", "gemini", "ai")):
+                    _err_code = "SYSTEM_EVALUATION_FAILURE"
+                elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                    _err_code = "SYSTEM_SERVER_ERROR"
+                else:
+                    _err_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
                 log_audit_sync(
                     db=db,
                     tenant_id=tenant_id,
                     user_id=user_id,
-                    action="scoring_failed",
-                    entity_type="resume_score",
+                    action="bulk_score",
+                    entity_type="scoring_batch",
+                    entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
                         "jd_id": jd_id,
                         "batch_id": batch_id,
                         "scoring_type": "bulk_async",
                         "retry_attempt": self.request.retries,
+                        "error_classification": _err_code,
                     },
                     units_consumed=0,
                     unit_type="RS",
-                    actor_role="system",
+                    actor_role=actor_role or "system",
+                    module_type="RESUME_SCORING",
                     error_origin="SYSTEM",
-                    error_code=type(e).__name__,
+                    error_code=_err_code,
+                    refund_flag="YES",
                 )
             except Exception:
                 pass

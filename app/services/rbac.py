@@ -150,6 +150,8 @@ class RBACService:
         tenant_id: UUID = None,
         ip_address: str = None,
         user_agent: str = None,
+        actor_role: str = None,
+        session_start_time=None,
     ) -> dict:
         """Create a new role. Returns dict with role data since ORM object is detached after commit."""
         # Check if role code already exists
@@ -199,6 +201,12 @@ class RBACService:
 
         # Create audit log using existing audit system
         if tenant_id:
+            from app.utils.tz import tz_now
+            session_end = tz_now()
+            total_duration = None
+            if session_start_time:
+                total_duration = int((session_end - session_start_time).total_seconds())
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
@@ -210,12 +218,18 @@ class RBACService:
                     "role_name": role_dict["name"],
                     "role_code": role_dict["code"],
                     "permissions": role_data.permission_ids or [],
-                    "created_by_name": created_by_name,
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
-                actor_role="system",
+                actor_role=actor_role or "system",
+                module_type="RBAC",
+                session_start_time=session_start_time,
+                session_end_time=session_end,
+                total_session_duration=total_duration,
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
 
         return role_dict
@@ -230,6 +244,8 @@ class RBACService:
         tenant_id: UUID = None,
         ip_address: str = None,
         user_agent: str = None,
+        actor_role: str = None,
+        session_start_time=None,
     ) -> Optional[dict]:
         """Update an existing role. Returns dict with role data since ORM object is detached after commit."""
         role = await RBACService.get_role_by_id(db, role_id)
@@ -315,23 +331,35 @@ class RBACService:
 
         # Create audit log using existing audit system
         if tenant_id:
+            from app.utils.tz import tz_now
+            _update_end = tz_now()
+            _update_duration = None
+            if session_start_time:
+                _update_duration = int((_update_end - session_start_time).total_seconds())
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=updated_by,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role",
+                entity_type="role_permission",
                 entity_id=role_dict["id"],
                 details={
                     "role_name": role_dict["name"],
                     "role_code": role_dict["code"],
                     "changes": changes,
-                    "updated_by_name": updated_by_name,
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
-                actor_role="system",
+                actor_role=actor_role or "system",
+                module_type="RBAC",
+                session_start_time=session_start_time,
+                session_end_time=_update_end,
+                total_session_duration=_update_duration,
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
 
         # ✅ SYNC: Update users.role column for all users with this role
@@ -504,6 +532,8 @@ class RBACService:
         tenant_id: UUID = None,
         ip_address: str = None,
         user_agent: str = None,
+        actor_role: str = None,
+        session_start_time=None,
     ) -> List[UserRole]:
         """Assign roles to a user (replaces existing roles)"""
         # Get current roles for audit log
@@ -559,12 +589,18 @@ class RBACService:
 
         # Create audit log using existing audit system
         if tenant_id:
+            from app.utils.tz import tz_now
+            _assign_end = tz_now()
+            _assign_duration = None
+            if session_start_time:
+                _assign_duration = int((_assign_end - session_start_time).total_seconds())
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=assigned_by,
                 action=AuditAction.USER_ROLE_CHANGE,
-                entity_type="user_role",
+                entity_type="user_role_assignment",
                 entity_id=user_id,
                 details={
                     "target_user_id": str(user_id),
@@ -572,12 +608,18 @@ class RBACService:
                     "new_roles": new_role_names,
                     "old_role_ids": old_role_ids,
                     "new_role_ids": role_ids,
-                    "assigned_by_name": assigned_by_name,
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
                 auto_commit=True,
-                actor_role="system",
+                actor_role=actor_role or "system",
+                module_type="RBAC",
+                session_start_time=session_start_time,
+                session_end_time=_assign_end,
+                total_session_duration=_assign_duration,
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
 
         return new_user_roles

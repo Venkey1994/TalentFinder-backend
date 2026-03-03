@@ -714,6 +714,9 @@ async def select_plan(
     print(f"[SELECT-PLAN] Request: {request}")
 
     try:
+        # AL02: Capture session start for audit timing
+        session_start = tz_now()
+
         # Verify tenant matches current user
         if str(current_user.tenant_id) != tenant_id:
             raise HTTPException(
@@ -1660,6 +1663,9 @@ async def select_plan(
                 resources=provisioned_resources,
                 payment_status="confirmed",
                 invoice_number=invoice_number,
+                actor_role=current_user.role,
+                session_start_time=session_start,
+                session_end_time=tz_now(),
             )
 
             # Log resource provisioning (PS02)
@@ -1697,15 +1703,23 @@ async def select_plan(
                     "provisioned_resources": provisioned_resources,
                     "source": "select_plan",
                 }
+                _tenant_audit_end = tz_now()
+                _tenant_audit_duration = int((_tenant_audit_end - session_start).total_seconds())
                 await audit_db.execute(
                     text("""
                         INSERT INTO audit_logs (
                             id, tenant_id, user_id, action, entity_type, entity_id,
-                            details, units_consumed, unit_type, created_at
+                            details, units_consumed, unit_type,
+                            actor_role, module_type, error_origin, error_code,
+                            refund_flag, session_start_time, session_end_time,
+                            total_session_duration, created_at
                         ) VALUES (
                             CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
                             'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
-                            CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                            CAST(:details AS jsonb), 0, NULL,
+                            :actor_role, :module_type, :error_origin, :error_code,
+                            :refund_flag, :session_start_time, :session_end_time,
+                            :total_session_duration, CURRENT_TIMESTAMP
                         )
                     """),
                     {
@@ -1714,6 +1728,14 @@ async def select_plan(
                         "user_id": str(current_user.id),
                         "entity_id": str(current_user.tenant_id),
                         "details": json.dumps(audit_details),
+                        "actor_role": current_user.role,
+                        "module_type": "BILLING",
+                        "error_origin": "NONE",
+                        "error_code": None,
+                        "refund_flag": "NO",
+                        "session_start_time": session_start,
+                        "session_end_time": _tenant_audit_end,
+                        "total_session_duration": _tenant_audit_duration,
                     }
                 )
                 await audit_db.commit()
@@ -1836,12 +1858,25 @@ async def select_plan(
 
         # PS02: Log activation failure and send alert
         try:
+            # AL02: Classify error code from exception type
+            if isinstance(e, (ConnectionError,)) or "httpx" in type(e).__module__ if hasattr(type(e), '__module__') else False:
+                _error_code = "SYSTEM_SERVER_ERROR"
+            elif any(kw in str(type(e).__name__).lower() for kw in ("database", "sql", "asyncpg", "operational")):
+                _error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                _error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            session_end = tz_now()
+
             provisioning_service = ProvisioningService(db)
             await provisioning_service.log_activation_failure_audit(
                 tenant_id=UUID(tenant_id),
                 plan_name=plan_data.get("plan_name", "Unknown") if plan_data else "Unknown",
                 failed_step="plan_selection",
                 error_message=str(e),
+                error_code=_error_code,
+                session_start_time=session_start,
+                session_end_time=session_end,
             )
 
             # Get tenant admin email for failure alert

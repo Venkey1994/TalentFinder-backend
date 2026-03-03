@@ -24,31 +24,37 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-# ─── Whitelist of 53 actions the control plane is allowed to see ───
+# ─── Whitelist of actions the control plane is allowed to see ──────
 CONTROL_PLANE_ALLOWED_ACTIONS = [
-    # Auth (3)
-    "login", "logout", "login_failed",
+    # Auth (4)
+    "login", "logout", "login_failed", "activate_login",
     # User management (7)
     "user_create", "user_update", "user_delete",
     "user_activate", "user_deactivate", "user_invite", "user_role_change",
+    # RBAC (4)
+    "role_create", "role_update", "role_delete", "permission_update",
     # JD (5)
     "jd_create", "jd_update", "jd_delete", "jd_publish", "jd_archive",
     # Resume (5)
     "resume_upload", "resume_bulk_uploaded", "resume_update",
     "resume_delete", "resume_version",
-    # Scoring (3)
-    "scoring_submit", "scoring_complete", "scoring_failed",
+    # Scoring (4)
+    "scoring_submit", "scoring_complete", "scoring_failed", "bulk_score",
     # AI Match (2)
     "ai_match_run", "ai_match_failed",
-    # Assessment (7)
+    # Assessment (9)
     "assessment_create", "assessment_update", "assessment_delete",
     "assessment_publish", "assessment_invite", "assessment_start",
-    "assessment_complete",
-    # AI Interview (5)
+    "assessment_complete", "assessment_exit", "assessment_error",
+    # AI Interview (6)
     "ai_interview_create", "ai_interview_invite", "ai_interview_start",
-    "ai_interview_complete", "ai_interview_exit",
-    # Subscription (3)
-    "subscription_upgrade", "subscription_downgrade", "subscription_cancel",
+    "ai_interview_complete", "ai_interview_exit", "ai_interview_error",
+    # Subscription (4)
+    "subscription_activation", "subscription_upgrade",
+    "subscription_downgrade", "subscription_cancel",
+    # Billing & provisioning (5)
+    "tenant_signup", "plan_selection", "payment_confirmation",
+    "resource_provisioning", "activation_failure",
     # Addon & Usage (4)
     "addon_purchase", "seats_purchase", "unit_consume", "usage_recorded",
     # Embedding (3)
@@ -93,6 +99,8 @@ async def get_external_audit_logs(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=200, description="Items per page"),
     action: Optional[str] = Query(None, description="Filter by action (must be in allowed set)"),
+    module_type: Optional[str] = Query(None, description="Filter by module_type (e.g. BILLING, RESUME_SCORING, ASSESSMENT, AIU, RBAC, USER_MANAGEMENT, AUTHENTICATION)"),
+    error_origin: Optional[str] = Query(None, description="Filter by error_origin (NONE, SYSTEM, TENANT)"),
     start_date: Optional[datetime] = Query(None, description="Filter start date"),
     end_date: Optional[datetime] = Query(None, description="Filter end date"),
     _auth: bool = Depends(verify_api_key),
@@ -101,6 +109,9 @@ async def get_external_audit_logs(
     """
     Paginated audit logs for a tenant, filtered to allowed actions only.
     No PII is returned — no email, names, file names, or details JSONB.
+
+    AL12: Supports module_type filter for billing dashboard views
+    (BILLING, RESUME_SCORING, ASSESSMENT, AIU).
     """
     try:
         await _set_tenant_schema(db, tenant_id)
@@ -117,6 +128,14 @@ async def get_external_audit_logs(
                 )
             conditions.append("action = :action")
             params["action"] = action
+
+        if module_type:
+            conditions.append("UPPER(module_type) = UPPER(:module_type)")
+            params["module_type"] = module_type
+
+        if error_origin:
+            conditions.append("UPPER(error_origin) = UPPER(:error_origin)")
+            params["error_origin"] = error_origin
 
         if start_date:
             conditions.append("created_at >= :start_date")
@@ -144,7 +163,9 @@ async def get_external_audit_logs(
             text(f"""
                 SELECT id, tenant_id, user_id, action, entity_type, entity_id,
                        units_consumed, unit_type,
-                       error_origin, error_code, refund_flag, module_type,
+                       actor_role, module_type,
+                       error_origin, error_code, refund_flag,
+                       session_start_time, interruption_time, session_end_time, total_session_duration,
                        created_at
                 FROM audit_logs
                 WHERE {where_clause}
@@ -161,15 +182,20 @@ async def get_external_audit_logs(
                 "id": str(row.id),
                 "tenant_id": str(row.tenant_id) if row.tenant_id else tenant_id,
                 "user_id": str(row.user_id) if row.user_id else None,
+                "actor_role": row.actor_role,
                 "action": row.action,
                 "entity_type": row.entity_type,
                 "entity_id": str(row.entity_id) if row.entity_id else None,
                 "units_consumed": row.units_consumed or 0,
                 "unit_type": row.unit_type,
+                "module_type": row.module_type,
                 "error_origin": row.error_origin,
                 "error_code": row.error_code,
                 "refund_flag": row.refund_flag,
-                "module_type": row.module_type,
+                "session_start_time": row.session_start_time.isoformat() if row.session_start_time else None,
+                "interruption_time": row.interruption_time.isoformat() if row.interruption_time else None,
+                "session_end_time": row.session_end_time.isoformat() if row.session_end_time else None,
+                "total_session_duration": row.total_session_duration,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             })
 

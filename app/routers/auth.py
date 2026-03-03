@@ -469,6 +469,7 @@ async def login(
         )
 
     # Log successful login to tenant database
+    login_session_start = tz_now()
     try:
         from sqlalchemy import text
         # Get tenant database connection info from landlord DB
@@ -487,19 +488,23 @@ async def login(
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
             ) as tenant_db:
+                login_session_end = tz_now()
                 await log_audit(
                     db=tenant_db,
                     tenant_id=result.user.tenant_id,
                     user_id=result.user.id,
                     action=AuditAction.LOGIN,
-                    entity_type="user",
+                    entity_type="user_session",
                     entity_id=result.user.id,
                     details={},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role=result.user.role,
-                    session_start_time=tz_now(),
+                    module_type="AUTHENTICATION",
+                    session_start_time=login_session_start,
+                    session_end_time=login_session_end,
+                    total_session_duration=int((login_session_end - login_session_start).total_seconds()),
                 )
                 print(f"[AUDIT] Successfully logged login for {request.email} to tenant DB")
         else:
@@ -1214,6 +1219,9 @@ async def set_password(
     Requires a valid Bearer token (user is already authenticated with temp password).
     Clears the must_reset_password flag after successfully updating the password.
     """
+    # AL05: Capture session start for audit timing
+    session_start = tz_now()
+
     if request.new_password != request.confirm_password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1282,10 +1290,74 @@ async def set_password(
 
             await tenant_db.commit()
 
+            # AL05: Log ACTIVATE_LOGIN audit (success)
+            try:
+                session_end = tz_now()
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.ACTIVATE_LOGIN,
+                    entity_type="user_session",
+                    entity_id=current_user.id,
+                    details={
+                        "activation_status": "ACTIVATED",
+                    },
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="AUTHENTICATION",
+                    session_start_time=session_start,
+                    session_end_time=session_end,
+                    total_session_duration=int((session_end - session_start).total_seconds()),
+                    error_origin="NONE",
+                    error_code=None,
+                    refund_flag="NO",
+                )
+            except Exception as _audit_e:
+                print(f"[AUDIT] Failed to log activate_login audit: {_audit_e}")
+
     except HTTPException:
         raise
     except Exception as e:
         print(f"[SET-PASSWORD] Error: {e}")
+
+        # AL05: Log ACTIVATE_LOGIN failure audit
+        try:
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ACTIVATE_LOGIN,
+                entity_type="user_session",
+                entity_id=current_user.id,
+                details={
+                    "activation_status": "FAILED",
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="AUTHENTICATION",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass  # Don't fail the error response if audit logging fails
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update password. Please try again.",

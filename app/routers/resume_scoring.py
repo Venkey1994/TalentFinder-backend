@@ -1203,102 +1203,178 @@ async def bulk_score_resumes(
         "industry_type": jd.industry_type or "",
     }
 
-    scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
-    result = await scoring_service.bulk_score(
-        jd_id=request.jd_id,
-        resume_ids=request.resume_ids,
-        jd_data=jd_data,
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-    )
-
-    # Track usage for each scored resume in tenant database AND external API
-    from app.services.usage_tracking import track_usage_external
-
-    # Team-Level Usage Visibility: Look up user's team once before the loop
-    from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
-    _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
-
+    import asyncio
     total_units_consumed = 0
-    for resume_id in request.resume_ids:
-        # Track locally
-        await track_resume_scoring(
-            db=db,
+
+    try:
+        scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
+        result = await scoring_service.bulk_score(
+            jd_id=request.jd_id,
+            resume_ids=request.resume_ids,
+            jd_data=jd_data,
             tenant_id=current_user.tenant_id,
-            resume_id=str(resume_id),
-            jd_id=str(request.jd_id),
             user_id=current_user.id,
         )
 
-        # Track to Admin API
-        unit_tracked = False
-        try:
-            ext_result = await track_usage_external(
-                api_key=str(current_user.tenant_id),
-                quota_type="RS",  # Resume Scoring quota
-                amount=1,
-                operation_type="resume_scoring",
-                resource_id=str(resume_id),
-                tenant_id=str(current_user.tenant_id),
-                metadata={
-                    "jd_id": str(request.jd_id),
-                }
+        # Track usage for each scored resume in tenant database AND external API
+        from app.services.usage_tracking import track_usage_external
+
+        # Team-Level Usage Visibility: Look up user's team once before the loop
+        from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
+        _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
+
+        for resume_id in request.resume_ids:
+            # Track locally
+            await track_resume_scoring(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                resume_id=str(resume_id),
+                jd_id=str(request.jd_id),
+                user_id=current_user.id,
             )
-            print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
-            if ext_result.get("recorded", False):
-                unit_tracked = True
-                total_units_consumed += 1
 
-                # Log SUCCESS consumption record for dispute/history visibility
-                try:
-                    from app.services.unit_pool import UnitPoolService
-                    pool_service = UnitPoolService(main_db)
-                    await pool_service._log_consumption(
-                        tenant_id=current_user.tenant_id,
-                        unit_type="RS",
-                        units_consumed=1,
-                        status="SUCCESS",
-                        user_id=current_user.id,
-                        user_email=current_user.email,
-                        user_name=current_user.name,
-                        team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
-                        team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
-                        entity_type="resume_score",
-                        entity_name=f"Resume {resume_id}",
-                        job_description_id=request.jd_id,
-                        balance_before=remaining - total_units_consumed + 1,
-                        balance_after=remaining - total_units_consumed,
-                    )
-                    await main_db.commit()
-                except Exception as log_err:
-                    print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
-        except Exception as e:
-            print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+            # Track to Admin API
+            try:
+                ext_result = await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RS",  # Resume Scoring quota
+                    amount=1,
+                    operation_type="resume_scoring",
+                    resource_id=str(resume_id),
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={
+                        "jd_id": str(request.jd_id),
+                    }
+                )
+                print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
+                if ext_result.get("recorded", False):
+                    total_units_consumed += 1
 
-        # Audit log: scoring complete for each resume in bulk
+                    # Log SUCCESS consumption record for dispute/history visibility
+                    try:
+                        from app.services.unit_pool import UnitPoolService
+                        pool_service = UnitPoolService(main_db)
+                        await pool_service._log_consumption(
+                            tenant_id=current_user.tenant_id,
+                            unit_type="RS",
+                            units_consumed=1,
+                            status="SUCCESS",
+                            user_id=current_user.id,
+                            user_email=current_user.email,
+                            user_name=current_user.name,
+                            team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
+                            team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
+                            entity_type="resume_score",
+                            entity_name=f"Resume {resume_id}",
+                            job_description_id=request.jd_id,
+                            balance_before=remaining - total_units_consumed + 1,
+                            balance_after=remaining - total_units_consumed,
+                        )
+                        await main_db.commit()
+                    except Exception as log_err:
+                        print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
+            except Exception as e:
+                print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+
+        # AL09: Batch-level audit entry for bulk scoring
         try:
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
-                action=AuditAction.SCORING_COMPLETE,
-                entity_type="resume_score",
+                action=AuditAction.BULK_SCORE,
+                entity_type="scoring_batch",
                 details={
-                    "status": "completed",
-                    "resume_id": str(resume_id),
                     "jd_id": str(request.jd_id),
-                    "jd_title": jd.title,
+                    "resume_count": len(request.resume_ids),
                     "scoring_type": "bulk",
                 },
-                units_consumed=1 if unit_tracked else 0,
+                units_consumed=total_units_consumed,
                 unit_type="RS",
                 auto_commit=True,
                 actor_role=current_user.role,
+                module_type="RESUME_SCORING",
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
         except Exception as audit_err:
-            print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
+            print(f"[AUDIT] Failed to log bulk scoring batch audit: {audit_err}")
 
-    return result
+        return result
+
+    except asyncio.CancelledError:
+        # AL09: TENANT interruption (browser closed / network disconnect / manual termination)
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.BULK_SCORE,
+                entity_type="scoring_batch",
+                details={
+                    "jd_id": str(request.jd_id),
+                    "resume_count": len(request.resume_ids),
+                    "resumes_processed": total_units_consumed,
+                    "scoring_type": "bulk",
+                    "error_classification": "TENANT_BROWSER_CLOSED",
+                },
+                units_consumed=total_units_consumed,
+                unit_type="RS",
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_SCORING",
+                error_origin="TENANT",
+                error_code="TENANT_BROWSER_CLOSED",
+                refund_flag="NO",
+            )
+        except Exception:
+            pass
+        raise
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        # AL09: Log system failure audit for bulk scoring
+        try:
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            elif any(kw in err_name for kw in ("evaluation", "scoring", "gemini", "ai")):
+                error_code = "SYSTEM_EVALUATION_FAILURE"
+            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                error_code = "SYSTEM_SERVER_ERROR"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.BULK_SCORE,
+                entity_type="scoring_batch",
+                details={
+                    "jd_id": str(request.jd_id),
+                    "resume_count": len(request.resume_ids),
+                    "scoring_type": "bulk",
+                    "error_classification": error_code,
+                },
+                units_consumed=0,
+                unit_type="RS",
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RESUME_SCORING",
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to complete bulk scoring",
+        )
 
 
 @router.get("/bulk/{job_id}")
@@ -2891,6 +2967,7 @@ async def start_bulk_scoring_async(
             user_id=str(current_user.id),
             database_name=database_name,
             schema_name=schema_name,
+            actor_role=current_user.role,
         )
         # Update celery_task_id (optional, for tracking)
         try:

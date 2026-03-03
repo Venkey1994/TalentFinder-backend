@@ -23,6 +23,7 @@ PYTHON_TO_PG_ACTION_MAP = {
     "login": "LOGIN_SUCCESS",
     "logout": "LOGOUT",
     "login_failed": "LOGIN_FAILED",
+    "activate_login": "LOGIN_SUCCESS",
     "password_change": "PASSWORD_CHANGED",
     "password_reset": "PASSWORD_RESET_COMPLETED",
     "password_reset_requested": "PASSWORD_RESET_REQUESTED",
@@ -75,6 +76,7 @@ PYTHON_TO_PG_ACTION_MAP = {
     "scoring_submit": "RESOURCE_CREATED",
     "scoring_complete": "RESOURCE_UPDATED",
     "scoring_failed": "RESOURCE_UPDATED",
+    "bulk_score": "RESOURCE_CREATED",
     "duplicate_detected": "RESOURCE_VIEWED",
     "duplicate_resolved": "RESOURCE_UPDATED",
     "resume_upload_failed": "RESOURCE_CREATED",
@@ -257,6 +259,7 @@ ACTION_CATEGORY_MAP = {
     "assessment_complete": "data_access",
     "scoring_submit": "data_access",
     "scoring_complete": "data_access",
+    "bulk_score": "data_access",
     "ai_match_run": "data_access",
     # Settings & admin
     "settings_update": "system",
@@ -349,6 +352,7 @@ def get_category_for_action(action_value: str) -> str:
 ACTION_MODULE_MAP = {
     # Authentication
     "login": "authentication", "logout": "authentication", "login_failed": "authentication",
+    "activate_login": "authentication",
     "password_change": "authentication", "password_reset": "authentication",
     "password_reset_requested": "authentication", "password_reset_otp_sent": "authentication",
     "password_reset_otp_verified": "authentication", "password_reset_completed": "authentication",
@@ -405,7 +409,7 @@ ACTION_MODULE_MAP = {
     "folder_delete_failed": "folder_management",
     # Scoring
     "scoring_submit": "resume_scoring", "scoring_complete": "resume_scoring",
-    "scoring_failed": "resume_scoring",
+    "scoring_failed": "resume_scoring", "bulk_score": "resume_scoring",
     # AI Match
     "ai_match_run": "ai_talent_match", "ai_match_failed": "ai_talent_match",
     # Assessment
@@ -1061,6 +1065,7 @@ class AuditService:
             AuditAction.SCORING_SUBMIT: "Scoring submitted",
             AuditAction.SCORING_COMPLETE: "Scoring completed",
             AuditAction.SCORING_FAILED: "Scoring failed",
+            AuditAction.BULK_SCORE: "Bulk resume scoring",
             AuditAction.RESUME_UPLOAD_FAILED: "Resume upload failed",
             AuditAction.QUOTA_EXHAUSTED: "Quota exhausted",
             AuditAction.AI_MATCH_RUN: "AI matching executed",
@@ -1101,6 +1106,7 @@ class AuditService:
             "login": "User logged in",
             "logout": "User logged out",
             "login_failed": "Login attempt failed",
+            "activate_login": "Account activated and logged in",
             "password_change": "Password changed",
             "password_reset": "Password reset",
             "user_create": "User created",
@@ -1131,6 +1137,7 @@ class AuditService:
             "scoring_submit": "Scoring submitted",
             "scoring_complete": "Scoring completed",
             "scoring_failed": "Scoring failed",
+            "bulk_score": "Bulk resume scoring",
             "resume_upload_failed": "Resume upload failed",
             "quota_exhausted": "Quota exhausted",
             "ai_match_run": "AI matching executed",

@@ -16,6 +16,7 @@ class AuditAction(str, enum.Enum):
     LOGIN = "login"
     LOGOUT = "logout"
     LOGIN_FAILED = "login_failed"
+    ACTIVATE_LOGIN = "activate_login"
     PASSWORD_CHANGE = "password_change"
     PASSWORD_RESET = "password_reset"
     PASSWORD_RESET_REQUESTED = "password_reset_requested"
@@ -85,6 +86,7 @@ class AuditAction(str, enum.Enum):
     SCORING_SUBMIT = "scoring_submit"
     SCORING_COMPLETE = "scoring_complete"
     SCORING_FAILED = "scoring_failed"
+    BULK_SCORE = "bulk_score"
 
     # Duplicate detection & resolution
     DUPLICATE_DETECTED = "duplicate_detected"
