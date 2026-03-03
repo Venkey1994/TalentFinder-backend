@@ -2430,6 +2430,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=False,  # Don't commit here, will commit below
+                    actor_role="candidate",
                 )
 
                 await db.commit()
@@ -3946,6 +3947,7 @@ async def run_background_scoring(
                                     "scoring_status": "manual_review_required",
                                 },
                                 auto_commit=True,
+                                actor_role="system",
                             )
                     except Exception as audit_err:
                         print(f"[BACKGROUND_SCORING] Failed to log scoring failure to audit: {audit_err}")
@@ -4410,6 +4412,9 @@ async def exit_assessment(
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role="candidate",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
@@ -4773,6 +4778,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=True,  # Must commit — no further db.commit() in this block
+                    actor_role="candidate",
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")

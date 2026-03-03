@@ -524,6 +524,7 @@ async def create_team(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Return formatted team
@@ -636,6 +637,7 @@ async def update_team(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Fetch updated team
@@ -719,6 +721,7 @@ async def delete_team(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         return None
@@ -806,6 +809,7 @@ async def add_team_members(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         # Fetch updated team
@@ -903,6 +907,7 @@ async def remove_team_member(
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
 
         return None

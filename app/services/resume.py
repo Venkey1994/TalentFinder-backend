@@ -581,22 +581,11 @@ class ResumeService:
                                 "dimension": len(embedding),
                             },
                             auto_commit=False,  # Will commit with main transaction
+                            actor_role="system",
                         )
                     except Exception as log_err:
                         print(f"[AUDIT] Failed to log embedding generation: {log_err}")
 
-                    # Log to CONTROL PLANE (activity logging)
-                    from app.services.activity_logging import log_resume_embedding_generated
-                    try:
-                        log_resume_embedding_generated(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            user_email="system",
-                            resume_id=str(stored_resume_id),
-                            candidate_name=resume.candidate_name or "Unknown",
-                        )
-                    except Exception as log_err:
-                        print(f"[ACTIVITY] Failed to log embedding generation: {log_err}")
                 else:
                     # Log failed embedding generation to LOCAL audit trail
                     from app.models.audit import AuditAction
@@ -616,23 +605,12 @@ class ResumeService:
                                 "error_reason": "Embedding generation returned None",
                             },
                             auto_commit=False,  # Will commit with main transaction
+                            actor_role="system",
+                            error_origin="SYSTEM",
+                            error_code="embedding_returned_none",
                         )
                     except Exception as log_err:
                         print(f"[AUDIT] Failed to log embedding failure: {log_err}")
-
-                    # Log to CONTROL PLANE (activity logging)
-                    from app.services.activity_logging import log_resume_embedding_failed
-                    try:
-                        log_resume_embedding_failed(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            user_email="system",
-                            resume_id=str(stored_resume_id),
-                            candidate_name=resume.candidate_name or "Unknown",
-                            error_reason="Embedding generation returned None",
-                        )
-                    except Exception as log_err:
-                        print(f"[ACTIVITY] Failed to log embedding failure: {log_err}")
 
             except Exception as e:
                 print(f"Error generating embedding: {e}")
@@ -656,23 +634,13 @@ class ResumeService:
                             "error_reason": str(e)[:500],
                         },
                         auto_commit=False,  # Will commit with main transaction
+                        actor_role="system",
+                        error_origin="SYSTEM",
+                        error_code="embedding_exception",
                     )
                 except Exception as log_err:
                     print(f"[AUDIT] Failed to log embedding failure: {log_err}")
 
-                # Log to CONTROL PLANE (activity logging)
-                from app.services.activity_logging import log_resume_embedding_failed
-                try:
-                    log_resume_embedding_failed(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        user_email="system",
-                        resume_id=str(stored_resume_id),
-                        candidate_name=resume.candidate_name or "Unknown",
-                        error_reason=str(e),
-                    )
-                except Exception as log_err:
-                    print(f"[ACTIVITY] Failed to log embedding failure: {log_err}")
 
         # Update folder resume count
         if folder_id:

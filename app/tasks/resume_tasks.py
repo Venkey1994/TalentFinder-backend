@@ -779,8 +779,6 @@ def process_resume_task(
                 entity_type="resume",
                 entity_id=str(resume_id),
                 details={
-                    "candidate_name": resume.candidate_name,
-                    "file_name": file_name,
                     "file_size_kb": len(file_content) // 1024,
                     "upload_type": "bulk",
                     "batch_id": batch_id,
@@ -789,6 +787,7 @@ def process_resume_task(
                 },
                 units_consumed=1,
                 unit_type="RU",
+                actor_role="system",
             )
         except Exception as e:
             print(f"[CELERY-AUDIT] Failed to log audit for {file_name}: {e}")
@@ -1026,6 +1025,12 @@ def log_audit_sync(
     details: dict = None,
     units_consumed: int = 0,
     unit_type: str = None,
+    # AL01 AC2 fields
+    actor_role: str = None,
+    module_type: str = None,
+    error_origin: str = "NONE",
+    error_code: str = None,
+    refund_flag: str = "NO",
 ):
     """
     Synchronous audit log insert for Celery tasks.
@@ -1036,11 +1041,18 @@ def log_audit_sync(
     audit_id = str(uuid4())
     details_json = json.dumps(details or {})
 
+    # AL01: Auto-derive module_type from action prefix
+    if not module_type:
+        from app.services.audit import get_module_for_action
+        module_type = get_module_for_action(action)
+
     db.execute(
         text("""
             INSERT INTO audit_logs (
                 id, tenant_id, user_id, action, entity_type, entity_id,
-                details, ip_address, user_agent, units_consumed, unit_type, created_at
+                details, ip_address, user_agent, units_consumed, unit_type,
+                actor_role, module_type, error_origin, error_code, refund_flag,
+                created_at
             ) VALUES (
                 CAST(:audit_id AS uuid),
                 CAST(:tenant_id AS uuid),
@@ -1053,6 +1065,11 @@ def log_audit_sync(
                 NULL,
                 :units_consumed,
                 :unit_type,
+                :actor_role,
+                :module_type,
+                :error_origin,
+                :error_code,
+                :refund_flag,
                 CURRENT_TIMESTAMP
             )
         """),
@@ -1066,6 +1083,11 @@ def log_audit_sync(
             "details": details_json,
             "units_consumed": units_consumed,
             "unit_type": unit_type,
+            "actor_role": actor_role,
+            "module_type": module_type,
+            "error_origin": error_origin or "NONE",
+            "error_code": error_code,
+            "refund_flag": refund_flag or "NO",
         }
     )
     db.commit()
