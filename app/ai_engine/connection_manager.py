@@ -74,8 +74,13 @@ class InterviewSession:
     # Interview closing state
     closing_initiated: bool = False
     closing_reason: Optional[str] = None
+    post_closing_turns: int = 0          # turns after closing initiated
     max_questions: int = 10
     max_duration_minutes: int = 20
+    is_flexible: bool = False  # flexible mode = no time limit
+
+    # Consecutive skip tracking — accelerate round if candidate can't answer
+    consecutive_skips: int = 0
 
     # Round config (kept for post-interview scoring, agent manages transitions)
     rounds_config: List[Dict] = field(default_factory=list)
@@ -193,6 +198,10 @@ class InterviewSession:
         if self.closing_initiated:
             return None
 
+        # Flexible mode: no time limits, skip all milestones
+        if self.is_flexible:
+            return None
+
         elapsed = self.get_elapsed_minutes()
         remaining = self.max_duration_minutes - elapsed
 
@@ -220,6 +229,8 @@ class InterviewSession:
 
     def get_remaining_minutes(self) -> int:
         """Get remaining interview time in whole minutes."""
+        if self.is_flexible:
+            return 999  # flexible mode has no time limit
         elapsed = self.get_elapsed_minutes()
         return max(0, int(self.max_duration_minutes - elapsed))
 
@@ -242,7 +253,12 @@ class InterviewSession:
         for i, r in enumerate(enabled_rounds):
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
-            planned_questions = max(1, int(duration / 1.5))
+            pct = r.get("percentage", 0)
+            # Flexible mode (duration=0): derive from percentage weight
+            if duration > 0:
+                planned_questions = max(2, int(duration / 1.5))
+            else:
+                planned_questions = max(2, round(pct / 10))
             display_name = ROUND_DISPLAY_NAMES.get(
                 raw_type, raw_type.replace("_", " ").title()
             )
@@ -354,13 +370,27 @@ class InterviewSession:
             elapsed = 0
 
         round_remaining = current["effective_budget_minutes"] - elapsed
+        is_flexible = current["budget_minutes"] == 0  # flexible mode has no time cap
 
-        # Check if round should transition (questions done OR time exhausted)
-        if self.round_question_count >= current["planned_questions"] or round_remaining <= 0:
+        # Check if round should transition:
+        # - questions done OR time exhausted
+        # - OR 3+ consecutive skips (candidate clearly can't answer this round)
+        # Flexible mode: only transition on question count / skips, never on time
+        should_advance = (
+            self.round_question_count >= current["planned_questions"]
+            or (not is_flexible and round_remaining <= 0)
+            or (self.consecutive_skips >= 3 and self.round_question_count >= 1)
+        )
+        if should_advance:
+            if self.consecutive_skips >= 3:
+                print(
+                    f"[Rounds] Early advance: {self.consecutive_skips} consecutive skips "
+                    f"in {current['display_name']}"
+                )
             return self._transition_to_next_round()
 
-        # Check 2-minute warning
-        if round_remaining <= 2 and not self._warned_round_2min:
+        # Check 2-minute warning (skip for flexible mode — no time cap)
+        if not is_flexible and round_remaining <= 2 and not self._warned_round_2min:
             self._warned_round_2min = True
             print(
                 f"[Rounds] 2-min warning for {current['display_name']} "
@@ -425,6 +455,7 @@ class InterviewSession:
         self.current_round_index = next_budget["round_index"]
         self.round_start_time = datetime.utcnow()
         self.round_question_count = 0
+        self.consecutive_skips = 0  # reset skips for new round
         self._warned_round_2min = False
 
         print(
@@ -575,10 +606,11 @@ class InterviewSession:
         if self.question_count >= self.max_questions:
             return f"max_questions: {self.max_questions}"
 
-        # Hard time limit
-        elapsed = self.get_elapsed_minutes()
-        if elapsed >= self.max_duration_minutes:
-            return f"time_limit: {elapsed:.1f} minutes"
+        # Hard time limit (skip for flexible mode — no time restriction)
+        if not self.is_flexible:
+            elapsed = self.get_elapsed_minutes()
+            if elapsed >= self.max_duration_minutes:
+                return f"time_limit: {elapsed:.1f} minutes"
 
         return None
 
@@ -587,13 +619,16 @@ class InterviewSession:
         return bool(self.rounds_config)
 
     def get_enabled_rounds(self) -> List[Dict]:
-        """Get list of enabled rounds sorted by order."""
+        """Get list of enabled rounds sorted by order (HR first per MOM)."""
         if not self.rounds_config:
             return []
-        return sorted(
-            [r for r in self.rounds_config if r.get("enabled", True)],
-            key=lambda r: r.get("order", 0),
-        )
+        _ORDER_MAP = {"hr": 1, "must_have_skills": 2, "nice_to_have_skills": 3}
+        enabled = [r for r in self.rounds_config if r.get("enabled", True)]
+        for r in enabled:
+            canonical = _ORDER_MAP.get(r.get("type"))
+            if canonical is not None:
+                r["order"] = canonical
+        return sorted(enabled, key=lambda r: r.get("order", 0))
 
     def initiate_closing(self, reason: str) -> None:
         """Mark interview as closing."""
@@ -615,6 +650,7 @@ class ConnectionManager:
         session_id: str,
         max_questions: int = 10,
         max_duration_minutes: int = 20,
+        is_flexible: bool = False,
         interview_id: str = None,
         tenant_id: str = None,
         db_name: str = None,
@@ -639,6 +675,7 @@ class ConnectionManager:
                 session_id=session_id,
                 max_questions=max_questions,
                 max_duration_minutes=max_duration_minutes,
+                is_flexible=is_flexible,
                 interview_id=interview_id,
                 tenant_id=tenant_id,
                 db_name=db_name,

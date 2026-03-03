@@ -62,13 +62,14 @@ class AIInterviewCreate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: str = Field(default="", max_length=255)  # Optional when jd_id is provided
     interview_type: str = Field(default="technical")
-    duration_minutes: int = Field(default=30, ge=10, le=120)
+    duration_minutes: int = Field(default=30, ge=0, le=120)  # 0 = flexible (no time limit)
     total_questions: int = Field(default=15, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: bool = True
     send_email_reminder: bool = True
     enable_ai_analysis: bool = True
     ai_voice_language: str = Field(default="English (US)")
+    available_languages: Optional[List[str]] = Field(default=["English"])
     custom_questions: Optional[List[str]] = None
     special_instructions: Optional[str] = None
     # New fields for JD-linked round-based interviews
@@ -93,16 +94,18 @@ class AIInterviewUpdate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: Optional[str] = Field(None, min_length=1, max_length=255)
     interview_type: Optional[str] = None
-    duration_minutes: Optional[int] = Field(None, ge=10, le=120)
+    duration_minutes: Optional[int] = Field(None, ge=0, le=120)  # 0 = flexible
     total_questions: Optional[int] = Field(None, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: Optional[bool] = None
     send_email_reminder: Optional[bool] = None
     enable_ai_analysis: Optional[bool] = None
     ai_voice_language: Optional[str] = None
+    available_languages: Optional[List[str]] = None
     custom_questions: Optional[List[str]] = None
     special_instructions: Optional[str] = None
     status: Optional[str] = None
+    rounds_config: Optional[list] = None
 
     @field_validator("status")
     @classmethod
@@ -146,6 +149,8 @@ class AIInterviewResponse(BaseModel):
     send_email_reminder: bool = True
     enable_ai_analysis: bool = True
     ai_voice_language: str = "English (US)"
+    available_languages: Optional[list] = ["English"]
+    selected_language: Optional[str] = None
     custom_questions: Optional[list] = None
     special_instructions: Optional[str] = None
     score: Optional[Decimal] = None
@@ -298,3 +303,12 @@ class AIInterviewCombinedAuditTrailResponse(BaseModel):
     page_size: int
     total_lifecycle_events: int = 0
     total_candidate_events: int = 0
+
+
+class LanguageSelectionRequest(BaseModel):
+    language: str = Field(..., min_length=1, max_length=50)
+
+
+class AvailableLanguagesResponse(BaseModel):
+    available_languages: List[str]
+    selected_language: Optional[str] = None

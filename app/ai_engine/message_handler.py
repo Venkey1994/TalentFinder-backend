@@ -10,6 +10,7 @@ from fastapi import WebSocket
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
 from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message
+from app.ai_engine.transcript_enhancer import enhance_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,9 @@ class MessageHandler:
         system_prompt: str = "",
         min_sentence_length: int = 10,
         min_tts_length: int = 15,
+        session_language: str = "English",
+        whisper_language: str = "en",
+        allowed_languages: list = None,
     ):
         self.websocket = websocket
         self.session = session
@@ -44,12 +48,101 @@ class MessageHandler:
         self.llm = llm
         self.tts = tts
         self.system_prompt = system_prompt
+        self.session_language = session_language
+        self.whisper_language = whisper_language
+        self.allowed_languages = allowed_languages or ["English"]
 
         # Pipeline queues
         self.audio_queue: asyncio.Queue = asyncio.Queue()
         self.transcript_queue: asyncio.Queue = asyncio.Queue()
         # llm_queue now carries a single full-text string then None sentinel
         self.llm_queue: asyncio.Queue = asyncio.Queue()
+
+    # ─────────────────────────────────────────────────────────────
+    # LANGUAGE ENFORCEMENT
+    # ─────────────────────────────────────────────────────────────
+
+    # Unicode script ranges for non-Latin languages
+    _SCRIPT_RANGES = {
+        "Hindi": [(0x0900, 0x097F)],       # Devanagari
+        "Marathi": [(0x0900, 0x097F)],      # Devanagari
+        "Tamil": [(0x0B80, 0x0BFF)],
+        "Telugu": [(0x0C00, 0x0C7F)],
+        "Kannada": [(0x0C80, 0x0CFF)],
+        "Malayalam": [(0x0D00, 0x0D7F)],
+        "Bengali": [(0x0980, 0x09FF)],
+        "Gujarati": [(0x0A80, 0x0AFF)],
+        "Punjabi": [(0x0A00, 0x0A7F)],      # Gurmukhi
+        "Urdu": [(0x0600, 0x06FF), (0xFB50, 0xFDFF)],
+        "Arabic": [(0x0600, 0x06FF), (0xFB50, 0xFDFF)],
+        "Russian": [(0x0400, 0x04FF)],       # Cyrillic
+        "Chinese": [(0x4E00, 0x9FFF), (0x3400, 0x4DBF)],
+        "Japanese": [(0x3040, 0x309F), (0x30A0, 0x30FF), (0x4E00, 0x9FFF)],
+        "Korean": [(0xAC00, 0xD7AF), (0x1100, 0x11FF)],
+        "Thai": [(0x0E00, 0x0E7F)],
+    }
+
+    # Languages that use Latin script (always pass ASCII check)
+    _LATIN_LANGUAGES = {
+        "English", "French", "German", "Spanish", "Portuguese",
+        "Italian", "Dutch", "Turkish", "Indonesian", "Malay",
+        "Vietnamese", "Polish", "Czech", "Swedish", "Norwegian",
+        "Danish", "Finnish", "Romanian",
+    }
+
+    def _is_allowed_language(self, text: str) -> bool:
+        """Check if text is in one of the allowed languages.
+
+        Logic:
+        - ASCII/Latin chars are always allowed (technical terms, numbers, etc.)
+        - Non-Latin chars (Tamil, Hindi, Chinese, etc.) must match at least one
+          allowed language's script range
+        - If ALL chars are ASCII → allowed only if a Latin-script language is configured
+        """
+        if not text.strip():
+            return True
+
+        # Build allowed script ranges from configured languages
+        allowed_ranges = []
+        has_latin_language = False
+        for lang in self.allowed_languages:
+            base_lang = lang.split("(")[0].strip()  # "English (US)" → "English"
+            if base_lang in self._LATIN_LANGUAGES:
+                has_latin_language = True
+            if base_lang in self._SCRIPT_RANGES:
+                allowed_ranges.extend(self._SCRIPT_RANGES[base_lang])
+
+        # Count character types
+        total_alpha = 0
+        ascii_alpha = 0
+        foreign_chars = 0
+        allowed_foreign = 0
+
+        for char in text:
+            if not char.isalpha():
+                continue
+            total_alpha += 1
+            cp = ord(char)
+            if cp < 128:
+                ascii_alpha += 1
+                continue
+            # Non-ASCII alphabetic character
+            foreign_chars += 1
+            for start, end in allowed_ranges:
+                if start <= cp <= end:
+                    allowed_foreign += 1
+                    break
+
+        if total_alpha == 0:
+            return True  # No alphabetic chars (just numbers/symbols)
+
+        if foreign_chars == 0:
+            # All ASCII — allowed if any Latin-script language is configured
+            return has_latin_language
+
+        # Has non-Latin chars: at least 60% should match allowed scripts
+        # (some noise is OK from ASR artifacts or mixed punctuation)
+        return (allowed_foreign / foreign_chars) >= 0.6
 
     # ─────────────────────────────────────────────────────────────
     # INCREMENTAL DB SAVE
@@ -141,7 +234,7 @@ class MessageHandler:
         try:
             async def _stream():
                 nonlocal chunk_count, total_bytes
-                async for audio_chunk in self.tts.synthesize_streaming(text):
+                async for audio_chunk in self.tts.synthesize_streaming(text, language=self.session_language):
                     if self.session.is_cancelled():
                         return
                     chunk_count += 1
@@ -236,6 +329,62 @@ class MessageHandler:
         self.session.is_ai_speaking = False
         await self.send_json({"type": "interrupted"})
 
+    async def handle_skip_question(self, source: str = "auto") -> None:
+        """Handle a skip-question request (silence, 'I don't know', or candidate-initiated).
+
+        Injects a [SYSTEM] message telling Linda to move on, then runs the LLM+TTS
+        pipeline so she transitions naturally to the next question.
+        """
+        print(f"[Skip] Question skipped — source: {source}")
+        self.session.reset_cancel()
+        self.transcript_queue = asyncio.Queue()
+        self.llm_queue = asyncio.Queue()
+
+        # Inject system instruction to move on
+        self.session.add_system_message(
+            "[SYSTEM] The candidate has indicated they don't know or cannot answer this question. "
+            "Per interview protocol, acknowledge briefly and move on to the next question immediately. "
+            "Do not repeat or rephrase the same question."
+        )
+
+        # Use a neutral placeholder transcript so _process_llm picks it up
+        skip_text = "[skip]"
+        await self.transcript_queue.put({"text": skip_text, "is_final": True})
+        await self.transcript_queue.put({"done": True})
+
+        llm_task = asyncio.create_task(self._process_llm())
+        tts_task = asyncio.create_task(self._process_tts())
+        self.session.llm_task = llm_task
+        self.session.tts_task = tts_task
+
+        try:
+            await asyncio.gather(llm_task, tts_task)
+        except asyncio.CancelledError:
+            pass
+
+    async def handle_proctor_alert(self, data: dict) -> None:
+        """Handle a proctoring alert from the frontend.
+
+        Records the alert, optionally injects a [SYSTEM] message for Linda,
+        and auto-terminates the interview if the violation threshold is exceeded.
+        """
+        system_msg = self.session.add_proctoring_alert(data)
+        if system_msg:
+            self.session.add_system_message(system_msg)
+            print(f"[Proctor] Injected alert: {system_msg[:80]}")
+
+        if self.session.should_auto_terminate():
+            print("[Proctor] Auto-terminate threshold reached")
+            if not self.session.closing_initiated:
+                self.session.initiate_closing("proctor_auto_terminate")
+                await self.send_json({
+                    "type": "interview_closing",
+                    "reason": "proctor_auto_terminate",
+                    "question_count": self.session.question_count,
+                    "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
+                })
+                await self.handle_end_interview()
+
     # ─────────────────────────────────────────────────────────────
     # PIPELINE — ASR -> LLM -> TTS (one turn)
     # ─────────────────────────────────────────────────────────────
@@ -286,7 +435,7 @@ class MessageHandler:
             if chunk is None:
                 print(f"[ASR] End of speech, total audio: {len(all_audio)} bytes")
                 if all_audio:
-                    async for result in self.asr.transcribe_final(bytes(all_audio)):
+                    async for result in self.asr.transcribe_final(bytes(all_audio), language=self.whisper_language):
                         print(f"[ASR] FINAL: {result.text}")
                         await self.send_json({
                             "type": "transcript",
@@ -329,34 +478,64 @@ class MessageHandler:
             await self.llm_queue.put(None)
             return
 
+        # Enhance transcript — two-layer ASR correction:
+        # Layer 1: Fast regex (VB.NET, C#, jQuery, etc.)
+        # Layer 2: LLM contextual fix (GPT-4o-mini, catches everything else)
+        final_transcript = await enhance_transcript(final_transcript)
+
         print(f"[LLM] Transcript: {final_transcript}")
 
-        # Language detection
-        def is_english(text: str) -> bool:
-            if not text.strip():
-                return True
-            ascii_chars = sum(
-                1 for c in text
-                if c.isascii() and (c.isalnum() or c.isspace() or c in ".,!?'-")
-            )
-            return (ascii_chars / len(text)) >= 0.8
-
-        if not is_english(final_transcript):
+        # Language enforcement — reject responses NOT in any of the allowed languages.
+        # E.g. if allowed = [English, Tamil, Hindi], candidate can speak any of those 3
+        # but if they speak Chinese/French/etc → block.
+        if not self._is_allowed_language(final_transcript):
+            allowed_names = ", ".join(self.allowed_languages)
             await self.send_json({
                 "type": "language_error",
-                "detected_language": "non-english",
-                "message": "Please respond in English.",
+                "detected_language": "unsupported",
+                "message": f"Please respond in one of the allowed languages: {allowed_names}.",
             })
             await self.llm_queue.put(
-                "I noticed that wasn't in English. "
-                "This interview needs to be conducted in English. "
-                "Could you please respond in English? Take your time."
+                f"I noticed your response was not in one of the allowed languages. "
+                f"Please respond in {allowed_names}. Take your time."
             )
             await self.llm_queue.put(None)
             return
 
-        # Add user message to history
-        self.session.add_user_message(final_transcript)
+        # "I don't know" / skip intent detection (MOM §Candidate Interaction)
+        # Only trigger on SHORT responses (≤ 8 words) that are clearly just a skip.
+        # Long answers that happen to contain "I don't know" are real responses.
+        _SKIP_PHRASES = (
+            "i don't know", "i dont know", "i do not know",
+            "don't know", "dont know",   # without "i" prefix
+            "not sure", "i'm not sure", "im not sure",
+            "no idea", "i have no idea",
+            "i can't answer", "i cannot answer",
+            "skip", "pass", "next question", "move on",
+        )
+        _t_lower = final_transcript.lower().strip()
+        _word_count = len(_t_lower.split())
+        # Only detect skip on short responses (≤ 8 words) — long answers are real
+        _is_skip = _t_lower == "[skip]" or (_word_count <= 8 and any(p in _t_lower for p in _SKIP_PHRASES))
+
+        # Track consecutive skips for early round advancement
+        if _is_skip:
+            self.session.consecutive_skips += 1
+        else:
+            self.session.consecutive_skips = 0
+
+        if _is_skip and _t_lower != "[skip]":
+            # Record the candidate's message for transcript but inject skip signal
+            self.session.add_user_message(final_transcript)
+            self.session.add_system_message(
+                "[SYSTEM] Candidate indicated they don't know or cannot answer. "
+                "Acknowledge briefly and move to the next question immediately. "
+                "Do NOT repeat or rephrase the previous question."
+            )
+            print(f"[LLM] Skip intent detected (consecutive: {self.session.consecutive_skips}): '{final_transcript[:60]}'")
+        elif _t_lower != "[skip]":
+            # Add user message to history
+            self.session.add_user_message(final_transcript)
 
         # Check round start (first user response triggers HR round)
         round_start_msg = self.session.on_user_message_received()
@@ -387,9 +566,27 @@ class MessageHandler:
                 "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
             })
 
+        # Post-closing turn limit: after closing initiated, allow 1 farewell turn
+        # then force-end to prevent endless back-and-forth
+        if self.session.closing_initiated:
+            self.session.post_closing_turns += 1
+            if self.session.post_closing_turns > 2:
+                print(f"[LLM] Post-closing turn limit reached ({self.session.post_closing_turns}), forcing end")
+                await self.send_json({"type": "processing", "user_text": final_transcript})
+                await self.send_json({"type": "interview_complete"})
+                await self.llm_queue.put(None)
+                await self.llm_queue.put(None)
+                await self._save_transcript_to_db()
+                return
+
         await self.send_json({"type": "processing", "user_text": final_transcript})
 
-        active_prompt = CLOSING_SYSTEM_PROMPT if self.session.closing_initiated else self.system_prompt
+        # Keep full persona prompt; append closing instruction so the model
+        # stays in character (Linda) instead of reverting to ChatGPT mode.
+        if self.session.closing_initiated:
+            active_prompt = self.system_prompt + "\n\n" + CLOSING_SYSTEM_PROMPT
+        else:
+            active_prompt = self.system_prompt
 
         # Stream LLM tokens to frontend, collect the FULL response text
         full_response = ""
@@ -410,6 +607,10 @@ class MessageHandler:
         await self.llm_queue.put(None)  # sentinel
 
         await self._save_transcript_to_db()
+
+        # After the farewell response has been spoken, signal interview complete
+        if self.session.closing_initiated and self.session.post_closing_turns >= 2:
+            await self.send_json({"type": "interview_complete"})
 
     async def _process_tts(self) -> None:
         """Read the full response text from llm_queue → ONE TTS call → stream audio."""
@@ -566,24 +767,6 @@ class MessageHandler:
                         print(f"[Eval] Pair {pair_idx + 1}/{len(pairs)}: score={evaluation.get('overall', 'N/A')}")
                     except Exception as e:
                         print(f"[Eval] Error evaluating Q&A pair {pair_idx}: {e}")
-            for pair_idx, (question, response) in enumerate(pairs):
-                try:
-                    evaluation = await self.llm.evaluate_response(
-                        question=question,
-                        response=response,
-                        position=session.position,
-                        experience_level=session.experience_level,
-                    )
-                    evaluations.append({
-                        "question": question,
-                        "response": response,
-                        "evaluation": evaluation,
-                    })
-                    if isinstance(evaluation.get("overall"), (int, float)):
-                        overall_scores.append(evaluation["overall"])
-                    print(f"[Eval] Pair {pair_idx + 1}/{len(pairs)}: score={evaluation.get('overall', 'N/A')}")
-                except Exception as e:
-                    print(f"[Eval] Error on pair {pair_idx}: {e}")
 
             avg_score = None
             round_scores = []

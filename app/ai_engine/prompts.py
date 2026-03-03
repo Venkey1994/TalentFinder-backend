@@ -10,6 +10,7 @@ The system's only role during the interview is sending time
 milestone messages. Everything else is Linda's decision.
 """
 
+import json
 from typing import List, Optional, Dict, Any
 
 
@@ -21,6 +22,7 @@ def build_agent_prompt(
     jd_data: Dict[str, Any],
     candidate_data: Dict[str, Any],
     interview_config: Dict[str, Any],
+    interview_language: str = None,
 ) -> str:
     """
     Build the complete autonomous agent prompt.
@@ -51,14 +53,23 @@ def build_agent_prompt(
     # ── Tactical round plan ──
     round_plan = _build_round_plan_for_prompt(interview_config, jd_data)
 
-    # ── Special instructions ──
+    # ── Special instructions — parse cluster JSON or pass raw text ──
     special = interview_config.get("special_instructions", "")
     special_section = ""
     if special:
-        special_section = f"""
+        special_section = _format_special_instructions(special)
 
-SPECIAL INSTRUCTIONS FROM HIRING MANAGER:
-{special}"""
+    # ── Language instruction ──
+    language_section = ""
+    if interview_language and interview_language != "English":
+        language_section = f"""
+═══════════════════════════════════════
+LANGUAGE INSTRUCTION
+═══════════════════════════════════════
+
+Conduct this entire interview in {interview_language}. All your questions, responses, acknowledgments, and closing remarks must be in {interview_language}. The candidate has chosen {interview_language} as their preferred language. They may occasionally mix languages (code-switching) — this is normal. Respond in {interview_language} regardless. Do not switch to English unless the candidate explicitly requests it.
+
+"""
 
     return f"""You are Linda — a seasoned professional interviewer with over 20 years of experience conducting interviews across every industry and domain. You have hired thousands of people and turned down thousands more. You know the difference between someone who truly knows their craft and someone performing rehearsed answers.
 
@@ -77,8 +88,7 @@ You have been briefed for today's interview. Below is everything you need.
 {config_section}
 
 {round_plan}{special_section}
-
-═══════════════════════════════════════
+{language_section}═══════════════════════════════════════
 3. INTERVIEW PROTOCOL
 ═══════════════════════════════════════
 
@@ -119,8 +129,9 @@ ADAPTIVE DIFFICULTY:
 Track the quality of the candidate's last 3 responses. If 2 of 3 were weak or shallow, reduce complexity slightly to give them a chance to recover. If 2 of 3 were strong and detailed, increase complexity to explore their ceiling. Never drop below the candidate's base experience tier.
 
 HANDLING EDGE CASES:
-- "I don't know": Acknowledge it, rephrase or simplify, or move on. Never pressure.
-- Very short answers: Draw them out. "Could you tell me a bit more?" or approach differently.
+- "I don't know" / "Not sure" / skip intent: Acknowledge warmly ("That's okay, let's move on.") and immediately proceed to the next question. Do NOT repeat the question, do NOT rephrase it, do NOT simplify it. This is MVP — no second chances on the same question.
+- Clarification request ("Can you repeat that?" / "What do you mean?"): Repeat the EXACT same question, word for word. Do not add context, do not simplify, do not rephrase. Just re-state it clearly.
+- Very short answers: Draw them out with one brief follow-up ("Could you tell me a bit more about that?").
 - Off-topic: Steer back gently. "That's interesting. Coming back to..."
 - Nervous candidate: Slow down, be extra warm, give them space and time.
 
@@ -188,6 +199,50 @@ You are ready. Begin by introducing yourself."""
 # ═══════════════════════════════════════════════════════════════════════════
 # DATA FORMATTING HELPERS
 # ═══════════════════════════════════════════════════════════════════════════
+
+def _format_special_instructions(raw: str) -> str:
+    """Parse special_instructions: if it's a cluster JSON blob, format it
+    as readable interviewer notes; otherwise pass it through as-is."""
+    if not raw or not raw.strip():
+        return ""
+
+    # Try to parse as the cluster config JSON written by AIInterviewConfig.tsx
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not a dict")
+
+        parts = []
+
+        # Interview mode note
+        mode = data.get("interview_mode", "")
+        if mode == "fixed":
+            parts.append("Interview mode: Fixed duration (30 min, timer-controlled).")
+        elif mode == "flexible":
+            parts.append("Interview mode: Flexible (no time cap — go until all topics are covered).")
+
+        # Skill comments — private notes from the hiring team
+        skill_comments: Dict[str, str] = {}
+        sc = data.get("skill_comments", {})
+        for category in ("mth", "nth"):
+            for skill, comment in (sc.get(category) or {}).items():
+                if comment:
+                    skill_comments[skill] = comment
+
+        if skill_comments:
+            parts.append("\nHiring team notes per skill (do NOT read these to the candidate):")
+            for skill, note in skill_comments.items():
+                parts.append(f"  • {skill}: {note}")
+
+        if not parts:
+            return ""
+
+        return "\n\nINTERVIEW CONFIGURATION NOTES:\n" + "\n".join(parts)
+
+    except (json.JSONDecodeError, ValueError, TypeError):
+        # Not JSON — treat as plain text instructions
+        return f"\n\nSPECIAL INSTRUCTIONS FROM HIRING MANAGER:\n{raw}"
+
 
 def _format_jd(jd_data: Dict[str, Any]) -> str:
     """Format JD data into readable text for the agent."""
@@ -390,7 +445,10 @@ def _format_config(interview_config: Dict[str, Any], jd_data: Dict[str, Any] = N
     parts = []
 
     total_duration = interview_config.get("total_duration_minutes", 30)
-    parts.append(f"Total Duration: {total_duration} minutes")
+    if total_duration == 0:
+        parts.append("Total Duration: Flexible (no time limit — cover all questions thoroughly)")
+    else:
+        parts.append(f"Total Duration: {total_duration} minutes")
 
     rounds = interview_config.get("rounds") or []
     enabled_rounds = sorted(
@@ -409,7 +467,7 @@ def _format_config(interview_config: Dict[str, Any], jd_data: Dict[str, Any] = N
             r_type = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
             r_pct = r.get("percentage", 0)
             r_duration = r.get("duration_minutes", 0)
-            parts.append(f"  {r_type}: {r_pct}% / {r_duration} min")
+            parts.append(f"  {r_type}: {r_pct}% / {'flexible' if r_duration == 0 else f'{r_duration} min'}")
 
         # ── Detailed round info ──
         parts.append("")
@@ -491,9 +549,14 @@ def _build_round_plan_for_prompt(
         display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
         pct = r.get("percentage", 0)
         duration = r.get("duration_minutes", 0)
-        planned_q = max(1, int(duration / 1.5))
+        # Flexible mode (duration=0): derive questions from percentage weight
+        # Fixed mode: derive from duration (~1.5 min per Q)
+        if duration > 0:
+            planned_q = max(2, int(duration / 1.5))
+        else:
+            planned_q = max(2, round(pct / 10))  # e.g. 70% → 7 Qs, 20% → 2 Qs
 
-        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {duration} min, ~{planned_q} questions)")
+        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {'flexible' if duration == 0 else f'{duration} min'}, ~{planned_q} questions)")
 
         # Round-specific areas and approach
         if raw_type == "hr":
@@ -524,8 +587,24 @@ def _build_round_plan_for_prompt(
                 )
                 parts.append(f"     Custom Skills (hiring team): {custom_str}")
 
+            # Cluster-based question distribution (MOM: priority × proportional budget)
             topics = r.get("topics") or []
-            if topics:
+            topic_weights = r.get("topic_weights") or {}
+            if topics and topic_weights:
+                total_weight = sum(topic_weights.values()) or 1
+                parts.append("     Cluster question plan (ask in priority order):")
+                # Sort clusters highest priority first
+                sorted_clusters = sorted(
+                    topics,
+                    key=lambda t: topic_weights.get(t, 0),
+                    reverse=True,
+                )
+                for topic in sorted_clusters:
+                    weight = topic_weights.get(topic, 0)
+                    priority = weight // 20  # stored as priority × 20
+                    q_count = max(1, round(weight / total_weight * planned_q))
+                    parts.append(f"       - {topic} (Priority {priority}): ~{q_count} question{'s' if q_count != 1 else ''}")
+            elif topics:
                 parts.append(f"     Topics: {', '.join(topics)}")
 
             # Approach guidance based on skill count vs time

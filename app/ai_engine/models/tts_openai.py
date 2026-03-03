@@ -48,7 +48,13 @@ class OpenAITTS:
 
         print(f"OpenAI TTS ready (voice: {self.voice}, model: {self.model})")
 
-    async def synthesize_streaming(self, text: str) -> AsyncIterator[bytes]:
+    def get_instructions_for_language(self, language: str = None) -> str:
+        """Get TTS instructions with optional language override."""
+        if language and language != "English":
+            return f"Speak in {language} with a clear, professional, and conversational tone as a friendly AI interviewer."
+        return self.instructions
+
+    async def synthesize_streaming(self, text: str, language: str = None) -> AsyncIterator[bytes]:
         """Synthesize text and yield PCM audio chunks as they stream from the API."""
         if not text.strip():
             return
@@ -56,6 +62,7 @@ class OpenAITTS:
         if not self.client:
             return
 
+        effective_instructions = self.get_instructions_for_language(language)
         start_time = time.time()
         chunk_size = self.samples_per_chunk * 2  # 2 bytes per int16 sample
         buffer = bytearray()
@@ -67,7 +74,7 @@ class OpenAITTS:
                 model=self.model,
                 voice=self.voice,
                 input=text,
-                instructions=self.instructions,
+                instructions=effective_instructions,
                 response_format="pcm",
             ) as response:
                 async for raw_chunk in response.iter_bytes():
@@ -92,16 +99,17 @@ class OpenAITTS:
             print(f"TTS Error: {type(e).__name__}: {e}")
             raise
 
-    async def synthesize_full(self, text: str) -> bytes:
+    async def synthesize_full(self, text: str, language: str = None) -> bytes:
         """Synthesize text to complete audio."""
         if not text.strip() or not self.client:
             return b""
 
+        effective_instructions = self.get_instructions_for_language(language)
         response = await self.client.audio.speech.create(
             model=self.model,
             voice=self.voice,
             input=text,
-            instructions=self.instructions,
+            instructions=effective_instructions,
             response_format="pcm",
         )
         return response.read()

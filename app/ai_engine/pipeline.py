@@ -35,7 +35,7 @@ class StreamingPipeline:
             api_key=self.settings.OPENAI_API_KEY,
             model=self.settings.AI_ASR_MODEL,
             sample_rate=self.settings.AI_ASR_SAMPLE_RATE,
-            language="en",
+            language="en",  # Default; overridden per-call via transcribe_final(language=...)
         )
         await self.asr.load()
 

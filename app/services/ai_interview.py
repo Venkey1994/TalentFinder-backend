@@ -478,6 +478,7 @@ class AIInterviewService:
             send_email_reminder=data.get("send_email_reminder", True),
             enable_ai_analysis=data.get("enable_ai_analysis", True),
             ai_voice_language=data.get("ai_voice_language", "English (US)"),
+            available_languages=data.get("available_languages", ["English"]),
             custom_questions=data.get("custom_questions"),
             special_instructions=data.get("special_instructions"),
             interview_token=token,
@@ -633,7 +634,13 @@ class AIInterviewService:
             logger.warning(f"[SYSTEM-CHECK] Interview not found: {interview_id}")
             return None
 
-        if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+        # Allow system-check if interview is in SYSTEM_CHECK or already past it
+        # (frontend may retry after a previous successful check)
+        allowed_states = (
+            AIInterviewStatus.SYSTEM_CHECK,
+            AIInterviewStatus.IN_PROGRESS,
+        )
+        if interview.status not in allowed_states:
             logger.warning(f"[SYSTEM-CHECK] Interview {interview_id} in wrong state: {interview.status.value}")
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
@@ -1146,6 +1153,7 @@ class AIInterviewService:
             send_email_reminder=config.send_email_reminder,
             enable_ai_analysis=config.enable_ai_analysis,
             ai_voice_language=config.ai_voice_language,
+            available_languages=config.available_languages,
             custom_questions=config.custom_questions,
             special_instructions=config.special_instructions,
             interview_token=token,
@@ -1400,6 +1408,7 @@ class AIInterviewService:
             send_email_reminder=config.send_email_reminder,
             enable_ai_analysis=config.enable_ai_analysis,
             ai_voice_language=config.ai_voice_language,
+            available_languages=config.available_languages,
             custom_questions=config.custom_questions,
             special_instructions=config.special_instructions,
             interview_token=token,

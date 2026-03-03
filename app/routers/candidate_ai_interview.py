@@ -89,6 +89,8 @@ class CandidateInterviewInfo(BaseModel):
     status: str
     consent_accepted_at: Optional[str] = None
     system_check_passed: bool = False
+    available_languages: Optional[list] = None
+    selected_language: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -160,6 +162,8 @@ async def get_interview_info(token: str, request: Request):
             status=str(interview.status.value) if hasattr(interview.status, 'value') else str(interview.status),
             consent_accepted_at=interview.consent_accepted_at.isoformat() if interview.consent_accepted_at else None,
             system_check_passed=interview.system_check_passed or False,
+            available_languages=getattr(interview, 'available_languages', None) or ["English"],
+            selected_language=getattr(interview, 'selected_language', None),
         )
 
 
@@ -228,6 +232,8 @@ async def record_consent(token: str, data: CandidateConsentRequest, request: Req
             status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
             consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
             system_check_passed=result.system_check_passed or False,
+            available_languages=getattr(result, 'available_languages', None) or ["English"],
+            selected_language=getattr(result, 'selected_language', None),
         )
 
 
@@ -268,6 +274,8 @@ async def record_system_check(token: str, data: CandidateSystemCheckRequest):
             status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
             consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
             system_check_passed=result.system_check_passed or False,
+            available_languages=getattr(result, 'available_languages', None) or ["English"],
+            selected_language=getattr(result, 'selected_language', None),
         )
 
 
@@ -353,7 +361,85 @@ async def start_interview(token: str):
             status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
             consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
             system_check_passed=result.system_check_passed or False,
+            available_languages=getattr(result, 'available_languages', None) or ["English"],
+            selected_language=getattr(result, 'selected_language', None),
         )
+
+
+@router.get("/ai-interview/{token}/languages")
+async def get_available_languages(token: str):
+    """Get available languages for this interview (public)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        available = getattr(interview, 'available_languages', None) or ["English"]
+        selected = getattr(interview, 'selected_language', None)
+
+        return {
+            "available_languages": available,
+            "selected_language": selected,
+        }
+
+
+@router.post("/ai-interview/{token}/select-language")
+async def select_language(token: str, data: dict):
+    """Candidate selects their preferred interview language (public)."""
+    language = data.get("language")
+    if not language:
+        raise HTTPException(status_code=400, detail="Language is required")
+
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        available = getattr(interview, 'available_languages', None) or ["English"]
+        if language not in available:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Language '{language}' is not available for this interview. Available: {available}",
+            )
+
+        # Update selected_language in DB
+        await db.execute(
+            text(
+                "UPDATE ai_interview_sessions "
+                "SET selected_language = :lang "
+                "WHERE id = :id"
+            ),
+            {"lang": language, "id": str(interview.id)},
+        )
+        await db.commit()
+
+        logger.info(f"[LANGUAGE] Candidate selected '{language}' for interview {interview.id}")
+
+        return {
+            "success": True,
+            "selected_language": language,
+            "message": f"Interview language set to {language}",
+        }
 
 
 @router.post("/ai-interview/{token}/upload-recording")
@@ -432,8 +518,12 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 "camera_disabled", "microphone_disabled", "camera_obstructed",
                 "screenshot_attempt", "screen_recording_attempt", "multiple_voices",
                 "fullscreen_exit", "face_missing", "multiple_faces",
+                "face_identity_changed", "voice_identity_changed",
             }
-            medium_severity = {"copy_attempt", "paste_attempt", "voice_detected", "gaze_away"}
+            medium_severity = {
+                "copy_attempt", "paste_attempt", "voice_detected", "gaze_away",
+                "face_mismatch", "voice_mismatch",
+            }
             event_type = data.event_type
             if event_type in high_severity:
                 severity = "high"

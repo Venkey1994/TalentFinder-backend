@@ -98,6 +98,10 @@ class AIInterviewSession(Base):
     enable_ai_analysis = Column(Boolean, default=True)
     ai_voice_language = Column(String(50), default="English (US)")
 
+    # Language selection
+    available_languages = Column(JSONB, default=lambda: ["English"])
+    selected_language = Column(String(50), nullable=True)
+
     # Custom content
     custom_questions = Column(JSONB, default=list)
     special_instructions = Column(Text)
