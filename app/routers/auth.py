@@ -451,21 +451,18 @@ async def login(
         except Exception:
             pass  # Don't fail login on audit error
 
-        # Return user-friendly error message based on error code
-        # When logging into a specific org (subdomain set) and the user simply
-        # doesn't exist in that org — tell them they're not authorized, not
-        # "invalid password" (which implies they have the wrong credentials).
-        error_message = result.message
-        if subdomain and result.code in (
-            LoginErrorCode.USER_NOT_FOUND,
-            LoginErrorCode.TENANT_NOT_FOUND,
-            LoginErrorCode.ACCOUNT_INACTIVE,
-        ):
-            error_message = "You are not authorized to access this organization. Please contact your administrator."
+        # Log failed login to control plane (fire-and-forget)
+        log_login_failed(
+            email=request.email,
+            reason=result.code.value,
+            error_message=result.message,
+            ip_address=get_client_ip(req),
+        )
 
+        # Always show a generic error — never expose org-specific details
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=error_message,
+            detail="Invalid username or password",
         )
 
     # Log successful login to tenant database
@@ -932,7 +929,6 @@ async def logout(
 async def get_current_user_info(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get current authenticated user info.
@@ -1001,22 +997,29 @@ async def get_current_user_info(
     custom_role_code = None
     try:
         # Query user_roles to find custom role (must use tenant_db - table is in tenant schema)
-        result = await tenant_db.execute(
-            text("""
-                SELECT r.code, r.name
-                FROM user_roles ur
-                JOIN roles r ON ur.role_id = r.id
-                WHERE ur.user_id = CAST(:user_id AS UUID) AND ur.is_active = true
-                ORDER BY ur.assigned_at DESC
-                LIMIT 1
-            """),
-            {"user_id": str(current_user.id)}
-        )
-        role_row = result.fetchone()
-        if role_row:
-            custom_role_code = role_row[0]
-            custom_role_name = role_row[1]
-            print(f"[AUTH] User has custom role: {custom_role_code} ({custom_role_name})")
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            result = await tenant_db.execute(
+                text("""
+                    SELECT r.code, r.name
+                    FROM user_roles ur
+                    JOIN roles r ON ur.role_id = r.id
+                    WHERE ur.user_id = CAST(:user_id AS UUID) AND ur.is_active = true
+                    ORDER BY ur.assigned_at DESC
+                    LIMIT 1
+                """),
+                {"user_id": str(current_user.id)}
+            )
+            role_row = result.fetchone()
+            if role_row:
+                custom_role_code = role_row[0]
+                custom_role_name = role_row[1]
+                print(f"[AUTH] User has custom role: {custom_role_code} ({custom_role_name})")
     except Exception as e:
         print(f"[AUTH] Error fetching custom role: {e}")
 

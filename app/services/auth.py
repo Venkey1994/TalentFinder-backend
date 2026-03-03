@@ -536,16 +536,6 @@ class AuthService:
                         message="Invalid email or password"
                     )
 
-                # Check if user is blocked/deactivated in this organization
-                # is_active is at index 6 for tenant admin path, index 7 for regular user path
-                _is_active_idx = 6 if is_tenant_admin_login else 7
-                if not user_row[_is_active_idx]:
-                    print(f"[DEBUG] Login - User is deactivated/blocked in this organization")
-                    return LoginError(
-                        code=LoginErrorCode.ACCOUNT_INACTIVE,
-                        message="Your account has been blocked. You are not authorized to access this organization. Please contact your administrator."
-                    )
-
                 # Verify password (skip if already authenticated as tenant admin)
                 if not is_tenant_admin_login:
                     stored_password = user_row[2]

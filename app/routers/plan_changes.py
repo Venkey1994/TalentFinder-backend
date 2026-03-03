@@ -85,19 +85,21 @@ async def get_pending_changes(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
+        headers = {}
+        if settings.ADMIN_API_KEY:
+            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/pending?tenant_id={current_user.tenant_id}"
             print(f"[PLAN-CHANGE-PROXY] Fetching pending changes: {url}")
-            response = await client.get(url)
+            response = await client.get(url, headers=headers)
 
             if response.status_code == 200:
                 return response.json()
             else:
                 print(f"[PLAN-CHANGE-PROXY] Admin API error: {response.status_code} - {response.text}")
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail="Failed to fetch pending plan changes"
-                )
+                # Return empty list — plan changes are non-critical, don't block the user
+                return []
 
     except HTTPException:
         raise
@@ -122,10 +124,14 @@ async def get_change_details(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
+        headers = {}
+        if settings.ADMIN_API_KEY:
+            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}"
             print(f"[PLAN-CHANGE-PROXY] Fetching change details: {url}")
-            response = await client.get(url)
+            response = await client.get(url, headers=headers)
 
             if response.status_code == 200:
                 return response.json()
@@ -159,10 +165,14 @@ async def accept_plan_change(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
+        headers = {}
+        if settings.ADMIN_API_KEY:
+            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}/accept"
             print(f"[PLAN-CHANGE-PROXY] Accepting plan change: {url}")
-            response = await client.post(url, json={
+            response = await client.post(url, headers=headers, json={
                 "tenant_id": str(current_user.tenant_id),
                 "accepted_by": current_user.email,
             })
@@ -216,10 +226,14 @@ async def reject_plan_change(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
+        headers = {}
+        if settings.ADMIN_API_KEY:
+            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}/reject"
             print(f"[PLAN-CHANGE-PROXY] Rejecting plan change: {url}")
-            response = await client.post(url, json={
+            response = await client.post(url, headers=headers, json={
                 "tenant_id": str(current_user.tenant_id),
                 "rejected_by": current_user.email,
                 "reason": body.reason,

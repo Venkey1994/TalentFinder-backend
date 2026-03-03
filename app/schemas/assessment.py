@@ -307,6 +307,7 @@ class AssessmentAttemptResponse(BaseModel):
     total_marks_earned: Optional[float] = None
     total_possible_marks: Optional[float] = None
     status: Optional[str] = None  # "in_progress", "completed", "pending"
+    scoring_status: Optional[str] = None  # "pending", "processing", "completed", "error"
 
     ai_evaluation: Optional[dict] = None
 
