@@ -13,11 +13,11 @@ Pipeline: ASR → Regex (Layer 1) → LLM (Layer 2) → Interviewer LLM
 """
 
 import asyncio
-import os
 import re
 from typing import List, Tuple
 
 from openai import AsyncOpenAI
+from app.config import settings
 
 # ═══════════════════════════════════════════════════════════════════════
 # LAYER 1: Regex-based fast corrections (zero latency)
@@ -109,7 +109,7 @@ _client: AsyncOpenAI | None = None
 def _get_client() -> AsyncOpenAI:
     global _client
     if _client is None:
-        _client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        _client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     return _client
 
 
