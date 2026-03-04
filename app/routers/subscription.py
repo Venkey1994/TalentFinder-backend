@@ -514,6 +514,8 @@ class CreateSubscriptionOrderRequest(BaseModel):
     """Request to create a Razorpay order for plan upgrade"""
     plan_id: int
     billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+    database_per_tenant: bool = False
+    schema_per_tenant: bool = True
 
 
 @router.post("/{tenant_id}/create-order")
@@ -583,8 +585,26 @@ async def create_subscription_order(
     if base_amount <= 0:
         raise HTTPException(status_code=400, detail="Plan has no price set")
 
-    gst_amount = round(base_amount * GST_RATE, 2)
-    total_amount = round(base_amount + gst_amount, 2)
+    # Add database isolation fee if applicable
+    db_isolation_fee = 0
+    if request.database_per_tenant:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                settings_resp = await client.get(f"{ADMIN_API_URL}/admin/settings/plan-settings")
+                if settings_resp.status_code == 200:
+                    settings_data = settings_resp.json()
+                    settings = settings_data.get("data", settings_data)
+                    db_monthly_price = settings.get("databasePerTenantMonthlyPrice", 0)
+                    if request.billing_interval.upper() == "ANNUAL":
+                        db_isolation_fee = db_monthly_price * 12
+                    else:
+                        db_isolation_fee = db_monthly_price
+        except Exception as e:
+            print(f"[SUBSCRIPTION-ORDER] Failed to fetch plan-settings for DB isolation fee: {e}")
+
+    subtotal = base_amount + db_isolation_fee
+    gst_amount = round(subtotal * GST_RATE, 2)
+    total_amount = round(subtotal + gst_amount, 2)
     amount_paise = int(total_amount * 100)
     currency = plan_data.get("currency", "INR")
     receipt = f"upgrade_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
@@ -640,6 +660,9 @@ async def create_subscription_order(
                 "billing_interval": request.billing_interval,
                 "amount_paise": amount_paise,
                 "total_amount_inr": total_amount,
+                "base_amount": base_amount,
+                "db_isolation_fee": db_isolation_fee,
+                "database_per_tenant": request.database_per_tenant,
                 "currency": currency,
                 "flow": "upgrade",
             },
@@ -659,6 +682,8 @@ async def create_subscription_order(
         "plan_name": plan_data.get("plan_name"),
         "plan_id": request.plan_id,
         "base_amount": base_amount,
+        "db_isolation_fee": db_isolation_fee,
+        "subtotal": subtotal,
         "gst_amount": gst_amount,
         "total_amount": total_amount,
         "gst_rate": 18,
