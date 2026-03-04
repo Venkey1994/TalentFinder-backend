@@ -2792,6 +2792,8 @@ async def list_assessment_results(
     score_max: Optional[float] = None,
     search: Optional[str] = None,
     status_filter: Optional[str] = None,  # "completed", "in_progress", "pending"
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(require_assessment_access),
@@ -2840,6 +2842,8 @@ async def list_assessment_results(
             search=search,
             page=page,
             page_size=page_size,
+            date_from=date_from,
+            date_to=date_to,
         )
 
         # Calculate stats including in_progress and pending
