@@ -157,6 +157,8 @@ async def _mark_bounced(failed_email: str) -> None:
     Tenants on the same database are grouped — a single engine is reused across
     all their schemas, and the loop stops as soon as a matching row is updated.
     """
+    import json
+    import uuid as _uuid
     from app.database import AsyncSessionLocal
     from sqlalchemy import text
     from collections import defaultdict
@@ -166,7 +168,7 @@ async def _mark_bounced(failed_email: str) -> None:
         async with AsyncSessionLocal() as landlord_db:
             result = await landlord_db.execute(
                 text("""
-                    SELECT t.database_name, t.schema_name, t.database_host, t.database_port
+                    SELECT t.database_name, t.schema_name, t.database_host, t.database_port, t.id
                     FROM tenants t
                     WHERE t.status = 'ACTIVE'
                 """)
@@ -181,15 +183,16 @@ async def _mark_bounced(failed_email: str) -> None:
     from sqlalchemy.orm import sessionmaker
 
     # Group by DB URL so tenants on the same server share one connection
-    db_groups: dict[str, list[str | None]] = defaultdict(list)
-    for db_name, schema_name, db_host, db_port in tenants:
+    # Each entry is (schema_name, tenant_id)
+    db_groups: dict[str, list[tuple]] = defaultdict(list)
+    for db_name, schema_name, db_host, db_port, tenant_id in tenants:
         db_host = db_host or settings.DATABASE_HOST
         db_port = db_port or settings.DATABASE_PORT
         url = (
             f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}"
             f"@{db_host}:{db_port}/{db_name}"
         )
-        db_groups[url].append(schema_name)
+        db_groups[url].append((schema_name, tenant_id))
 
     # Step 2: for each unique database, try its schemas until a match is found
     found = False
@@ -200,9 +203,10 @@ async def _mark_bounced(failed_email: str) -> None:
         async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         try:
             async with async_session() as db:
-                for schema_name in schemas:
+                for schema_name, tenant_id in schemas:
                     schema_prefix = f'"{schema_name}".' if schema_name else ""
                     try:
+                        now = datetime.utcnow()
                         result = await db.execute(
                             text(f"""
                                 UPDATE {schema_prefix}assessment_invitations
@@ -210,10 +214,40 @@ async def _mark_bounced(failed_email: str) -> None:
                                     bounced_at = COALESCE(bounced_at, :now)
                                 WHERE LOWER(candidate_email) = :email
                                   AND LOWER(status) IN ('sent', 'pending', 'opened')
+                                RETURNING id
                             """),
-                            {"email": failed_email, "now": datetime.utcnow()},
+                            {"email": failed_email, "now": now},
                         )
-                        rows_updated = result.rowcount
+                        bounced_ids = [row[0] for row in result.fetchall()]
+                        rows_updated = len(bounced_ids)
+
+                        if rows_updated > 0:
+                            # Write an audit_log entry for each bounced invitation
+                            details_json = json.dumps({"candidate_email": failed_email})
+                            for inv_id in bounced_ids:
+                                try:
+                                    await db.execute(
+                                        text(f"""
+                                            INSERT INTO {schema_prefix}audit_logs
+                                                (id, tenant_id, user_id, action, entity_type,
+                                                 entity_id, details, units_consumed, created_at)
+                                            VALUES
+                                                (:log_id, :tenant_id, NULL,
+                                                 'assessment_email_bounced',
+                                                 'assessment_invitation', :entity_id,
+                                                 :details::jsonb, 0, :now)
+                                        """),
+                                        {
+                                            "log_id": str(_uuid.uuid4()),
+                                            "tenant_id": str(tenant_id) if tenant_id else None,
+                                            "entity_id": str(inv_id),
+                                            "details": details_json,
+                                            "now": now,
+                                        },
+                                    )
+                                except Exception as audit_err:
+                                    logger.warning(f"[BOUNCE] Audit log insert failed for {inv_id}: {audit_err}")
+
                         await db.commit()
                         if rows_updated > 0:
                             print(f"[BOUNCE] ✅ Marked {rows_updated} invitation(s) as BOUNCED "

@@ -52,6 +52,7 @@ class ProvisioningService:
         billing_cycle: str = "MONTHLY",
         ip_address: str = None,
         user_agent: str = None,
+        session_start_time: datetime = None,
     ) -> None:
         """
         Log tenant signup event to audit_logs table (PS01 Audit Requirement).
@@ -71,11 +72,17 @@ class ProvisioningService:
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag, session_start_time,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, 'tenant_signup',
                         'tenant', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag, :session_start_time,
+                        :created_at
                     )
                 """),
                 {
@@ -85,6 +92,13 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": "system",
+                    "module_type": "BILLING",
+                    "error_origin": "NONE",
+                    "error_code": None,
+                    "units_consumed": 0,
+                    "refund_flag": "NO",
+                    "session_start_time": session_start_time,
                     "created_at": tz_now(),
                 }
             )
@@ -103,6 +117,7 @@ class ProvisioningService:
         billing_cycle: str = "MONTHLY",
         ip_address: str = None,
         user_agent: str = None,
+        session_start_time: datetime = None,
     ) -> None:
         """
         Log plan selection event to audit_logs table (PS01 Audit Requirement).
@@ -121,11 +136,17 @@ class ProvisioningService:
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag, session_start_time,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, 'plan_selection',
                         'subscription', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag, :session_start_time,
+                        :created_at
                     )
                 """),
                 {
@@ -135,6 +156,13 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": "system",
+                    "module_type": "BILLING",
+                    "error_origin": "NONE",
+                    "error_code": None,
+                    "units_consumed": 0,
+                    "refund_flag": "NO",
+                    "session_start_time": session_start_time,
                     "created_at": tz_now(),
                 }
             )
@@ -155,6 +183,9 @@ class ProvisioningService:
         invoice_number: str = None,
         ip_address: str = None,
         user_agent: str = None,
+        actor_role: str = "system",
+        session_start_time: datetime = None,
+        session_end_time: datetime = None,
     ) -> None:
         """
         Log subscription activation event to audit_logs table (PS02 Audit Requirement).
@@ -172,16 +203,28 @@ class ProvisioningService:
                 "activation_timestamp": tz_now().isoformat(),
             }
 
+            total_duration = None
+            if session_start_time and session_end_time:
+                total_duration = int((session_end_time - session_start_time).total_seconds())
+
             await self.db.execute(
                 text("""
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag,
+                        session_start_time, session_end_time, total_session_duration,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, 'subscription_activation',
                         'subscription', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag,
+                        :session_start_time, :session_end_time, :total_session_duration,
+                        :created_at
                     )
                 """),
                 {
@@ -191,6 +234,15 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": actor_role,
+                    "module_type": "BILLING",
+                    "error_origin": "NONE",
+                    "error_code": None,
+                    "units_consumed": 0,
+                    "refund_flag": "NO",
+                    "session_start_time": session_start_time,
+                    "session_end_time": session_end_time,
+                    "total_session_duration": total_duration,
                     "created_at": tz_now(),
                 }
             )
@@ -233,11 +285,17 @@ class ProvisioningService:
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, 'resource_provisioning',
                         'tenant', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag,
+                        :created_at
                     )
                 """),
                 {
@@ -247,6 +305,12 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": "system",
+                    "module_type": "BILLING",
+                    "error_origin": "NONE",
+                    "error_code": None,
+                    "units_consumed": 0,
+                    "refund_flag": "NO",
                     "created_at": tz_now(),
                 }
             )
@@ -274,6 +338,10 @@ class ProvisioningService:
         """
         try:
             action = "payment_confirmed" if status == "confirmed" else "payment_failed"
+            error_origin = "NONE" if status == "confirmed" else "SYSTEM"
+            error_code = None if status == "confirmed" else status
+            refund_flag = "YES" if error_origin == "SYSTEM" else "NO"
+
             audit_details = {
                 "event": action,
                 "plan_id": plan_id,
@@ -291,11 +359,17 @@ class ProvisioningService:
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, :action,
                         'payment', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag,
+                        :created_at
                     )
                 """),
                 {
@@ -306,6 +380,12 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": "system",
+                    "module_type": "BILLING",
+                    "error_origin": error_origin,
+                    "error_code": error_code,
+                    "units_consumed": 0,
+                    "refund_flag": refund_flag,
                     "created_at": tz_now(),
                 }
             )
@@ -315,6 +395,16 @@ class ProvisioningService:
         except Exception as e:
             logger.error(f"[AUDIT] Failed to log payment confirmation: {e}")
 
+    @staticmethod
+    def _classify_error_code(error_message: str) -> str:
+        """Classify error message into a standard error code."""
+        msg_lower = (error_message or "").lower()
+        if any(kw in msg_lower for kw in ("database", "sql", "relation", "column", "constraint", "pg_", "asyncpg")):
+            return "SYSTEM_DATABASE_FAILURE"
+        if any(kw in msg_lower for kw in ("server", "http", "timeout", "connect", "httpx", "503", "504", "502")):
+            return "SYSTEM_SERVER_ERROR"
+        return "SYSTEM_UNEXPECTED_EXCEPTION"
+
     async def log_activation_failure_audit(
         self,
         tenant_id: UUID,
@@ -323,29 +413,51 @@ class ProvisioningService:
         error_message: str,
         ip_address: str = None,
         user_agent: str = None,
+        error_code: str = None,
+        session_start_time: datetime = None,
+        session_end_time: datetime = None,
     ) -> None:
         """
         Log activation failure event to audit_logs table (PS02 Audit Requirement).
         """
         try:
+            classified_error_code = error_code or self._classify_error_code(error_message)
+            error_origin = "SYSTEM"
+            refund_flag = "YES" if error_origin == "SYSTEM" else "NO"
+
+            # Truncate error_message to generic classification to avoid PII leakage
+            safe_error_message = classified_error_code
+
             audit_details = {
                 "event": "activation_failed",
                 "plan_name": plan_name,
                 "failed_step": failed_step,
-                "error_message": error_message,
+                "error_classification": safe_error_message,
                 "failure_timestamp": tz_now().isoformat(),
             }
+
+            total_duration = None
+            if session_start_time and session_end_time:
+                total_duration = int((session_end_time - session_start_time).total_seconds())
 
             await self.db.execute(
                 text("""
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action,
                         entity_type, entity_id, details,
-                        ip_address, user_agent, created_at
+                        ip_address, user_agent,
+                        actor_role, module_type, error_origin, error_code,
+                        units_consumed, refund_flag,
+                        session_start_time, session_end_time, total_session_duration,
+                        created_at
                     ) VALUES (
                         :id, :tenant_id, NULL, 'activation_failed',
                         'subscription', :entity_id, :details,
-                        :ip_address, :user_agent, :created_at
+                        :ip_address, :user_agent,
+                        :actor_role, :module_type, :error_origin, :error_code,
+                        :units_consumed, :refund_flag,
+                        :session_start_time, :session_end_time, :total_session_duration,
+                        :created_at
                     )
                 """),
                 {
@@ -355,6 +467,15 @@ class ProvisioningService:
                     "details": json.dumps(audit_details),
                     "ip_address": ip_address,
                     "user_agent": user_agent,
+                    "actor_role": "system",
+                    "module_type": "BILLING",
+                    "error_origin": error_origin,
+                    "error_code": classified_error_code,
+                    "units_consumed": 0,
+                    "refund_flag": refund_flag,
+                    "session_start_time": session_start_time,
+                    "session_end_time": session_end_time,
+                    "total_session_duration": total_duration,
                     "created_at": tz_now(),
                 }
             )

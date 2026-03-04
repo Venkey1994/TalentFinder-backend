@@ -391,7 +391,8 @@ class AuthService:
                 print(f"[DEBUG] Login - Tenant admin password mismatch")
                 return LoginError(
                     code=LoginErrorCode.INVALID_PASSWORD,
-                    message="Invalid email or password"
+                    message="Invalid email or password",
+                    tenant_id=str(tenant.id),
                 )
 
             print(f"[DEBUG] Login - Tenant admin authenticated successfully")
@@ -438,7 +439,8 @@ class AuthService:
             print(f"[DEBUG] Login - Tenant has no database configured")
             return LoginError(
                 code=LoginErrorCode.TENANT_NOT_CONFIGURED,
-                message="Your account is being set up. Please try again in a few moments."
+                message="Your account is being set up. Please try again in a few moments.",
+                tenant_id=str(tenant.id),
             )
 
         print(f"[DEBUG] Login - Found tenant: {tenant.name}")
@@ -533,17 +535,8 @@ class AuthService:
                     print(f"[DEBUG] Login - User not found in users table")
                     return LoginError(
                         code=LoginErrorCode.USER_NOT_FOUND,
-                        message="Invalid email or password"
-                    )
-
-                # Check if user is blocked/deactivated in this organization
-                # is_active is at index 6 for tenant admin path, index 7 for regular user path
-                _is_active_idx = 6 if is_tenant_admin_login else 7
-                if not user_row[_is_active_idx]:
-                    print(f"[DEBUG] Login - User is deactivated/blocked in this organization")
-                    return LoginError(
-                        code=LoginErrorCode.ACCOUNT_INACTIVE,
-                        message="Your account has been blocked. You are not authorized to access this organization. Please contact your administrator."
+                        message="Invalid email or password",
+                        tenant_id=str(tenant.id),
                     )
 
                 # Verify password (skip if already authenticated as tenant admin)
@@ -553,14 +546,16 @@ class AuthService:
                         print(f"[DEBUG] Login - No password stored for user")
                         return LoginError(
                             code=LoginErrorCode.INVALID_PASSWORD,
-                            message="Invalid email or password"
+                            message="Invalid email or password",
+                            tenant_id=str(tenant.id),
                         )
 
                     if not self.verify_password(password, stored_password):
                         print(f"[DEBUG] Login - Password mismatch")
                         return LoginError(
                             code=LoginErrorCode.INVALID_PASSWORD,
-                            message="Invalid email or password"
+                            message="Invalid email or password",
+                            tenant_id=str(tenant.id),
                         )
 
                     print(f"[DEBUG] Login - User authenticated successfully")

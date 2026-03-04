@@ -561,48 +561,42 @@ async def get_team_consumption_summary(
         team_result = await team_session.execute(team_query)
         team_name = team_result.scalar_one_or_none()
 
-    # Build query for team consumption - filter by team_id in consumption logs
-    query = select(
-        UnitConsumptionLog.unit_type,
-        func.sum(UnitConsumptionLog.units_consumed).label("total_consumed"),
-        func.count(UnitConsumptionLog.id).label("consumption_count"),
-    ).where(
-        and_(
-            UnitConsumptionLog.tenant_id == tenant_id,
-            UnitConsumptionLog.team_id == team_id,  # Team-Level Usage Visibility: Filter by team
-            UnitConsumptionLog.status == "SUCCESS",
-        )
-    )
-
-    if start_date:
-        query = query.where(UnitConsumptionLog.created_at >= start_date)
-    if end_date:
-        query = query.where(UnitConsumptionLog.created_at <= end_date)
-
-    query = query.group_by(UnitConsumptionLog.unit_type)
-
-    result = await db.execute(query)
-    rows = result.all()
-
-    # Count JDs and Assessments created by team members (from tenant DB)
+    # Get team member IDs first — needed for consumption query and JD/assessment counts.
+    # Filter by member user_ids rather than team_id in the log, because some actions
+    # (e.g. Resume Upload) are logged without team_id context.
+    BILLABLE_UNIT_TYPES = ['RS', 'AS', 'AIU', 'RU']
+    member_ids = []
     jds_created = 0
     assessments_created = 0
+    seats_used = 0
+    rows = []
+
+    from app.models.team import team_members
+
+    creation_session = tenant_db or db
+
+    # Step 1: Get team member IDs (isolated try-except — must not corrupt session state)
     try:
-        from app.models.team import team_members
-        from app.models.job_description import JobDescription
-        from app.models.assessment import Assessment
-
-        creation_session = tenant_db or db
-
-        # Get team member IDs
         member_ids_query = select(team_members.c.user_id).where(
             team_members.c.team_id == team_id
         )
         member_ids_result = await creation_session.execute(member_ids_query)
         member_ids = [row[0] for row in member_ids_result.all()]
+        print(f"[TEAM-USAGE] team={team_id} → {len(member_ids)} members")
+    except Exception as e:
+        print(f"[TEAM-USAGE] ERROR: Failed to get member IDs for team {team_id}: {e}")
+        try:
+            await creation_session.rollback()
+        except Exception:
+            pass
 
-        if member_ids:
-            # Count JDs created by team members in period
+    # Step 2: Count JDs and Assessments (separate try-except — failure rolls back so
+    # tenant_db remains usable for the next team in the loop)
+    if member_ids:
+        try:
+            from app.models.job_description import JobDescription
+            from app.models.assessment import Assessment
+
             jd_count_query = select(func.count(JobDescription.id)).where(
                 JobDescription.created_by.in_(member_ids)
             )
@@ -613,7 +607,6 @@ async def get_team_consumption_summary(
             jd_result = await creation_session.execute(jd_count_query)
             jds_created = jd_result.scalar() or 0
 
-            # Count Assessments created by team members in period
             as_count_query = select(func.count(Assessment.id)).where(
                 Assessment.created_by.in_(member_ids)
             )
@@ -623,8 +616,57 @@ async def get_team_consumption_summary(
                 as_count_query = as_count_query.where(Assessment.created_at <= end_date)
             as_result = await creation_session.execute(as_count_query)
             assessments_created = as_result.scalar() or 0
-    except Exception as e:
-        print(f"[TEAM-USAGE] Warning: Failed to count JDs/Assessments for team {team_id}: {e}")
+        except Exception as e:
+            print(f"[TEAM-USAGE] Warning: Failed to count JDs/Assessments for team {team_id}: {e}")
+            # Rollback tenant_db so the session is clean for the next team in the loop
+            try:
+                await creation_session.rollback()
+            except Exception:
+                pass
+
+    # Query audit_logs (tenant schema) — unit_consumption_logs (landlord) may be empty.
+    # This mirrors the fallback used in the consumption-history endpoint.
+    if member_ids:
+        from sqlalchemy import text as _text
+        member_id_strs = [str(uid) for uid in member_ids]
+        where_parts = [
+            "a.user_id::text = ANY(:member_ids)",
+            "a.units_consumed > 0",
+            "a.unit_type IS NOT NULL",
+            "a.action NOT LIKE '%_failed'",
+            "a.action NOT IN ('quota_exhausted', 'user_limit_exceeded')",
+        ]
+        params: dict = {"member_ids": member_id_strs}
+        if start_date:
+            where_parts.append("a.created_at >= :start_date")
+            params["start_date"] = start_date
+        if end_date:
+            where_parts.append("a.created_at <= :end_date")
+            params["end_date"] = end_date
+        audit_sql = _text(
+            "SELECT a.unit_type, COUNT(a.id) AS consumption_count,"
+            " COALESCE(SUM(a.units_consumed), 0) AS total_consumed"
+            " FROM audit_logs a"
+            f" WHERE {' AND '.join(where_parts)}"
+            " GROUP BY a.unit_type"
+        )
+        audit_result = await creation_session.execute(audit_sql, params)
+        rows = audit_result.all()
+        print(f"[TEAM-USAGE] team={team_id} audit_logs rows={len(rows)}")
+
+    # Separate billable rows from system rows (max_seats etc.)
+    by_type = {}
+    for row in rows:
+        unit_type_val = row[0]
+        consumption_count_val = row[1]
+        total_consumed_val = float(row[2] or 0)
+        if unit_type_val == "max_seats":
+            seats_used = consumption_count_val
+        elif unit_type_val in BILLABLE_UNIT_TYPES:
+            by_type[unit_type_val] = {
+                "total_consumed": total_consumed_val,
+                "consumption_count": consumption_count_val,
+            }
 
     return {
         "team_id": str(team_id),
@@ -634,15 +676,10 @@ async def get_team_consumption_summary(
             "start": start_date.isoformat() if start_date else None,
             "end": end_date.isoformat() if end_date else None,
         },
-        "by_type": {
-            row.unit_type: {
-                "total_consumed": float(row.total_consumed or 0),
-                "consumption_count": row.consumption_count,
-            }
-            for row in rows
-        },
+        "by_type": by_type,
         "jds_created": jds_created,
         "assessments_created": assessments_created,
+        "seats_used": seats_used,
         "note": "Team summary does not expose individual user consumption",
     }
 
@@ -692,6 +729,7 @@ async def get_all_teams_consumption_summary(
             start_date=start_date,
             end_date=end_date,
             include_team_name=False,
+            tenant_db=tenant_db,  # Must forward so member_ids can be fetched from tenant schema
         )
         summary["team_name"] = team.name
         summaries.append(summary)

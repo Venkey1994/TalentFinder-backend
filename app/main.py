@@ -70,6 +70,8 @@ from app.routers import (
     candidate_ai_interview,
     ai_interview_ws,
     terms,
+    plan_changes,
+    external_audits,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -565,6 +567,7 @@ app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
 app.include_router(terms.router, prefix="/api/v1/public/terms-and-conditions", tags=["Terms & Conditions"])
+app.include_router(plan_changes.router, prefix="/api/v1/plan-changes", tags=["Plan Change Acceptance"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
 app.include_router(audit_enforcement.router, prefix="/api/v1", tags=["Audit Enforcement & Immutability"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
@@ -579,6 +582,7 @@ app.include_router(disputes.router, prefix="/api/v1", tags=["Disputes"])
 app.include_router(ai_interview.router,            prefix="/api/v1/ai-interview",          tags=["AI Interview"])
 app.include_router(candidate_ai_interview.router,  prefix="/api/v1/candidate",              tags=["Candidate AI Interview (Public)"])
 app.include_router(ai_interview_ws.router,         prefix="/api/v1",                        tags=["AI Interview WebSocket"])
+app.include_router(external_audits.router, prefix="/api/v1/external/audits", tags=["External Audits (Control Plane)"])
 
 
 # ---------------------------

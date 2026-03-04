@@ -9,7 +9,6 @@ from uuid import UUID
 from app.schemas.resume import FolderCreate, FolderUpdate, FolderResponse
 from app.services.folder import FolderService
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
-from app.services.activity_logging import log_activity_async
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 import logging
@@ -17,44 +16,6 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-
-def log_folder_created(tenant_id: UUID, user_id: UUID, user_email: str, folder_id: str, folder_name: str):
-    """Log folder creation activity"""
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="FOLDER_CREATED",
-        resource_id=folder_id,
-        resource_name=folder_name,
-        metadata={"name": folder_name}
-    )
-
-
-def log_folder_renamed(tenant_id: UUID, user_id: UUID, user_email: str, folder_id: str, old_name: str, new_name: str):
-    """Log folder rename activity"""
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="FOLDER_RENAMED",
-        resource_id=folder_id,
-        resource_name=new_name,
-        metadata={"old_name": old_name, "new_name": new_name}
-    )
-
-
-def log_folder_deleted(tenant_id: UUID, user_id: UUID, user_email: str, folder_id: str, folder_name: str):
-    """Log folder deletion activity"""
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="FOLDER_DELETED",
-        resource_id=folder_id,
-        resource_name=folder_name,
-    )
 
 
 @router.get("", response_model=List[FolderResponse])
@@ -146,15 +107,6 @@ async def create_folder(
             parent_id=request.parent_id,
         )
 
-        # Log activity to control plane
-        log_folder_created(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            folder_id=str(folder["id"]),
-            folder_name=folder["name"],
-        )
-
         # Audit log: folder created
         try:
             await log_audit(
@@ -169,6 +121,7 @@ async def create_folder(
                     "parent_id": str(request.parent_id) if request.parent_id else None,
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log folder create: {audit_err}")
@@ -185,6 +138,7 @@ async def create_folder(
                 entity_type="folder",
                 details={"folder_name": request.name, "error": str(e)},
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -203,6 +157,7 @@ async def create_folder(
                 entity_type="folder",
                 details={"folder_name": request.name, "error": str(e)[:200]},
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -252,23 +207,13 @@ async def update_folder(
                 entity_id=folder_id,
                 details={"error": "Folder not found", "folder_id": str(folder_id)},
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Folder not found",
-        )
-
-    # Log activity if name changed
-    if request.name and request.name != old_name:
-        log_folder_renamed(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            user_email=current_user.email,
-            folder_id=str(folder_id),
-            old_name=old_name,
-            new_name=request.name,
         )
 
     # Audit log: folder updated
@@ -285,6 +230,7 @@ async def update_folder(
                 "new_name": request.name or old_name,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log folder update: {audit_err}")
@@ -340,6 +286,7 @@ async def delete_folder(
                 entity_id=folder_id,
                 details={"folder_name": folder_name, "error": "Folder not found"},
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass
@@ -347,15 +294,6 @@ async def delete_folder(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Folder not found",
         )
-
-    # Log activity to control plane
-    log_folder_deleted(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        folder_id=str(folder_id),
-        folder_name=folder_name,
-    )
 
     # Audit log: folder deleted
     try:
@@ -374,6 +312,7 @@ async def delete_folder(
                 "result": result,
             },
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log folder delete: {audit_err}")

@@ -316,6 +316,7 @@ async def start_interview(token: str):
                     entity_type="ai_interview_session", entity_id=interview.id,
                     details={"status": "failed", "error": str(e)[:500], "phase": "start"},
                     auto_commit=True,
+                    actor_role="candidate",
                 )
             except Exception:
                 pass
@@ -329,6 +330,7 @@ async def start_interview(token: str):
                     entity_type="ai_interview_session", entity_id=interview.id,
                     details={"status": "failed", "error": str(e)[:500], "phase": "start"},
                     auto_commit=True,
+                    actor_role="candidate",
                 )
             except Exception:
                 pass
@@ -347,6 +349,8 @@ async def start_interview(token: str):
                     "interview_type": str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
                 },
                 auto_commit=True,
+                actor_role="candidate",
+                session_start_time=tz_now(),
             )
         except Exception:
             pass

@@ -306,6 +306,8 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Teams
+            'can_view_teams',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',
@@ -1369,6 +1371,8 @@ class TenantUserService:
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
+            # Teams
+            'can_view_teams',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',

@@ -910,9 +910,9 @@ class ScoringService:
         # Batch lookup user names for scored_by field
         user_ids = [UUID(item["scored_by_id"]) for item in items if item.get("scored_by_id")]
         if user_ids:
-            user_query = select(User).where(User.id.in_(user_ids))
+            user_query = select(User.id, User.full_name).where(User.id.in_(user_ids))
             user_result = await self.db.execute(user_query)
-            users = {str(u.id): u.full_name for u in user_result.scalars().all()}
+            users = {str(row.id): row.full_name for row in user_result.all()}
             for item in items:
                 if item.get("scored_by_id"):
                     user_name = users.get(item["scored_by_id"], "System")

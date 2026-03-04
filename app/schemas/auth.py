@@ -32,6 +32,7 @@ class LoginError(BaseModel):
     code: LoginErrorCode
     message: str
     tenants: Optional[list[TenantOption]] = None  # Available tenants if MULTIPLE_TENANTS error
+    tenant_id: Optional[str] = None  # Set when tenant is resolved, used for audit logging
 
 
 class LoginRequest(BaseModel):
@@ -158,6 +159,9 @@ class PermissionsResponse(BaseModel):
     can_manage_api_management: Optional[bool] = False
     can_manage_branding: Optional[bool] = False
     can_manage_security_settings: Optional[bool] = False
+
+    # Teams
+    can_view_teams: Optional[bool] = False
 
 
 class UserResponse(BaseModel):

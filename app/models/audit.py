@@ -16,6 +16,7 @@ class AuditAction(str, enum.Enum):
     LOGIN = "login"
     LOGOUT = "logout"
     LOGIN_FAILED = "login_failed"
+    ACTIVATE_LOGIN = "activate_login"
     PASSWORD_CHANGE = "password_change"
     PASSWORD_RESET = "password_reset"
     PASSWORD_RESET_REQUESTED = "password_reset_requested"
@@ -85,6 +86,7 @@ class AuditAction(str, enum.Enum):
     SCORING_SUBMIT = "scoring_submit"
     SCORING_COMPLETE = "scoring_complete"
     SCORING_FAILED = "scoring_failed"
+    BULK_SCORE = "bulk_score"
 
     # Duplicate detection & resolution
     DUPLICATE_DETECTED = "duplicate_detected"
@@ -115,6 +117,8 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
     ASSESSMENT_ERROR = "assessment_error"  # Error during assessment (start/submit/complete)
+    ASSESSMENT_EMAIL_BOUNCED = "assessment_email_bounced"  # Invitation email bounced (NDR detected)
+    ASSESSMENT_INVITATION_EMAIL_CHANGED = "assessment_invitation_email_changed"  # Recruiter changed bounced email
 
     # AI Interview
     AI_INTERVIEW_CREATE = "ai_interview_create"
@@ -315,6 +319,17 @@ class AuditLog(Base):
     # Unit consumption
     units_consumed = Column(Integer, default=0)
     unit_type = Column(String(50))  # resume_scoring, assessment
+
+    # AL01 — AC2 mandatory fields
+    actor_role = Column(String(50), nullable=True)
+    module_type = Column(String(50), nullable=True)
+    session_start_time = Column(DateTime(timezone=True), nullable=True)
+    interruption_time = Column(DateTime(timezone=True), nullable=True)
+    session_end_time = Column(DateTime(timezone=True), nullable=True)
+    total_session_duration = Column(Integer, nullable=True)  # seconds
+    error_origin = Column(String(20), nullable=True, default="NONE")
+    error_code = Column(String(100), nullable=True)
+    refund_flag = Column(String(3), nullable=True, default="NO")
 
     created_at = Column(DateTime(timezone=True), default=tz_now)
 

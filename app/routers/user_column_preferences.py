@@ -134,6 +134,7 @@ async def update_column_preferences(
             "module": module,
             "columns_updated": [u.column_key for u in updates.preferences],
         },
+        actor_role=current_user.role,
     )
 
     # Return updated list
@@ -198,6 +199,7 @@ async def reset_column_preferences(
             "module": module,
             "action": "reset_to_defaults",
         },
+        actor_role=current_user.role,
     )
 
     # Return new preferences

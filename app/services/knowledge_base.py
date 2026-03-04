@@ -261,6 +261,7 @@ class KnowledgeBaseService:
                         "source": "knowledge_base",
                         "vector_db": "pgvector",
                     },
+                    actor_role="system",
                 )
             except Exception as audit_error:
                 print(f"[WARNING] Failed to log embedding success audit: {audit_error}")
@@ -288,6 +289,7 @@ class KnowledgeBaseService:
                     entity_type="resume",
                     entity_id=resume_id,
                     details=error_details,
+                    actor_role="system",
                 )
             except Exception as audit_error:
                 print(f"[WARNING] Failed to log embedding failure audit: {audit_error}")

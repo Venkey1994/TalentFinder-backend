@@ -895,6 +895,21 @@ async def track_usage_external(
                     "error": "QUOTA_EXHAUSTED",
                     "detail": data.get("detail", {}),
                 }
+            elif response.status_code == 403:
+                data = {}
+                try:
+                    data = response.json()
+                except Exception:
+                    pass
+                error_type = data.get("error_type", "")
+                print(f"[USAGE-EXTERNAL] SUBSCRIPTION BLOCKED - {quota_type}, error_type={error_type}")
+                return {
+                    "status": "error",
+                    "recorded": False,
+                    "error": "SUBSCRIPTION_SUSPENDED",
+                    "error_type": error_type,
+                    "detail": data,
+                }
             else:
                 error_text = response.text
                 print(f"[USAGE-EXTERNAL] FAILED - HTTP {response.status_code}")

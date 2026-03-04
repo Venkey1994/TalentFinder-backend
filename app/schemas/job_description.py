@@ -346,7 +346,7 @@ class JDExtractionOutput(BaseModel):
     salary_max: Optional[int] = Field(None, description="Maximum salary (as integer)")
     salary: Optional[str] = Field(None, description="Raw salary text (e.g., '50000-70000')")
     salary_currency: Optional[str] = Field("INR", description="Salary currency code")
-    compensation_type: Optional[str] = Field("yearly", description="Compensation type: annually/hourly/weekly/monthly")
+    compensation_type: Optional[str] = Field("yearly", description="Compensation type: yearly/hourly/daily/monthly")
 
     # Descriptive Fields
     job_summary: Optional[str] = Field(None, description="Brief executive summary of the role with respect to experience level")

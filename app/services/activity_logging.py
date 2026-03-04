@@ -1,7 +1,18 @@
 """
 Activity Logging Service
-Posts activity logs to the control plane API asynchronously (fire-and-forget).
-Does NOT write to local database or commit - safe to use without affecting existing flows.
+
+DEPRECATED (AL01 — 2026-03-02):
+    All tenant audit logging is now handled by the centralized audit_logs table
+    (app/services/audit.py). The control plane fetches audit data via the new
+    GET /api/v1/external/audits/{tenant_id} endpoint instead of receiving POSTs.
+
+    This module is kept temporarily for reference only. All imports have been
+    removed from routers, services, and dependencies. Safe to delete in a
+    future cleanup sprint.
+
+Legacy description:
+    Posts activity logs to the control plane API asynchronously (fire-and-forget).
+    Does NOT write to local database or commit - safe to use without affecting existing flows.
 """
 import asyncio
 import httpx

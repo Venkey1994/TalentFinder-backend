@@ -2410,6 +2410,62 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     invitation.candidate_seq_no = seq_no
                     invitation.candidate_display_id = display_id
 
+                # ==========================================
+                # DEDUCT 1 AS UNIT WHEN ASSESSMENT STARTS
+                # ==========================================
+                try:
+                    from app.middleware.unit_validation import consume_assessment_units
+                    from app.models.user import User
+                    
+                    # Get assessment creator's user info for team lookup
+                    user_result = await db.execute(
+                        select(User).where(User.id == invitation.created_by)
+                    )
+                    user = user_result.scalar_one_or_none()
+                    
+                    team_id = None
+                    team_name = None
+                    if user:
+                        from app.models.team import TeamMember, Team
+                        team_member_result = await db.execute(
+                            select(TeamMember).where(
+                                TeamMember.user_id == user.id,
+                                TeamMember.tenant_id == invitation.tenant_id
+                            )
+                        )
+                        team_member = team_member_result.scalar_one_or_none()
+                        if team_member:
+                            team_id = team_member.team_id
+                            team_result = await db.execute(
+                                select(Team).where(Team.id == team_id)
+                            )
+                            team = team_result.scalar_one_or_none()
+                            if team:
+                                team_name = team.name
+                    
+                    # Consume 1 AS unit upfront
+                    success, remaining = await consume_assessment_units(
+                        db=db,
+                        tenant_id=invitation.tenant_id,
+                        user_id=invitation.created_by,
+                        assessment_id=invitation.assessment_id,
+                        attempt_id=attempt.id,
+                        candidate_id=None,
+                        candidate_email=invitation.candidate_email,
+                        team_id=team_id,
+                        team_name=team_name,
+                    )
+                    
+                    if success:
+                        print(f"[UNIT] Successfully deducted 1 AS unit for assessment start")
+                        print(f"[UNIT] Remaining units: {remaining}")
+                    else:
+                        print(f"[UNIT WARNING] Failed to deduct units, but allowing assessment to continue")
+                        
+                except Exception as unit_err:
+                    print(f"[UNIT ERROR] Exception during unit deduction: {unit_err}")
+                    # Don't block assessment start - graceful degradation
+
                 # AS-27: Log audit trail for assessment start (before commit)
                 # GDPR/DPDP Compliance: Mask candidate PII in audit logs
                 await log_audit(
@@ -2430,6 +2486,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=False,  # Don't commit here, will commit below
+                    actor_role="candidate",
                 )
 
                 await db.commit()
@@ -3946,6 +4003,7 @@ async def run_background_scoring(
                                     "scoring_status": "manual_review_required",
                                 },
                                 auto_commit=True,
+                                actor_role="system",
                             )
                     except Exception as audit_err:
                         print(f"[BACKGROUND_SCORING] Failed to log scoring failure to audit: {audit_err}")
@@ -3954,193 +4012,7 @@ async def run_background_scoring(
                 print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
 
-@router.post("/assessment/{token}/check-time-deduction")
-async def check_time_based_deduction(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
-    """
-    Check if time-based unit deduction thresholds have been reached and deduct automatically.
-    Called periodically from frontend (e.g., every minute).
-
-    Time-based deduction:
-    - At 20% time: Deduct 0.5 units
-    - At 80% time: Deduct additional 0.5 units (total 1 unit)
-
-    Returns current deduction status to prevent double deduction.
-    """
-    print(f"[AUTO-DEDUCTION] Checking time-based deduction for token: {token}")
-
-    tenant_db_name = request.query_params.get("db")
-    tenant_schema = request.query_params.get("schema")
-    tenant_host = request.query_params.get("host")
-    tenant_port = request.query_params.get("port")
-    isolation_type = request.query_params.get("isolation", "SCHEMA")
-
-    if not tenant_db_name:
-        tenant_info = await find_invitation_tenant(token)
-        if not tenant_info:
-            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
-        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
-        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
-
-    try:
-        async with TenantDatabaseManager.get_tenant_session_with_schema(
-            tenant_db_name,
-            tenant_schema,
-            tenant_host,
-            int(tenant_port) if tenant_port else None,
-            isolation_type,
-        ) as db:
-            # Find invitation
-            result = await db.execute(
-                select(AssessmentInvitation)
-                .where(AssessmentInvitation.invitation_token == token)
-            )
-            invitation = result.scalar_one_or_none()
-
-            if not invitation:
-                raise HTTPException(status_code=404, detail="Invalid invitation")
-
-            # Get attempt
-            attempt_result = await db.execute(
-                select(AssessmentAttempt)
-                .where(AssessmentAttempt.invitation_id == invitation.id)
-                .order_by(AssessmentAttempt.created_at.desc())
-                .limit(1)
-            )
-            attempt = attempt_result.scalar_one_or_none()
-
-            if not attempt or not attempt.started_at:
-                return {
-                    "success": False,
-                    "message": "Assessment not started yet",
-                    "units_deducted_so_far": 0,
-                }
-
-            # If already completed, don't deduct again
-            if attempt.completed_at:
-                return {
-                    "success": True,
-                    "message": "Assessment already completed",
-                    "units_deducted_so_far": invitation.units_consumed_amount or 0,
-                    "completed": True,
-                }
-
-            # Get assessment duration
-            from app.models.assessment import Assessment
-            assessment_result = await db.execute(
-                select(Assessment).where(Assessment.id == invitation.assessment_id)
-            )
-            assessment = assessment_result.scalar_one_or_none()
-            duration_minutes = assessment.duration_minutes if assessment else 30
-
-            # Calculate elapsed time
-            elapsed_seconds = int((tz_now() - attempt.started_at).total_seconds())
-            total_seconds = duration_minutes * 60
-            time_percentage = (elapsed_seconds / total_seconds) * 100
-
-            print(f"[AUTO-DEDUCTION] Elapsed: {elapsed_seconds}s ({elapsed_seconds / 60:.1f} min) = {time_percentage:.1f}%")
-            print(f"[AUTO-DEDUCTION] Current units consumed: {invitation.units_consumed_amount or 0}")
-
-            # Determine what should be deducted based on time
-            units_to_deduct_now = 0
-            current_units = float(invitation.units_consumed_amount or 0)
-            threshold_reached = None
-
-            if time_percentage >= 80 and current_units < 1.0:
-                # Should have 1.0 units total at 80%
-                units_to_deduct_now = 1.0 - current_units
-                threshold_reached = "80%"
-            elif time_percentage >= 20 and current_units < 0.5:
-                # Should have 0.5 units at 20%
-                units_to_deduct_now = 0.5 - current_units
-                threshold_reached = "20%"
-
-            if units_to_deduct_now > 0:
-                print(f"[AUTO-DEDUCTION] Threshold {threshold_reached} reached! Deducting {units_to_deduct_now} units")
-
-                # Deduct units from EXTERNAL API (Control Plane) - This is the source of truth
-                from app.services.usage_tracking import track_usage_external
-
-                try:
-                    # Call external API to record unit consumption
-                    external_result = await track_usage_external(
-                        api_key=str(invitation.tenant_id),
-                        quota_type="AS",
-                        amount=units_to_deduct_now,
-                        operation_type="assessment_time_based_deduction",
-                        resource_id=str(attempt.id),
-                        tenant_id=str(invitation.tenant_id),
-                        metadata={
-                            "assessment_id": str(invitation.assessment_id),
-                            "candidate_email": invitation.candidate_email,
-                            "threshold_reached": threshold_reached,
-                            "time_percentage": round(time_percentage, 2),
-                            "elapsed_seconds": elapsed_seconds,
-                            "duration_minutes": duration_minutes,
-                            "units_deducted_this_call": units_to_deduct_now,
-                            "total_units_consumed": current_units + units_to_deduct_now,
-                        }
-                    )
-
-                    if external_result.get("status") == "success":
-                        # External API deduction successful - update local tracking
-                        new_total = current_units + units_to_deduct_now
-                        invitation.unit_consumed = True
-                        invitation.units_consumed_amount = new_total
-                        await db.commit()
-
-                        print(f"[AUTO-DEDUCTION] ✓ Successfully deducted {units_to_deduct_now} units at {threshold_reached} threshold")
-                        print(f"[AUTO-DEDUCTION] ✓ External API deduction successful")
-                        print(f"[AUTO-DEDUCTION] Total units consumed: {new_total}")
-
-                        # Get remaining units from external API response
-                        remaining_units = external_result.get("data", {}).get("remaining_units", 0)
-
-                        return {
-                            "success": True,
-                            "message": f"Units deducted at {threshold_reached} threshold",
-                            "units_deducted_now": units_to_deduct_now,
-                            "units_deducted_so_far": new_total,
-                            "threshold_reached": threshold_reached,
-                            "time_percentage": round(time_percentage, 2),
-                            "remaining_units": remaining_units,
-                        }
-                    else:
-                        # External API deduction failed
-                        error_msg = external_result.get("error", "Unknown error")
-                        print(f"[AUTO-DEDUCTION] ✗ External API deduction failed: {error_msg}")
-                        return {
-                            "success": False,
-                            "message": f"Failed to deduct units from control plane: {error_msg}",
-                            "units_deducted_so_far": current_units,
-                        }
-
-                except Exception as api_error:
-                    print(f"[AUTO-DEDUCTION] ✗ Error calling external API: {api_error}")
-                    import traceback
-                    traceback.print_exc()
-                    return {
-                        "success": False,
-                        "message": f"Error deducting units from external API: {str(api_error)}",
-                        "units_deducted_so_far": current_units,
-                    }
-            else:
-                # No new deduction needed
-                print(f"[AUTO-DEDUCTION] No deduction needed at {time_percentage:.1f}%")
-                return {
-                    "success": True,
-                    "message": "No deduction needed at current time",
-                    "units_deducted_so_far": current_units,
-                    "time_percentage": round(time_percentage, 2),
-                    "next_threshold": "20%" if time_percentage < 20 else ("80%" if time_percentage < 80 else "max"),
-                }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"[AUTO-DEDUCTION] ✗ Error checking time deduction: {e}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+# NOTE: Time-based auto-deduction removed - 1 AS unit deducted upfront when assessment starts
 
 
 @router.post("/assessment/{token}/exit", response_model=ExitAssessmentResponse)
@@ -4254,131 +4126,13 @@ async def exit_assessment(
     # -------------------------------------------------------------------------
     # BILLING LOGIC (Section 6)
     # -------------------------------------------------------------------------
+    # NOTE: 1 AS unit already deducted when assessment started
+    # No additional charge or refund needed
+    # -------------------------------------------------------------------------
     billing_action = "none"
 
-    if is_tenant_side:
-        # Section 6.1 — Tenant-side interruption: always charge 1 AS unit
-        # regardless of how early the session was terminated.
-        billing_action = "charge"
-        try:
-            from app.database import AsyncSessionLocal
-            from app.middleware.unit_validation import consume_assessment_units
-            from app.services.usage_tracking import track_usage_external
-
-            already_deducted = float(invitation.units_consumed_amount or 0)
-            units_to_charge = max(0.0, 1.0 - already_deducted)  # top-up to 1 full unit
-
-            if units_to_charge > 0:
-                async with AsyncSessionLocal() as landlord_db:
-                    unit_consumed, _ = await consume_assessment_units(
-                        db=landlord_db,
-                        tenant_id=invitation.tenant_id,
-                        user_id=invitation.invited_by or invitation.tenant_id,
-                        assessment_id=invitation.assessment_id,
-                        attempt_id=attempt.id,
-                        candidate_id=None,
-                        candidate_email=invitation.candidate_email,
-                        completion_percentage=0.0,
-                        units_to_deduct=units_to_charge,
-                    )
-
-                if unit_consumed:
-                    async with get_tenant_db_context_manager() as db2:
-                        result2 = await db2.execute(
-                            select(AssessmentInvitation).filter(
-                                AssessmentInvitation.invitation_token == UUID(token)
-                            )
-                        )
-                        inv2 = result2.scalar_one_or_none()
-                        if inv2:
-                            inv2.unit_consumed = True
-                            inv2.units_consumed_amount = already_deducted + units_to_charge
-                            await db2.commit()
-
-                    # Sync with external quota API
-                    try:
-                        await track_usage_external(
-                            api_key=str(invitation.tenant_id),
-                            quota_type="AS",
-                            amount=units_to_charge,
-                            operation_type="assessment_tenant_interruption",
-                            resource_id=str(attempt.id),
-                            tenant_id=str(invitation.tenant_id),
-                            metadata={
-                                "termination_code": parsed_code.value,
-                                "assessment_id": str(invitation.assessment_id),
-                                "candidate_email": invitation.candidate_email,
-                            },
-                        )
-                    except Exception as ext_err:
-                        print(f"[BILLING] External usage sync failed (tenant interruption): {ext_err}")
-
-                    print(f"[BILLING] Charged {units_to_charge} AS unit(s) for {parsed_code.value}")
-        except Exception as billing_err:
-            print(f"[BILLING] ERROR charging tenant-side unit: {billing_err}")
-
-    elif is_system_side:
-        # Section 6.2 — System-side failure: reverse any units already deducted
-        billing_action = "refund"
-        already_deducted = float(invitation.units_consumed_amount or 0)
-
-        if already_deducted > 0:
-            try:
-                from app.database import AsyncSessionLocal
-                from app.services.unit_pool import UnitPoolService
-                from app.services.usage_tracking import track_usage_external
-
-                async with AsyncSessionLocal() as landlord_db:
-                    pool_service = UnitPoolService(landlord_db)
-                    await pool_service.refund_units(
-                        tenant_id=invitation.tenant_id,
-                        unit_type="AS",
-                        units=already_deducted,
-                        user_id=invitation.invited_by or invitation.tenant_id,
-                        reason=f"System-side failure: {parsed_code.value}",
-                        entity_type="assessment_attempt",
-                        entity_id=attempt.id,
-                    )
-
-                # Reset unit tracking on the invitation
-                async with get_tenant_db_context_manager() as db3:
-                    result3 = await db3.execute(
-                        select(AssessmentInvitation).filter(
-                            AssessmentInvitation.invitation_token == UUID(token)
-                        )
-                    )
-                    inv3 = result3.scalar_one_or_none()
-                    if inv3:
-                        inv3.unit_consumed = False
-                        inv3.units_consumed_amount = 0
-                        inv3.refund_status = "approved"
-                        inv3.refund_reason = f"Auto-refund: {parsed_code.value}"
-                        inv3.refund_processed_at = tz_now()
-                        await db3.commit()
-
-                # Sync refund with external quota API
-                try:
-                    await track_usage_external(
-                        api_key=str(invitation.tenant_id),
-                        quota_type="AS",
-                        amount=-already_deducted,
-                        operation_type="assessment_system_failure_refund",
-                        resource_id=str(attempt.id),
-                        tenant_id=str(invitation.tenant_id),
-                        metadata={
-                            "termination_code": parsed_code.value,
-                            "assessment_id": str(invitation.assessment_id),
-                            "units_refunded": already_deducted,
-                        },
-                    )
-                except Exception as ext_err:
-                    print(f"[BILLING] External refund sync failed: {ext_err}")
-
-                print(f"[BILLING] Refunded {already_deducted} AS unit(s) for {parsed_code.value}")
-            except Exception as refund_err:
-                print(f"[BILLING] ERROR processing system-side refund: {refund_err}")
-        else:
-            print(f"[BILLING] System failure {parsed_code.value} — no units were deducted, nothing to refund")
+    # Unit already consumed at start - no action needed for interruptions
+    print(f"[UNIT-TRACKING] Assessment interrupted ({parsed_code.value}) - unit already consumed at start")
 
     # -------------------------------------------------------------------------
     # Audit log
@@ -4410,6 +4164,9 @@ async def exit_assessment(
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role="candidate",
+                session_end_time=tz_now(),
+                interruption_time=tz_now(),
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
@@ -4773,6 +4530,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=True,  # Must commit — no further db.commit() in this block
+                    actor_role="candidate",
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
@@ -5382,7 +5140,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
             # Count all violation types from the JSONB log
             all_violations = attempt.proctoring_violations or []
             face_violation_count = sum(
-                1 for v in all_violations if v.get("type") == "multiple_faces"
+                1 for v in all_violations if v.get("type") in ("multiple_faces", "face_missing")
             )
             voice_violation_count = sum(
                 1 for v in all_violations

@@ -138,6 +138,7 @@ async def run_ai_talent_match(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as e:
             print(f"[AUDIT] Failed to log AI match: {e}")
@@ -184,6 +185,7 @@ async def run_ai_talent_match(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception:
             pass

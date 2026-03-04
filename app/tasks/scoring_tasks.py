@@ -28,6 +28,12 @@ def log_audit_sync(
     details: dict = None,
     units_consumed: int = 0,
     unit_type: str = None,
+    # AL01 AC2 fields
+    actor_role: str = None,
+    module_type: str = None,
+    error_origin: str = "NONE",
+    error_code: str = None,
+    refund_flag: str = "NO",
 ):
     """
     Synchronous audit log insertion for Celery tasks.
@@ -38,6 +44,11 @@ def log_audit_sync(
 
     audit_id = str(uuid_module.uuid4())
     details_json = json.dumps(details or {})
+
+    # AL01: Auto-derive module_type from action prefix
+    if not module_type:
+        from app.services.audit import get_module_for_action
+        module_type = get_module_for_action(action)
 
     # Determine category
     if "usage" in action or unit_type:
@@ -50,7 +61,9 @@ def log_audit_sync(
             text("""
                 INSERT INTO audit_logs (
                     id, tenant_id, user_id, action, entity_type, entity_id,
-                    details, units_consumed, unit_type, category, created_at
+                    details, units_consumed, unit_type, category,
+                    actor_role, module_type, error_origin, error_code, refund_flag,
+                    created_at
                 ) VALUES (
                     CAST(:audit_id AS uuid),
                     CAST(:tenant_id AS uuid),
@@ -62,6 +75,11 @@ def log_audit_sync(
                     :units_consumed,
                     :unit_type,
                     :category,
+                    :actor_role,
+                    :module_type,
+                    :error_origin,
+                    :error_code,
+                    :refund_flag,
                     CURRENT_TIMESTAMP
                 )
             """),
@@ -76,6 +94,11 @@ def log_audit_sync(
                 "units_consumed": units_consumed or 0,
                 "unit_type": unit_type,
                 "category": category,
+                "actor_role": actor_role,
+                "module_type": module_type,
+                "error_origin": error_origin or "NONE",
+                "error_code": error_code,
+                "refund_flag": refund_flag or "NO",
             }
         )
         db.commit()
@@ -131,6 +154,7 @@ def score_resume_task(
     user_id: str,
     database_name: str,
     schema_name: str = None,
+    actor_role: str = None,
 ):
     """
     Score a single resume against a JD asynchronously.
@@ -224,19 +248,22 @@ def score_resume_task(
                     db=db,
                     tenant_id=tenant_id,
                     user_id=user_id,
-                    action="scoring_complete",
-                    entity_type="resume_score",
-                    entity_id=str(score_result.id),
+                    action="bulk_score",
+                    entity_type="scoring_batch",
+                    entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
                         "jd_id": jd_id,
-                        "overall_score": float(score_result.overall_score) if score_result.overall_score else 0,
-                        "candidate_name": resume.candidate_name,
                         "scoring_type": "bulk_async",
                         "batch_id": batch_id,
                     },
                     units_consumed=1,
                     unit_type="RS",
+                    actor_role=actor_role or "system",
+                    module_type="RESUME_SCORING",
+                    error_origin="NONE",
+                    error_code=None,
+                    refund_flag="NO",
                 )
             except Exception as e:
                 print(f"[CELERY-SCORING] Audit logging error: {e}")
@@ -263,22 +290,38 @@ def score_resume_task(
 
             # Log failure to tenant audit logs
             try:
+                err_name = type(e).__name__.lower()
+                if any(kw in err_name for kw in ("database", "sql", "operational")):
+                    _err_code = "SYSTEM_DATABASE_FAILURE"
+                elif any(kw in err_name for kw in ("evaluation", "scoring", "gemini", "ai")):
+                    _err_code = "SYSTEM_EVALUATION_FAILURE"
+                elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                    _err_code = "SYSTEM_SERVER_ERROR"
+                else:
+                    _err_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
                 log_audit_sync(
                     db=db,
                     tenant_id=tenant_id,
                     user_id=user_id,
-                    action="scoring_failed",
-                    entity_type="resume_score",
+                    action="bulk_score",
+                    entity_type="scoring_batch",
+                    entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
                         "jd_id": jd_id,
                         "batch_id": batch_id,
-                        "error": str(e)[:500],
                         "scoring_type": "bulk_async",
                         "retry_attempt": self.request.retries,
+                        "error_classification": _err_code,
                     },
                     units_consumed=0,
                     unit_type="RS",
+                    actor_role=actor_role or "system",
+                    module_type="RESUME_SCORING",
+                    error_origin="SYSTEM",
+                    error_code=_err_code,
+                    refund_flag="YES",
                 )
             except Exception:
                 pass

@@ -215,6 +215,7 @@ async def razorpay_webhook(
                             "source": "razorpay",
                         },
                         auto_commit=True,
+                        actor_role="system",
                     )
                 except Exception:
                     pass
@@ -281,6 +282,7 @@ async def razorpay_webhook(
                         "method": payment_entity.get("method"),
                     },
                     auto_commit=True,
+                    actor_role="system",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.captured audit: {audit_err}")
@@ -322,6 +324,7 @@ async def razorpay_webhook(
                         "error_reason": payment_entity.get("error_reason"),
                     },
                     auto_commit=True,
+                    actor_role="system",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log payment.failed audit: {audit_err}")
@@ -357,6 +360,8 @@ async def razorpay_webhook(
                         "currency": refund_entity.get("currency"),
                     },
                     auto_commit=True,
+                    actor_role="system",
+                    refund_flag="YES",
                 )
             except Exception as audit_err:
                 logger.error(f"[RAZORPAY-WEBHOOK] Failed to log refund.created audit: {audit_err}")
@@ -373,12 +378,161 @@ async def razorpay_webhook(
     return {"status": "ok"}
 
 
+class PlanChangeWebhookData(BaseModel):
+    """Data payload from Control Plane plan change webhook"""
+    tenant_id: str
+    notification_id: str
+    change_type: str            # price_increase | quota_decrease | feature_removal | mixed
+    changes_summary: Dict[str, Any]
+    deadline: str               # ISO date
+    notification_message: Optional[str] = None
+
+
+class PlanChangeWebhookPayload(BaseModel):
+    """Complete plan change webhook payload"""
+    event_type: str             # "plan_change_notification"
+    timestamp: str
+    data: PlanChangeWebhookData
+
+
+@router.post("/webhooks/plan-change-notification")
+async def receive_plan_change_notification(
+    payload: PlanChangeWebhookPayload,
+    x_api_key: str = Header(..., alias="X-API-Key"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Webhook endpoint to receive plan change notifications from Control Plane.
+
+    When a super admin modifies a plan (price increase, quota decrease, feature removal),
+    the Control Plane pushes a notification to affected tenants via this webhook.
+
+    Always returns 200 to avoid blocking Control Plane.
+    """
+    logger.info(f"[WEBHOOK] Received plan change notification: {payload.event_type}")
+
+    # 1. Validate API key
+    expected_key = settings.DATA_PLANE_API_KEY or settings.ADMIN_API_KEY
+    if not expected_key:
+        logger.error("[WEBHOOK] DATA_PLANE_API_KEY not configured!")
+        return {"status": "error", "message": "API key not configured"}
+
+    if x_api_key != expected_key:
+        logger.error("[WEBHOOK] Invalid API key received")
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    tenant_id = payload.data.tenant_id
+    notification_id = payload.data.notification_id
+    change_type = payload.data.change_type
+    deadline = payload.data.deadline
+
+    logger.info(f"[WEBHOOK] Plan change for tenant {tenant_id}: type={change_type}, deadline={deadline}")
+
+    try:
+        # 2. Set tenant schema context
+        from sqlalchemy import text
+        tenant_schema = f"tenant_{tenant_id.replace('-', '_')}"
+        await db.execute(text(f"SET search_path TO {tenant_schema}"))
+
+        # 3. Look up admin users for the tenant
+        admin_result = await db.execute(
+            text("SELECT id FROM users WHERE role IN ('admin', 'tenant_admin') AND is_active = true")
+        )
+        admin_rows = admin_result.fetchall()
+        admin_ids = [str(row[0]) for row in admin_rows]
+
+        logger.info(f"[WEBHOOK] Found {len(admin_ids)} admin(s) for tenant {tenant_id}")
+
+        # 4. Create in-app notification + WebSocket broadcast for each admin
+        from app.services.websocket_manager import ws_manager
+
+        change_label = {
+            "price_increase": "price increase",
+            "quota_decrease": "quota decrease",
+            "feature_removal": "feature removal",
+            "mixed": "plan changes",
+        }.get(change_type, "plan changes")
+
+        message = payload.data.notification_message or (
+            f"Your plan has upcoming {change_label}. Please review and accept before {deadline}."
+        )
+
+        notification_service = NotificationService(db)
+
+        for admin_id in admin_ids:
+            try:
+                await notification_service.create_notification(
+                    tenant_id=tenant_id,
+                    user_id=admin_id,
+                    title="Plan Changes Pending",
+                    message=message,
+                    type="warning",
+                    category="subscription",
+                    action_label="Review Changes",
+                    action_url="/subscription/current-plan",
+                    extra_data={
+                        "notification_id": notification_id,
+                        "change_type": change_type,
+                        "deadline": deadline,
+                    },
+                )
+            except Exception as notif_err:
+                logger.error(f"[WEBHOOK] Failed to create notification for admin {admin_id}: {notif_err}")
+
+            try:
+                await ws_manager.broadcast_notification(
+                    admin_id,
+                    {
+                        "title": "Plan Changes Pending",
+                        "message": message,
+                        "type": "warning",
+                        "action_url": "/subscription/current-plan",
+                    }
+                )
+                # Also send plan_change_pending message type for frontend provider
+                await ws_manager.send_to_user(
+                    admin_id,
+                    {
+                        "type": "plan_change_pending",
+                        "data": {
+                            "notification_id": notification_id,
+                            "change_type": change_type,
+                            "deadline": deadline,
+                            "message": message,
+                        }
+                    }
+                )
+            except Exception as ws_err:
+                logger.error(f"[WEBHOOK] WebSocket broadcast error for admin {admin_id}: {ws_err}")
+
+        await db.commit()
+
+        logger.info(f"[WEBHOOK] Successfully processed plan change notification for tenant {tenant_id}")
+
+        return {
+            "status": "success",
+            "message": "Plan change notification processed",
+            "admins_notified": len(admin_ids),
+        }
+
+    except Exception as e:
+        logger.error(f"[WEBHOOK] Error processing plan change webhook: {e}")
+        import traceback
+        traceback.print_exc()
+        return {
+            "status": "error",
+            "message": f"Error processing webhook: {str(e)}",
+            "error_logged": True
+        }
+
+
 @router.get("/webhooks/health")
 async def webhook_health_check():
     """Health check endpoint for webhook receiver"""
     return {
         "status": "healthy",
         "webhook_endpoint": "/api/v1/webhooks/dispute-resolution",
+        "plan_change_webhook_endpoint": "/api/v1/webhooks/plan-change-notification",
         "razorpay_webhook_endpoint": "/api/v1/webhooks/razorpay",
         "ready": True
     }

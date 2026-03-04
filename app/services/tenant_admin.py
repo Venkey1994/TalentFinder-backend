@@ -518,6 +518,7 @@ async def validate_tenant_admin_deactivation(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
+                actor_role="system",
             )
         except Exception as e:
             logger.error(f"Failed to log LAST_ADMIN_REVOKE_BLOCKED audit: {e}")
@@ -558,6 +559,7 @@ async def validate_tenant_admin_role_change(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
+                actor_role="system",
             )
         except Exception as e:
             logger.error(f"Failed to log LAST_ADMIN_REVOKE_BLOCKED audit: {e}")

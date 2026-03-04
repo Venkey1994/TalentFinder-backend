@@ -133,6 +133,7 @@ async def record_usage(
                     units_consumed=request.amount or 1,
                     unit_type=request.quota_type,
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception as audit_err:
                 print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
@@ -208,6 +209,7 @@ async def record_usage(
                     units_consumed=request.amount or 1,
                     unit_type=request.quota_type,
                     auto_commit=True,
+                    actor_role=current_user.role,
                 )
             except Exception as audit_err:
                 print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
@@ -245,6 +247,7 @@ async def record_usage(
                     "error_message": str(e),
                 },
                 auto_commit=True,
+                actor_role=current_user.role,
             )
         except Exception as audit_err:
             print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")

@@ -34,7 +34,6 @@ from app.services.tenant_admin import (
     validate_tenant_admin_role_change,
     TenantAdminService,
 )
-from app.services.activity_logging import log_user_created, log_user_updated
 from app.services.websocket_manager import ws_manager
 
 router = APIRouter()
@@ -560,6 +559,7 @@ async def check_user_limit(
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
                 unit_type="max_seats",
+                actor_role=current_user.role,
             )
         except Exception as e:
             print(f"[DEBUG] Failed to log USER_LIMIT_EXCEEDED audit: {e}")
@@ -612,6 +612,7 @@ async def check_user_limit(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                actor_role=current_user.role,
             )
 
             # Send approaching limit notification
@@ -787,6 +788,9 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_manage_api_management": get_bool('can_manage_api_management'),
             "can_manage_branding": get_bool('can_manage_branding'),
             "can_manage_security_settings": get_bool('can_manage_security_settings'),
+
+            # Teams
+            "can_view_teams": get_bool('can_view_teams'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -1113,6 +1117,7 @@ async def get_user_limits_status(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            actor_role=current_user.role,
         )
     except Exception:
         pass
@@ -1571,6 +1576,7 @@ async def list_users(
         "bulk_operations:execute": "can_bulk_operations",
         "export:execute": "can_export",
         "api:access": "can_api_access",
+        "teams:view": "can_view_teams",
     }
 
     for user in users:
@@ -1791,6 +1797,7 @@ async def get_user(
                 "bulk_operations:execute": "can_bulk_operations",
                 "export:execute": "can_export",
                 "api:access": "can_api_access",
+                "teams:view": "can_view_teams",
             }
 
             # Update permissions object based on actual permission_ids
@@ -1830,6 +1837,10 @@ async def create_user(
     Enforces user limit based on subscription plan (RBAC01).
     Supports RBAC permission system - converts permission_ids to legacy booleans.
     """
+    # AL04: Capture session start for audit timing
+    from app.utils.tz import tz_now
+    session_start = tz_now()
+
     # Clean email if it has duplicate domain (e.g., user@domain.com@domain.com)
     # This happens when frontend appends domain to a username that already includes it
     if request.email and request.email.count('@') > 1:
@@ -2184,6 +2195,7 @@ async def create_user(
         request.can_bulk_operations = False
         request.can_export = False
         request.can_api_access = False
+        request.can_view_teams = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
@@ -2369,6 +2381,10 @@ async def create_user(
             elif perm_code == 'api:access':
                 request.can_api_access = True
 
+            # ========== Teams ==========
+            elif perm_code == 'teams:view':
+                request.can_view_teams = True
+
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
         # This ensures granular control - partial permissions don't grant "manage" access
@@ -2437,15 +2453,52 @@ async def create_user(
                     else f"https://{base_domain}/login"
                 )
             from app.services.email import send_user_invite_email
-            send_user_invite_email(
+            _invite_ok, _invite_msg = send_user_invite_email(
                 to_email=request.email,
                 full_name=request.name,
                 temp_password=temp_password_plain,
                 workspace_url=workspace_url,
                 org_name=_tenant.name if _tenant else "Your Organization",
             )
+            if not _invite_ok:
+                raise RuntimeError(_invite_msg)
         except Exception as _e:
+            _invite_ok = False
+            _invite_error_msg = str(_e)
             print(f"[INVITE] Failed to send invite email to {request.email}: {_e}")
+
+        # AL04: Log USER_INVITE audit
+        try:
+            _invite_end = tz_now()
+            _invite_duration = int((_invite_end - session_start).total_seconds())
+            _invite_error_origin = "NONE" if _invite_ok else "SYSTEM"
+            _invite_error_code = None if _invite_ok else "SYSTEM_PROVIDER_API_ERROR"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_INVITE,
+                entity_type="user_invitation",
+                entity_id=user.get("id"),
+                details={
+                    "role": request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None,
+                    "invite_status": "INVITE_SENT" if _invite_ok else "INVITE_FAILED",
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="USER_MANAGEMENT",
+                session_start_time=session_start,
+                session_end_time=_invite_end,
+                total_session_duration=_invite_duration,
+                error_origin=_invite_error_origin,
+                error_code=_invite_error_code,
+                refund_flag="YES" if _invite_error_origin == "SYSTEM" else "NO",
+            )
+        except Exception as _audit_e:
+            print(f"[AUDIT] Failed to log invite audit: {_audit_e}")
 
     # RBAC Integration: Create user_roles entry if role_id is provided
     if request.role_id:
@@ -2549,6 +2602,7 @@ async def create_user(
 
     # Log audit
     try:
+        _create_end = tz_now()
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -2556,10 +2610,15 @@ async def create_user(
             action=AuditAction.USER_CREATE,
             entity_type="user",
             entity_id=user.get("id"),
-            details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
+            details={"role": request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="USER_MANAGEMENT",
+            session_start_time=session_start,
+            session_end_time=_create_end,
+            total_session_duration=int((_create_end - session_start).total_seconds()),
         )
     except Exception as e:
         print(f"[DEBUG] Failed to log audit for user_create: {e}")
@@ -2578,9 +2637,10 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
-    # Log to local audit trail
+    # Log to local audit trail (seat consumption)
     role_str_log = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
     try:
+        _seat_end = tz_now()
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -2589,8 +2649,6 @@ async def create_user(
             entity_type="user",
             entity_id=user.get("id"),
             details={
-                "email": request.email,
-                "name": request.name,
                 "role": role_str_log,
                 "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
                 "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
@@ -2600,19 +2658,14 @@ async def create_user(
             units_consumed=1,
             unit_type="max_seats",
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="USER_MANAGEMENT",
+            session_start_time=session_start,
+            session_end_time=_seat_end,
+            total_session_duration=int((_seat_end - session_start).total_seconds()),
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log user creation: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_user_created(
-        tenant_id=current_user.tenant_id,
-        admin_user_id=current_user.id,
-        admin_email=current_user.email,
-        new_user_id=str(user.get("id")),
-        new_user_email=request.email,
-        role=role_str_log,
-    )
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -3090,6 +3143,7 @@ async def update_user(
         request.can_bulk_operations = False
         request.can_export = False
         request.can_api_access = False
+        request.can_view_teams = False
         # Granular View Permissions — Billing & Settings sidebar visibility
         request.can_view_current_plan = False
         request.can_view_payment_methods = False
@@ -3295,6 +3349,10 @@ async def update_user(
                 request.can_export = True
             elif perm_code == 'api:access':
                 request.can_api_access = True
+
+            # ========== Teams ==========
+            elif perm_code == 'teams:view':
+                request.can_view_teams = True
 
             # ========== Granular Billing & Settings View/Action Permissions ==========
             elif perm_code == 'current_plan:read':
@@ -3566,10 +3624,11 @@ async def update_user(
             action=AuditAction.USER_UPDATE,
             entity_type="user",
             entity_id=user_id,
-            details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
+            details={"updated_fields": list(update_data.keys())},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log user update: {e}")
@@ -3598,20 +3657,11 @@ async def update_user(
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
                 auto_commit=True,
+                actor_role=current_user.role,
             )
             print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
         except Exception as e:
             print(f"[AUDIT] Failed to log role change: {e}")
-
-    # Log activity (fire-and-forget, won't block or affect transaction)
-    log_user_updated(
-        tenant_id=current_user.tenant_id,
-        admin_user_id=current_user.id,
-        admin_email=current_user.email,
-        updated_user_id=str(user_id),
-        updated_user_email=user.get("email"),
-        changes=list(update_data.keys()),
-    )
 
     # Fetch updated permission_ids to include in response (like GET endpoint does)
     print(f"[UPDATE USER] Fetching updated permission_ids for response...")
@@ -3646,6 +3696,9 @@ async def deactivate_user_post(
     Deactivate a user (soft delete) - POST method for frontend compatibility.
     RBAC02: Ensures at least one Tenant Admin remains active.
     """
+    from app.utils.tz import tz_now
+    session_start = tz_now()
+
     if user_id == current_user.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -3670,21 +3723,22 @@ async def deactivate_user_post(
             }
         )
 
-    user_service = TenantUserService(db)
-
-    # Get user info before deactivation for audit
-    user_info = await user_service.get_user_by_id(user_id=user_id)
-
-    success = await user_service.delete_user(user_id=user_id)
-
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
-
-    # Log audit
     try:
+        user_service = TenantUserService(db)
+
+        # Get user info before deactivation for audit
+        user_info = await user_service.get_user_by_id(user_id=user_id)
+
+        success = await user_service.delete_user(user_id=user_id)
+
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User not found",
+            )
+
+        # Log audit
+        session_end = tz_now()
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -3693,35 +3747,80 @@ async def deactivate_user_post(
             entity_type="user",
             entity_id=user_id,
             details={
-                "target_user_email": user_info.get("email") if user_info else None,
-                "target_user_name": user_info.get("full_name") if user_info else None,
                 "target_user_role": user_info.get("role") if user_info else None,
                 "old_status": "active",
                 "new_status": "inactive",
-                "deactivated_by_id": str(current_user.id),
-                "deactivated_by_email": current_user.email,
-                "deactivated_by_name": current_user.name or current_user.email,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="USER_MANAGEMENT",
+            session_start_time=session_start,
+            session_end_time=session_end,
+            total_session_duration=int((session_end - session_start).total_seconds()),
+            error_origin="NONE",
+            error_code=None,
+            refund_flag="NO",
         )
-    except Exception:
-        pass
 
-    # Notify Admin API of user deactivation (async, don't block on failure)
-    try:
-        await notify_admin_api_user_deleted(
-            tenant_id=current_user.tenant_id,
-            user_id=str(user_id),
-            email=user_info.get("email") if user_info else "",
-            deleted_by=current_user.email,
-            reason="User deactivated by admin",
-        )
+        # Notify Admin API of user deactivation (async, don't block on failure)
+        try:
+            await notify_admin_api_user_deleted(
+                tenant_id=current_user.tenant_id,
+                user_id=str(user_id),
+                email=user_info.get("email") if user_info else "",
+                deleted_by=current_user.email,
+                reason="User deactivated by admin",
+            )
+        except Exception as e:
+            print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+
+        return {"message": "User deactivated successfully"}
+
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+        # AL08: Log system failure audit
+        try:
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                error_code = "SYSTEM_SERVER_ERROR"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-    return {"message": "User deactivated successfully"}
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_DEACTIVATE,
+                entity_type="user",
+                entity_id=user_id,
+                details={
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="USER_MANAGEMENT",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to deactivate user",
+        )
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -3736,6 +3835,9 @@ async def deactivate_user(
     Deactivate a user (soft delete) - DELETE method.
     RBAC02: Ensures at least one Tenant Admin remains active.
     """
+    from app.utils.tz import tz_now
+    session_start = tz_now()
+
     if user_id == current_user.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -3760,21 +3862,22 @@ async def deactivate_user(
             }
         )
 
-    user_service = TenantUserService(db)
-
-    # Get user info before deactivation for audit
-    user_info = await user_service.get_user_by_id(user_id=user_id)
-
-    success = await user_service.delete_user(user_id=user_id)
-
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
-
-    # Log audit
     try:
+        user_service = TenantUserService(db)
+
+        # Get user info before deactivation for audit
+        user_info = await user_service.get_user_by_id(user_id=user_id)
+
+        success = await user_service.delete_user(user_id=user_id)
+
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="User not found",
+            )
+
+        # Log audit
+        session_end = tz_now()
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -3783,33 +3886,78 @@ async def deactivate_user(
             entity_type="user",
             entity_id=user_id,
             details={
-                "target_user_email": user_info.get("email") if user_info else None,
-                "target_user_name": user_info.get("full_name") if user_info else None,
                 "target_user_role": user_info.get("role") if user_info else None,
                 "old_status": "active",
                 "new_status": "inactive",
-                "deactivated_by_id": str(current_user.id),
-                "deactivated_by_email": current_user.email,
-                "deactivated_by_name": current_user.name or current_user.email,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
+            module_type="USER_MANAGEMENT",
+            session_start_time=session_start,
+            session_end_time=session_end,
+            total_session_duration=int((session_end - session_start).total_seconds()),
+            error_origin="NONE",
+            error_code=None,
+            refund_flag="NO",
         )
-    except Exception:
-        pass
 
-    # Notify Admin API of user deactivation (async, don't block on failure)
-    try:
-        await notify_admin_api_user_deleted(
-            tenant_id=current_user.tenant_id,
-            user_id=str(user_id),
-            email=user_info.get("email") if user_info else "",
-            deleted_by=current_user.email,
-            reason="User deactivated by admin",
-        )
+        # Notify Admin API of user deactivation (async, don't block on failure)
+        try:
+            await notify_admin_api_user_deleted(
+                tenant_id=current_user.tenant_id,
+                user_id=str(user_id),
+                email=user_info.get("email") if user_info else "",
+                deleted_by=current_user.email,
+                reason="User deactivated by admin",
+            )
+        except Exception as e:
+            print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+        # AL08: Log system failure audit
+        try:
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+                error_code = "SYSTEM_SERVER_ERROR"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_DEACTIVATE,
+                entity_type="user",
+                entity_id=user_id,
+                details={
+                    "error_classification": error_code,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="USER_MANAGEMENT",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="YES",
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to deactivate user",
+        )
 
 
 @router.post("/{user_id}/activate")
@@ -3868,6 +4016,7 @@ async def activate_user(
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
+            actor_role=current_user.role,
         )
     except Exception:
         pass

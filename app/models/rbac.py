@@ -227,6 +227,9 @@ class PermissionCodes:
     ROLES_UPDATE = "roles:update"
     ROLES_DELETE = "roles:delete"
 
+    # Teams
+    TEAMS_VIEW = "teams:view"
+
 
 # Module definitions for frontend grouping
 PERMISSION_MODULES = {
@@ -254,4 +257,5 @@ PERMISSION_MODULES = {
     "security_settings": "Security Settings",
     "users": "Users",
     "roles": "Roles",
+    "teams": "Teams",
 }

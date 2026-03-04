@@ -23,6 +23,7 @@ PYTHON_TO_PG_ACTION_MAP = {
     "login": "LOGIN_SUCCESS",
     "logout": "LOGOUT",
     "login_failed": "LOGIN_FAILED",
+    "activate_login": "LOGIN_SUCCESS",
     "password_change": "PASSWORD_CHANGED",
     "password_reset": "PASSWORD_RESET_COMPLETED",
     "password_reset_requested": "PASSWORD_RESET_REQUESTED",
@@ -75,6 +76,7 @@ PYTHON_TO_PG_ACTION_MAP = {
     "scoring_submit": "RESOURCE_CREATED",
     "scoring_complete": "RESOURCE_UPDATED",
     "scoring_failed": "RESOURCE_UPDATED",
+    "bulk_score": "RESOURCE_CREATED",
     "duplicate_detected": "RESOURCE_VIEWED",
     "duplicate_resolved": "RESOURCE_UPDATED",
     "resume_upload_failed": "RESOURCE_CREATED",
@@ -257,6 +259,7 @@ ACTION_CATEGORY_MAP = {
     "assessment_complete": "data_access",
     "scoring_submit": "data_access",
     "scoring_complete": "data_access",
+    "bulk_score": "data_access",
     "ai_match_run": "data_access",
     # Settings & admin
     "settings_update": "system",
@@ -345,6 +348,127 @@ def get_category_for_action(action_value: str) -> str:
     return ACTION_CATEGORY_MAP.get(action_value, "system")
 
 
+# ─── AL01: Auto-derive module_type from action prefix ───────────────
+ACTION_MODULE_MAP = {
+    # Authentication
+    "login": "authentication", "logout": "authentication", "login_failed": "authentication",
+    "activate_login": "authentication",
+    "password_change": "authentication", "password_reset": "authentication",
+    "password_reset_requested": "authentication", "password_reset_otp_sent": "authentication",
+    "password_reset_otp_verified": "authentication", "password_reset_completed": "authentication",
+    "password_reset_failed": "authentication", "password_reset_rate_limited": "authentication",
+    # Signup
+    "tenant_signup": "signup", "tenant_signup_failed": "signup",
+    "signup_email_verification": "signup", "signup_email_verification_failed": "signup",
+    "signup_registration_completed": "signup", "signup_registration_failed": "signup",
+    "plan_selection": "signup", "plan_selection_failed": "signup",
+    "billing_cycle_selection": "signup",
+    # User management
+    "user_create": "user_management", "user_update": "user_management",
+    "user_delete": "user_management", "user_activate": "user_management",
+    "user_deactivate": "user_management", "user_invite": "user_management",
+    "user_role_change": "user_management",
+    # RBAC
+    "role_create": "rbac", "role_update": "rbac", "role_delete": "rbac",
+    "permission_update": "rbac",
+    "tenant_admin_assigned": "rbac", "tenant_admin_revoked": "rbac",
+    "tenant_admin_role_configured": "rbac", "last_admin_revoke_blocked": "rbac",
+    "billing_manager_assigned": "rbac", "billing_manager_revoked": "rbac",
+    "viewer_role_assigned": "rbac", "viewer_role_revoked": "rbac",
+    "standard_user_created": "rbac", "standard_user_role_assigned": "rbac",
+    "role_assignment_changed": "rbac",
+    # Feature flags & permissions
+    "feature_access_granted": "feature_management", "feature_access_revoked": "feature_management",
+    "feature_access_blocked_plan": "feature_management",
+    "feature_flag_assigned": "feature_management", "feature_flag_revoked": "feature_management",
+    "feature_flag_bulk_update": "feature_management",
+    "feature_flag_blocked_plan": "feature_management",
+    "feature_flags_viewed": "feature_management",
+    "dependency_auto_enabled": "feature_management", "dependency_revoke_blocked": "feature_management",
+    # JD
+    "jd_create": "job_management", "jd_update": "job_management",
+    "jd_delete": "job_management", "jd_publish": "job_management",
+    "jd_archive": "job_management",
+    "jd_create_failed": "job_management", "jd_publish_failed": "job_management",
+    # Resume
+    "resume_upload": "resume_management", "resume_bulk_uploaded": "resume_management",
+    "resume_update": "resume_management", "resume_delete": "resume_management",
+    "resume_version": "resume_management", "resume_move": "resume_management",
+    "resume_viewed": "resume_management", "resume_searched": "resume_management",
+    "resume_downloaded": "resume_management",
+    "resume_upload_failed": "resume_management", "resume_move_failed": "resume_management",
+    "resume_batch_retried": "resume_management", "resume_batch_cancelled": "resume_management",
+    "duplicate_detected": "resume_management", "duplicate_resolved": "resume_management",
+    # Embedding
+    "embedding_generated": "ai_processing", "embedding_failed": "ai_processing",
+    "embedding_updated": "ai_processing",
+    # Folder
+    "folder_create": "folder_management", "folder_update": "folder_management",
+    "folder_delete": "folder_management",
+    "folder_create_failed": "folder_management", "folder_update_failed": "folder_management",
+    "folder_delete_failed": "folder_management",
+    # Scoring
+    "scoring_submit": "resume_scoring", "scoring_complete": "resume_scoring",
+    "scoring_failed": "resume_scoring", "bulk_score": "resume_scoring",
+    # AI Match
+    "ai_match_run": "ai_talent_match", "ai_match_failed": "ai_talent_match",
+    # Assessment
+    "assessment_create": "assessment", "assessment_update": "assessment",
+    "assessment_delete": "assessment", "assessment_publish": "assessment",
+    "assessment_invite": "assessment", "assessment_start": "assessment",
+    "assessment_exit": "assessment", "assessment_complete": "assessment",
+    "assessment_error": "assessment",
+    # AI Interview
+    "ai_interview_create": "ai_interview", "ai_interview_update": "ai_interview",
+    "ai_interview_delete": "ai_interview", "ai_interview_publish": "ai_interview",
+    "ai_interview_archive": "ai_interview", "ai_interview_unarchive": "ai_interview",
+    "ai_interview_clone": "ai_interview", "ai_interview_invite": "ai_interview",
+    "ai_interview_start": "ai_interview", "ai_interview_complete": "ai_interview",
+    "ai_interview_exit": "ai_interview", "ai_interview_error": "ai_interview",
+    # Subscription & billing
+    "subscription_upgrade": "billing", "subscription_downgrade": "billing",
+    "subscription_cancel": "billing", "subscription_activation": "billing",
+    "subscription_activation_failed": "billing",
+    "payment_order_created": "billing", "payment_confirmed": "billing",
+    "payment_failed": "billing", "payment_processing_error": "billing",
+    "payment_refunded": "billing", "payment_method_add": "billing",
+    "payment_method_remove": "billing",
+    # Addon & usage
+    "addon_purchase": "billing", "addon_purchase_failed": "billing",
+    "addon_approve": "billing", "addon_reject": "billing",
+    "seats_purchase": "billing", "seats_purchase_failed": "billing",
+    "usage_recorded": "usage_tracking", "usage_recording_failed": "usage_tracking",
+    "unit_consume": "usage_tracking", "invoice_generated": "billing",
+    "quota_exhausted": "usage_tracking",
+    # Tenant lifecycle
+    "tenant_created": "tenant_lifecycle", "tenant_activated": "tenant_lifecycle",
+    "tenant_suspended": "tenant_lifecycle", "tenant_unsuspended": "tenant_lifecycle",
+    "tenant_expired": "tenant_lifecycle", "tenant_reactivated": "tenant_lifecycle",
+    "tenant_deleted": "tenant_lifecycle",
+    "plan_expired": "tenant_lifecycle", "plan_renewed": "tenant_lifecycle",
+    "plan_upgrade": "tenant_lifecycle", "plan_downgrade": "tenant_lifecycle",
+    # Access blocked
+    "access_blocked_suspended": "access_control", "access_blocked_expired": "access_control",
+    "access_blocked_inactive": "access_control",
+    "action_blocked_read_only": "access_control", "upload_blocked_read_only": "access_control",
+    # Settings
+    "settings_update": "settings", "company_settings_update": "settings",
+    # Teams
+    "team_created": "team_management", "team_updated": "team_management",
+    "team_deleted": "team_management", "team_members_added": "team_management",
+    "team_member_removed": "team_management",
+    # Export
+    "export_excel": "reports_export", "export_pdf": "reports_export", "export_csv": "reports_export",
+    # Generic
+    "view": "general", "search": "general",
+}
+
+
+def get_module_for_action(action_value: str) -> str:
+    """Auto-derive module_type from action. Defaults to 'general'."""
+    return ACTION_MODULE_MAP.get(action_value, "general")
+
+
 class AuditService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -362,6 +486,16 @@ class AuditService:
         units_consumed: int = 0,
         unit_type: Optional[str] = None,
         auto_commit: bool = True,
+        # AL01 AC2 fields
+        actor_role: Optional[str] = None,
+        module_type: Optional[str] = None,
+        session_start_time: Optional[datetime] = None,
+        interruption_time: Optional[datetime] = None,
+        session_end_time: Optional[datetime] = None,
+        total_session_duration: Optional[int] = None,
+        error_origin: Optional[str] = "NONE",
+        error_code: Optional[str] = None,
+        refund_flag: Optional[str] = "NO",
     ) -> AuditLog:
         """
         Log an audit action using raw SQL for schema isolation compatibility.
@@ -393,14 +527,21 @@ class AuditService:
         audit_id = uuid_module.uuid4()
         details_json = json.dumps(details or {})
 
-        # Get action value - ensure lowercase for lookup
+        # Get action value as lowercase string (all audit_logs.action columns are now varchar)
         action_str = action.value if hasattr(action, 'value') else str(action)
-        action_str = action_str.lower()  # Ensure lowercase for lookup
+        action_str = action_str.lower()
 
-        # Convert to PostgreSQL enum value (uppercase format used in landlord DB)
-        pg_action = get_pg_action(action_str)
+        # AL01: Auto-derive module_type from action if not provided
+        if not module_type:
+            module_type = get_module_for_action(action_str)
 
-        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str} -> pg_action={pg_action}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+        # AL01: Auto-derive error_origin for failure actions when not explicitly set
+        if error_origin == "NONE" and any(
+            suffix in action_str for suffix in ("_failed", "_error", "_blocked", "_denied", "_exhausted")
+        ):
+            error_origin = "SYSTEM"
+
+        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
 
         # Skip audit logging if no tenant_id - can't track audit without knowing the tenant
         if tenant_id is None:
@@ -421,7 +562,10 @@ class AuditService:
         sql = _text("""
             INSERT INTO audit_logs (
                 id, tenant_id, user_id, action, entity_type, entity_id,
-                details, ip_address, user_agent, units_consumed, unit_type, category, created_at
+                details, ip_address, user_agent, units_consumed, unit_type, category,
+                actor_role, module_type, session_start_time, interruption_time,
+                session_end_time, total_session_duration, error_origin, error_code,
+                refund_flag, created_at
             ) VALUES (
                 CAST(:audit_id AS uuid),
                 CAST(:tenant_id AS uuid),
@@ -435,6 +579,15 @@ class AuditService:
                 :units_consumed,
                 :unit_type,
                 :category,
+                :actor_role,
+                :module_type,
+                :session_start_time,
+                :interruption_time,
+                :session_end_time,
+                :total_session_duration,
+                :error_origin,
+                :error_code,
+                :refund_flag,
                 CURRENT_TIMESTAMP
             )
         """)
@@ -451,6 +604,15 @@ class AuditService:
             "units_consumed": units_consumed or 0,
             "unit_type": unit_type,
             "category": category,
+            "actor_role": actor_role,
+            "module_type": module_type,
+            "session_start_time": session_start_time,
+            "interruption_time": interruption_time,
+            "session_end_time": session_end_time,
+            "total_session_duration": total_session_duration,
+            "error_origin": error_origin or "NONE",
+            "error_code": error_code,
+            "refund_flag": refund_flag or "NO",
         }
 
         max_retries = 3
@@ -501,6 +663,15 @@ class AuditService:
             user_agent=user_agent,
             units_consumed=units_consumed,
             unit_type=unit_type,
+            actor_role=actor_role,
+            module_type=module_type,
+            session_start_time=session_start_time,
+            interruption_time=interruption_time,
+            session_end_time=session_end_time,
+            total_session_duration=total_session_duration,
+            error_origin=error_origin or "NONE",
+            error_code=error_code,
+            refund_flag=refund_flag or "NO",
         )
 
         logger.info(f"Audit: {action_str} by user {user_id} on {entity_type}/{entity_id}")
@@ -614,12 +785,17 @@ class AuditService:
         """))
         has_ucl_table = ucl_check.scalar()
 
+        # AL01 AC2 columns to include in SELECT
+        ac2_cols = """,
+                       a.actor_role, a.module_type, a.session_start_time, a.interruption_time,
+                       a.session_end_time, a.total_session_duration, a.error_origin, a.error_code, a.refund_flag"""
+
         if has_ucl_table:
             # Join with unit_consumption_logs to get balance_before, balance_after, status
             query_sql = f"""
                 SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
                        a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
-                       c.status as consumption_status, c.balance_before, c.balance_after
+                       c.status as consumption_status, c.balance_before, c.balance_after{ac2_cols}
                 FROM audit_logs a
                 LEFT JOIN unit_consumption_logs c ON c.audit_log_id = a.id
                 WHERE {where_clause}
@@ -634,7 +810,7 @@ class AuditService:
             query_sql_simple = f"""
                 SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
                        a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
-                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after
+                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after{ac2_cols}
                 FROM audit_logs a
                 WHERE {where_clause}
                 ORDER BY a.created_at DESC
@@ -692,6 +868,16 @@ class AuditService:
                 "consumption_status": log.consumption_status if hasattr(log, 'consumption_status') else None,
                 "balance_before": float(log.balance_before) if hasattr(log, 'balance_before') and log.balance_before is not None else None,
                 "balance_after": float(log.balance_after) if hasattr(log, 'balance_after') and log.balance_after is not None else None,
+                # AL01 AC2 fields
+                "actor_role": getattr(log, 'actor_role', None),
+                "module_type": getattr(log, 'module_type', None),
+                "session_start_time": log.session_start_time.isoformat() if getattr(log, 'session_start_time', None) else None,
+                "interruption_time": log.interruption_time.isoformat() if getattr(log, 'interruption_time', None) else None,
+                "session_end_time": log.session_end_time.isoformat() if getattr(log, 'session_end_time', None) else None,
+                "total_session_duration": getattr(log, 'total_session_duration', None),
+                "error_origin": getattr(log, 'error_origin', 'NONE'),
+                "error_code": getattr(log, 'error_code', None),
+                "refund_flag": getattr(log, 'refund_flag', 'NO'),
                 "created_at": log.created_at.isoformat() if log.created_at else None,
             })
 
@@ -879,6 +1065,7 @@ class AuditService:
             AuditAction.SCORING_SUBMIT: "Scoring submitted",
             AuditAction.SCORING_COMPLETE: "Scoring completed",
             AuditAction.SCORING_FAILED: "Scoring failed",
+            AuditAction.BULK_SCORE: "Bulk resume scoring",
             AuditAction.RESUME_UPLOAD_FAILED: "Resume upload failed",
             AuditAction.QUOTA_EXHAUSTED: "Quota exhausted",
             AuditAction.AI_MATCH_RUN: "AI matching executed",
@@ -919,6 +1106,7 @@ class AuditService:
             "login": "User logged in",
             "logout": "User logged out",
             "login_failed": "Login attempt failed",
+            "activate_login": "Account activated and logged in",
             "password_change": "Password changed",
             "password_reset": "Password reset",
             "user_create": "User created",
@@ -949,6 +1137,7 @@ class AuditService:
             "scoring_submit": "Scoring submitted",
             "scoring_complete": "Scoring completed",
             "scoring_failed": "Scoring failed",
+            "bulk_score": "Bulk resume scoring",
             "resume_upload_failed": "Resume upload failed",
             "quota_exhausted": "Quota exhausted",
             "ai_match_run": "AI matching executed",
@@ -995,6 +1184,16 @@ async def log_audit(
     units_consumed: int = 0,
     unit_type: Optional[str] = None,
     auto_commit: bool = False,
+    # AL01 AC2 fields
+    actor_role: Optional[str] = None,
+    module_type: Optional[str] = None,
+    session_start_time: Optional[datetime] = None,
+    interruption_time: Optional[datetime] = None,
+    session_end_time: Optional[datetime] = None,
+    total_session_duration: Optional[int] = None,
+    error_origin: Optional[str] = "NONE",
+    error_code: Optional[str] = None,
+    refund_flag: Optional[str] = "NO",
 ) -> AuditLog:
     """
     Convenience function to log an audit action.
@@ -1017,4 +1216,13 @@ async def log_audit(
         units_consumed=units_consumed,
         unit_type=unit_type,
         auto_commit=auto_commit,
+        actor_role=actor_role,
+        module_type=module_type,
+        session_start_time=session_start_time,
+        interruption_time=interruption_time,
+        session_end_time=session_end_time,
+        total_session_duration=total_session_duration,
+        error_origin=error_origin,
+        error_code=error_code,
+        refund_flag=refund_flag,
     )
