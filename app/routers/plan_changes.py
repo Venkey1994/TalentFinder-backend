@@ -87,7 +87,7 @@ async def get_pending_changes(
     try:
         headers = {}
         if settings.ADMIN_API_KEY:
-            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+            headers["Authorization"] = f"Bearer {settings.ADMIN_API_KEY}"
 
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/pending?tenant_id={current_user.tenant_id}"
@@ -126,7 +126,7 @@ async def get_change_details(
     try:
         headers = {}
         if settings.ADMIN_API_KEY:
-            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+            headers["Authorization"] = f"Bearer {settings.ADMIN_API_KEY}"
 
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}"
@@ -167,7 +167,7 @@ async def accept_plan_change(
     try:
         headers = {}
         if settings.ADMIN_API_KEY:
-            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+            headers["Authorization"] = f"Bearer {settings.ADMIN_API_KEY}"
 
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}/accept"
@@ -228,7 +228,7 @@ async def reject_plan_change(
     try:
         headers = {}
         if settings.ADMIN_API_KEY:
-            headers["X-Internal-API-Key"] = settings.ADMIN_API_KEY
+            headers["Authorization"] = f"Bearer {settings.ADMIN_API_KEY}"
 
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/plan-changes/{notification_id}/reject"

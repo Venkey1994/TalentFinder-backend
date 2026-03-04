@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from app.utils.tz import tz_now
 from typing_extensions import Annotated
 
-from app.database import get_db
+from app.database import get_db, AsyncSessionLocal
 from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
@@ -959,14 +959,16 @@ async def get_current_user_info(
     tenant_subdomain = None
 
     try:
-        result = await db.execute(
-            text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
-                FROM tenants WHERE id = :tenant_id
-            """),
-            {"tenant_id": current_user.tenant_id}
-        )
-        row = result.fetchone()
+        # Use a fresh session to avoid sharing connection state with get_current_user's session
+        async with AsyncSessionLocal() as fresh_db:
+            result = await fresh_db.execute(
+                text("""
+                    SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
         if row:
             plan_id = row[0]
             is_trial = plan_id == 1 if plan_id else True
