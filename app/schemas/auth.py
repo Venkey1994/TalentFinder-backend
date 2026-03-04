@@ -32,6 +32,7 @@ class LoginError(BaseModel):
     code: LoginErrorCode
     message: str
     tenants: Optional[list[TenantOption]] = None  # Available tenants if MULTIPLE_TENANTS error
+    tenant_id: Optional[str] = None  # Set when tenant is resolved, used for audit logging
 
 
 class LoginRequest(BaseModel):

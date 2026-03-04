@@ -430,34 +430,46 @@ async def login(
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):
-        # Log failed login attempt
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=None,  # Unknown at this point
-                user_id=None,
-                action=AuditAction.LOGIN_FAILED,
-                entity_type="user",
-                details={
-                    "reason": result.code.value,
-                    "error_message": result.message
-                },
-                ip_address=get_client_ip(req),
-                user_agent=req.headers.get("user-agent"),
-                actor_role="anonymous",
-                error_origin="TENANT",
-                error_code=result.code.value,
-            )
-        except Exception:
-            pass  # Don't fail login on audit error
-
-        # Log failed login to control plane (fire-and-forget)
-        log_login_failed(
-            email=request.email,
-            reason=result.code.value,
-            error_message=result.message,
-            ip_address=get_client_ip(req),
-        )
+        # Log failed login to the tenant's audit log when tenant is known
+        if result.tenant_id:
+            try:
+                from sqlalchemy import text
+                tenant_cfg = await db.execute(
+                    text("""
+                        SELECT database_name, schema_name, database_host, database_port, isolation_type
+                        FROM tenants WHERE id = :tenant_id
+                    """),
+                    {"tenant_id": result.tenant_id},
+                )
+                tenant_row = tenant_cfg.fetchone()
+                if tenant_row and tenant_row.database_name:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=tenant_row.database_name,
+                        schema_name=tenant_row.schema_name,
+                        database_host=tenant_row.database_host,
+                        database_port=tenant_row.database_port,
+                        isolation_type=tenant_row.isolation_type or "DATABASE",
+                    ) as tenant_db:
+                        await log_audit(
+                            db=tenant_db,
+                            tenant_id=result.tenant_id,
+                            user_id=None,
+                            action=AuditAction.LOGIN_FAILED,
+                            entity_type="user",
+                            details={
+                                "reason": result.code.value,
+                                "error_message": result.message,
+                                "email": request.email,
+                            },
+                            ip_address=get_client_ip(req),
+                            user_agent=req.headers.get("user-agent"),
+                            actor_role="anonymous",
+                            error_origin="TENANT",
+                            error_code=result.code.value,
+                            auto_commit=True,
+                        )
+            except Exception:
+                pass  # Don't fail login on audit error
 
         # Always show a generic error — never expose org-specific details
         raise HTTPException(
