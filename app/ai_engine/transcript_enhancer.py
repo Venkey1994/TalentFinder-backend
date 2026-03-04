@@ -1,77 +1,16 @@
 """
-Transcript Enhancer — Two-layer ASR correction system.
+Transcript Enhancer — LLM-based ASR correction.
 
-Layer 1: Fast regex corrections for the most common ASR misrecognitions.
-         Zero latency, runs synchronously.
+Uses GPT-4o-mini to contextually fix technical terms, proper nouns,
+abbreviations, and domain-specific jargon misrecognized by ASR.
 
-Layer 2: LLM-based enhancement (GPT-4o-mini) for contextual correction of
-         technical terms, proper nouns, abbreviations, and domain-specific
-         jargon that regex can't catch.
-         Adds ~300-500ms latency but catches everything.
-
-Pipeline: ASR → Regex (Layer 1) → LLM (Layer 2) → Interviewer LLM
+Pipeline: ASR → LLM Enhancement → Interviewer LLM
 """
 
 import asyncio
-import re
-from typing import List, Tuple
 
 from openai import AsyncOpenAI
 from app.config import settings
-
-# ═══════════════════════════════════════════════════════════════════════
-# LAYER 1: Regex-based fast corrections (zero latency)
-# ═══════════════════════════════════════════════════════════════════════
-
-_TECH_CORRECTIONS: List[Tuple[str, str]] = [
-    # ── .NET family ──
-    (r'\bbb\s*\.?\s*net\b', 'VB.NET'),
-    (r'\bvv\s*\.?\s*net\b', 'VB.NET'),
-    (r'\bvb\s+net\b', 'VB.NET'),
-    (r'\bv\s*b\s*\.?\s*net\b', 'VB.NET'),
-    (r'\bdot\s*net\b', '.NET'),
-    (r'\bASP\s+net\b', 'ASP.NET'),
-    (r'\basp\s*\.?\s*net\b', 'ASP.NET'),
-
-    # ── C-family ──
-    (r'\bc\s+hash\b', 'C#'),
-    (r'\bc\s+sharp\b', 'C#'),
-    (r'\bsee\s+sharp\b', 'C#'),
-    (r'\bsee\s+hash\b', 'C#'),
-    (r'\bc\s+plus\s+plus\b', 'C++'),
-    (r'\bsee\s+plus\s+plus\b', 'C++'),
-
-    # ── JavaScript ecosystem ──
-    (r'\bjay\s*query\b', 'jQuery'),
-    (r'\bj\s+query\b', 'jQuery'),
-    (r'\bjay\s+script\b', 'JavaScript'),
-    (r'\btype\s+script\b', 'TypeScript'),
-    (r'\bnode\s*\.?\s*j\s*s\b', 'Node.js'),
-    (r'\bnext\s*\.?\s*j\s*s\b', 'Next.js'),
-    (r'\breact\s*\.?\s*j\s*s\b', 'React.js'),
-
-    # ── Common spaced-out acronyms ──
-    (r'\ba\s+p\s+i\b', 'API'),
-    (r'\ba\s+w\s+s\b', 'AWS'),
-    (r'\bs\s+q\s+l\b', 'SQL'),
-]
-
-_COMPILED_CORRECTIONS = [
-    (re.compile(p, re.IGNORECASE), r) for p, r in _TECH_CORRECTIONS
-]
-
-
-def _regex_enhance(text: str) -> str:
-    """Layer 1: Apply fast regex corrections."""
-    result = text
-    for pattern, replacement in _COMPILED_CORRECTIONS:
-        result = pattern.sub(replacement, result)
-    return result
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# LAYER 2: LLM-based contextual enhancement (GPT-4o-mini)
-# ═══════════════════════════════════════════════════════════════════════
 
 _LLM_SYSTEM_PROMPT = """You are a speech-to-text post-processor for technical interviews. Your ONLY job is to fix ASR (Automatic Speech Recognition) errors in the transcript.
 
@@ -113,8 +52,14 @@ def _get_client() -> AsyncOpenAI:
     return _client
 
 
-async def _llm_enhance(text: str) -> str:
-    """Layer 2: Use GPT-4o-mini to contextually fix ASR errors."""
+async def enhance_transcript(text: str) -> str:
+    """Enhance ASR transcript using LLM contextual correction.
+
+    Returns corrected text. If enhancement fails, returns original.
+    """
+    if not text or not text.strip():
+        return text
+
     try:
         client = _get_client()
         response = await asyncio.wait_for(
@@ -133,34 +78,14 @@ async def _llm_enhance(text: str) -> str:
         # Safety: if LLM returns empty or something wildly different length, use original
         if not result or len(result) > len(text) * 2:
             return text
+
+        if result != text:
+            print(f"[Enhancer] {text[:80]} → {result[:80]}")
+
         return result
     except asyncio.TimeoutError:
-        print("[Enhancer] LLM enhancement timed out (3s) — using regex-only result")
+        print("[Enhancer] LLM enhancement timed out (3s) — using original")
         return text
     except Exception as e:
-        print(f"[Enhancer] LLM enhancement failed: {e} — using regex-only result")
+        print(f"[Enhancer] LLM enhancement failed: {e} — using original")
         return text
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# PUBLIC API
-# ═══════════════════════════════════════════════════════════════════════
-
-async def enhance_transcript(text: str) -> str:
-    """Enhance ASR transcript: regex corrections → LLM contextual fix.
-
-    Returns corrected text. If all enhancements fail, returns original.
-    """
-    if not text or not text.strip():
-        return text
-
-    # Layer 1: Fast regex
-    result = _regex_enhance(text)
-
-    # Layer 2: LLM contextual fix
-    result = await _llm_enhance(result)
-
-    if result != text:
-        print(f"[Enhancer] {text[:80]} → {result[:80]}")
-
-    return result
