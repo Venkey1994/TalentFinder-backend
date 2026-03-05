@@ -10,6 +10,11 @@ from fastapi import WebSocket
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
 from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message
+from app.services.ai_usage_helpers import (
+    track_interview_asr, track_interview_tts, track_interview_llm,
+)
+from app.services.ai_usage_tracker import get_tracker
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,11 @@ class MessageHandler:
         self.llm = llm
         self.tts = tts
         self.system_prompt = system_prompt
+
+        # Propagate session context to LLM agent for usage tracking
+        if hasattr(llm, 'session_id'):
+            llm.session_id = session.session_id
+            llm.tenant_id = session.tenant_id
 
         # Pipeline queues
         self.audio_queue: asyncio.Queue = asyncio.Queue()
@@ -158,6 +168,12 @@ class MessageHandler:
         elapsed = time.time() - start
         print(f"[TTS] {chunk_count} chunks ({total_bytes} bytes) in {elapsed:.2f}s")
 
+        # Track TTS usage
+        track_interview_tts(
+            self.session.session_id, self.session.tenant_id,
+            settings.AI_TTS_MODEL, text,
+        )
+
         await self.send_json({"type": "audio_end"})
         self.session.is_ai_speaking = False
         await self.send_json({"type": "speaking_ended"})
@@ -183,6 +199,13 @@ class MessageHandler:
 
         if not greeting_text.strip():
             return
+
+        # Track LLM greeting usage
+        _llm_model = settings.AI_LLM_MODEL_GROQ if settings.AI_LLM_PROVIDER == "groq" else settings.AI_LLM_MODEL_OPENAI
+        track_interview_llm(
+            self.session.session_id, self.session.tenant_id,
+            _llm_model, self.system_prompt, greeting_text,
+        )
 
         # Send greeting text BEFORE speaking so the frontend can set up display state
         # BEFORE audio_end fires. If sent after audio_end the greeting handler resets
@@ -286,6 +309,8 @@ class MessageHandler:
             if chunk is None:
                 print(f"[ASR] End of speech, total audio: {len(all_audio)} bytes")
                 if all_audio:
+                    # Estimate audio duration for usage tracking
+                    _asr_duration_secs = len(all_audio) / (settings.AI_ASR_SAMPLE_RATE * 2)  # 16-bit PCM = 2 bytes/sample
                     async for result in self.asr.transcribe_final(bytes(all_audio)):
                         print(f"[ASR] FINAL: {result.text}")
                         await self.send_json({
@@ -297,6 +322,11 @@ class MessageHandler:
                             "text": result.text,
                             "is_final": True,
                         })
+                    # Track ASR usage
+                    track_interview_asr(
+                        self.session.session_id, self.session.tenant_id,
+                        settings.AI_ASR_MODEL or "whisper-1", _asr_duration_secs,
+                    )
                 await self.transcript_queue.put({"done": True})
                 break
 
@@ -404,6 +434,13 @@ class MessageHandler:
 
         if full_response.strip():
             self.session.add_assistant_message(full_response)
+
+            # Track LLM response usage
+            _llm_model = settings.AI_LLM_MODEL_GROQ if settings.AI_LLM_PROVIDER == "groq" else settings.AI_LLM_MODEL_OPENAI
+            track_interview_llm(
+                self.session.session_id, self.session.tenant_id,
+                _llm_model, final_transcript, full_response,
+            )
 
         # Put the COMPLETE text as one item — TTS makes a single API call
         await self.llm_queue.put(full_response if full_response.strip() else None)
@@ -705,6 +742,11 @@ class MessageHandler:
 
             print(f"[Save] Done: score={avg_score}, evals={len(evaluations)}, rounds={len(round_scores)}")
 
+            # Flush buffered AI usage records for this interview session
+            tracker = get_tracker()
+            if tracker:
+                await tracker.flush_interview_session(session.session_id)
+
         except Exception as e:
             print(f"[Save] Error: {e}")
             import traceback
@@ -838,6 +880,11 @@ class MessageHandler:
                     # Interview already completed — just commit the transcript
                     await db.commit()
                     logger.debug("[Disconnect] Interview already completed")
+
+            # Flush buffered AI usage records for this interview session
+            tracker = get_tracker()
+            if tracker:
+                await tracker.flush_interview_session(session.session_id)
 
             print(
                 f"[Disconnect] Partial data saved: {len(transcript)} messages, "

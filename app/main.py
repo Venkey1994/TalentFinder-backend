@@ -72,6 +72,7 @@ from app.routers import (
     terms,
     plan_changes,
     external_audits,
+    ai_usage,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -339,6 +340,22 @@ async def lifespan(app: FastAPI):
             print("[STARTUP] Step 5.5: AI Interview disabled (AI_INTERVIEW_ENABLED=false)")
             app.state.ai_pipeline = None
 
+        # Step 5.6: Initialize AI Usage Tracker
+        if settings.AI_USAGE_TRACKING_ENABLED and settings.ADMIN_API_URL:
+            print("[STARTUP] Step 5.6: Initializing AI Usage Tracker...")
+            try:
+                from app.services.ai_usage_tracker import AIUsageTracker
+                tracker = AIUsageTracker(settings.ADMIN_API_URL)
+                await tracker.initialize()
+                app.state.ai_usage_tracker = tracker
+                print("[STARTUP] Step 5.6 complete: AI Usage Tracker ready")
+            except Exception as e:
+                print(f"[STARTUP] Warning: AI Usage Tracker failed to initialize: {e}")
+                app.state.ai_usage_tracker = None
+        else:
+            print("[STARTUP] Step 5.6: AI Usage Tracking disabled")
+            app.state.ai_usage_tracker = None
+
         # Step 6: Start email bounce monitor background task
         print("[STARTUP] Step 6: Starting email bounce monitor...")
         try:
@@ -357,6 +374,10 @@ async def lifespan(app: FastAPI):
         # Shutdown bounce monitor
         if hasattr(app.state, 'bounce_task') and app.state.bounce_task:
             app.state.bounce_task.cancel()
+
+        # Shutdown AI Usage Tracker
+        if hasattr(app.state, 'ai_usage_tracker') and app.state.ai_usage_tracker:
+            await app.state.ai_usage_tracker.shutdown()
 
         # Shutdown AI Interview Pipeline
         if hasattr(app.state, 'ai_pipeline') and app.state.ai_pipeline:
@@ -583,6 +604,7 @@ app.include_router(ai_interview.router,            prefix="/api/v1/ai-interview"
 app.include_router(candidate_ai_interview.router,  prefix="/api/v1/candidate",              tags=["Candidate AI Interview (Public)"])
 app.include_router(ai_interview_ws.router,         prefix="/api/v1",                        tags=["AI Interview WebSocket"])
 app.include_router(external_audits.router, prefix="/api/v1/external/audits", tags=["External Audits (Control Plane)"])
+app.include_router(ai_usage.router, prefix="/api/v1/ai-usage", tags=["AI Usage Tracking"])
 
 
 # ---------------------------

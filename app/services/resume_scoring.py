@@ -103,6 +103,9 @@ class ScoringService:
         print(f"[RESUME-SCORING] JD Mandatory flags from DB - experience: {exp_mandatory}, education: {edu_mandatory}, industry: {ind_mandatory}, location: {loc_mandatory}")
         print(f"[RESUME-SCORING] JD raw attributes - experience_mandatory: {getattr(jd, 'experience_mandatory', 'NOT_FOUND')}, education_mandatory: {getattr(jd, 'education_mandatory', 'NOT_FOUND')}, industry_mandatory: {getattr(jd, 'industry_mandatory', 'NOT_FOUND')}, location_mandatory: {getattr(jd, 'location_mandatory', 'NOT_FOUND')}")
 
+        # Pass tenant_id for AI usage tracking
+        odoo_scoring_service.tenant_id = str(tenant_id) if tenant_id else None
+
         score_result = await odoo_scoring_service.score_resume_odoo_style(
             resume_text=resume.extracted_text or "",
             jd_title=jd.title or "",

@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime
 from app.utils.tz import tz_now
 
@@ -74,6 +75,8 @@ from app.models.job_description import JobDescription
 from app.models.resume import Resume
 from app.models.audit import AuditAction
 from app.config import settings
+from app.services.ai_usage_helpers import track_openai_chat_sync, track_error_sync
+from app.services.ai_usage_tracker import AIModule
 
 # Local sentence-transformer models for embeddings
 try:
@@ -188,6 +191,7 @@ class AITalentMatchService:
         self.openai_api_key = getattr(settings, 'OPENAI_API_KEY', None)
         self.openai_client = None
         self.openai_model = "gpt-4o-mini"  # For optional AI summary only
+        self.tenant_id = None
 
         if OPENAI_AVAILABLE and self.openai_api_key:
             try:
@@ -258,6 +262,7 @@ Only return the structured format above. No explanations."""
                 {"role": "user", "content": jd_text}
             ]
 
+            _start = time.time()
             response = self.openai_client.chat.completions.create(
                 model=self.openai_model,
                 messages=messages,
@@ -266,6 +271,8 @@ Only return the structured format above. No explanations."""
             )
 
             result = response.choices[0].message.content
+            if self.tenant_id:
+                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000))
             log_match(f"JD Boolean string generated: {result[:200]}...")
             return result
 
@@ -593,6 +600,7 @@ Return ONLY valid JSON array:
 Include ALL candidates. Return valid JSON only."""
 
         try:
+            _start = time.time()
             response = self.openai_client.chat.completions.create(
                 model=self.openai_model,
                 messages=[
@@ -603,6 +611,8 @@ Include ALL candidates. Return valid JSON only."""
                 max_tokens=4000,
             )
             response_text = response.choices[0].message.content
+            if self.tenant_id:
+                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000))
 
             print(f"[AI-MATCH DEBUG] Raw AI response: {response_text[:500]}...")
 

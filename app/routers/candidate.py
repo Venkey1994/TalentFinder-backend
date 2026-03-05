@@ -733,6 +733,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights_agent.tenant_id = str(current_user.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt.id),
@@ -3976,6 +3977,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights_agent.tenant_id = str(current_user.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),

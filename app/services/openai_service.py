@@ -3,10 +3,14 @@ OpenAI Service for AI-powered features
 """
 import json
 import re
+import time
+import asyncio
 from typing import Optional, List, Dict, Any
 from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
 from app.utils.location_validation import validate_locations_list
+from app.services.ai_usage_helpers import track_openai_chat, track_streaming, track_error
+from app.services.ai_usage_tracker import AIModule
 
 
 class OpenAIQuotaError(Exception):
@@ -45,6 +49,7 @@ class OpenAIService:
         department: Optional[str] = None,
         level: Optional[str] = None,
         requirements: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate a job description using GPT"""
         if not self.is_available():
@@ -73,6 +78,7 @@ Please provide the output in the following JSON format:
     "benefits": ["benefit1", "benefit2", ...]
 }}"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -84,8 +90,12 @@ Please provide the output in the following JSON format:
                 temperature=0.7,
             )
             result = json.loads(response.choices[0].message.content)
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             return result
         except RateLimitError as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI quota/rate limit error: {e}")
             raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
         except AuthenticationError as e:
@@ -95,13 +105,15 @@ Please provide the output in the following JSON format:
             safe_print(f"OpenAI connection error: {e}")
             raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error: {e}")
             error_str = str(e).lower()
             if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
                 raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
-    async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
+    async def generate_jd_from_prompt(self, prompt: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """Generate a complete JD from a free-form prompt"""
         if not self.is_available():
             raise Exception("AI service is not configured. Please check OpenAI API key.")
@@ -379,6 +391,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **DO NOT include automation tools:** Selenium, Cypress, Playwright, Appium are NOT languages - do not add them
    - **Return empty array if only automation tools are mentioned without actual programming languages**"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -393,6 +406,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 frequency_penalty=0,
                 presence_penalty=0
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             result = json.loads(response.choices[0].message.content)
 
             # === LOCATION VALIDATION ===
@@ -520,6 +535,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
             return result
         except RateLimitError as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI quota/rate limit error: {e}")
             raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
         except AuthenticationError as e:
@@ -529,13 +546,15 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             safe_print(f"OpenAI connection error: {e}")
             raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error: {e}")
             error_str = str(e).lower()
             if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
                 raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
-    async def generate_jd_from_prompt_stream(self, prompt: str):
+    async def generate_jd_from_prompt_stream(self, prompt: str, tenant_id: Optional[str] = None):
         """
         Stream JD generation token by token using OpenAI's streaming API.
         Yields text chunks as they arrive from OpenAI.
@@ -826,6 +845,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **DO NOT include automation tools:** Selenium, Cypress, Playwright, Appium are NOT languages - do not add them
    - **Return empty array if only automation tools are mentioned without actual programming languages**"""
 
+        _start = time.time()
+        _output_chars = 0
         try:
             # Enable streaming with stream=True parameter
             stream = await self.async_client.chat.completions.create(
@@ -840,17 +861,30 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0,
-                stream=True  # Enable streaming
+                stream=True,  # Enable streaming
+                stream_options={"include_usage": True},
             )
 
             # Stream chunks as they arrive
+            _usage = None
             async for chunk in stream:
+                if hasattr(chunk, "usage") and chunk.usage:
+                    _usage = chunk
                 if chunk.choices and len(chunk.choices) > 0:
                     delta = chunk.choices[0].delta
                     if delta.content:
+                        _output_chars += len(delta.content)
                         yield delta.content
 
+            if tenant_id:
+                if _usage and _usage.usage:
+                    asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, _usage, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
+                else:
+                    asyncio.create_task(track_streaming(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, user_prompt, "x" * _output_chars, int((time.time() - _start) * 1000)))
+
         except RateLimitError as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI quota/rate limit error: {e}")
             raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
         except AuthenticationError as e:
@@ -860,13 +894,15 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             safe_print(f"OpenAI connection error: {e}")
             raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI streaming error: {e}")
             error_str = str(e).lower()
             if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
                 raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
-    async def generate_jd_description_stream_only(self, prompt: str):
+    async def generate_jd_description_stream_only(self, prompt: str, tenant_id: Optional[str] = None):
         """
         Stream ONLY the JD description as plain markdown (not JSON).
         This allows true progressive display like ChatGPT.
@@ -1045,6 +1081,8 @@ IMPORTANT INSTRUCTIONS:
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**"""
 
+        _start = time.time()
+        _output_chars = 0
         try:
             # Stream without JSON mode - allows true progressive display
             stream = await self.async_client.chat.completions.create(
@@ -1059,17 +1097,30 @@ IMPORTANT INSTRUCTIONS:
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0,
-                stream=True
+                stream=True,
+                stream_options={"include_usage": True},
             )
 
             # Stream chunks as they arrive
+            _usage = None
             async for chunk in stream:
+                if hasattr(chunk, "usage") and chunk.usage:
+                    _usage = chunk
                 if chunk.choices and len(chunk.choices) > 0:
                     delta = chunk.choices[0].delta
                     if delta.content:
+                        _output_chars += len(delta.content)
                         yield delta.content
 
+            if tenant_id:
+                if _usage and _usage.usage:
+                    asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, _usage, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
+                else:
+                    asyncio.create_task(track_streaming(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, user_prompt, "x" * _output_chars, int((time.time() - _start) * 1000)))
+
         except RateLimitError as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI quota/rate limit error: {e}")
             raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
         except AuthenticationError as e:
@@ -1079,6 +1130,8 @@ IMPORTANT INSTRUCTIONS:
             safe_print(f"OpenAI connection error: {e}")
             raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI streaming error: {e}")
             error_str = str(e).lower()
             if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
@@ -1174,7 +1227,7 @@ We are looking for a talented **{title}** to join our growing team. In this role
             }
         }
 
-    async def extract_jd_params(self, jd_text: str) -> Dict[str, Any]:
+    async def extract_jd_params(self, jd_text: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Extract parameters from a job description using OpenAI structured output.
         Uses client.beta.chat.completions.parse() with Pydantic model for type-safe extraction.
@@ -1324,6 +1377,7 @@ In Industry if no matching industry means you should return "others", and strict
 
 {jd_text}"""
 
+        _start = time.time()
         try:
             # Use structured output API (matches Odoo's approach)
             # OpenAI automatically parses response into JDExtractionOutput model
@@ -1340,6 +1394,8 @@ In Industry if no matching industry means you should return "others", and strict
                 frequency_penalty=0,
                 presence_penalty=0
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
 
             # Extract parsed Pydantic model
             parsed_output = response.choices[0].message.parsed
@@ -1628,7 +1684,7 @@ In Industry if no matching industry means you should return "others", and strict
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
-    async def reformat_jd_description(self, jd_data: Dict[str, Any]) -> str:
+    async def reformat_jd_description(self, jd_data: Dict[str, Any], tenant_id: Optional[str] = None) -> str:
         """
         Reformat JD description into professional format for publishing.
         Takes existing JD data and reformats the description with proper structure.
@@ -1707,6 +1763,7 @@ Return ONLY the updated job description:"""
 
         safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 
+        _start = time.time()
         try:
             safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_skills: {nice_to_have_skills}")
             safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_comments: {nice_to_have_comments}")
@@ -1719,6 +1776,8 @@ Return ONLY the updated job description:"""
                 ],
                 temperature=0.5,  # Lower temperature for more consistent output
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             formatted_description = response.choices[0].message.content.strip()
             safe_print(f"[REFORMAT] OpenAI success, description length: {len(formatted_description)}")
 
@@ -1869,7 +1928,7 @@ Why Join Us:
 - Collaborative work environment
 - Professional development opportunities"""
 
-    async def generate_formatted_jd(self, job_title: str, jd_text: str) -> Dict[str, Any]:
+    async def generate_formatted_jd(self, job_title: str, jd_text: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Generate formatted, professional job description from raw text.
         Matches Odoo's generate_job_description_new() approach.
@@ -1972,6 +2031,7 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
 
         user_prompt = f"""Job Title:\n{job_title}\nJob Description:{jd_text}"""
 
+        _start = time.time()
         try:
             from app.schemas.job_description import JDGeneratedOutput
 
@@ -1989,6 +2049,8 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
                 frequency_penalty=0,
                 presence_penalty=0
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.JD_GENERATION, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
 
             research_paper = response.choices[0].message.parsed
             research_paper_dict = research_paper.model_dump()
@@ -1996,6 +2058,8 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
             return research_paper_dict
 
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.JD_GENERATION, "gpt-4o-mini", int((time.time() - _start) * 1000)))
             safe_print(f"[JD GENERATION] OpenAI error: {e}")
             raise Exception(f"AI service error during JD generation: {str(e)}")
 
@@ -2013,6 +2077,7 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
         location: str = "",
         must_have_comments: List[str] = None,
         nice_to_have_comments: List[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Score a resume against a job description using GPT with multi-criteria evaluation.
@@ -2228,6 +2293,7 @@ SCORING CALCULATION:
    - "partial_match" if essential_score >= 50 OR at least 2 essential criteria eligible
    - "no_match" if essential_score < 50 AND fewer than 2 essential criteria eligible"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -2238,6 +2304,8 @@ SCORING CALCULATION:
                 response_format={"type": "json_object"},
                 temperature=0.15,  # Low temperature for consistency
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             result = json.loads(response.choices[0].message.content)
 
             # Ensure all required fields exist
@@ -2250,6 +2318,8 @@ SCORING CALCULATION:
 
             return result
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.RESUME_SCORING, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error in score_resume: {e}")
             return self._mock_score_resume()
 
@@ -2263,6 +2333,7 @@ SCORING CALCULATION:
         hr_count: int = 3,
         technical_count: int = 5,
         coding_count: int = 2,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, List[Dict]]:
         """Generate assessment questions based on JD and topics"""
         if not self.is_available():
@@ -2327,6 +2398,7 @@ Return in JSON format:
     ]
 }}"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -2337,8 +2409,12 @@ Return in JSON format:
                 response_format={"type": "json_object"},
                 temperature=0.7,
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.ASSESSMENTS, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             return json.loads(response.choices[0].message.content)
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.ASSESSMENTS, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error: {e}")
             return self._mock_assessment_questions()
 
@@ -2348,6 +2424,7 @@ Return in JSON format:
         answer: str,
         question_type: str,
         max_score: int = 10,
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate a candidate's answer using GPT"""
         if not self.is_available():
@@ -2370,6 +2447,7 @@ Provide evaluation in JSON:
     "improvements": ["areas to improve"]
 }}"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -2380,12 +2458,16 @@ Provide evaluation in JSON:
                 response_format={"type": "json_object"},
                 temperature=0.3,
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.ASSESSMENTS, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             return json.loads(response.choices[0].message.content)
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.ASSESSMENTS, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error: {e}")
             return {"score": max_score * 0.7, "feedback": "Answer evaluated"}
 
-    async def parse_resume(self, resume_text: str) -> Dict[str, Any]:
+    async def parse_resume(self, resume_text: str, tenant_id: Optional[str] = None) -> Dict[str, Any]:
         """Parse resume text and extract structured data"""
         if not self.is_available():
             return self._mock_parse_resume()
@@ -2411,6 +2493,7 @@ Extract in JSON format:
     "summary": "Brief professional summary"
 }}"""
 
+        _start = time.time()
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
@@ -2421,8 +2504,12 @@ Extract in JSON format:
                 response_format={"type": "json_object"},
                 temperature=0.2,
             )
+            if tenant_id:
+                asyncio.create_task(track_openai_chat(tenant_id, AIModule.RESUME_PARSING, response, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             return json.loads(response.choices[0].message.content)
         except Exception as e:
+            if tenant_id:
+                asyncio.create_task(track_error(tenant_id, AIModule.RESUME_PARSING, settings.LLM_MODEL, int((time.time() - _start) * 1000)))
             safe_print(f"OpenAI error: {e}")
             return self._mock_parse_resume()
 

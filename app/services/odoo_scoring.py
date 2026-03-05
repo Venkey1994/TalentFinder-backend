@@ -6,9 +6,12 @@ Implements the same scoring method as devrms-staging (Odoo)
 - Parallel execution using asyncio.gather()
 """
 import json
+import time
 import asyncio
 from typing import List, Dict, Any, Optional, Tuple
 from app.config import settings
+from app.services.ai_usage_helpers import track_openai_chat, track_error
+from app.services.ai_usage_tracker import AIModule
 
 # Try to import OpenAI
 try:
@@ -27,6 +30,7 @@ class OdooScoringService:
     def __init__(self):
         self.model = "gpt-4o-mini"  # Same as Odoo
         self.client = None
+        self.tenant_id = None
         if OPENAI_AVAILABLE and settings.OPENAI_API_KEY:
             self.client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
 
@@ -626,6 +630,7 @@ STEP 4: Write reasoning that explains:
 """
 
         try:
+            _start = time.time()
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -638,6 +643,8 @@ STEP 4: Write reasoning that explains:
                 frequency_penalty=0,
                 presence_penalty=0,
             )
+            if self.tenant_id:
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] Match Status AI Response: {data[:300]}...")
@@ -1362,6 +1369,7 @@ Resume:
             # Append consistent reasoning length instruction to all criterion prompts
             enhanced_system_prompt = system_prompt + "\n\nIMPORTANT: The explanation/reasoning MUST be exactly 2-3 sentences. Not too short (no single phrases) and not too long (no paragraphs). Provide specific details about what matched or didn't match."
 
+            _start = time.time()
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -1374,6 +1382,8 @@ Resume:
                 frequency_penalty=0,
                 presence_penalty=0,
             )
+            if self.tenant_id:
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] {criterion_name} raw response: {data[:500]}...")
@@ -1556,6 +1566,7 @@ Please generate a detailed AI Summary, Key Strengths, and Gaps/Development Areas
 """
 
         try:
+            _start = time.time()
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -1566,6 +1577,8 @@ Please generate a detailed AI Summary, Key Strengths, and Gaps/Development Areas
                 max_tokens=1500,
                 top_p=1,
             )
+            if self.tenant_id:
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] AI Insights raw response: {data[:500]}...")
