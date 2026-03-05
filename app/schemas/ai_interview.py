@@ -25,6 +25,7 @@ class AIInterviewRoundConfig(BaseModel):
     duration_minutes: int = Field(ge=0, le=60)
     topics: List[str] = []
     topic_weights: Optional[dict] = None  # Optional: {topic_name: weight_percentage}
+    topic_comments: Optional[dict] = None  # Optional: {topic_name: comment_string}
     enabled: bool = True
     order: int = 1
     # Deprecated: kept for backward compat with old "technical" round configs only
@@ -77,6 +78,7 @@ class AIInterviewCreate(BaseModel):
     rounds_config: Optional[List[AIInterviewRoundConfig]] = None
     title: Optional[str] = None  # defaults to "{JD title} - AI Interview"
     save_as_draft: bool = False  # skip strict validation when saving as draft
+    introduction_video_url: Optional[str] = None
 
 
 class AIInterviewInviteRequest(BaseModel):
@@ -106,6 +108,7 @@ class AIInterviewUpdate(BaseModel):
     special_instructions: Optional[str] = None
     status: Optional[str] = None
     rounds_config: Optional[list] = None
+    introduction_video_url: Optional[str] = None
 
     @field_validator("status")
     @classmethod
@@ -158,6 +161,7 @@ class AIInterviewResponse(BaseModel):
     conversation_transcript: Optional[list] = None
     recording_file_path: Optional[str] = None
     recording_duration_seconds: Optional[int] = None
+    introduction_video_url: Optional[str] = None
     invitation_sent: bool = False
     created_by: UUID
     created_by_name: Optional[str] = None

@@ -106,6 +106,9 @@ class AIInterviewSession(Base):
     custom_questions = Column(JSONB, default=list)
     special_instructions = Column(Text)
 
+    # Introduction video (optional)
+    introduction_video_url = Column(String(500), nullable=True)
+
     # Scoring
     score = Column(DECIMAL(5, 2))
     ai_evaluation = Column(JSONB, default=dict)

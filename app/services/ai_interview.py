@@ -211,6 +211,8 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
             # Proctoring columns
+            # Introduction video column
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS introduction_video_url VARCHAR(500)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
@@ -481,6 +483,7 @@ class AIInterviewService:
             available_languages=data.get("available_languages", ["English"]),
             custom_questions=data.get("custom_questions"),
             special_instructions=data.get("special_instructions"),
+            introduction_video_url=data.get("introduction_video_url"),
             interview_token=token,
             interview_link=f"/ai-interview/{token}",
             status=AIInterviewStatus.DRAFT,

@@ -1,11 +1,11 @@
 """
 AI Interview Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File
 from fastapi.responses import FileResponse, Response as RawResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 import logging
 import math
 import os
@@ -278,6 +278,89 @@ async def create_interview(
     except Exception as e:
         logger.error(f"[AI Interview] create error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==========================================
+# VIDEO UPLOAD
+# ==========================================
+
+MAX_VIDEO_SIZE_MB = 100
+ALLOWED_VIDEO_TYPES = {
+    "video/mp4", "video/webm", "video/quicktime", "video/x-msvideo",
+    "video/x-matroska", "video/ogg",
+}
+
+
+@router.post("/upload-intro-video")
+async def upload_intro_video(
+    file: UploadFile = File(...),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+):
+    """Upload an introduction video for an AI interview config.
+    Returns the relative file path to store in introduction_video_url."""
+    from app.config import settings
+
+    # Validate content type
+    content_type = file.content_type or ""
+    if content_type not in ALLOWED_VIDEO_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported video format: {content_type}. Allowed: mp4, webm, mov, avi, mkv, ogg",
+        )
+
+    content = await file.read()
+
+    # Validate size
+    size_mb = len(content) / (1024 * 1024)
+    if size_mb > MAX_VIDEO_SIZE_MB:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Video too large ({size_mb:.1f} MB). Maximum: {MAX_VIDEO_SIZE_MB} MB",
+        )
+
+    # Save to uploads directory
+    tenant_id = str(current_user.tenant_id)
+    upload_dir = os.path.join(settings.UPLOAD_DIR, tenant_id, "intro-videos")
+    os.makedirs(upload_dir, exist_ok=True)
+
+    file_id = str(uuid4())
+    ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
+    file_name = f"{file_id}{ext}"
+    file_path = os.path.join(upload_dir, file_name)
+
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    relative_path = f"{tenant_id}/intro-videos/{file_name}"
+    logger.info(f"[AI Interview] Intro video uploaded: {relative_path} ({size_mb:.1f} MB)")
+
+    return {
+        "file_url": relative_path,
+        "url": relative_path,
+        "file_name": file.filename,
+        "size_bytes": len(content),
+        "content_type": content_type,
+    }
+
+
+@router.get("/intro-video/{file_path:path}")
+async def serve_intro_video(
+    file_path: str,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+):
+    """Serve an introduction video file."""
+    from app.config import settings
+
+    # Ensure the path belongs to the user's tenant
+    tenant_id = str(current_user.tenant_id)
+    if not file_path.startswith(tenant_id + "/"):
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    full_path = os.path.join(settings.UPLOAD_DIR, file_path)
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    return FileResponse(full_path, media_type="video/mp4")
 
 
 # ==========================================
