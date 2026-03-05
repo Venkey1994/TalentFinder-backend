@@ -1432,11 +1432,13 @@ class AssessmentService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
     ) -> Tuple[List[AssessmentAttempt], int]:
         """List results with retry logic for transient database errors."""
         return await self._retry_on_deadlock(
             self._list_results_impl,
-            assessment_id, tenant_id, passed, score_min, score_max, search, page, page_size
+            assessment_id, tenant_id, passed, score_min, score_max, search, page, page_size, date_from, date_to
         )
 
     async def _list_results_impl(
@@ -1449,6 +1451,8 @@ class AssessmentService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
     ) -> Tuple[List, int]:
         """Internal implementation of list_results.
 
@@ -1494,6 +1498,13 @@ class AssessmentService:
                     AssessmentInvitation.candidate_email.ilike(search_term),
                 )
             )
+
+        # Date range filter: applied on completed_at.
+        # Candidates without a completed_at (Pending/In Progress) are excluded when a date filter is set.
+        if date_from is not None:
+            query = query.where(AssessmentAttempt.completed_at >= date_from)
+        if date_to is not None:
+            query = query.where(AssessmentAttempt.completed_at <= date_to)
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()

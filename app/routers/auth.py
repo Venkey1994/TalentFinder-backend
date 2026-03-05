@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from app.utils.tz import tz_now
 from typing_extensions import Annotated
 
-from app.database import get_db
+from app.database import get_db, AsyncSessionLocal
 from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
@@ -125,7 +125,8 @@ async def create_user_session(
         except:
             pass
 
-    # Ensure all expected columns exist (handles tables created before migrations added new columns)
+    # Ensure all expected columns exist (handles tables created before migrations added new columns).
+    # Each column is altered in its own transaction so a failure on one does not roll back the rest.
     expected_columns = [
         ("refresh_token", "VARCHAR(512)"),
         ("is_valid", "BOOLEAN DEFAULT true"),
@@ -137,27 +138,15 @@ async def create_user_session(
         ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
         ("expires_at", "TIMESTAMP"),
     ]
-    try:
-        for col_name, col_def in expected_columns:
+    for col_name, col_def in expected_columns:
+        try:
             await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
-        await tenant_db.commit()
-    except Exception:
-        try:
-            await tenant_db.rollback()
-        except:
-            pass
-
-    # Ensure location column exists (may be missing on tables created before this column was added)
-    try:
-        await tenant_db.execute(text(
-            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)"
-        ))
-        await tenant_db.commit()
-    except Exception:
-        try:
-            await tenant_db.rollback()
-        except:
-            pass
+            await tenant_db.commit()
+        except Exception:
+            try:
+                await tenant_db.rollback()
+            except Exception:
+                pass
 
     # Create session record
     session_id = uuid.uuid4()
@@ -959,14 +948,16 @@ async def get_current_user_info(
     tenant_subdomain = None
 
     try:
-        result = await db.execute(
-            text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
-                FROM tenants WHERE id = :tenant_id
-            """),
-            {"tenant_id": current_user.tenant_id}
-        )
-        row = result.fetchone()
+        # Use a fresh session to avoid sharing connection state with get_current_user's session
+        async with AsyncSessionLocal() as fresh_db:
+            result = await fresh_db.execute(
+                text("""
+                    SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
         if row:
             plan_id = row[0]
             is_trial = plan_id == 1 if plan_id else True

@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from typing import AsyncIterator, Optional, List, Dict, Any
 
 from openai import AsyncOpenAI
@@ -12,6 +13,7 @@ from app.ai_engine.prompts import (
     build_interview_summary_prompt,
     build_sentiment_turn_prompt,
 )
+from app.services.ai_usage_helpers import track_interview_llm
 
 
 class DeepInterviewAgent:
@@ -37,6 +39,9 @@ class DeepInterviewAgent:
         self.model_id = model_id
         self.max_tokens = max_tokens
         self.temperature = temperature
+        # Set by message_handler for AI usage tracking
+        self.session_id: Optional[str] = None
+        self.tenant_id: Optional[str] = None
 
     def _build_messages(
         self,
@@ -97,23 +102,25 @@ class DeepInterviewAgent:
             experience_level=experience_level,
         )
 
+        _start = time.time()
         result = await self.client.chat.completions.create(
             model=self.model_id,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a concise interview evaluator. "
-                        "Return ONLY valid JSON, no other text."
-                    ),
-                },
+                {"role": "system", "content": "You are a concise interview evaluator. Return ONLY valid JSON, no other text."},
                 {"role": "user", "content": eval_prompt},
             ],
             max_tokens=150,
             temperature=0.2,
         )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                eval_prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
+        # Ensure required fields have defaults
         return {
             "topic": parsed.get("topic", "general"),
             "score": parsed.get("score", 3),
@@ -140,24 +147,25 @@ class DeepInterviewAgent:
             previous_sentiment=previous_sentiment,
         )
 
+        _start = time.time()
         result = await self.client.chat.completions.create(
             model=self.model_id,
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a concise emotional intelligence analyst. "
-                        "Analyze the candidate's emotional state from their interview response. "
-                        "Return ONLY valid JSON, no other text."
-                    ),
-                },
+                {"role": "system", "content": "You are a concise emotional intelligence analyst. Analyze the candidate's emotional state from their interview response. Return ONLY valid JSON, no other text."},
                 {"role": "user", "content": sentiment_prompt},
             ],
             max_tokens=150,
             temperature=0.2,
         )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                sentiment_prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
+        # Ensure required fields have defaults
         return {
             "confidence": parsed.get("confidence", 3),
             "nervousness": parsed.get("nervousness", 3),
@@ -183,6 +191,7 @@ class DeepInterviewAgent:
             experience_level=experience_level,
         )
 
+        _start = time.time()
         result = await self.client.chat.completions.create(
             model=self.model_id,
             messages=[
@@ -199,6 +208,12 @@ class DeepInterviewAgent:
             max_tokens=400,
             temperature=0.3,
         )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                eval_prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
         return self._parse_json_response(result.choices[0].message.content)
 
     async def generate_interview_summary(
@@ -224,6 +239,7 @@ class DeepInterviewAgent:
             candidate_skills=candidate_skills,
         )
 
+        _start = time.time()
         result = await self.client.chat.completions.create(
             model=self.model_id,
             messages=[
@@ -240,6 +256,12 @@ class DeepInterviewAgent:
             max_tokens=600,
             temperature=0.3,
         )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                summary_prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
         return self._parse_json_response(result.choices[0].message.content)
 
     def _parse_json_response(self, content: str) -> Dict[str, Any]:

@@ -1283,29 +1283,30 @@ class JDService:
         department: Optional[str] = None,
         level: Optional[str] = None,
         requirements: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> dict:
         """
         Generate JD using OpenAI
         """
         from app.services.openai_service import openai_service
-        return await openai_service.generate_jd(title, department, level, requirements)
+        return await openai_service.generate_jd(title, department, level, requirements, tenant_id=tenant_id)
 
-    async def generate_jd_with_ai(self, prompt: str) -> dict:
+    async def generate_jd_with_ai(self, prompt: str, tenant_id: Optional[str] = None) -> dict:
         """
         Generate a complete JD with AI from a prompt.
         Returns title, description, and extracted parameters.
         """
         from app.services.openai_service import openai_service
-        return await openai_service.generate_jd_from_prompt(prompt)
+        return await openai_service.generate_jd_from_prompt(prompt, tenant_id=tenant_id)
 
-    async def extract_parameters(self, description: str) -> dict:
+    async def extract_parameters(self, description: str, tenant_id: Optional[str] = None) -> dict:
         """
         Extract parameters from JD text using OpenAI
         """
         from app.services.openai_service import openai_service
-        return await openai_service.extract_jd_params(description)
+        return await openai_service.extract_jd_params(description, tenant_id=tenant_id)
 
-    async def generate_formatted_jd(self, job_title: str, jd_text: str) -> dict:
+    async def generate_formatted_jd(self, job_title: str, jd_text: str, tenant_id: Optional[str] = None) -> dict:
         """
         Generate formatted, professional job description from raw text.
         Matches Odoo's generate_job_description_new() approach.
@@ -1318,7 +1319,7 @@ class JDService:
             Dictionary with formatted sections (job_summary, key_responsibilities, etc.)
         """
         from app.services.openai_service import openai_service
-        return await openai_service.generate_formatted_jd(job_title, jd_text)
+        return await openai_service.generate_formatted_jd(job_title, jd_text, tenant_id=tenant_id)
 
     def format_generated_jd(self, data: Dict[str, Any]) -> str:
         """
@@ -1358,7 +1359,7 @@ class JDService:
             return None
 
         from app.services.openai_service import openai_service
-        return await openai_service.extract_jd_params(jd.description)
+        return await openai_service.extract_jd_params(jd.description, tenant_id=str(tenant_id))
 
     async def check_jd_usage(self, jd_id: UUID) -> Dict[str, Any]:
         """

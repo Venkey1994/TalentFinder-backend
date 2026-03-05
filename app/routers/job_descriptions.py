@@ -523,7 +523,7 @@ async def generate_job_description_stream(
 
             # Stream JD description as plain markdown (not JSON)
             # This allows progressive display like ChatGPT
-            async for chunk in openai_service.generate_jd_description_stream_only(prompt):
+            async for chunk in openai_service.generate_jd_description_stream_only(prompt, tenant_id=str(current_user.tenant_id)):
                 accumulated_markdown += chunk
 
                 # Extract title from first line if we haven't yet
@@ -555,7 +555,7 @@ async def generate_job_description_stream(
             # This runs the full prompt to get extracted_params
             safe_print("[DEBUG] Extracting parameters from generated JD...")
             try:
-                full_result = await openai_service.generate_jd_from_prompt(prompt)
+                full_result = await openai_service.generate_jd_from_prompt(prompt, tenant_id=str(current_user.tenant_id))
                 extracted_params = full_result.get("extracted_params", {})
                 safe_print(f"[DEBUG] Parameter extraction complete")
 
@@ -729,7 +729,7 @@ async def generate_job_description(
         safe_print(f"[DEBUG] Request prompt contains special characters...")
     try:
         jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-        result = await jd_service.generate_jd_with_ai(request.prompt)
+        result = await jd_service.generate_jd_with_ai(request.prompt, tenant_id=str(current_user.tenant_id))
         safe_print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
         # Handle unicode safely for Windows console
         try:
@@ -767,7 +767,7 @@ async def extract_params_from_text(
     """
     print(f"[JD EXTRACT] Received extraction request, JD length: {len(request.description)} chars")
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
-    result = await jd_service.extract_parameters(request.description)
+    result = await jd_service.extract_parameters(request.description, tenant_id=str(current_user.tenant_id))
     print(f"[JD EXTRACT] ========== EXTRACTION RESULT ==========")
     print(f"[JD EXTRACT] industry_type: {result.get('industry_type')}")
     print(f"[JD EXTRACT] experience_min: {result.get('experience_min')}, experience_max: {result.get('experience_max')}")
@@ -791,7 +791,7 @@ async def generate_jd_text(
     """
     print(f"[JD GENERATE] Received generation request for '{request.job_title}', JD length: {len(request.jd_text)} chars")
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
-    result = await jd_service.generate_formatted_jd(request.job_title, request.jd_text)
+    result = await jd_service.generate_formatted_jd(request.job_title, request.jd_text, tenant_id=str(current_user.tenant_id))
     print(f"[JD GENERATE] Generation complete for '{request.job_title}'")
     return result
 
@@ -829,7 +829,7 @@ async def extract_jd_parameters(
             detail="Job description not found",
         )
 
-    return await jd_service.extract_parameters(jd.description)
+    return await jd_service.extract_parameters(jd.description, tenant_id=str(current_user.tenant_id))
 
 
 @router.post("/{jd_id}/reformat-with-params", response_model=JDResponse)
@@ -885,7 +885,7 @@ async def reformat_jd_with_parameters(
     safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
-    new_description = await openai_service.reformat_jd_description(jd_data)
+    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id))
 
     safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
     safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")

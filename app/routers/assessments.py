@@ -2792,6 +2792,8 @@ async def list_assessment_results(
     score_max: Optional[float] = None,
     search: Optional[str] = None,
     status_filter: Optional[str] = None,  # "completed", "in_progress", "pending"
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(require_assessment_access),
@@ -2840,6 +2842,8 @@ async def list_assessment_results(
             search=search,
             page=page,
             page_size=page_size,
+            date_from=date_from,
+            date_to=date_to,
         )
 
         # Calculate stats including in_progress and pending
@@ -3972,6 +3976,7 @@ async def generate_candidate_insights(
     # Initialize agent and generate insights
     try:
         agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+        agent.tenant_id = str(current_user.tenant_id)
         insights = await agent.generate_insights(
             db=db,
             attempt_id=str(result_id),  # result_id is the attempt_id

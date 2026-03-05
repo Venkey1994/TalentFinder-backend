@@ -733,6 +733,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights_agent.tenant_id = str(current_user.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt.id),
@@ -2306,6 +2307,24 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 )
 
             # ==========================================
+            # PRE-START: VALIDATE UNIT AVAILABILITY
+            # Block if tenant has 0 units, is suspended, or expired.
+            # Skip if unit was already consumed (idempotent / resume).
+            # ==========================================
+            if not invitation.unit_consumed:
+                from app.middleware.unit_validation import validate_unit_availability
+                from app.database import AsyncSessionLocal
+                async with AsyncSessionLocal() as _quota_db:
+                    # Raises UnitValidationError (HTTP 402) if insufficient/suspended/expired
+                    await validate_unit_availability(
+                        db=_quota_db,
+                        tenant_id=invitation.tenant_id,
+                        unit_type="AS",
+                        units_required=1,
+                        action_description="assessment start",
+                    )
+
+            # ==========================================
             # SINGLE SESSION ENFORCEMENT
             # Prevent same assessment link from being used on multiple devices
             # ==========================================
@@ -2413,58 +2432,68 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 # ==========================================
                 # DEDUCT 1 AS UNIT WHEN ASSESSMENT STARTS
                 # ==========================================
-                try:
+                if not invitation.unit_consumed:
                     from app.middleware.unit_validation import consume_assessment_units
                     from app.models.user import User
-                    
-                    # Get assessment creator's user info for team lookup
-                    user_result = await db.execute(
-                        select(User).where(User.id == invitation.created_by)
-                    )
-                    user = user_result.scalar_one_or_none()
-                    
+                    from app.database import AsyncSessionLocal
+
+                    # Look up team via tenant DB (Team/TeamMember live in tenant schema)
                     team_id = None
                     team_name = None
-                    if user:
-                        from app.models.team import TeamMember, Team
-                        team_member_result = await db.execute(
-                            select(TeamMember).where(
-                                TeamMember.user_id == user.id,
-                                TeamMember.tenant_id == invitation.tenant_id
-                            )
+                    try:
+                        user_result = await db.execute(
+                            select(User).where(User.id == invitation.created_by)
                         )
-                        team_member = team_member_result.scalar_one_or_none()
-                        if team_member:
-                            team_id = team_member.team_id
-                            team_result = await db.execute(
-                                select(Team).where(Team.id == team_id)
+                        user = user_result.scalar_one_or_none()
+                        if user:
+                            from app.models.team import TeamMember, Team
+                            team_member_result = await db.execute(
+                                select(TeamMember).where(
+                                    TeamMember.user_id == user.id,
+                                    TeamMember.tenant_id == invitation.tenant_id
+                                )
                             )
-                            team = team_result.scalar_one_or_none()
-                            if team:
-                                team_name = team.name
-                    
-                    # Consume 1 AS unit upfront
-                    success, remaining = await consume_assessment_units(
-                        db=db,
-                        tenant_id=invitation.tenant_id,
-                        user_id=invitation.created_by,
-                        assessment_id=invitation.assessment_id,
-                        attempt_id=attempt.id,
-                        candidate_id=None,
-                        candidate_email=invitation.candidate_email,
-                        team_id=team_id,
-                        team_name=team_name,
-                    )
-                    
+                            team_member = team_member_result.scalar_one_or_none()
+                            if team_member:
+                                team_id = team_member.team_id
+                                team_result = await db.execute(
+                                    select(Team).where(Team.id == team_id)
+                                )
+                                team = team_result.scalar_one_or_none()
+                                if team:
+                                    team_name = team.name
+                    except Exception as team_err:
+                        print(f"[UNIT] Warning: Could not look up team: {team_err}")
+
+                    # Consume 1 AS unit using landlord DB (unit pools live there)
+                    async with AsyncSessionLocal() as landlord_db:
+                        success, remaining = await consume_assessment_units(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by,
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            team_id=team_id,
+                            team_name=team_name,
+                        )
+
                     if success:
-                        print(f"[UNIT] Successfully deducted 1 AS unit for assessment start")
-                        print(f"[UNIT] Remaining units: {remaining}")
+                        invitation.unit_consumed = True
+                        invitation.units_consumed_amount = 1.0
+                        print(f"[UNIT] Deducted 1 AS unit. Remaining: {remaining}")
                     else:
-                        print(f"[UNIT WARNING] Failed to deduct units, but allowing assessment to continue")
-                        
-                except Exception as unit_err:
-                    print(f"[UNIT ERROR] Exception during unit deduction: {unit_err}")
-                    # Don't block assessment start - graceful degradation
+                        raise HTTPException(
+                            status_code=402,
+                            detail={
+                                "error": "INSUFFICIENT_UNITS",
+                                "message": "Unable to start assessment. Please contact your administrator to add more AS units.",
+                                "code": "INSUFFICIENT_UNITS",
+                            }
+                        )
+                else:
+                    print(f"[UNIT] Unit already consumed for invitation {invitation.id} — skipping (idempotent)")
 
                 # AS-27: Log audit trail for assessment start (before commit)
                 # GDPR/DPDP Compliance: Mask candidate PII in audit logs
@@ -2738,6 +2767,70 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
                 invitation.candidate_seq_no = seq_no
                 invitation.candidate_display_id = display_id
+
+            # ==========================================
+            # DEDUCT 1 AS UNIT WHEN ASSESSMENT STARTS
+            # ==========================================
+            if not invitation.unit_consumed:
+                from app.middleware.unit_validation import consume_assessment_units
+                from app.models.user import User
+                from app.database import AsyncSessionLocal
+
+                team_id = None
+                team_name = None
+                try:
+                    user_result = await db.execute(
+                        select(User).where(User.id == invitation.created_by)
+                    )
+                    user = user_result.scalar_one_or_none()
+                    if user:
+                        from app.models.team import TeamMember, Team
+                        team_member_result = await db.execute(
+                            select(TeamMember).where(
+                                TeamMember.user_id == user.id,
+                                TeamMember.tenant_id == invitation.tenant_id
+                            )
+                        )
+                        team_member = team_member_result.scalar_one_or_none()
+                        if team_member:
+                            team_id = team_member.team_id
+                            team_result = await db.execute(
+                                select(Team).where(Team.id == team_id)
+                            )
+                            team = team_result.scalar_one_or_none()
+                            if team:
+                                team_name = team.name
+                except Exception as team_err:
+                    print(f"[UNIT] Warning: Could not look up team: {team_err}")
+
+                async with AsyncSessionLocal() as landlord_db:
+                    success, remaining = await consume_assessment_units(
+                        db=landlord_db,
+                        tenant_id=invitation.tenant_id,
+                        user_id=invitation.created_by,
+                        assessment_id=invitation.assessment_id,
+                        attempt_id=attempt.id,
+                        candidate_id=None,
+                        candidate_email=invitation.candidate_email,
+                        team_id=team_id,
+                        team_name=team_name,
+                    )
+
+                if success:
+                    invitation.unit_consumed = True
+                    invitation.units_consumed_amount = 1.0
+                    print(f"[UNIT] Deducted 1 AS unit. Remaining: {remaining}")
+                else:
+                    raise HTTPException(
+                        status_code=402,
+                        detail={
+                            "error": "INSUFFICIENT_UNITS",
+                            "message": "Unable to start assessment. Please contact your administrator to add more AS units.",
+                            "code": "INSUFFICIENT_UNITS",
+                        }
+                    )
+            else:
+                print(f"[UNIT] Unit already consumed for invitation {invitation.id} — skipping (idempotent)")
 
             await db.commit()
 
@@ -3884,6 +3977,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights_agent.tenant_id = str(current_user.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),
@@ -4198,11 +4292,11 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
     Returns immediately; scoring happens asynchronously.
     AS-20: This endpoint is for candidates only.
 
-    IMPORTANT: Assessment units are ONLY deducted when this endpoint is called (at completion).
-    Units are NOT deducted during the assessment, only when candidate submits/completes.
+    NOTE: 1 AS unit was already deducted when the candidate started the assessment.
+    No unit deduction happens here.
     """
     print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
-    print(f"[UNIT-TRACKING] Assessment completion triggered - units will be calculated and deducted now")
+    print(f"[CANDIDATE] Unit already consumed at start — no deduction at completion")
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -4279,209 +4373,13 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             await db.commit()
             print(f"[CANDIDATE] ✓ Completion status committed (attempt.completed_at saved)")
 
-            # ── STEP 2: Count answered questions for unit deduction ───────────────
-            total_questions = attempt.total_questions or 0
-            answered_questions = 0
-            try:
-                answered_result = await db.execute(
-                    select(AssessmentQuizAns).where(
-                        AssessmentQuizAns.attempt_id == attempt.id,
-                        or_(
-                            AssessmentQuizAns.candidate_answer_text.isnot(None),
-                            AssessmentQuizAns.candidate_selected_options.isnot(None),
-                            AssessmentQuizAns.candidate_code_submission.isnot(None),
-                        )
-                    )
-                )
-                answered_questions = len(answered_result.scalars().all())
-            except Exception as count_err:
-                print(f"[CANDIDATE] Warning: Could not count answered questions: {count_err}")
-
-            # Calculate completion percentage
-            completion_percentage = (answered_questions / total_questions * 100) if total_questions > 0 else 0
-
-            print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
-
-            # UN04: Consume units from tenant's pool (landlord DB)
-            # Time-based unit deduction: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
-            from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
-            from app.database import AsyncSessionLocal
-            from app.services.usage_tracking import track_usage_external
-
-            time_spent_seconds = attempt.time_spent_seconds or 0
-
-            print(f"[UNIT-TRACKING] Calculating unit deduction at completion...")
-            print(f"  - Time spent: {time_spent_seconds}s ({time_spent_seconds / 60:.1f} min)")
-            print(f"  - Duration: {duration_minutes} min ({duration_minutes * 60}s)")
-            print(f"  - Time percentage: {(time_spent_seconds / (duration_minutes * 60) * 100):.1f}%")
-
-            # Check how much has already been deducted (from automatic time-based deduction)
-            already_deducted = float(invitation.units_consumed_amount or 0)
-            print(f"[UNIT-TRACKING]   - Already deducted during assessment: {already_deducted} AS")
-
-            # Determine total units that SHOULD be deducted based on final time
-            total_units_should_be = determine_unit_deduction(
-                completion_percentage=completion_percentage,
-                time_spent_seconds=time_spent_seconds,
-                duration_minutes=duration_minutes,
-            )
-
-            # Calculate remaining units to deduct (avoid double deduction)
-            units_to_deduct = max(0, total_units_should_be - already_deducted)
-
-            print(f"[UNIT-TRACKING] ========================================")
-            print(f"[UNIT-TRACKING] UNIT DEDUCTION AT COMPLETION:")
-            print(f"[UNIT-TRACKING]   - Total should be: {total_units_should_be} AS")
-            print(f"[UNIT-TRACKING]   - Already deducted: {already_deducted} AS")
-            print(f"[UNIT-TRACKING]   - Remaining to deduct: {units_to_deduct} AS")
-            print(f"[UNIT-TRACKING]   - Tenant ID: {invitation.tenant_id}")
-            print(f"[UNIT-TRACKING]   - Assessment ID: {invitation.assessment_id}")
-            print(f"[UNIT-TRACKING]   - Candidate: {invitation.candidate_email}")
-            print(f"[UNIT-TRACKING] ========================================")
-
-            if units_to_deduct > 0:
-                # Look up inviter's team for consumption tracking
-                _cand_team_id = None
-                _cand_team_name = None
-                try:
-                    from app.middleware.unit_visibility import get_user_team
-                    from app.models.tenant import Tenant
-                    from sqlalchemy import select as sa_select
-                    # Query Tenant from landlord DB (Tenant is a landlord model, not tenant-schema model)
-                    _t_db_name = _t_schema = _t_host = _t_port = _t_isolation = None
-                    async with AsyncSessionLocal() as _landlord_lookup:
-                        tenant_info_result = await _landlord_lookup.execute(
-                            sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
-                        )
-                        _tenant_obj = tenant_info_result.scalar_one_or_none()
-                        if _tenant_obj:
-                            # Extract values inside session to avoid DetachedInstanceError
-                            _t_db_name = _tenant_obj.database_name
-                            _t_schema = _tenant_obj.schema_name
-                            _t_host = _tenant_obj.database_host
-                            _t_port = _tenant_obj.database_port
-                            _t_isolation = _tenant_obj.isolation_type
-                    if _t_db_name:
-                        _inviter_id = invitation.invited_by or invitation.tenant_id
-                        async with TenantDatabaseManager.get_tenant_session_with_schema(
-                            database_name=_t_db_name,
-                            schema_name=_t_schema,
-                            database_host=_t_host,
-                            database_port=_t_port,
-                            isolation_type=_t_isolation or "DATABASE",
-                        ) as _tenant_session:
-                            _inviter_team = await get_user_team(_tenant_session, invitation.tenant_id, _inviter_id)
-                            if _inviter_team:
-                                _cand_team_id = _inviter_team["team_id"]
-                                _cand_team_name = _inviter_team["team_name"]
-                except Exception as _team_err:
-                    print(f"[UN04] Warning: Could not look up team for assessment inviter: {_team_err}")
-
-                # Use landlord DB for unit consumption (unit pools are in landlord DB)
-                async with AsyncSessionLocal() as landlord_db:
-                    try:
-                        unit_consumed, remaining_units = await consume_assessment_units(
-                            db=landlord_db,
-                            tenant_id=invitation.tenant_id,
-                            user_id=invitation.invited_by or invitation.tenant_id,  # Use invited_by or tenant_id
-                            assessment_id=invitation.assessment_id,
-                            attempt_id=attempt.id,
-                            candidate_id=None,
-                            candidate_email=invitation.candidate_email,
-                            completion_percentage=completion_percentage,
-                            units_to_deduct=units_to_deduct,
-                            team_id=_cand_team_id,
-                            team_name=_cand_team_name,
-                        )
-
-                        if unit_consumed:
-                            invitation.unit_consumed = True
-                            # Add remaining units to already deducted amount
-                            final_total = already_deducted + units_to_deduct
-                            invitation.units_consumed_amount = final_total
-                            await db.commit()
-                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units at completion.")
-                            print(f"[UNIT] Total units consumed for this assessment: {final_total} AS")
-
-                            # UN04: Notify Admin API about unit consumption (sync with source of truth)
-                            try:
-                                print(f"[UNIT-TRACKING] Calling external Admin API to record usage...")
-                                print(f"[UNIT-TRACKING]   - Tenant ID: {invitation.tenant_id}")
-                                print(f"[UNIT-TRACKING]   - Quota type: AS")
-                                print(f"[UNIT-TRACKING]   - Amount: {units_to_deduct}")
-
-                                external_result = await track_usage_external(
-                                    api_key=str(invitation.tenant_id),
-                                    quota_type="AS",
-                                    amount=units_to_deduct,  # Send actual units (may be 0.5)
-                                    operation_type="assessment_completion",
-                                    resource_id=str(attempt.id),
-                                    tenant_id=str(invitation.tenant_id),
-                                    metadata={
-                                        "assessment_id": str(invitation.assessment_id),
-                                        "candidate_email": invitation.candidate_email,
-                                        "completion_percentage": completion_percentage,
-                                        "units_deducted_at_completion": units_to_deduct,
-                                        "units_deducted_during_assessment": already_deducted,
-                                        "total_units_consumed": final_total,
-                                        "time_spent_seconds": time_spent_seconds,
-                                        "duration_minutes": duration_minutes,
-                                    }
-                                )
-
-                                print(f"[UNIT-TRACKING] External API response: {external_result}")
-
-                                if external_result.get("status") == "success":
-                                    print(f"[UNIT-TRACKING] ✓ SUCCESS - Admin API notified of unit consumption")
-                                    print(f"[UNIT-TRACKING] ✓ Units should now be visible in quota API")
-                                else:
-                                    print(f"[UNIT-TRACKING] ✗ FAILED - Admin API notification failed")
-                                    print(f"[UNIT-TRACKING] ✗ Error: {external_result.get('error')}")
-                            except Exception as api_err:
-                                print(f"[UNIT-TRACKING] ✗ EXCEPTION calling Admin API: {api_err}")
-                                import traceback
-                                traceback.print_exc()
-                        else:
-                            print(f"[UNIT] Warning: Failed to consume units (tenant may have insufficient units)")
-
-                        # Log the assessment attempt
-                        await log_assessment_attempt(
-                            db=landlord_db,
-                            tenant_id=invitation.tenant_id,
-                            user_id=invitation.invited_by or invitation.tenant_id,
-                            assessment_id=invitation.assessment_id,
-                            attempt_id=attempt.id,
-                            candidate_id=None,
-                            candidate_email=invitation.candidate_email,
-                            assessment_status="COMPLETED",
-                            completion_percentage=completion_percentage,
-                            units_consumed=units_to_deduct if unit_consumed else 0,
-                        )
-
-                    except Exception as unit_error:
-                        print(f"[UNIT] Error during unit consumption: {unit_error}")
-                        # Don't fail the completion, just log the error
-            else:
-                time_percentage = (time_spent_seconds / (duration_minutes * 60) * 100) if duration_minutes > 0 else 0
-                print(f"[UNIT-TRACKING] ========================================")
-                print(f"[UNIT-TRACKING] NO ADDITIONAL UNITS AT COMPLETION")
-
-                if already_deducted > 0:
-                    print(f"[UNIT-TRACKING]   - Already deducted during assessment: {already_deducted} AS")
-                    print(f"[UNIT-TRACKING]   - No additional units needed at completion")
-                    print(f"[UNIT-TRACKING]   - Final total: {already_deducted} AS")
-                    invitation.unit_consumed = True
-                    invitation.units_consumed_amount = already_deducted
-                else:
-                    print(f"[UNIT-TRACKING]   - Reason: Total units needed = 0 (time < 20% threshold)")
-                    print(f"[UNIT-TRACKING]   - Time spent: {time_spent_seconds}s ({time_spent_seconds / 60:.1f} min)")
-                    print(f"[UNIT-TRACKING]   - Duration: {duration_minutes} min ({duration_minutes * 60}s)")
-                    print(f"[UNIT-TRACKING]   - Percentage: {time_percentage:.1f}%")
-                    invitation.unit_consumed = False
-                    invitation.units_consumed_amount = 0
-
-                print(f"[UNIT-TRACKING] ========================================")
-                await db.commit()
+            # ── STEP 2: Unit already consumed at assessment start (upfront model) ──
+            # No deduction at completion — 1 AS unit was charged when candidate clicked Start.
+            print(f"[UNIT] Unit deducted at assessment start — no action at completion")
+            invitation.unit_consumed = True
+            if not invitation.units_consumed_amount:
+                invitation.units_consumed_amount = 1.0
+            await db.commit()
 
             # Start background scoring task
             # The HTTP request returns immediately; scoring runs asynchronously

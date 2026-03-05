@@ -2,10 +2,12 @@
 
 import os
 import json
+import time
 from typing import AsyncIterator, Literal, Optional, List, Dict, Any
 from dataclasses import dataclass
 
 from app.ai_engine.prompts import FOLLOW_UP_PROMPT, EVALUATION_PROMPT
+from app.services.ai_usage_helpers import track_interview_llm
 
 
 @dataclass
@@ -39,6 +41,10 @@ class StreamingLLM:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.system_prompt = system_prompt
+
+        # Set by message_handler for AI usage tracking
+        self.session_id: Optional[str] = None
+        self.tenant_id: Optional[str] = None
 
         if provider == "groq":
             from groq import AsyncGroq
@@ -134,6 +140,7 @@ class StreamingLLM:
             {"role": "user", "content": eval_prompt},
         ]
 
+        _start = time.time()
         if self.provider == "groq":
             result = await self.client.chat.completions.create(
                 model=self.model,
@@ -150,6 +157,12 @@ class StreamingLLM:
             )
 
         content = result.choices[0].message.content
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model,
+                eval_prompt, content or "",
+                int((time.time() - _start) * 1000),
+            )
         try:
             return json.loads(content)
         except json.JSONDecodeError:
