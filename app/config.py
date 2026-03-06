@@ -113,6 +113,9 @@ class Settings(BaseSettings):
     ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
     DATA_PLANE_API_KEY: str = ""  # Optional: API key for receiving webhooks from Control Plane
 
+    # AI Usage Tracking (reports token/cost data to Control Plane)
+    AI_USAGE_TRACKING_ENABLED: bool = True
+
     # File Storage
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
     MAX_FILE_SIZE_MB: int = 3

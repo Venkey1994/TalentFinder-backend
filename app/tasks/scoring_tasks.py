@@ -211,6 +211,7 @@ def score_resume_task(
             resume=resume,
             jd=jd,
             user_id=UUID(user_id),
+            tenant_id=tenant_id,
         )
 
         if score_result:

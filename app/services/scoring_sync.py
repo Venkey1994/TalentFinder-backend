@@ -3,6 +3,7 @@ Synchronous Resume Scoring Service for Celery Tasks
 Uses OpenAI for AI-powered scoring with 10-criteria evaluation (same as Odoo)
 """
 import json
+import time
 from openai import OpenAI
 from uuid import UUID
 from decimal import Decimal
@@ -13,6 +14,8 @@ from app.models.resume import Resume
 from app.models.resume_score import ResumeScore
 from app.models.job_description import JobDescription
 from app.config import settings
+from app.services.ai_usage_helpers import track_openai_chat_sync, track_error_sync
+from app.services.ai_usage_tracker import AIModule
 
 
 def score_resume_sync(
@@ -20,6 +23,7 @@ def score_resume_sync(
     resume: Resume,
     jd: JobDescription,
     user_id: UUID,
+    tenant_id: str = None,
 ) -> ResumeScore:
     """
     Score a resume against a JD synchronously (for Celery).
@@ -41,6 +45,7 @@ def score_resume_sync(
 
     try:
         # Call OpenAI with 10-criteria scoring
+        _start = time.time()
         response = client.chat.completions.create(
             model=settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini",
             messages=[
@@ -52,6 +57,8 @@ def score_resume_sync(
             max_tokens=4000,
         )
         response_text = response.choices[0].message.content.strip()
+        if tenant_id:
+            track_openai_chat_sync(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini", int((time.time() - _start) * 1000))
 
         # Clean up response
         if response_text.startswith("```json"):

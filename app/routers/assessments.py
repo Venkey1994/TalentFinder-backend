@@ -3976,6 +3976,7 @@ async def generate_candidate_insights(
     # Initialize agent and generate insights
     try:
         agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+        agent.tenant_id = str(current_user.tenant_id)
         insights = await agent.generate_insights(
             db=db,
             attempt_id=str(result_id),  # result_id is the attempt_id

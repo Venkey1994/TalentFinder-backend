@@ -152,6 +152,7 @@ def process_resume_task(
         parsing_error = None
         try:
             parser = get_resume_parser()
+            parser.tenant_id = tenant_id
             parsed = parser.parse_resume_sync(file_content, file_name)
             candidate_email = parsed.email.lower() if parsed.email else None
         except ValueError as e:

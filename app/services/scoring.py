@@ -4,6 +4,7 @@ Scores resumes against job descriptions using AI (Gemini)
 Based on location.py and rag.py patterns
 """
 import json
+import time
 import asyncio
 from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
@@ -15,6 +16,8 @@ from sqlalchemy import select, func, and_, or_
 
 from app.models.resume import Resume
 from app.config import settings
+from app.services.ai_usage_helpers import track_gemini, track_openai_chat, track_error
+from app.services.ai_usage_tracker import AIModule
 
 
 class ScoringService:
@@ -57,7 +60,7 @@ class ScoringService:
         resume_text = self._build_resume_text(resume)
 
         # Call Gemini for multi-criteria scoring
-        score_result = await self._score_with_gemini(jd_data, resume_text, resume)
+        score_result = await self._score_with_gemini(jd_data, resume_text, resume, tenant_id=tenant_id)
 
         # Get match status from result or calculate
         match_status = score_result.get("match_status", "")
@@ -170,7 +173,7 @@ class ScoringService:
         for resume in resumes:
             try:
                 resume_text = self._build_resume_text(resume)
-                score_result = await self._score_with_gemini(jd_data, resume_text, resume)
+                score_result = await self._score_with_gemini(jd_data, resume_text, resume, tenant_id=tenant_id)
 
                 # Get match status from result or calculate
                 match_status = score_result.get("match_status", "")
@@ -285,6 +288,7 @@ class ScoringService:
         jd_data: Dict[str, Any],
         resume_text: str,
         resume: Resume,
+        tenant_id: UUID = None,
     ) -> Dict[str, Any]:
         """
         Score resume using Gemini AI with multi-criteria evaluation.
@@ -300,7 +304,7 @@ class ScoringService:
         # Try Gemini first, then OpenAI, then heuristic
         if settings.GEMINI_API_KEY:
             try:
-                result = await self._score_with_gemini_api(jd_data, resume_text, resume)
+                result = await self._score_with_gemini_api(jd_data, resume_text, resume, tenant_id=tenant_id)
                 if result:
                     return result
             except Exception as e:
@@ -309,7 +313,7 @@ class ScoringService:
         # Fallback to OpenAI
         if settings.OPENAI_API_KEY:
             try:
-                result = await self._score_with_openai(jd_data, resume_text, resume)
+                result = await self._score_with_openai(jd_data, resume_text, resume, tenant_id=tenant_id)
                 if result:
                     return result
             except Exception as e:
@@ -323,6 +327,7 @@ class ScoringService:
         jd_data: Dict[str, Any],
         resume_text: str,
         resume: Resume,
+        tenant_id: UUID = None,
     ) -> Dict[str, Any]:
         """Score using Gemini API"""
         import google.generativeai as genai
@@ -333,6 +338,7 @@ class ScoringService:
         system_prompt = self._get_scoring_system_prompt()
         user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
 
+        _start = time.time()
         response = await asyncio.get_event_loop().run_in_executor(
             None,
             lambda: model.generate_content(
@@ -342,6 +348,8 @@ class ScoringService:
                 )
             )
         )
+        if tenant_id:
+            asyncio.create_task(track_gemini(str(tenant_id), AIModule.RESUME_SCORING, response, self.gemini_model, int((time.time() - _start) * 1000), resource_id=str(resume.id)))
 
         return self._parse_scoring_response(response.text)
 
@@ -350,6 +358,7 @@ class ScoringService:
         jd_data: Dict[str, Any],
         resume_text: str,
         resume: Resume,
+        tenant_id: UUID = None,
     ) -> Dict[str, Any]:
         """Score using OpenAI API (fallback)"""
         from openai import AsyncOpenAI
@@ -359,6 +368,7 @@ class ScoringService:
         system_prompt = self._get_scoring_system_prompt()
         user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
 
+        _start = time.time()
         response = await client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
@@ -368,6 +378,8 @@ class ScoringService:
             response_format={"type": "json_object"},
             temperature=0.15,
         )
+        if tenant_id:
+            asyncio.create_task(track_openai_chat(str(tenant_id), AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=str(resume.id)))
 
         return self._parse_scoring_response(response.choices[0].message.content)
 

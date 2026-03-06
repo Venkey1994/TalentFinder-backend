@@ -950,6 +950,7 @@ async def upload_single_resume(
     try:
         print(f"[RESUME-VALIDATION] Starting for file: {file.filename}")
         parser = get_resume_parser()
+        parser.tenant_id = str(current_user.tenant_id)
         parsed_data = await parser.parse_resume(file_content, file.filename)
 
         # ==========================================

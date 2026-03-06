@@ -14,6 +14,9 @@ from io import BytesIO
 from typing import Optional, List, Dict, Any, Union
 from pydantic import BaseModel, field_validator
 from openai import AsyncOpenAI, OpenAI
+import time
+from app.services.ai_usage_helpers import track_openai_chat, track_error, track_openai_chat_sync, track_error_sync
+from app.services.ai_usage_tracker import AIModule
 
 # Try to import optional dependencies
 try:
@@ -446,6 +449,7 @@ class ResumeParserService:
         else:
             self.client = None
             self.sync_client = None
+        self.tenant_id = None
 
     def extract_text_from_pdf(self, file_content: bytes) -> str:
         """
@@ -1626,6 +1630,7 @@ CRITICAL RULES:
                 text = text[:MAX_CHARS]
             print(f"[RESUME-PARSER] Sending resume text: {len(text)} chars")
 
+            _start = time.time()
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
@@ -1635,6 +1640,9 @@ CRITICAL RULES:
                 response_format={"type": "json_object"},
                 temperature=0.1
             )
+            if self.tenant_id:
+                import asyncio
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
 
             content = response.choices[0].message.content
             data = json.loads(content)
@@ -2044,6 +2052,7 @@ CRITICAL RULES:
                 text = text[:MAX_CHARS]
             print(f"[RESUME-PARSER-SYNC] Sending resume text: {len(text)} chars")
 
+            _start = time.time()
             response = self.sync_client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
@@ -2053,6 +2062,8 @@ CRITICAL RULES:
                 response_format={"type": "json_object"},
                 temperature=0.1
             )
+            if self.tenant_id:
+                track_openai_chat_sync(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000))
 
             content = response.choices[0].message.content
             data = json.loads(content)
@@ -2154,6 +2165,7 @@ CRITICAL RULES:
             }
 
         try:
+            _start = time.time()
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
@@ -2169,6 +2181,9 @@ CRITICAL RULES:
                 response_format={"type": "json_object"},
                 temperature=0.1
             )
+            if self.tenant_id:
+                import asyncio
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
 
             data = json.loads(response.choices[0].message.content)
             return {

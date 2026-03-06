@@ -2097,7 +2097,8 @@ async def score_resume_enhanced(
             score = await enhanced_service.score_resume_detailed(
                 resume_id=request.resume_id,
                 jd_id=request.jd_id,
-                user_id=current_user.id
+                user_id=current_user.id,
+                tenant_id=str(current_user.tenant_id),
             )
 
             # Consume unit on success

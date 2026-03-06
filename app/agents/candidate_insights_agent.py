@@ -10,11 +10,14 @@ Uses OpenAI GPT-4o-mini to analyze candidate responses and provide:
 import json
 import logging
 import asyncio
+import time
 from typing import Dict, Optional
 from openai import OpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.models.assessment import AssessmentQuizAns, AssessmentResult, AssessmentAttempt
+from app.services.ai_usage_helpers import track_openai_chat_sync
+from app.services.ai_usage_tracker import AIModule
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,7 @@ class CandidateInsightsAgent:
         """Initialize the agent with OpenAI API key."""
         self.client = OpenAI(api_key=openai_api_key)
         self.model = "gpt-4o-mini"
+        self.tenant_id = None
 
     async def generate_insights(
         self,
@@ -148,6 +152,7 @@ Focus on:
 Be concise, professional, and actionable. Ensure the response is valid JSON."""
 
         try:
+            _start = time.time()
             response = await asyncio.to_thread(
                 self.client.chat.completions.create,
                 model=self.model,
@@ -159,6 +164,8 @@ Be concise, professional, and actionable. Ensure the response is valid JSON."""
                 temperature=0.7,
                 max_tokens=1000
             )
+            if self.tenant_id:
+                track_openai_chat_sync(self.tenant_id, AIModule.ASSESSMENTS, response, self.model, int((time.time() - _start) * 1000))
 
             content = response.choices[0].message.content or "{}"
             raw_output = json.loads(content)
