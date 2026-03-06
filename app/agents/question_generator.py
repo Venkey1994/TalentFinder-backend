@@ -11,8 +11,7 @@ import uuid
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 
-from agno.agent import Agent
-from agno.models.openai import OpenAIChat
+from openai import AsyncOpenAI
 
 
 class AutonomousQuestionAgent:
@@ -31,32 +30,18 @@ class AutonomousQuestionAgent:
         """Initialize the Autonomous Question Agent."""
         from app.config import settings
 
-        self.api_key = settings.OPENAI_API_KEY
-        if not self.api_key:
-            self.api_key = __import__('os').getenv("OPENAI_API_KEY")
+        api_key = settings.OPENAI_API_KEY
+        if not api_key:
+            api_key = __import__('os').getenv("OPENAI_API_KEY")
 
-        if not self.api_key:
+        if not api_key:
             raise ValueError("[AUTONOMOUS_AGENT] OpenAI API key not configured!")
 
         # AS-09/AS-83: Track AI model version for audit
         self.model_version = "gpt-4o-mini"
+        self.client = AsyncOpenAI(api_key=api_key)
 
-        print(f"[AUTONOMOUS_AGENT] Initialized with API key: {self.api_key[:15]}... Model: {self.model_version}")
-
-    def _create_agent(self, dynamic_instructions: str) -> Agent:
-        """Create agent with dynamic instructions for each request."""
-        # Use regular mode - response_format not supported by agno library
-        # JSON parsing and cleanup is handled by _parse_response() method
-        print(f"[AUTONOMOUS_AGENT] Creating agent with model: {self.model_version}")
-        return Agent(
-            name="Autonomous Assessment Architect",
-            model=OpenAIChat(
-                id=self.model_version,
-                api_key=self.api_key,
-            ),
-            instructions=dynamic_instructions,
-            markdown=False,
-        )
+        print(f"[AUTONOMOUS_AGENT] Initialized with model: {self.model_version}")
 
     def _build_dynamic_instructions(self, context: Dict[str, Any]) -> str:
         """
@@ -470,30 +455,36 @@ Now analyze the CONTEXT_JSON above and generate the assessment.
         assessment_config: Dict[str, Any],
     ) -> Dict[str, Any]:
         """
-        Generate assessment questions autonomously.
+        Generate assessment questions using direct OpenAI API call.
         """
         # Build rich context for the agent
         context = self._build_context(job_description, assessment_config)
 
         # Create dynamic instructions based on context
-        instructions = self._build_dynamic_instructions(context)
-
-        # Create agent with dynamic instructions
-        agent = self._create_agent(instructions)
+        system_prompt = self._build_dynamic_instructions(context)
 
         print(f"[AUTONOMOUS_AGENT] Generating questions for: {job_description.get('title', 'Unknown Role')}")
         print(f"[AUTONOMOUS_AGENT] Duration: {assessment_config.get('total_duration_minutes', 30)} minutes")
         print(f"[AUTONOMOUS_AGENT] Experience: {job_description.get('experience_min', 0)}-{job_description.get('experience_max', 0)} years")
 
-        prompt = "Analyze the context provided and generate an optimal assessment. Show your complete reasoning in autonomous_reasoning, then generate the questions. Think deeply about every decision!"
+        user_prompt = "Analyze the context provided and generate an optimal assessment. Show your complete reasoning in autonomous_reasoning, then generate the questions. Think deeply about every decision!"
 
         try:
-            print(f"[AUTONOMOUS_AGENT] Calling OpenAI API with prompt length: {len(prompt)} chars")
-            response = agent.run(prompt)
-            print(f"[AUTONOMOUS_AGENT] Received response, content length: {len(response.content)} chars")
-            print(f"[AUTONOMOUS_AGENT] Response preview: {response.content[:500]}...")
+            print(f"[AUTONOMOUS_AGENT] Calling OpenAI API (model={self.model_version})...")
+            response = await self.client.chat.completions.create(
+                model=self.model_version,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.7,
+                max_tokens=16000,
+            )
+            content = response.choices[0].message.content or ""
+            print(f"[AUTONOMOUS_AGENT] Received response, content length: {len(content)} chars")
+            print(f"[AUTONOMOUS_AGENT] Response preview: {content[:500]}...")
 
-            result = self._parse_response(response.content)
+            result = self._parse_response(content)
             print(f"[AUTONOMOUS_AGENT] Successfully parsed JSON response")
 
             # Validate and fix MCQ questions
@@ -527,7 +518,7 @@ Now analyze the CONTEXT_JSON above and generate the assessment.
         except json.JSONDecodeError as je:
             print(f"[AUTONOMOUS_AGENT] JSON Decode Error: {je}")
             print(f"[AUTONOMOUS_AGENT] Failed to parse response as JSON")
-            print(f"[AUTONOMOUS_AGENT] Raw response: {response.content if 'response' in locals() else 'No response received'}")
+            print(f"[AUTONOMOUS_AGENT] Raw response: {content if 'content' in locals() else 'No response received'}")
             import traceback
             traceback.print_exc()
             raise ValueError(f"Failed to parse AI response as JSON: {je}")
@@ -702,23 +693,26 @@ RULES:
 4. Output ONLY the JSON, no markdown, no explanation outside JSON
 """
 
+        import asyncio
         for attempt in range(max_retries):
             try:
                 print(f"[AUTONOMOUS_AGENT] MCQ retry attempt {attempt + 1}/{max_retries}")
 
-                # Create a simple agent for this specific task
-                retry_agent = Agent(
-                    name="MCQ Option Generator",
-                    model=OpenAIChat(
-                        id="gpt-4o-mini",
-                        api_key=self.api_key,
-                    ),
-                    instructions="You are a precise JSON generator. Output ONLY valid JSON, nothing else.",
-                    markdown=False,
+                # Use sync OpenAI client for this sync helper method
+                from openai import OpenAI
+                from app.config import settings as _settings
+                _api_key = _settings.OPENAI_API_KEY or __import__('os').getenv("OPENAI_API_KEY")
+                sync_client = OpenAI(api_key=_api_key)
+                resp = sync_client.chat.completions.create(
+                    model="gpt-4o-mini",
+                    messages=[
+                        {"role": "system", "content": "You are a precise JSON generator. Output ONLY valid JSON, nothing else."},
+                        {"role": "user", "content": retry_prompt},
+                    ],
+                    temperature=0.3,
+                    max_tokens=1000,
                 )
-
-                response = retry_agent.run(retry_prompt)
-                content = response.content.strip()
+                content = (resp.choices[0].message.content or "").strip()
 
                 # Parse the response
                 if "```json" in content:

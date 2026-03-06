@@ -89,6 +89,7 @@ class User(Base):
     can_view_assessments = Column(Boolean, default=False)
     can_update_assessments = Column(Boolean, default=False)
     can_delete_assessments = Column(Boolean, default=False)
+    can_download_assessment_pdf = Column(Boolean, default=False)
 
     # Analytics
     can_view_analytics_granular = Column(Boolean, default=False)  # Separate from legacy
@@ -216,6 +217,7 @@ class User(Base):
             'can_view_assessments': self.can_view_assessments,
             'can_update_assessments': self.can_update_assessments,
             'can_delete_assessments': self.can_delete_assessments,
+            'can_download_assessment_pdf': self.can_download_assessment_pdf,
 
             # Analytics
             'can_view_analytics_granular': self.can_view_analytics_granular,
@@ -351,6 +353,7 @@ class User(Base):
             self.can_view_assessments = True
             self.can_update_assessments = True
             self.can_delete_assessments = True
+            self.can_download_assessment_pdf = True
             # Analytics
             self.can_view_analytics_granular = True
             self.can_export_analytics = True
@@ -470,6 +473,7 @@ class User(Base):
         self.can_view_assessments = False
         self.can_update_assessments = False
         self.can_delete_assessments = False
+        self.can_download_assessment_pdf = False
 
         # Analytics
         self.can_view_analytics_granular = False

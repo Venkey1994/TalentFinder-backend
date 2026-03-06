@@ -1670,7 +1670,8 @@ class ResumeService:
     ) -> bool:
         query = select(Resume).where(
             Resume.id == resume_id,
-            Resume.tenant_id == tenant_id
+            Resume.tenant_id == tenant_id,
+            Resume.is_active == True,
         )
         if user_id:
             query = query.where(Resume.uploaded_by == user_id)
@@ -1682,14 +1683,10 @@ class ResumeService:
 
         folder_id = resume.folder_id
 
-        # Delete file
-        if resume.file_path and os.path.exists(resume.file_path):
-            try:
-                os.remove(resume.file_path)
-            except Exception as e:
-                print(f"Error deleting file: {e}")
-
-        await self.db.delete(resume)
+        # Soft-delete: hide from all lists but preserve all associated data
+        # (resume scores, AI match results, etc. are kept intact)
+        resume.is_active = False
+        resume.folder_id = None  # Detach from folder so count updates correctly
         await self.db.commit()
 
         # Update folder count
