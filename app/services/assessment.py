@@ -1837,6 +1837,7 @@ class AssessmentService:
         assessment_id: UUID,
         tenant_id: UUID,
         tenant_name: Optional[str] = None,
+        tenant_code: Optional[str] = None,
         format: str = "csv",
         include_details: bool = False,
         enabled_columns: Optional[List[str]] = None,
@@ -2089,7 +2090,7 @@ class AssessmentService:
             'completed': ('completed_at', 'Completed At', lambda attempt, inv: format_date(attempt.completed_at) if attempt else '-'),
             'duration': ('duration', 'Duration', lambda attempt, inv: format_duration(attempt.time_spent_seconds) if attempt else '-'),
             'tenantName': ('tenant_name', 'Tenant Name', lambda attempt, inv: tenant_name),
-            'tenantId': ('tenant_id', 'Tenant ID', lambda attempt, inv: str(tenant_id)),
+            'tenantId': ('tenant_id', 'Tenant ID', lambda attempt, inv: tenant_code or str(tenant_id)),
             'exportTimestamp': ('export_timestamp', 'Export Timestamp', lambda attempt, inv: export_timestamp),
         }
 
@@ -2143,7 +2144,7 @@ class AssessmentService:
             # Write metadata as comments
             output.write(f"# Assessment Results: {assessment.title}\n")
             output.write(f"# Tenant: {tenant_name}\n")
-            output.write(f"# Tenant ID: {tenant_id}\n")
+            output.write(f"# Tenant Code: {tenant_code or str(tenant_id)}\n")
             output.write(f"# JD: {jd_title}\n")
             output.write(f"# Exported: {export_timestamp}\n")
             output.write(f"# Total Records: {len(export_data)}\n")
@@ -2236,7 +2237,7 @@ class AssessmentService:
             ]
             meta_items_right = [
                 ("Exported On", export_timestamp),
-                ("Tenant ID", str(tenant_id)),
+                ("Tenant", tenant_code or str(tenant_id)),
             ]
 
             # Add filter info
