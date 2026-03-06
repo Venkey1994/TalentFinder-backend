@@ -2611,10 +2611,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 )
 
             if attempt.status == "generation_failed":
-                raise HTTPException(
-                    status_code=500,
-                    detail="Question generation failed. Please try again."
-                )
+                # Reset so we can attempt inline generation below
+                print(f"[CANDIDATE] Previous background generation failed for attempt {attempt.id} — will attempt inline generation")
+                attempt.started_at = None
 
             # If already started (in_progress), check if we can resume
             if attempt.started_at:
@@ -2747,6 +2746,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
             # Update attempt with session tracking
             attempt.started_at = tz_now()
+            attempt.status = "in_progress"
             attempt.current_round = first_round
             attempt.current_round_order = 1
             attempt.current_question_index = 0

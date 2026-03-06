@@ -2858,9 +2858,10 @@ async def delete_resume(
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05
 ):
     """
-    Delete a resume permanently.
+    Soft-delete a resume.
 
-    **Warning:** This action is irreversible. The resume and all associated data will be permanently deleted.
+    The resume is hidden from all lists but all associated data (scores, AI match results)
+    is preserved. The physical file is kept on disk.
 
     **Audit Logging:** Captures Tenant ID, User ID, Resume ID, action, and timestamp.
     """
@@ -2912,8 +2913,7 @@ async def delete_resume(
             "candidate_name": resume_name,
             "candidate_email": resume_email,
             "deleted_by": current_user.email,
-            "deletion_type": "permanent",
-            "warning_acknowledged": True,
+            "deletion_type": "soft",
         },
         ip_address=get_client_ip(request),
     )
