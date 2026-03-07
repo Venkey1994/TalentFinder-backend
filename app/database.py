@@ -41,11 +41,20 @@ async def get_db() -> AsyncSession:
     """
     Dependency to get database session
     """
-    async with AsyncSessionLocal() as session:
+    session = AsyncSessionLocal()
+    try:
+        yield session
+    except Exception:
         try:
-            yield session
-        finally:
+            await session.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
             await session.close()
+        except Exception:
+            pass
 
 
 async def migrate_database_isolated_tenants():

@@ -110,8 +110,9 @@ class Settings(BaseSettings):
 
     # Admin/Upstream API
     ADMIN_API_URL: str = ""  # Required: Set in .env
-    ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
+    ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication (legacy)
     DATA_PLANE_API_KEY: str = ""  # Optional: API key for receiving webhooks from Control Plane
+    INTERNAL_API_KEY: str = ""  # X-Internal-API-Key for all DP → CP internal calls
 
     # AI Usage Tracking (reports token/cost data to Control Plane)
     AI_USAGE_TRACKING_ENABLED: bool = True

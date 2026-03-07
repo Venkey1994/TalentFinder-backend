@@ -3,7 +3,7 @@ Notification Service - Business logic for notifications
 """
 import json
 from datetime import datetime, timedelta
-from app.utils.tz import tz_now
+from app.utils.tz import tz_now, TIMEZONE
 from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
 from sqlalchemy import text, and_, or_, desc
@@ -39,9 +39,9 @@ class NotificationService:
     def _format_time_ago(self, created_at: datetime) -> str:
         """Convert datetime to human-readable time ago string"""
         now = tz_now()
-        if created_at.tzinfo:
-            # Remove timezone for comparison
-            created_at = created_at.replace(tzinfo=None)
+        if created_at.tzinfo is not None:
+            # Convert to IST then strip tzinfo to match tz_now() naive IST format
+            created_at = created_at.astimezone(TIMEZONE).replace(tzinfo=None)
 
         diff = now - created_at
         seconds = diff.total_seconds()
