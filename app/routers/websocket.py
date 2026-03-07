@@ -103,5 +103,5 @@ async def websocket_notifications(
         traceback.print_exc()
     finally:
         if user_id:
-            await ws_manager.disconnect(websocket, user_id)
+            await ws_manager.disconnect(websocket, user_id, tenant_id)
             print(f"[WebSocket] Cleaned up connection for user {user_id}")

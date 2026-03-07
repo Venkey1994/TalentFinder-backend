@@ -2,7 +2,7 @@
 Company Settings Router
 Handles company settings from tenant database
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from datetime import datetime, timedelta
@@ -14,7 +14,9 @@ import httpx
 
 from app.dependencies import get_current_user, CurrentUser
 from app.tenant_db import TenantDatabaseManager
+from app.database import AsyncSessionLocal
 from app.config import settings
+from app.services.websocket_manager import ws_manager
 
 router = APIRouter()
 
@@ -1480,6 +1482,34 @@ async def ensure_organization_columns(tenant_db, schema_name: str = None):
     await tenant_db.commit()
 
 
+async def _get_tenant_signup_data(tenant_id: UUID) -> dict:
+    """
+    Fetch company details from the landlord tenants table that were collected at signup.
+    Maps: name -> company_name, admin_email -> contact_email,
+          phone_number -> contact_phone, company_size -> company_size
+    Note: tenants table has no description/industry/address fields.
+    """
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            text("""
+                SELECT name, admin_email, phone_number, company_size
+                FROM tenants
+                WHERE id = :tenant_id
+                LIMIT 1
+            """),
+            {"tenant_id": tenant_id},
+        )
+        row = result.fetchone()
+    if not row:
+        return {}
+    return {
+        "company_name": row[0],
+        "contact_email": row[1],
+        "contact_phone": row[2],
+        "company_size": row[3],
+    }
+
+
 @router.get("/organization-profile", response_model=OrganizationProfileResponse)
 async def get_organization_profile(
     current_user: CurrentUser = Depends(get_current_user),
@@ -1488,6 +1518,7 @@ async def get_organization_profile(
     Get organization profile from tenant database/schema.
     Returns company information, address, and description.
     Stores data in tenant's schema (not public schema) for SCHEMA isolation.
+    On first load, seeds the profile with signup data from the landlord tenants table.
     """
     if not current_user.database_name:
         return OrganizationProfileResponse(
@@ -1495,7 +1526,6 @@ async def get_organization_profile(
         )
 
     try:
-        # Use get_tenant_session_with_schema to support both DATABASE and SCHEMA isolation
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
@@ -1503,10 +1533,8 @@ async def get_organization_profile(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
-            # Ensure organization columns exist (pass schema_name for proper table check)
             await ensure_organization_columns(tenant_db, current_user.schema_name)
 
-            # Get organization profile
             sql = text("""
                 SELECT id, tenant_id, company_name, website, contact_email, contact_phone,
                        industry, company_size, founded_year, description, logo_url,
@@ -1519,41 +1547,65 @@ async def get_organization_profile(
             result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
             row = result.fetchone()
 
-            if row:
-                return OrganizationProfileResponse(
-                    id=row[0],
-                    tenant_id=row[1],
-                    company_name=row[2],
-                    website=row[3],
-                    contact_email=row[4],
-                    contact_phone=row[5],
-                    industry=row[6],
-                    company_size=row[7],
-                    founded_year=row[8],
-                    description=row[9],
-                    logo_url=row[10],
-                    street_address=row[11],
-                    city=row[12],
-                    state=row[13],
-                    country=row[14],
-                    zip_code=row[15],
-                    created_at=row[16],
-                    updated_at=row[17],
-                )
-            else:
-                # Create default entry if not exists
-                insert_sql = text("""
-                    INSERT INTO company_settings (tenant_id, subscription_status, status)
-                    VALUES (:tenant_id, 'trial', 'trial')
-                    ON CONFLICT (tenant_id) DO NOTHING
-                    RETURNING id, tenant_id
-                """)
-                await tenant_db.execute(insert_sql, {"tenant_id": current_user.tenant_id})
-                await tenant_db.commit()
+            # Check if any signup-sourced field is still null (covers both new and existing tenants)
+            # row columns: 0=id, 1=tenant_id, 2=company_name, 4=contact_email, 5=contact_phone, 7=company_size
+            needs_seeding = (not row) or (not row[2]) or (not row[4]) or (not row[5]) or (not row[7])
 
+            if not needs_seeding:
                 return OrganizationProfileResponse(
-                    tenant_id=current_user.tenant_id,
+                    id=row[0], tenant_id=row[1], company_name=row[2], website=row[3],
+                    contact_email=row[4], contact_phone=row[5], industry=row[6],
+                    company_size=row[7], founded_year=row[8], description=row[9],
+                    logo_url=row[10], street_address=row[11], city=row[12],
+                    state=row[13], country=row[14], zip_code=row[15],
+                    created_at=row[16], updated_at=row[17],
                 )
+
+            # Seed missing fields from landlord tenants table.
+            # COALESCE(existing, new) — never overwrites values the tenant already set.
+            signup_data = await _get_tenant_signup_data(current_user.tenant_id)
+
+            seed_sql = text("""
+                INSERT INTO company_settings (
+                    tenant_id, company_name, contact_email, contact_phone,
+                    company_size, subscription_status, status
+                )
+                VALUES (
+                    :tenant_id, :company_name, :contact_email, :contact_phone,
+                    :company_size, 'trial', 'trial'
+                )
+                ON CONFLICT (tenant_id) DO UPDATE SET
+                    company_name = COALESCE(company_settings.company_name, EXCLUDED.company_name),
+                    contact_email = COALESCE(company_settings.contact_email, EXCLUDED.contact_email),
+                    contact_phone = COALESCE(company_settings.contact_phone, EXCLUDED.contact_phone),
+                    company_size = COALESCE(company_settings.company_size, EXCLUDED.company_size),
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id, tenant_id, company_name, website, contact_email, contact_phone,
+                          industry, company_size, founded_year, description, logo_url,
+                          street_address, city, state, country, zip_code,
+                          created_at, updated_at
+            """)
+            seeded = await tenant_db.execute(seed_sql, {
+                "tenant_id": current_user.tenant_id,
+                "company_name": signup_data.get("company_name"),
+                "contact_email": signup_data.get("contact_email"),
+                "contact_phone": signup_data.get("contact_phone"),
+                "company_size": signup_data.get("company_size"),
+            })
+            await tenant_db.commit()
+            seeded_row = seeded.fetchone()
+
+            if seeded_row:
+                return OrganizationProfileResponse(
+                    id=seeded_row[0], tenant_id=seeded_row[1], company_name=seeded_row[2],
+                    website=seeded_row[3], contact_email=seeded_row[4], contact_phone=seeded_row[5],
+                    industry=seeded_row[6], company_size=seeded_row[7], founded_year=seeded_row[8],
+                    description=seeded_row[9], logo_url=seeded_row[10], street_address=seeded_row[11],
+                    city=seeded_row[12], state=seeded_row[13], country=seeded_row[14],
+                    zip_code=seeded_row[15], created_at=seeded_row[16], updated_at=seeded_row[17],
+                )
+
+            return OrganizationProfileResponse(tenant_id=current_user.tenant_id)
 
     except Exception as e:
         print(f"[DEBUG] Error getting organization profile: {e}")
@@ -1680,6 +1732,255 @@ async def update_organization_profile(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update organization profile: {str(e)}"
+        )
+
+
+# =============================================
+# INTERNAL (CONTROL PLANE) ENDPOINTS
+# =============================================
+
+def verify_internal_api_key(x_api_key: Optional[str] = Header(None, alias="X-API-Key")):
+    """Validate the request is from the control plane using the shared ADMIN_API_KEY."""
+    if not x_api_key or x_api_key != settings.ADMIN_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing API key",
+        )
+
+
+async def _get_tenant_db_info(tenant_id: UUID):
+    """Fetch tenant DB connection details from the landlord DB."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants
+                WHERE id = :tenant_id
+                LIMIT 1
+            """),
+            {"tenant_id": tenant_id},
+        )
+        return result.fetchone()
+
+
+@router.get("/internal/tenants/{tenant_id}/organization-profile", response_model=OrganizationProfileResponse)
+async def get_organization_profile_internal(
+    tenant_id: UUID,
+    _: None = Depends(verify_internal_api_key),
+):
+    """
+    [INTERNAL] Get organization profile for any tenant by tenant_id.
+    Intended for Control Plane (CP) use only.
+    Auth: X-API-Key header (ADMIN_API_KEY).
+    """
+    tenant_row = await _get_tenant_db_info(tenant_id)
+    if not tenant_row:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    database_name, schema_name, database_host, database_port, isolation_type = tenant_row
+    if not database_name:
+        return OrganizationProfileResponse(tenant_id=tenant_id)
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=database_name,
+            schema_name=schema_name,
+            database_host=database_host,
+            database_port=database_port,
+            isolation_type=isolation_type or "DATABASE",
+        ) as tenant_db:
+            await ensure_organization_columns(tenant_db, schema_name)
+
+            result = await tenant_db.execute(
+                text("""
+                    SELECT id, tenant_id, company_name, website, contact_email, contact_phone,
+                           industry, company_size, founded_year, description, logo_url,
+                           street_address, city, state, country, zip_code,
+                           created_at, updated_at
+                    FROM company_settings
+                    WHERE tenant_id = :tenant_id
+                    LIMIT 1
+                """),
+                {"tenant_id": tenant_id},
+            )
+            row = result.fetchone()
+
+            needs_seeding = (not row) or (not row[2]) or (not row[4]) or (not row[5]) or (not row[7])
+
+            if not needs_seeding:
+                return OrganizationProfileResponse(
+                    id=row[0], tenant_id=row[1], company_name=row[2], website=row[3],
+                    contact_email=row[4], contact_phone=row[5], industry=row[6],
+                    company_size=row[7], founded_year=row[8], description=row[9],
+                    logo_url=row[10], street_address=row[11], city=row[12],
+                    state=row[13], country=row[14], zip_code=row[15],
+                    created_at=row[16], updated_at=row[17],
+                )
+
+            # Seed missing fields from landlord tenants table.
+            # COALESCE(existing, new) — never overwrites values the tenant already set.
+            signup_data = await _get_tenant_signup_data(tenant_id)
+            seed_sql = text("""
+                INSERT INTO company_settings (
+                    tenant_id, company_name, contact_email, contact_phone,
+                    company_size, subscription_status, status
+                )
+                VALUES (
+                    :tenant_id, :company_name, :contact_email, :contact_phone,
+                    :company_size, 'trial', 'trial'
+                )
+                ON CONFLICT (tenant_id) DO UPDATE SET
+                    company_name = COALESCE(company_settings.company_name, EXCLUDED.company_name),
+                    contact_email = COALESCE(company_settings.contact_email, EXCLUDED.contact_email),
+                    contact_phone = COALESCE(company_settings.contact_phone, EXCLUDED.contact_phone),
+                    company_size = COALESCE(company_settings.company_size, EXCLUDED.company_size),
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id, tenant_id, company_name, website, contact_email, contact_phone,
+                          industry, company_size, founded_year, description, logo_url,
+                          street_address, city, state, country, zip_code,
+                          created_at, updated_at
+            """)
+            seeded = await tenant_db.execute(seed_sql, {
+                "tenant_id": tenant_id,
+                "company_name": signup_data.get("company_name"),
+                "contact_email": signup_data.get("contact_email"),
+                "contact_phone": signup_data.get("contact_phone"),
+                "company_size": signup_data.get("company_size"),
+            })
+            await tenant_db.commit()
+            seeded_row = seeded.fetchone()
+
+            if seeded_row:
+                return OrganizationProfileResponse(
+                    id=seeded_row[0], tenant_id=seeded_row[1], company_name=seeded_row[2],
+                    website=seeded_row[3], contact_email=seeded_row[4], contact_phone=seeded_row[5],
+                    industry=seeded_row[6], company_size=seeded_row[7], founded_year=seeded_row[8],
+                    description=seeded_row[9], logo_url=seeded_row[10], street_address=seeded_row[11],
+                    city=seeded_row[12], state=seeded_row[13], country=seeded_row[14],
+                    zip_code=seeded_row[15], created_at=seeded_row[16], updated_at=seeded_row[17],
+                )
+
+            return OrganizationProfileResponse(tenant_id=tenant_id)
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to fetch organization profile: {str(e)}",
+        )
+
+
+@router.put("/internal/tenants/{tenant_id}/organization-profile", response_model=OrganizationProfileResponse)
+async def update_organization_profile_internal(
+    tenant_id: UUID,
+    profile_data: OrganizationProfileUpdate,
+    _: None = Depends(verify_internal_api_key),
+):
+    """
+    [INTERNAL] Update organization profile for any tenant by tenant_id.
+    Intended for Control Plane (CP) use only.
+    Auth: X-API-Key header (ADMIN_API_KEY).
+    All fields are optional — only provided fields are updated.
+    """
+    tenant_row = await _get_tenant_db_info(tenant_id)
+    if not tenant_row:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    database_name, schema_name, database_host, database_port, isolation_type = tenant_row
+    if not database_name:
+        raise HTTPException(status_code=400, detail="No tenant database configured")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=database_name,
+            schema_name=schema_name,
+            database_host=database_host,
+            database_port=database_port,
+            isolation_type=isolation_type or "DATABASE",
+        ) as tenant_db:
+            await ensure_organization_columns(tenant_db, schema_name)
+
+            result = await tenant_db.execute(
+                text("""
+                    INSERT INTO company_settings (
+                        tenant_id, company_name, website, contact_email, contact_phone,
+                        industry, company_size, founded_year, description, logo_url,
+                        street_address, city, state, country, zip_code,
+                        subscription_status, status, updated_at
+                    )
+                    VALUES (
+                        :tenant_id, :company_name, :website, :contact_email, :contact_phone,
+                        :industry, :company_size, :founded_year, :description, :logo_url,
+                        :street_address, :city, :state, :country, :zip_code,
+                        'trial', 'trial', CURRENT_TIMESTAMP
+                    )
+                    ON CONFLICT (tenant_id) DO UPDATE SET
+                        company_name = COALESCE(EXCLUDED.company_name, company_settings.company_name),
+                        website = COALESCE(EXCLUDED.website, company_settings.website),
+                        contact_email = COALESCE(EXCLUDED.contact_email, company_settings.contact_email),
+                        contact_phone = COALESCE(EXCLUDED.contact_phone, company_settings.contact_phone),
+                        industry = COALESCE(EXCLUDED.industry, company_settings.industry),
+                        company_size = COALESCE(EXCLUDED.company_size, company_settings.company_size),
+                        founded_year = COALESCE(EXCLUDED.founded_year, company_settings.founded_year),
+                        description = COALESCE(EXCLUDED.description, company_settings.description),
+                        logo_url = COALESCE(EXCLUDED.logo_url, company_settings.logo_url),
+                        street_address = COALESCE(EXCLUDED.street_address, company_settings.street_address),
+                        city = COALESCE(EXCLUDED.city, company_settings.city),
+                        state = COALESCE(EXCLUDED.state, company_settings.state),
+                        country = COALESCE(EXCLUDED.country, company_settings.country),
+                        zip_code = COALESCE(EXCLUDED.zip_code, company_settings.zip_code),
+                        updated_at = CURRENT_TIMESTAMP
+                    RETURNING id, tenant_id, company_name, website, contact_email, contact_phone,
+                              industry, company_size, founded_year, description, logo_url,
+                              street_address, city, state, country, zip_code,
+                              created_at, updated_at
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "company_name": profile_data.company_name,
+                    "website": profile_data.website,
+                    "contact_email": profile_data.contact_email,
+                    "contact_phone": profile_data.contact_phone,
+                    "industry": profile_data.industry,
+                    "company_size": profile_data.company_size,
+                    "founded_year": profile_data.founded_year,
+                    "description": profile_data.description,
+                    "logo_url": profile_data.logo_url,
+                    "street_address": profile_data.street_address,
+                    "city": profile_data.city,
+                    "state": profile_data.state,
+                    "country": profile_data.country,
+                    "zip_code": profile_data.zip_code,
+                },
+            )
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if not row:
+                raise HTTPException(status_code=500, detail="Failed to update organization profile")
+
+            profile_response = OrganizationProfileResponse(
+                id=row[0], tenant_id=row[1], company_name=row[2], website=row[3],
+                contact_email=row[4], contact_phone=row[5], industry=row[6],
+                company_size=row[7], founded_year=row[8], description=row[9],
+                logo_url=row[10], street_address=row[11], city=row[12],
+                state=row[13], country=row[14], zip_code=row[15],
+                created_at=row[16], updated_at=row[17],
+            )
+
+        # Notify tenant users on the company-profile page to refresh (best-effort, outside DB context)
+        try:
+            await ws_manager.send_to_tenant(str(tenant_id), {"type": "company_profile_updated"})
+        except Exception:
+            pass
+
+        return profile_response
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update organization profile: {str(e)}",
         )
 
 
