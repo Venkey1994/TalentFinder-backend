@@ -5217,21 +5217,13 @@ async def execute_code(code_request: CodeExecutionRequest):
             error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
         )
 
-    # Piston API endpoint (public, free, no auth required)
-    piston_url = "https://emkc.org/api/v2/piston/execute"
+    # Piston API v1 endpoint (public, free, no auth required)
+    piston_url = "https://emkc.org/api/v1/piston/execute"
 
     payload = {
         "language": lang_info["language"],
-        "version": lang_info["version"],
-        "files": [
-            {
-                "name": f"main.{_get_file_extension(lang_lower)}",
-                "content": code_request.code
-            }
-        ],
+        "source": code_request.code,
         "stdin": code_request.stdin or "",
-        "run_timeout": 10000,  # 10 seconds max
-        "compile_timeout": 10000
     }
 
     try:
@@ -5246,35 +5238,31 @@ async def execute_code(code_request: CodeExecutionRequest):
 
             result = response.json()
 
-            # Check for compile errors
-            compile_result = result.get("compile", {})
-            if compile_result.get("stderr"):
+            stdout = (result.get("stdout") or "")
+            stderr = (result.get("stderr") or "")
+            ran = result.get("ran", False)
+
+            if not ran:
                 return CodeExecutionResponse(
                     success=False,
-                    compile_error=compile_result.get("stderr"),
-                    exit_code=compile_result.get("code", 1)
+                    compile_error=stderr or "Code could not be executed",
+                    exit_code=1
                 )
 
-            # Get run result
-            run_result = result.get("run", {})
-            stdout = run_result.get("stdout", "")
-            stderr = run_result.get("stderr", "")
-            exit_code = run_result.get("code", 0)
-
-            # If there's stderr, it's an error
+            # If there's stderr, it's a runtime/compile error
             if stderr:
                 return CodeExecutionResponse(
                     success=False,
                     output=stdout if stdout else None,
                     error=stderr,
-                    exit_code=exit_code
+                    exit_code=1
                 )
 
             # Success case
             return CodeExecutionResponse(
                 success=True,
                 output=stdout,
-                exit_code=exit_code
+                exit_code=0
             )
 
     except httpx.TimeoutException:
@@ -5434,7 +5422,7 @@ async def submit_code_solution(
                     error=f"Supported languages: {', '.join(LANGUAGE_VERSIONS.keys())}"
                 )
 
-            piston_url = "https://emkc.org/api/v2/piston/execute"
+            piston_url = "https://emkc.org/api/v1/piston/execute"
 
             async with httpx.AsyncClient(timeout=30.0) as client:
                 for idx, test_case in enumerate(test_cases, 1):
@@ -5445,19 +5433,11 @@ async def submit_code_solution(
                     expected_output = test_case.get("expected_output", "")
                     is_hidden = test_case.get("is_hidden", False)
 
-                    # Prepare Piston API payload
+                    # Prepare Piston API v1 payload
                     payload = {
                         "language": lang_info["language"],
-                        "version": lang_info["version"],
-                        "files": [
-                            {
-                                "name": f"main.{_get_file_extension(lang_lower)}",
-                                "content": submission.code
-                            }
-                        ],
+                        "source": submission.code,
                         "stdin": test_input,
-                        "run_timeout": 10000,
-                        "compile_timeout": 10000
                     }
 
                     try:
@@ -5478,24 +5458,8 @@ async def submit_code_solution(
 
                         result = response.json()
 
-                        # Check for compile errors
-                        compile_result = result.get("compile", {})
-                        if compile_result.get("stderr"):
-                            test_results.append(TestCaseResult(
-                                test_number=idx,
-                                passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
-                                actual_output=None,
-                                error=f"Compilation error: {compile_result.get('stderr')[:200]}",
-                                is_hidden=is_hidden
-                            ))
-                            continue
-
-                        # Get run result
-                        run_result = result.get("run", {})
-                        stdout = (run_result.get("stdout", "") or "").strip()
-                        stderr = run_result.get("stderr", "")
+                        stdout = (result.get("stdout", "") or "").strip()
+                        stderr = (result.get("stderr", "") or "")
 
                         # Check for runtime errors
                         if stderr:
