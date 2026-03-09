@@ -41,7 +41,7 @@ async def get_current_terms(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
-        headers = {"X-Internal-API-Key": settings.INTERNAL_API_KEY}
+        headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/public/terms-and-conditions/current?document_type={document_type}"
             print(f"[TERMS-PROXY] Fetching current document: {url}")
@@ -88,7 +88,7 @@ async def get_acceptance_status(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
-        headers = {"X-Internal-API-Key": settings.INTERNAL_API_KEY}
+        headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/status?document_type={document_type}"
             print(f"[TERMS-PROXY] Fetching acceptance status: {url}")
@@ -127,7 +127,7 @@ async def accept_terms(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
-        headers = {"X-Internal-API-Key": settings.INTERNAL_API_KEY}
+        headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = (
                 f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/accept"
@@ -172,7 +172,7 @@ async def get_acceptance_history(
         raise HTTPException(status_code=503, detail="Admin API URL not configured")
 
     try:
-        headers = {"X-Internal-API-Key": settings.INTERNAL_API_KEY}
+        headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             url = f"{ADMIN_API_URL}/public/terms-and-conditions/tenant/{current_user.tenant_id}/history?document_type={document_type}"
             print(f"[TERMS-PROXY] Fetching acceptance history: {url}")
