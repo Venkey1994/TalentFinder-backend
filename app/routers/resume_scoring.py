@@ -1447,6 +1447,17 @@ async def list_all_scored_resumes(
             Resume.version.label("resume_version"),
             JobDescription.title.label("jd_title"),
             JobDescription.id.label("jd_id"),
+            JobDescription.status.label("jd_status"),
+            JobDescription.job_id.label("jd_job_id"),
+            JobDescription.creation_method.label("jd_creation_method"),
+            JobDescription.current_version.label("jd_current_version"),
+            JobDescription.department.label("jd_department"),
+            JobDescription.industry_type.label("jd_industry_type"),
+            JobDescription.employment_type.label("jd_employment_type"),
+            JobDescription.remote_type.label("jd_remote_type"),
+            JobDescription.published_at.label("jd_published_at"),
+            JobDescription.created_by.label("jd_created_by"),
+            JobDescription.location.label("jd_location"),
         )
         .join(Resume, ResumeScore.resume_id == Resume.id)
         .join(JobDescription, ResumeScore.job_description_id == JobDescription.id)
@@ -1520,8 +1531,12 @@ async def list_all_scored_resumes(
     result = await db.execute(query)
     rows = result.all()
 
-    # Collect unique scored_by user IDs for batch lookup from tenant database
-    user_ids = list(set(row[0].scored_by for row in rows if row[0].scored_by))
+    # Collect unique scored_by + jd created_by user IDs for batch lookup
+    user_ids = list(set(
+        uid for row in rows
+        for uid in [row[0].scored_by, row.jd_created_by]
+        if uid
+    ))
 
     # Fetch user names from tenant database (users table is in tenant schema, not main db)
     user_names = {}
@@ -1606,6 +1621,17 @@ async def list_all_scored_resumes(
             "id": str(score.id),
             "jd_id": str(row.jd_id),
             "jd_title": row.jd_title,
+            "jd_status": row.jd_status or "published",
+            "jd_job_id": row.jd_job_id,
+            "jd_creation_method": row.jd_creation_method or "manual",
+            "jd_current_version": row.jd_current_version or 1,
+            "jd_department": row.jd_department,
+            "jd_industry_type": row.jd_industry_type,
+            "jd_employment_type": row.jd_employment_type,
+            "jd_remote_type": row.jd_remote_type,
+            "jd_published_at": row.jd_published_at.isoformat() + 'Z' if row.jd_published_at else None,
+            "jd_created_by_name": user_names.get(str(row.jd_created_by)) if row.jd_created_by else None,
+            "jd_location": row.jd_location,
             "resume_id": str(score.resume_id),
             "candidate_name": row.candidate_name or "Unknown",
             "email": row.candidate_email or "",
