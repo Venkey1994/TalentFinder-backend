@@ -956,6 +956,37 @@ async def complete_registration(
             except Exception as audit_setup_err:
                 logger.warning(f"[SIGNUP] Trial audit log setup failed (non-fatal): {audit_setup_err}")
 
+        # Accept all current legal documents on behalf of the new tenant (non-fatal)
+        try:
+            resp_data = response.json()
+            new_tenant_id = resp_data.get("data", {}).get("tenant_id") or resp_data.get("tenant_id")
+            if new_tenant_id:
+                admin_headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
+                doc_types = ["TERMS_AND_CONDITIONS", "PRIVACY_POLICY", "COOKIES_POLICY"]
+                async with httpx.AsyncClient(timeout=10.0, verify=False) as tc_client:
+                    for doc_type in doc_types:
+                        try:
+                            current_res = await tc_client.get(
+                                f"{settings.ADMIN_API_URL}/public/terms-and-conditions/current?document_type={doc_type}",
+                                headers=admin_headers,
+                            )
+                            if current_res.status_code == 200:
+                                doc_data = current_res.json()
+                                doc = doc_data.get("data") or doc_data
+                                terms_id = doc.get("id")
+                                if terms_id:
+                                    accept_res = await tc_client.post(
+                                        f"{settings.ADMIN_API_URL}/public/terms-and-conditions/tenant/{new_tenant_id}/accept"
+                                        f"?email={registration_data.email}&name={actual_full_name or ''}",
+                                        headers=admin_headers,
+                                        json={"terms_id": terms_id},
+                                    )
+                                    print(f"[SIGNUP] Accepted {doc_type} (terms_id={terms_id}) for tenant {new_tenant_id}: {accept_res.status_code}")
+                        except Exception as doc_err:
+                            logger.warning(f"[SIGNUP] Failed to accept {doc_type}: {doc_err}")
+        except Exception as tc_err:
+            logger.warning(f"[SIGNUP] Terms acceptance post-signup failed (non-fatal): {tc_err}")
+
         # Return success with tokens and purchase info
         try:
             data = response.json()
