@@ -748,79 +748,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[INSIGHTS] Error generating insights: {insights_error}")
                 # Don't fail the entire process if insights generation fails
 
-            # UN04: Consume AS units based on time consumed
-            tenant_id = scoring_info.get('tenant_id')
-            if tenant_id:
-                try:
-                    from app.services.usage_tracking import track_usage_external
-
-                    candidate_email = scoring_info.get('candidate_email', 'unknown')
-                    assessment_id = scoring_info.get('assessment_id', str(attempt_id))
-
-                    # Calculate time consumed percentage
-                    assessment_duration_minutes = scoring_info.get('assessment_duration_minutes', 30)
-                    time_spent_seconds = scoring_info.get('time_spent_seconds', 0)
-
-                    # Total allowed time in seconds
-                    total_allowed_seconds = assessment_duration_minutes * 60
-
-                    # Calculate percentage of time consumed
-                    if total_allowed_seconds > 0:
-                        time_consumed_percentage = (time_spent_seconds / total_allowed_seconds) * 100
-                    else:
-                        time_consumed_percentage = 0
-
-                    # Determine units to deduct based on time consumed
-                    # < 20% → 0 units
-                    # 20-79% → 0.5 units
-                    # ≥ 80% → 1 unit
-                    if time_consumed_percentage < 20:
-                        units_to_deduct = 0
-                        deduction_reason = "Less than 20% time consumed"
-                    elif time_consumed_percentage < 80:
-                        units_to_deduct = 0.5
-                        deduction_reason = "20-79% time consumed"
-                    else:
-                        units_to_deduct = 1
-                        deduction_reason = "80% or more time consumed"
-
-                    print(f"[UN04] Time consumed: {time_spent_seconds}s / {total_allowed_seconds}s ({time_consumed_percentage:.1f}%)")
-                    print(f"[UN04] Units to deduct: {units_to_deduct} AS ({deduction_reason})")
-
-                    # Only track usage if units > 0
-                    if units_to_deduct > 0:
-                        usage_result = await track_usage_external(
-                            api_key=tenant_id,
-                            quota_type="AS",
-                            amount=units_to_deduct,
-                            operation_type="assessment_completion",
-                            resource_id=str(attempt_id),
-                            metadata={
-                                "assessment_id": assessment_id,
-                                "candidate_email": candidate_email,
-                                "time_consumed_percentage": round(time_consumed_percentage, 2),
-                                "time_spent_seconds": time_spent_seconds,
-                                "total_allowed_seconds": total_allowed_seconds,
-                                "deduction_reason": deduction_reason,
-                                "overall_score": overall_score,
-                                "passed": scoring_result.get("pass_status") == "passed",
-                            },
-                            tenant_id=tenant_id,
-                        )
-
-                        if usage_result.get("status") == "success":
-                            print(f"[UN04] Successfully consumed {units_to_deduct} AS unit(s) for tenant {tenant_id}")
-                        else:
-                            print(f"[UN04] Warning: Failed to consume units: {usage_result.get('error', 'Unknown error')}")
-                    else:
-                        print(f"[UN04] No units deducted - assessment completed too early ({time_consumed_percentage:.1f}% < 20%)")
-
-                except Exception as unit_err:
-                    print(f"[UN04] Error consuming units: {unit_err}")
-                    import traceback
-                    traceback.print_exc()
-            else:
-                print(f"[UN04] Warning: No tenant_id in scoring_info, skipping unit consumption")
+            # UN04 time-based deduction removed — 1 AS unit is deducted upfront at assessment start.
 
     except Exception as e:
         print(f"[SCORING] AI scoring failed: {e}")
@@ -2441,27 +2369,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     team_id = None
                     team_name = None
                     try:
-                        user_result = await db.execute(
-                            select(User).where(User.id == invitation.created_by)
-                        )
-                        user = user_result.scalar_one_or_none()
-                        if user:
-                            from app.models.team import TeamMember, Team
-                            team_member_result = await db.execute(
-                                select(TeamMember).where(
-                                    TeamMember.user_id == user.id,
-                                    TeamMember.tenant_id == invitation.tenant_id
-                                )
-                            )
-                            team_member = team_member_result.scalar_one_or_none()
-                            if team_member:
-                                team_id = team_member.team_id
-                                team_result = await db.execute(
-                                    select(Team).where(Team.id == team_id)
-                                )
-                                team = team_result.scalar_one_or_none()
-                                if team:
-                                    team_name = team.name
+                        from app.models.team import team_members, Team
+                        from sqlalchemy import select as sa_select
+                        row = (await db.execute(
+                            sa_select(team_members.c.team_id).where(
+                                team_members.c.user_id == invitation.invited_by
+                            ).limit(1)
+                        )).first()
+                        if row:
+                            team_id = row.team_id
+                            team_row = (await db.execute(
+                                sa_select(Team).where(Team.id == team_id)
+                            )).scalar_one_or_none()
+                            if team_row:
+                                team_name = team_row.name
                     except Exception as team_err:
                         print(f"[UNIT] Warning: Could not look up team: {team_err}")
 
@@ -2470,7 +2391,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         success, remaining = await consume_assessment_units(
                             db=landlord_db,
                             tenant_id=invitation.tenant_id,
-                            user_id=invitation.created_by,
+                            user_id=invitation.invited_by,
                             assessment_id=invitation.assessment_id,
                             attempt_id=attempt.id,
                             candidate_id=None,
@@ -2764,7 +2685,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
             # Generate candidate display ID (CID-01, CID-02, ...)
             if not invitation.candidate_display_id:
-                seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id, invitation.assessment_id)
                 invitation.candidate_seq_no = seq_no
                 invitation.candidate_display_id = display_id
 
@@ -2779,27 +2700,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 team_id = None
                 team_name = None
                 try:
-                    user_result = await db.execute(
-                        select(User).where(User.id == invitation.created_by)
-                    )
-                    user = user_result.scalar_one_or_none()
-                    if user:
-                        from app.models.team import TeamMember, Team
-                        team_member_result = await db.execute(
-                            select(TeamMember).where(
-                                TeamMember.user_id == user.id,
-                                TeamMember.tenant_id == invitation.tenant_id
-                            )
-                        )
-                        team_member = team_member_result.scalar_one_or_none()
-                        if team_member:
-                            team_id = team_member.team_id
-                            team_result = await db.execute(
-                                select(Team).where(Team.id == team_id)
-                            )
-                            team = team_result.scalar_one_or_none()
-                            if team:
-                                team_name = team.name
+                    from app.models.team import team_members, Team
+                    from sqlalchemy import select as sa_select
+                    row = (await db.execute(
+                        sa_select(team_members.c.team_id).where(
+                            team_members.c.user_id == invitation.invited_by
+                        ).limit(1)
+                    )).first()
+                    if row:
+                        team_id = row.team_id
+                        team_row = (await db.execute(
+                            sa_select(Team).where(Team.id == team_id)
+                        )).scalar_one_or_none()
+                        if team_row:
+                            team_name = team_row.name
                 except Exception as team_err:
                     print(f"[UNIT] Warning: Could not look up team: {team_err}")
 
@@ -2807,7 +2721,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     success, remaining = await consume_assessment_units(
                         db=landlord_db,
                         tenant_id=invitation.tenant_id,
-                        user_id=invitation.created_by,
+                        user_id=invitation.invited_by,
                         assessment_id=invitation.assessment_id,
                         attempt_id=attempt.id,
                         candidate_id=None,
@@ -4434,9 +4348,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
 
             print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT FINISHED SUCCESSFULLY ==========")
-            print(f"[UNIT-TRACKING] Assessment completion flow finished")
-            print(f"[UNIT-TRACKING] Units deducted: {units_to_deduct} AS")
-            print(f"[UNIT-TRACKING] Check Admin API quota endpoint to verify unit reflection")
+            print(f"[UNIT-TRACKING] Assessment completion flow finished (1 AS unit was deducted at start)")
 
             return {
                 "success": True,
