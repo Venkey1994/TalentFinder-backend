@@ -1061,6 +1061,35 @@ MIGRATION_TABLES = {
         )
     """,
 
+    # Queued Plan Upgrades Table (for plan upgrade queue when tenant has active paid plan)
+    "queued_plan_upgrades": """
+        CREATE TABLE IF NOT EXISTS queued_plan_upgrades (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            current_plan_id INTEGER,
+            current_plan_name VARCHAR(255),
+            new_plan_id INTEGER NOT NULL,
+            new_plan_name VARCHAR(255) NOT NULL,
+            payment_amount DECIMAL(12, 2) NOT NULL,
+            payment_currency VARCHAR(10) DEFAULT 'INR',
+            payment_id VARCHAR(100),
+            external_payment_id VARCHAR(255),
+            billing_interval VARCHAR(50) NOT NULL,
+            isolation_type VARCHAR(20) DEFAULT 'DATABASE',
+            status VARCHAR(20) DEFAULT 'PENDING',
+            auto_apply_date TIMESTAMP,
+            terms_accepted BOOLEAN DEFAULT FALSE,
+            terms_accepted_at TIMESTAMP,
+            applied_at TIMESTAMP,
+            cancelled_at TIMESTAMP,
+            cancelled_reason TEXT,
+            plan_quotas JSONB DEFAULT '{}',
+            extra_data JSONB DEFAULT '{}',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
     # Resume Upload Batches Table (for tracking bulk resume uploads)
     "resume_upload_batches": """
         CREATE TABLE IF NOT EXISTS resume_upload_batches (
@@ -2912,27 +2941,46 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 ))
                 print(f"[MIGRATION] Error creating schema: {e}")
 
-        # Create required PostgreSQL extensions for UUID generation (database-level, not schema-level)
+        # Ensure database prerequisites: public schema + pgcrypto + verify gen_random_uuid()
+        # This MUST succeed before table creation — all tables use DEFAULT gen_random_uuid().
+        # Fails hard if UUID generation is broken so the caller gets a clear error.
         try:
             async with engine.begin() as conn:
-                # Extensions are database-wide - don't set schema search_path
-                # gen_random_uuid() requires pgcrypto extension
-                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS pgcrypto'))
-                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+                # Ensure public schema exists (required for extensions on shared databases)
+                await conn.execute(text('CREATE SCHEMA IF NOT EXISTS public'))
+                # Install pgcrypto into public (needed for gen_random_uuid() on PostgreSQL < 13)
+                await conn.execute(text('SET search_path TO public'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" SCHEMA public'))
+
+            # Verify gen_random_uuid() is actually callable — fail hard if not
+            async with engine.connect() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                await conn.execute(text('SELECT gen_random_uuid()'))
+
             results.append(TableInfo(
                 name="extensions",
                 status="created",
-                message="PostgreSQL extensions (pgcrypto, uuid-ossp) created or already exist"
+                message="PostgreSQL extensions (pgcrypto, uuid-ossp) created and gen_random_uuid() verified"
             ))
-            print(f"[MIGRATION] PostgreSQL extensions created")
+            print(f"[MIGRATION] ✅ PostgreSQL extensions installed and gen_random_uuid() verified")
         except Exception as e:
-            # Extensions might already exist or require superuser - continue anyway
-            print(f"[MIGRATION] Extension creation warning: {e}")
+            err_msg = str(e)
+            print(f"[MIGRATION] ❌ Extension/UUID setup FAILED: {err_msg}")
             results.append(TableInfo(
                 name="extensions",
-                status="warning",
-                message=f"Extension creation: {str(e)}"
+                status="error",
+                message=f"Extension setup failed: {err_msg}"
             ))
+            # Abort table creation — every table uses gen_random_uuid(), they will all fail
+            results.append(TableInfo(
+                name="raw_sql_tables",
+                status="error",
+                message="Skipped: gen_random_uuid() not available. Install pgcrypto on the database."
+            ))
+            await engine.dispose()
+            return results
 
         # CREATE ALL TABLES using raw SQL from MIGRATION_TABLES
         # This avoids PostgreSQL enum type issues that cause Base.metadata.create_all() to fail

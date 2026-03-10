@@ -1521,6 +1521,15 @@ async def process_signup_payment(
             from app.utils.quota_helpers import sanitize_quota_value
             plan_quotas = plan_data.get("quotas", {})
 
+            # Ensure all tenant schema tables exist (handles partially-provisioned tenants)
+            try:
+                from app.routers.migrations import run_migrations
+                print(f"[SIGNUP-PAYMENT] Ensuring tenant schema tables exist for {database_name}.{schema_name}...")
+                await run_migrations(database_name, schema_name)
+                print(f"[SIGNUP-PAYMENT] Tenant schema tables check complete")
+            except Exception as schema_err:
+                print(f"[SIGNUP-PAYMENT] Schema ensure warning (non-fatal): {schema_err}")
+
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 database_name=database_name,
                 schema_name=schema_name,
@@ -1528,32 +1537,53 @@ async def process_signup_payment(
                 database_port=database_port,
                 isolation_type=isolation_type,
             ) as tenant_db:
+                # Use UPSERT so this works both for fresh tenants (no row yet) and existing ones
                 await tenant_db.execute(
                     text("""
-                        UPDATE company_settings SET
-                            current_plan_id = :plan_id,
-                            current_plan_name = :plan_name,
+                        INSERT INTO company_settings (
+                            tenant_id, current_plan_id, current_plan_name,
+                            subscription_status, status,
+                            plan_start_date, plan_expiry_date,
+                            selected_plan_id, selected_plan_name, selected_plan_price,
+                            payment_status, payment_reference, payment_method, payment_attempted_at,
+                            max_seats, max_jobs, max_resume_uploads, max_resume_searches,
+                            max_assessments, max_ai_interviews, storage_limit_gb,
+                            created_at, updated_at
+                        ) VALUES (
+                            :tenant_id, :plan_id, :plan_name,
+                            'active', 'active',
+                            :plan_start, :plan_end,
+                            :plan_id, :plan_name, :price,
+                            'success', :payment_ref, 'razorpay', :now,
+                            :max_seats, :max_jobs, :max_ru, :max_rs,
+                            :max_as, :max_aiu, :storage_gb,
+                            :now, :now
+                        )
+                        ON CONFLICT (tenant_id) DO UPDATE SET
+                            current_plan_id = EXCLUDED.current_plan_id,
+                            current_plan_name = EXCLUDED.current_plan_name,
                             subscription_status = 'active',
                             status = 'active',
-                            plan_start_date = :plan_start,
-                            plan_expiry_date = :plan_end,
-                            selected_plan_id = :plan_id,
-                            selected_plan_name = :plan_name,
-                            selected_plan_price = :price,
+                            plan_start_date = EXCLUDED.plan_start_date,
+                            plan_expiry_date = EXCLUDED.plan_expiry_date,
+                            selected_plan_id = EXCLUDED.selected_plan_id,
+                            selected_plan_name = EXCLUDED.selected_plan_name,
+                            selected_plan_price = EXCLUDED.selected_plan_price,
                             payment_status = 'success',
-                            payment_reference = :payment_ref,
+                            payment_reference = EXCLUDED.payment_reference,
                             payment_method = 'razorpay',
-                            payment_attempted_at = :now,
-                            max_seats = :max_seats,
-                            max_jobs = :max_jobs,
-                            max_resume_uploads = :max_ru,
-                            max_resume_searches = :max_rs,
-                            max_assessments = :max_as,
-                            max_ai_interviews = :max_aiu,
-                            storage_limit_gb = :storage_gb,
-                            updated_at = :now
+                            payment_attempted_at = EXCLUDED.payment_attempted_at,
+                            max_seats = EXCLUDED.max_seats,
+                            max_jobs = EXCLUDED.max_jobs,
+                            max_resume_uploads = EXCLUDED.max_resume_uploads,
+                            max_resume_searches = EXCLUDED.max_resume_searches,
+                            max_assessments = EXCLUDED.max_assessments,
+                            max_ai_interviews = EXCLUDED.max_ai_interviews,
+                            storage_limit_gb = EXCLUDED.storage_limit_gb,
+                            updated_at = EXCLUDED.updated_at
                     """),
                     {
+                        "tenant_id": str(tenant_uuid),
                         "plan_id": plan_id,
                         "plan_name": plan_data.get("plan_name"),
                         "plan_start": now,
@@ -1571,7 +1601,7 @@ async def process_signup_payment(
                     }
                 )
                 await tenant_db.commit()
-                print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan + quotas (Admin API sync successful)")
+                print(f"[SIGNUP-PAYMENT] Upserted company_settings with paid plan + quotas (Admin API sync successful)")
 
                 # Build provisioned_resources dict for audit (matches subscription upgrade)
                 provisioned_resources = {
@@ -1823,7 +1853,7 @@ async def process_signup_payment(
 
         raise HTTPException(
             status_code=500,
-            detail=f"Payment processing failed: {str(e)}"
+            detail="Payment processing failed. Our team has been notified. Please try again or contact support."
         )
 
 

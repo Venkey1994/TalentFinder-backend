@@ -230,6 +230,7 @@ class StartAssessmentResponse(BaseModel):
     first_question: Optional["QuestionResponse"] = None  # Forward reference
     message: str = "Assessment started successfully"
     session_token: Optional[str] = None  # Unique session token for single-session enforcement
+    proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring feature flags
 
 
 class ExitAssessmentResponse(BaseModel):
@@ -2246,6 +2247,25 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     detail="You have already completed this assessment. This invitation link can only be used once."
                 )
 
+            # Fetch tenant proctoring settings to include in response
+            proctoring_result = await db.execute(
+                select(ProctoringSettings).where(ProctoringSettings.tenant_id == invitation.tenant_id)
+            )
+            proctoring_settings_obj = proctoring_result.scalar_one_or_none()
+            proctoring_settings_dict = None
+            if proctoring_settings_obj:
+                proctoring_settings_dict = {
+                    "proctoring_enabled": proctoring_settings_obj.proctoring_enabled,
+                    "webcam_monitoring": proctoring_settings_obj.webcam_monitoring,
+                    "screen_recording": proctoring_settings_obj.screen_recording,
+                    "tab_switch_detection": proctoring_settings_obj.tab_switch_detection,
+                    "copy_paste_blocking": proctoring_settings_obj.copy_paste_blocking,
+                    "browser_lockdown": proctoring_settings_obj.browser_lockdown,
+                    "ai_cheating_prevention": proctoring_settings_obj.ai_cheating_prevention,
+                    "max_tab_switches": proctoring_settings_obj.max_tab_switches,
+                    "max_violations_before_flag": proctoring_settings_obj.max_violations_before_flag,
+                }
+
             # ==========================================
             # PRE-START: VALIDATE UNIT AVAILABILITY
             # Block if tenant has 0 units, is suspended, or expired.
@@ -2535,6 +2555,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     first_question=first_question_response,
                     message="Assessment started successfully (questions pre-generated)",
                     session_token=new_session_token,  # Return session token for single-session enforcement
+                    proctoring_settings=proctoring_settings_dict,
                 )
 
             # Check if still generating
@@ -2643,6 +2664,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         first_question=first_question_response,
                         message="Resuming assessment",
                         session_token=attempt.session_token,  # Return existing session token for resume
+                        proctoring_settings=proctoring_settings_dict,
                     )
                 else:
                     # Attempt exists but no questions - reset and regenerate
@@ -2990,6 +3012,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 first_question=first_question_response,
                 message="Assessment started successfully" if first_question_response else "No questions generated",
                 session_token=new_session_token,
+                proctoring_settings=proctoring_settings_dict,
             )
 
     except HTTPException:
