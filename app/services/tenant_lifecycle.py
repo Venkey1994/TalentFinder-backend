@@ -471,8 +471,7 @@ class TenantLifecycleService:
             # Find tenants with expiring plans
             result = await self.db.execute(
                 text("""
-                    SELECT t.id, t.name, t.status, cs.plan_expiry_date,
-                           t.expiry_warning_sent_at
+                    SELECT t.id, t.name, t.status, cs.plan_expiry_date
                     FROM tenants t
                     JOIN company_settings cs ON cs.tenant_id = t.id
                     WHERE t.status = 'ACTIVE'
@@ -483,7 +482,7 @@ class TenantLifecycleService:
             expiring_tenants = result.fetchall()
 
             for row in expiring_tenants:
-                tenant_id, name, status, expiry_date, warning_sent_at = row
+                tenant_id, name, status, expiry_date = row
 
                 if expiry_date <= tz_now():
                     # Plan has expired - mark tenant as expired
@@ -494,15 +493,13 @@ class TenantLifecycleService:
                     # Calculate days remaining
                     days_remaining = (expiry_date - tz_now()).days
 
-                    # Send warning if not sent recently for this threshold
                     if days_remaining in warning_days:
-                        if not warning_sent_at or (tz_now() - warning_sent_at).days >= 1:
-                            success, _ = await self.send_expiry_warning(
-                                UUID(str(tenant_id)),
-                                days_remaining
-                            )
-                            if success:
-                                summary["warnings_sent"] += 1
+                        success, _ = await self.send_expiry_warning(
+                            UUID(str(tenant_id)),
+                            days_remaining
+                        )
+                        if success:
+                            summary["warnings_sent"] += 1
 
             logger.info(f"[PS03] Processed expiring tenants: {summary}")
             return summary
@@ -528,10 +525,7 @@ class TenantLifecycleService:
                 text("""
                     SELECT
                         t.id, t.name, t.status, t.activated_at,
-                        t.suspended_at, t.suspended_by, t.suspension_reason, t.suspension_notes,
-                        t.unsuspended_at, t.unsuspended_by,
-                        t.expired_at, t.expiry_notification_sent, t.expiry_warning_sent_at,
-                        t.reactivated_at, t.reactivated_by,
+                        t.suspended_at, t.suspension_reason,
                         t.created_at, t.updated_at
                     FROM tenants t
                     WHERE t.id = :tenant_id
@@ -550,21 +544,10 @@ class TenantLifecycleService:
                 "activated_at": row[3].isoformat() if row[3] else None,
                 "suspension": {
                     "suspended_at": row[4].isoformat() if row[4] else None,
-                    "suspended_by": str(row[5]) if row[5] else None,
-                    "reason": row[6],
-                    "notes": row[7],
-                    "unsuspended_at": row[8].isoformat() if row[8] else None,
-                    "unsuspended_by": str(row[9]) if row[9] else None,
+                    "reason": row[5],
                 } if row[4] else None,
-                "expiry": {
-                    "expired_at": row[10].isoformat() if row[10] else None,
-                    "notification_sent": row[11],
-                    "warning_sent_at": row[12].isoformat() if row[12] else None,
-                    "reactivated_at": row[13].isoformat() if row[13] else None,
-                    "reactivated_by": str(row[14]) if row[14] else None,
-                } if row[10] or row[13] else None,
-                "created_at": row[15].isoformat() if row[15] else None,
-                "updated_at": row[16].isoformat() if row[16] else None,
+                "created_at": row[6].isoformat() if row[6] else None,
+                "updated_at": row[7].isoformat() if row[7] else None,
             }
 
         except Exception as e:

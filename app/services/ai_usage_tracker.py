@@ -41,7 +41,7 @@ class AIUsageRecord:
     module: str              # AIModule value
     input_tokens: int = 0
     output_tokens: int = 0
-    cost: float = 0.0        # computed by CP from model registry pricing
+    cost: float = 0.0        # computed from model registry pricing before sending
     latency_ms: int = 0
     is_error: bool = False
     request_type: str = "chat"   # chat | asr | tts | embedding
@@ -101,6 +101,7 @@ class AIUsageTracker:
 
     def record(self, rec: AIUsageRecord) -> None:
         """Non-blocking enqueue.  Drops silently if queue is full (back-pressure)."""
+        self._compute_cost(rec)
         try:
             self._queue.put_nowait(rec)
         except asyncio.QueueFull:
@@ -108,6 +109,7 @@ class AIUsageTracker:
 
     def buffer_interview_record(self, session_id: str, rec: AIUsageRecord) -> None:
         """Store a record in a per-session buffer (sent later as a batch)."""
+        self._compute_cost(rec)
         self._interview_buffers.setdefault(session_id, []).append(rec)
 
     async def flush_interview_session(self, session_id: str) -> None:
@@ -117,6 +119,64 @@ class AIUsageTracker:
             return
         await self._send_batch(records)
         logger.info("[AI-USAGE] Flushed %d interview records for session %s", len(records), session_id)
+
+    # ── cost calculation ────────────────────────────────────────────────
+
+    def _compute_cost(self, rec: AIUsageRecord) -> None:
+        """Look up model pricing from registry and set rec.cost.
+
+        Supports CP registry fields:
+          - input_cost_per_1k / output_cost_per_1k  (per 1K tokens)
+          - input_cost_per_token / output_cost_per_token  (per token)
+          - cost_per_1k_tokens  (single rate for both input & output)
+        Falls back to 0.0 if model not found in registry.
+        """
+        if rec.cost > 0 or rec.is_error:
+            return  # already set or error record — skip
+
+        model_info = self._model_registry.get(rec.model_name)
+        if not model_info:
+            return
+
+        input_tokens = rec.input_tokens or 0
+        output_tokens = rec.output_tokens or 0
+
+        # Try per-1K pricing first (most common)
+        input_cost_1k = model_info.get("input_cost_per_1k") or model_info.get("input_cost_per_1k_tokens")
+        output_cost_1k = model_info.get("output_cost_per_1k") or model_info.get("output_cost_per_1k_tokens")
+
+        if input_cost_1k is not None and output_cost_1k is not None:
+            rec.cost = round(
+                (input_tokens * float(input_cost_1k) / 1000)
+                + (output_tokens * float(output_cost_1k) / 1000),
+                8,
+            )
+            return
+
+        # Try per-token pricing
+        input_cpt = model_info.get("input_cost_per_token")
+        output_cpt = model_info.get("output_cost_per_token")
+
+        if input_cpt is not None and output_cpt is not None:
+            rec.cost = round(
+                (input_tokens * float(input_cpt))
+                + (output_tokens * float(output_cpt)),
+                8,
+            )
+            return
+
+        # Try single flat rate
+        flat_rate = model_info.get("cost_per_1k_tokens")
+        if flat_rate is not None:
+            rec.cost = round(
+                (input_tokens + output_tokens) * float(flat_rate) / 1000,
+                8,
+            )
+            return
+
+    def get_model_pricing(self, model_name: str) -> Optional[dict]:
+        """Return model pricing info from registry (for sync helpers)."""
+        return self._model_registry.get(model_name)
 
     # ── background sender ────────────────────────────────────────────────
 

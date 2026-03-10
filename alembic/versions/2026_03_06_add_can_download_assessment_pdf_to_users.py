@@ -37,6 +37,16 @@ def _process_schema(conn, schema: str) -> None:
     except Exception as e:
         print(f"[MIGRATION] Warning adding column to {schema}: {e}")
 
+    # Check if 'role' column exists — landlord DBs have a users table but no role column
+    has_role = conn.execute(text(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = :s AND table_name = 'users' AND column_name = 'role')"
+    ), {"s": schema}).scalar()
+
+    if not has_role:
+        print(f"[MIGRATION] Skipping role-based backfill for {schema} (no role column — landlord DB)")
+        return
+
     # 2. Backfill boolean
     conn.execute(text(
         f"UPDATE \"{schema}\".users "
@@ -138,13 +148,16 @@ def upgrade() -> None:
 
     for schema in schemas:
         print(f"[MIGRATION] Processing schema: {schema}")
+        savepoint = conn.begin_nested()
         try:
             conn.execute(text("SAVEPOINT sp_dl_pdf_schema"))
             _process_schema(conn, schema)
+            savepoint.commit()
             conn.execute(text("RELEASE SAVEPOINT sp_dl_pdf_schema"))
             print(f"[MIGRATION] ✅ Done: {schema}")
         except Exception as e:
             conn.execute(text("ROLLBACK TO SAVEPOINT sp_dl_pdf_schema"))
+            savepoint.rollback()
             print(f"[MIGRATION] ⚠️  Error in schema {schema}: {e}")
 
     print("[MIGRATION] add_can_download_assessment_pdf_to_users complete!")
