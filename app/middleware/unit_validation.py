@@ -615,41 +615,32 @@ async def consume_assessment_units(
     Returns:
         (success, remaining_units)
     """
-    from app.services.unit_pool import UnitPoolService
-
-    service = UnitPoolService(db)
-
+    # Assessment units are deducted exclusively via the external API (authoritative billing source).
+    # The local pool is NOT used for AS units — external API is the single source of truth.
     try:
-        # Consume 1 AS unit upfront
-        success, remaining, error_msg = await service.consume_units(
-            tenant_id=tenant_id,
-            unit_type="AS",
-            units=1.0,  # Flat rate: 1 assessment = 1 unit
-            user_id=user_id,
-            team_id=team_id,
-            team_name=team_name,
-            entity_type="assessment_attempt",
-            entity_id=attempt_id,
-            entity_name=f"Assessment attempt by {mask_email(candidate_email)}",  # ✅ GDPR: Masked
-            candidate_id=candidate_id,
+        from app.services.usage_tracking import track_usage_external
+        ext_result = await track_usage_external(
+            api_key=str(tenant_id),
+            quota_type="AS",
+            amount=1,
+            operation_type="assessment_start",
+            resource_id=str(attempt_id),
+            metadata={"candidate_email": mask_email(candidate_email)},
+            tenant_id=str(tenant_id),
         )
 
-        if not success:
-            # Log error but don't fail since assessment already started
-            print(f"[UNIT WARNING] Failed to consume 1 AS unit: {error_msg}")
-            print(f"[UNIT WARNING] Tenant: {tenant_id}, Attempt: {attempt_id}")
-            return False, remaining
-
-        # Audit logging
-        print(f"[UNIT] Consumed 1 AS unit for assessment start")
-        print(f"[UNIT] Tenant: {tenant_id}, Attempt: {attempt_id}, Remaining: {remaining}")
-
-        return True, remaining
+        if ext_result.get("recorded") or ext_result.get("status") == "success":
+            remaining_units = ext_result.get("remaining_units", {})
+            remaining = remaining_units.get("AS", 0) if isinstance(remaining_units, dict) else 0
+            print(f"[UNIT] External API deducted 1 AS unit for tenant {tenant_id}. Remaining: {remaining}")
+            return True, remaining
+        else:
+            print(f"[UNIT WARNING] External API rejected AS deduction for tenant {tenant_id}: {ext_result}")
+            return False, 0
 
     except Exception as e:
-        print(f"[UNIT ERROR] Exception during unit consumption: {str(e)}")
-        print(f"[UNIT ERROR] Tenant: {tenant_id}, Attempt: {attempt_id}")
-        # Return True to not block assessment start (graceful degradation)
+        print(f"[UNIT ERROR] External API call failed for tenant {tenant_id}: {str(e)}")
+        # Fail open: don't block assessment if external API is unreachable
         return True, 0.0
 
 

@@ -830,7 +830,7 @@ async def get_current_user(
             database_port=db_port,
             schema_name=schema_name,
             isolation_type=isolation_type,
-            api_key=tenant.api_key,
+            api_key=None,
         )
         request.state._current_user = current_user
         return current_user
@@ -1042,7 +1042,7 @@ async def get_current_user(
             database_port=db_port,
             schema_name=schema_name,
             isolation_type=isolation_type,
-            api_key=tenant.api_key,  # Use tenant from earlier query
+            api_key=None,
         )
         request.state._current_user = current_user
         return current_user
@@ -1065,7 +1065,7 @@ async def get_current_user(
             select(Tenant).where(Tenant.id == user.tenant_id)
         )
         tenant = tenant_result.scalar_one_or_none()
-        tenant_api_key = tenant.api_key if tenant else None
+        tenant_api_key = None
 
         # Check if user is tenant admin based on role
         user_role = (user.role or "").lower()

@@ -722,6 +722,7 @@ class RBACService:
             "assessments:read": "can_view_assessments",
             "assessments:update": "can_update_assessments",
             "assessments:delete": "can_delete_assessments",
+            "assessments:download_pdf": "can_download_assessment_pdf",
 
             # Analytics - GRANULAR column only
             "analytics:read": "can_view_analytics_granular",  # ✅ Granular, not legacy

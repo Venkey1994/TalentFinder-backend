@@ -517,17 +517,21 @@ async def login(
             pass
 
     # Check if user has 2FA enabled BEFORE logging successful login
-    # We need to get tenant info to query user_settings
+    # Use a FRESH session to avoid "connection is closed" errors when the
+    # audit-log exception handler above called db.rollback() and invalidated
+    # the underlying asyncpg connection on the shared `db` session.
     try:
         from sqlalchemy import text as sql_text
-        tenant_result = await db.execute(
-            sql_text("""
-                SELECT id, database_name, schema_name, database_host, database_port, isolation_type
-                FROM tenants WHERE id = :tenant_id
-            """),
-            {"tenant_id": result.user.tenant_id}
-        )
-        tenant_row = tenant_result.fetchone()
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as fresh_db:
+            tenant_result = await fresh_db.execute(
+                sql_text("""
+                    SELECT id, database_name, schema_name, database_host, database_port, isolation_type
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": result.user.tenant_id}
+            )
+            tenant_row = tenant_result.fetchone()
 
         if tenant_row:
             from types import SimpleNamespace
@@ -571,23 +575,23 @@ async def login(
         print(f"[2FA] Error checking 2FA status: {e}")
         import traceback
         traceback.print_exc()
-        try:
-            await db.rollback()
-        except Exception:
-            pass
         # Continue with normal login if 2FA check fails
 
     # Create session record for the user
+    # Use a fresh session — prior exception handlers may have rolled back `db`
+    # and left the asyncpg connection in a closed state.
     try:
         from sqlalchemy import text as sql_text
-        tenant_result = await db.execute(
-            sql_text("""
-                SELECT database_name, schema_name, database_host, database_port, isolation_type
-                FROM tenants WHERE id = :tenant_id
-            """),
-            {"tenant_id": result.user.tenant_id}
-        )
-        tenant_row = tenant_result.fetchone()
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as fresh_db2:
+            tenant_result = await fresh_db2.execute(
+                sql_text("""
+                    SELECT database_name, schema_name, database_host, database_port, isolation_type
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": result.user.tenant_id}
+            )
+            tenant_row = tenant_result.fetchone()
 
         if tenant_row:
             db_name, schema_name, db_host, db_port, isolation_type = tenant_row
@@ -609,10 +613,6 @@ async def login(
                 )
     except Exception as e:
         print(f"[SESSION] Failed to create session record: {e}")
-        try:
-            await db.rollback()
-        except Exception:
-            pass
         # Don't fail login if session creation fails
 
 

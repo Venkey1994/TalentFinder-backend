@@ -3150,6 +3150,7 @@ async def export_assessment_results(
 
     # Fetch tenant name from landlord DB
     tenant_name = None
+    tenant_code = None
     try:
         from app.models.tenant import Tenant
         from app.database import AsyncSessionLocal as LandlordSessionLocal
@@ -3161,6 +3162,22 @@ async def export_assessment_results(
     except Exception as e:
         logger.warning(f"[EXPORT] Could not fetch tenant name: {e}")
 
+    # Fetch tenant_code from admin API quota-status (e.g. "Tenant-01")
+    try:
+        from app.config import settings
+        import httpx
+        admin_api_url = settings.ADMIN_API_URL
+        if admin_api_url:
+            quota_url = f"{admin_api_url}/external/usage/{str(current_user.tenant_id)}/quota-status"
+            async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                quota_resp = await client.get(quota_url)
+                if quota_resp.status_code == 200:
+                    quota_data = quota_resp.json()
+                    api_data = quota_data.get("data", quota_data)
+                    tenant_code = api_data.get("tenant_code")
+    except Exception as e:
+        logger.warning(f"[EXPORT] Could not fetch tenant_code from quota-status: {e}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     try:
@@ -3168,6 +3185,7 @@ async def export_assessment_results(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
             tenant_name=tenant_name,
+            tenant_code=tenant_code,
             format=format.value,
             include_details=include_details,
             enabled_columns=enabled_columns,

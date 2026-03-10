@@ -701,6 +701,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_view_assessments": get_bool('can_view_assessments'),
             "can_update_assessments": get_bool('can_update_assessments'),
             "can_delete_assessments": get_bool('can_delete_assessments'),
+            "can_download_assessment_pdf": get_bool('can_download_assessment_pdf'),
 
             # Roles permissions - from boolean columns
             "can_create_roles": get_bool('can_create_roles'),
@@ -895,6 +896,7 @@ async def get_role_permissions(
         "assessments:read": "can_create_assessments",
         "assessments:update": "can_create_assessments",
         "assessments:delete": "can_create_assessments",
+        "assessments:download_pdf": "can_download_assessment_pdf",
         "analytics:read": "can_view_analytics",
         "analytics:view": "can_view_analytics",
         "settings:read": "can_manage_settings",
@@ -1546,6 +1548,7 @@ async def list_users(
         "assessments:read": "can_view_assessments",
         "assessments:update": "can_update_assessments",
         "assessments:delete": "can_delete_assessments",
+        "assessments:download_pdf": "can_download_assessment_pdf",
         "analytics:read": "can_view_analytics_granular",
         "analytics:export": "can_export_analytics",
         "settings:read": "can_view_settings",
@@ -1774,6 +1777,7 @@ async def get_user(
                 "assessments:read": "can_view_assessments",
                 "assessments:update": "can_update_assessments",
                 "assessments:delete": "can_delete_assessments",
+                "assessments:download_pdf": "can_download_assessment_pdf",
                 "analytics:read": "can_view_analytics_granular",
                 "analytics:export": "can_export_analytics",
                 "settings:read": "can_view_settings",
@@ -2049,6 +2053,7 @@ async def create_user(
             request.can_update_roles = True
             request.can_delete_roles = True
             request.can_manage_billing = True
+            request.can_download_assessment_pdf = True
 
         else:
             # For other roles (recruiter, viewer, standard_user), reset to False
@@ -2196,6 +2201,7 @@ async def create_user(
         request.can_export = False
         request.can_api_access = False
         request.can_view_teams = False
+        request.can_download_assessment_pdf = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
@@ -2257,6 +2263,8 @@ async def create_user(
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
                 request.can_create_assessments = True  # Also set legacy permission
+            elif perm_code == 'assessments:download_pdf':
+                request.can_download_assessment_pdf = True
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':
@@ -2997,6 +3005,7 @@ async def update_user(
             request.can_update_roles = True
             request.can_delete_roles = True
             request.can_manage_billing = True
+            request.can_download_assessment_pdf = True
 
         else:
             # For other roles (recruiter, viewer, standard_user), reset to False
@@ -3144,6 +3153,7 @@ async def update_user(
         request.can_export = False
         request.can_api_access = False
         request.can_view_teams = False
+        request.can_download_assessment_pdf = False
         # Granular View Permissions — Billing & Settings sidebar visibility
         request.can_view_current_plan = False
         request.can_view_payment_methods = False
@@ -3226,6 +3236,8 @@ async def update_user(
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
                 request.can_create_assessments = True  # Also set legacy permission
+            elif perm_code == 'assessments:download_pdf':
+                request.can_download_assessment_pdf = True
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':

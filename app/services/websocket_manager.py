@@ -18,6 +18,8 @@ class ConnectionManager:
     def __init__(self):
         # Map of user_id -> set of WebSocket connections
         self._connections: Dict[str, Set[WebSocket]] = {}
+        # Map of tenant_id -> set of user_ids (for tenant-wide broadcasts)
+        self._tenant_users: Dict[str, Set[str]] = {}
         # Lock for thread-safe operations
         self._lock = asyncio.Lock()
 
@@ -32,15 +34,23 @@ class ConnectionManager:
             if user_id not in self._connections:
                 self._connections[user_id] = set()
             self._connections[user_id].add(websocket)
+            if tenant_id not in self._tenant_users:
+                self._tenant_users[tenant_id] = set()
+            self._tenant_users[tenant_id].add(user_id)
         print(f"[WebSocket] User {user_id} connected. Total connections for user: {len(self._connections[user_id])}")
 
-    async def disconnect(self, websocket: WebSocket, user_id: str):
+    async def disconnect(self, websocket: WebSocket, user_id: str, tenant_id: str = None):
         """Remove a WebSocket connection for a user."""
         async with self._lock:
             if user_id in self._connections:
                 self._connections[user_id].discard(websocket)
                 if not self._connections[user_id]:
                     del self._connections[user_id]
+                    # Remove from tenant mapping when user has no more connections
+                    if tenant_id and tenant_id in self._tenant_users:
+                        self._tenant_users[tenant_id].discard(user_id)
+                        if not self._tenant_users[tenant_id]:
+                            del self._tenant_users[tenant_id]
         print(f"[WebSocket] User {user_id} disconnected.")
 
     async def send_to_user(self, user_id: str, message: dict):
@@ -75,6 +85,15 @@ class ConnectionManager:
         """Send a message to multiple users."""
         for user_id in user_ids:
             await self.send_to_user(user_id, message)
+
+    async def send_to_tenant(self, tenant_id: str, message: dict):
+        """Send a message to all connected users of a tenant."""
+        user_ids = list(self._tenant_users.get(tenant_id, set()))
+        if not user_ids:
+            print(f"[WebSocket] No connected users for tenant {tenant_id}, skipping")
+            return
+        print(f"[WebSocket] Sending '{message.get('type')}' to {len(user_ids)} user(s) in tenant {tenant_id}")
+        await self.send_to_users(user_ids, message)
 
     async def broadcast_notification(self, user_id: str, notification_data: dict):
         """Broadcast a new notification to a user."""

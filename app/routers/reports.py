@@ -212,8 +212,8 @@ async def export_assessment_report(
     request: Request,
     format: str = Query("pdf", description="pdf or excel"),
     attempt_id: Optional[UUID] = Query(None, description="Optional attempt ID for per-candidate PDF"),
-    current_user: User = Depends(require_permission("can_view_analytics")),  # ✅ FIX: Add permission check
-    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
+    current_user: User = Depends(require_permission("assessments:download_pdf")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Export assessment report with all results.
@@ -322,7 +322,7 @@ async def export_assessment_results_bulk(
     assessment_id: UUID,
     result_ids: List[UUID],  # Actually attempt IDs from frontend
     request: Request,
-    current_user: User = Depends(require_permission("can_view_analytics")),
+    current_user: User = Depends(require_permission("assessments:download_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -494,8 +494,8 @@ async def export_assessment_results_bulk(
 async def export_assessments_bulk(
     assessment_ids: List[UUID],
     request: Request,
-    current_user: User = Depends(require_permission("can_view_analytics")),  # ✅ FIX: Add permission check
-    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
+    current_user: User = Depends(require_permission("assessments:download_pdf")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Export multiple assessment reports as a ZIP file.
