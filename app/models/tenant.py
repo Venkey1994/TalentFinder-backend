@@ -90,9 +90,6 @@ class Tenant(Base):
     seats_additional = Column(Integer, default=0)
     additional_seat_price_usd = Column(DECIMAL(10, 2))
 
-    # Usage tracking API key (for calling Admin API)
-    api_key = Column(String(255))
-
     plan_id = Column(Integer)
     display_name = Column(String(255))
     mrr_amount = Column(DECIMAL(10, 2), default=0)
@@ -108,18 +105,7 @@ class Tenant(Base):
 
     # Suspension fields (PS03)
     suspended_at = Column(DateTime)
-    suspended_by = Column(UUID(as_uuid=True))  # Admin who suspended
-    suspension_reason = Column(String(50))     # SuspensionReason enum value
-    suspension_notes = Column(Text)            # Additional details
-    unsuspended_at = Column(DateTime)
-    unsuspended_by = Column(UUID(as_uuid=True))
-
-    # Expiry fields (PS03)
-    expired_at = Column(DateTime)
-    expiry_notification_sent = Column(Boolean, default=False)
-    expiry_warning_sent_at = Column(DateTime)  # Warning sent before expiry
-    reactivated_at = Column(DateTime)
-    reactivated_by = Column(UUID(as_uuid=True))
+    suspension_reason = Column(String(1000))
 
     created_at = Column(DateTime, default=tz_now)
     updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
