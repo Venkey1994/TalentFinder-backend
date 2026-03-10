@@ -139,9 +139,12 @@ def upgrade() -> None:
     for schema in schemas:
         print(f"[MIGRATION] Processing schema: {schema}")
         try:
+            conn.execute(text("SAVEPOINT sp_dl_pdf_schema"))
             _process_schema(conn, schema)
+            conn.execute(text("RELEASE SAVEPOINT sp_dl_pdf_schema"))
             print(f"[MIGRATION] ✅ Done: {schema}")
         except Exception as e:
+            conn.execute(text("ROLLBACK TO SAVEPOINT sp_dl_pdf_schema"))
             print(f"[MIGRATION] ⚠️  Error in schema {schema}: {e}")
 
     print("[MIGRATION] add_can_download_assessment_pdf_to_users complete!")

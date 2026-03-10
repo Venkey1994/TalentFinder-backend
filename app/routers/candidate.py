@@ -689,15 +689,27 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         strengths = q_eval.get("strengths", [])
                         improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
-                    # Calculate points_earned from score percentage and question points
-                    score_percent = q_eval.get("score", 0) or 0
                     # Fetch question to get its points value
                     q_result = await db.execute(
                         select(AssessmentQuizAns).where(AssessmentQuizAns.id == q_id)
                     )
                     question = q_result.scalar_one_or_none()
-                    q_points = question.points if question else 10
-                    points_earned = (score_percent / 100) * q_points
+                    q_points = float(question.points if question and question.points else 10)
+
+                    # AI may return score as 0-100 (%) or 0-10 (raw). Normalize to 0-100.
+                    raw_score = float(q_eval.get("score", 0) or 0)
+                    if raw_score <= q_points and q_points > 0:
+                        # AI returned raw points (e.g. 10/10), convert to percentage
+                        score_percent = (raw_score / q_points) * 100
+                    else:
+                        score_percent = raw_score  # already 0-100
+
+                    # Use AI's points_earned directly if provided, else derive from score_percent
+                    ai_points_earned = q_eval.get("points_earned")
+                    if ai_points_earned is not None:
+                        points_earned = round(min(float(ai_points_earned), q_points))
+                    else:
+                        points_earned = round((score_percent / 100) * q_points)
 
                     await db.execute(
                         update(AssessmentQuizAns)
@@ -733,7 +745,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt.id),
@@ -3464,7 +3476,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                 next_overall_question_number = 1
                 for idx, q in enumerate(all_questions):
-                    if q.id == next_question.id:
+                    if str(q.id) == str(next_question.id):
                         next_overall_question_number = idx + 1
                         break
 
@@ -3811,10 +3823,17 @@ async def run_background_scoring(
                     print(f"[BACKGROUND_SCORING] Warning: Invalid question_id format: {question_id_str}")
                     continue
 
-                # Calculate points_earned from score and question points
-                score_percent = q_eval.get("score", 0) or 0
                 # Find the question to get its points value
                 matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+                q_points = float(matching_q.points if matching_q and matching_q.points else 10)
+
+                # AI may return score as 0-100 (%) or 0-10 (raw points). Normalize to 0-100.
+                raw_score = float(q_eval.get("score", 0) or 0)
+                if raw_score <= q_points and q_points > 0:
+                    # AI returned raw points (e.g. 10 meaning 10/10), convert to percentage
+                    score_percent = (raw_score / q_points) * 100
+                else:
+                    score_percent = raw_score  # already 0-100
 
                 # Check for garbage/non-answers that should get 0 score
                 if matching_q:
@@ -3834,11 +3853,12 @@ async def run_background_scoring(
                         score_percent = 0
                         print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
 
-                if matching_q:
-                    q_points = matching_q.points or 10
-                    points_earned = (score_percent / 100) * q_points
+                # Use AI's points_earned directly if provided and valid, else derive from score_percent
+                ai_points_earned = q_eval.get("points_earned")
+                if ai_points_earned is not None:
+                    points_earned = round(min(float(ai_points_earned), q_points))
                 else:
-                    points_earned = q_eval.get("points_earned", 0)
+                    points_earned = round((score_percent / 100) * q_points)
 
                 await db.execute(
                     update(AssessmentQuizAns)
@@ -3891,7 +3911,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),
