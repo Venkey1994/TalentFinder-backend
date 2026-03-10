@@ -1338,8 +1338,8 @@ class AssessmentService:
             # Calculate total possible marks (each question = 10 marks)
             total_possible_marks = sum(float(q.points) if q.points else 10.0 for q in all_questions)
 
-            # Calculate total marks earned
-            total_marks_earned = sum(float(q.score) if q.score else 0.0 for q in all_questions)
+            # Calculate total marks earned — use points_earned (actual marks), NOT score (which is a %)
+            total_marks_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in all_questions)
 
             # Overall score = (earned / possible) * 100
             overall_score = (total_marks_earned / total_possible_marks * 100) if total_possible_marks > 0 else 0.0

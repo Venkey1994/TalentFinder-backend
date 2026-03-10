@@ -689,15 +689,27 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         strengths = q_eval.get("strengths", [])
                         improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
-                    # Calculate points_earned from score percentage and question points
-                    score_percent = q_eval.get("score", 0) or 0
                     # Fetch question to get its points value
                     q_result = await db.execute(
                         select(AssessmentQuizAns).where(AssessmentQuizAns.id == q_id)
                     )
                     question = q_result.scalar_one_or_none()
-                    q_points = question.points if question else 10
-                    points_earned = (score_percent / 100) * q_points
+                    q_points = float(question.points if question and question.points else 10)
+
+                    # AI may return score as 0-100 (%) or 0-10 (raw). Normalize to 0-100.
+                    raw_score = float(q_eval.get("score", 0) or 0)
+                    if raw_score <= q_points and q_points > 0:
+                        # AI returned raw points (e.g. 10/10), convert to percentage
+                        score_percent = (raw_score / q_points) * 100
+                    else:
+                        score_percent = raw_score  # already 0-100
+
+                    # Use AI's points_earned directly if provided, else derive from score_percent
+                    ai_points_earned = q_eval.get("points_earned")
+                    if ai_points_earned is not None:
+                        points_earned = round(min(float(ai_points_earned), q_points))
+                    else:
+                        points_earned = round((score_percent / 100) * q_points)
 
                     await db.execute(
                         update(AssessmentQuizAns)
@@ -733,7 +745,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt.id),
@@ -3464,7 +3476,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                 next_overall_question_number = 1
                 for idx, q in enumerate(all_questions):
-                    if q.id == next_question.id:
+                    if str(q.id) == str(next_question.id):
                         next_overall_question_number = idx + 1
                         break
 
@@ -3811,10 +3823,17 @@ async def run_background_scoring(
                     print(f"[BACKGROUND_SCORING] Warning: Invalid question_id format: {question_id_str}")
                     continue
 
-                # Calculate points_earned from score and question points
-                score_percent = q_eval.get("score", 0) or 0
                 # Find the question to get its points value
                 matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+                q_points = float(matching_q.points if matching_q and matching_q.points else 10)
+
+                # AI may return score as 0-100 (%) or 0-10 (raw points). Normalize to 0-100.
+                raw_score = float(q_eval.get("score", 0) or 0)
+                if raw_score <= q_points and q_points > 0:
+                    # AI returned raw points (e.g. 10 meaning 10/10), convert to percentage
+                    score_percent = (raw_score / q_points) * 100
+                else:
+                    score_percent = raw_score  # already 0-100
 
                 # Check for garbage/non-answers that should get 0 score
                 if matching_q:
@@ -3834,11 +3853,12 @@ async def run_background_scoring(
                         score_percent = 0
                         print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
 
-                if matching_q:
-                    q_points = matching_q.points or 10
-                    points_earned = (score_percent / 100) * q_points
+                # Use AI's points_earned directly if provided and valid, else derive from score_percent
+                ai_points_earned = q_eval.get("points_earned")
+                if ai_points_earned is not None:
+                    points_earned = round(min(float(ai_points_earned), q_points))
                 else:
-                    points_earned = q_eval.get("points_earned", 0)
+                    points_earned = round((score_percent / 100) * q_points)
 
                 await db.execute(
                     update(AssessmentQuizAns)
@@ -3891,7 +3911,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),
@@ -5217,21 +5237,13 @@ async def execute_code(code_request: CodeExecutionRequest):
             error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
         )
 
-    # Piston API endpoint (public, free, no auth required)
-    piston_url = "https://emkc.org/api/v2/piston/execute"
+    # Piston API v1 endpoint (public, free, no auth required)
+    piston_url = "https://emkc.org/api/v1/piston/execute"
 
     payload = {
         "language": lang_info["language"],
-        "version": lang_info["version"],
-        "files": [
-            {
-                "name": f"main.{_get_file_extension(lang_lower)}",
-                "content": code_request.code
-            }
-        ],
+        "source": code_request.code,
         "stdin": code_request.stdin or "",
-        "run_timeout": 10000,  # 10 seconds max
-        "compile_timeout": 10000
     }
 
     try:
@@ -5246,35 +5258,31 @@ async def execute_code(code_request: CodeExecutionRequest):
 
             result = response.json()
 
-            # Check for compile errors
-            compile_result = result.get("compile", {})
-            if compile_result.get("stderr"):
+            stdout = (result.get("stdout") or "")
+            stderr = (result.get("stderr") or "")
+            ran = result.get("ran", False)
+
+            if not ran:
                 return CodeExecutionResponse(
                     success=False,
-                    compile_error=compile_result.get("stderr"),
-                    exit_code=compile_result.get("code", 1)
+                    compile_error=stderr or "Code could not be executed",
+                    exit_code=1
                 )
 
-            # Get run result
-            run_result = result.get("run", {})
-            stdout = run_result.get("stdout", "")
-            stderr = run_result.get("stderr", "")
-            exit_code = run_result.get("code", 0)
-
-            # If there's stderr, it's an error
+            # If there's stderr, it's a runtime/compile error
             if stderr:
                 return CodeExecutionResponse(
                     success=False,
                     output=stdout if stdout else None,
                     error=stderr,
-                    exit_code=exit_code
+                    exit_code=1
                 )
 
             # Success case
             return CodeExecutionResponse(
                 success=True,
                 output=stdout,
-                exit_code=exit_code
+                exit_code=0
             )
 
     except httpx.TimeoutException:
@@ -5434,7 +5442,7 @@ async def submit_code_solution(
                     error=f"Supported languages: {', '.join(LANGUAGE_VERSIONS.keys())}"
                 )
 
-            piston_url = "https://emkc.org/api/v2/piston/execute"
+            piston_url = "https://emkc.org/api/v1/piston/execute"
 
             async with httpx.AsyncClient(timeout=30.0) as client:
                 for idx, test_case in enumerate(test_cases, 1):
@@ -5445,19 +5453,11 @@ async def submit_code_solution(
                     expected_output = test_case.get("expected_output", "")
                     is_hidden = test_case.get("is_hidden", False)
 
-                    # Prepare Piston API payload
+                    # Prepare Piston API v1 payload
                     payload = {
                         "language": lang_info["language"],
-                        "version": lang_info["version"],
-                        "files": [
-                            {
-                                "name": f"main.{_get_file_extension(lang_lower)}",
-                                "content": submission.code
-                            }
-                        ],
+                        "source": submission.code,
                         "stdin": test_input,
-                        "run_timeout": 10000,
-                        "compile_timeout": 10000
                     }
 
                     try:
@@ -5478,24 +5478,8 @@ async def submit_code_solution(
 
                         result = response.json()
 
-                        # Check for compile errors
-                        compile_result = result.get("compile", {})
-                        if compile_result.get("stderr"):
-                            test_results.append(TestCaseResult(
-                                test_number=idx,
-                                passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
-                                actual_output=None,
-                                error=f"Compilation error: {compile_result.get('stderr')[:200]}",
-                                is_hidden=is_hidden
-                            ))
-                            continue
-
-                        # Get run result
-                        run_result = result.get("run", {})
-                        stdout = (run_result.get("stdout", "") or "").strip()
-                        stderr = run_result.get("stderr", "")
+                        stdout = (result.get("stdout", "") or "").strip()
+                        stderr = (result.get("stderr", "") or "")
 
                         # Check for runtime errors
                         if stderr:
