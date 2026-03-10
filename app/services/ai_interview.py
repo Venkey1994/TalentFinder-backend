@@ -1256,6 +1256,7 @@ class AIInterviewService:
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
                 "education_requirements": getattr(jd, 'education_requirements', None) or {},
+                "description": jd.description or "",
                 "coding_required": getattr(jd, 'coding_required', False) or False,
                 "created_at": jd.created_at.isoformat() if jd.created_at else None,
                 "published_at": jd.published_at.isoformat() if getattr(jd, 'published_at', None) else None,

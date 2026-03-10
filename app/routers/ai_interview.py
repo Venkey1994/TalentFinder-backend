@@ -129,6 +129,184 @@ async def suggest_topics(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/generate-clusters")
+async def generate_clusters(
+    data: dict,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+):
+    """AI-powered clustering of skills into related groups with priority assignment.
+    Accepts: { mth_skills: string[], nth_skills: string[], jd_title?: string }
+    Returns: { mth_clusters: [...], nth_clusters: [...] }
+    """
+    mth_skills = data.get("mth_skills", [])
+    nth_skills = data.get("nth_skills", [])
+    jd_title = data.get("jd_title", "")
+    jd_description = data.get("jd_description", "")
+    mth_time_min = data.get("mth_time_min", 20)
+    nth_time_min = data.get("nth_time_min", 7)
+
+    if not mth_skills and not nth_skills:
+        raise HTTPException(status_code=400, detail="No skills provided for clustering")
+
+    try:
+        from app.services.openai_service import OpenAIService
+        import json as _json
+
+        openai_svc = OpenAIService()
+        if not openai_svc.is_available():
+            return _fallback_clustering(mth_skills, nth_skills)
+
+        job_desc_text = jd_description if jd_description else f"Role: {jd_title}" if jd_title else "Not provided"
+
+        system_prompt = (
+            "You are an AI Interview Preparation Assistant.\n\n"
+            "Your task is to analyze the Job Description and the extracted skills, "
+            "then generate focused INTERVIEW TOPICS (clusters) for an AI-conducted interview.\n\n"
+            "Instructions:\n"
+            "1. Generate interview topics per category (Must-To-Have and Nice-To-Have separately). "
+            "Decide the number of topics based on the TIME BUDGET — more time means more topics, less time means fewer focused topics. "
+            "Each topic should have enough time for meaningful assessment (at least 2-3 minutes).\n"
+            "2. Each topic is a focused area the AI interviewer should cover "
+            "(e.g. 'Backend Architecture', 'Database Design & Optimization', 'CI/CD & DevOps Practices').\n"
+            "3. Each topic must have:\n"
+            "   - A clear, concise topic name\n"
+            "   - Detailed description of what to assess under this topic "
+            "(key areas, depth expectations, what good answers look like)\n"
+            "   - The specific skills from the provided list that fall under this topic\n"
+            "   - A priority level (this determines time allocation — higher priority = more time):\n"
+            "     5 = Critical — must be covered, most interview time\n"
+            "     4 = High — very important, significant time\n"
+            "     3 = Medium — standard coverage\n"
+            "     2 = Low — brief coverage if time permits\n"
+            "     1 = Optional — only if extra time available\n"
+            f"4. TIME BUDGET: Must-To-Have has {mth_time_min} minutes total, "
+            f"Nice-To-Have has {nth_time_min} minutes total. "
+            "Time is distributed proportionally by priority weight across topics in each category. "
+            "Assign priorities so that the most important topics get proportionally more time.\n"
+            "5. Must-To-Have (MTH) topics should have higher priorities (4-5).\n"
+            "6. Nice-To-Have (NTH) topics should have moderate-lower priorities (2-3) unless highly relevant.\n"
+            "7. Every skill provided MUST be assigned to a topic — do not leave any skill unassigned.\n"
+            "8. Each skill belongs to only one topic.\n\n"
+            "Return ONLY valid JSON. No markdown, no extra text.\n\n"
+            "Required Output Format:\n"
+            '{\n'
+            '  "topics": [\n'
+            '    {\n'
+            '      "topic_name": "Topic Name",\n'
+            '      "topic_details": "Detailed description of what to assess, key areas to probe, '
+            'depth expectations, and what strong vs weak answers look like for this topic.",\n'
+            '      "priority": 5,\n'
+            '      "skills": ["skill1", "skill2", "skill3"],\n'
+            '      "category": "MTH"\n'
+            '    }\n'
+            '  ]\n'
+            '}'
+        )
+
+        user_prompt = (
+            f"Job Description:\n{job_desc_text}\n\n"
+            f"Extracted Skills:\n"
+            f"MTH Skills:\n{', '.join(mth_skills) if mth_skills else 'None'}\n\n"
+            f"NTH Skills:\n{', '.join(nth_skills) if nth_skills else 'None'}"
+        )
+
+        response = await openai_svc.async_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.3,
+            max_tokens=1500,
+        )
+
+        raw = response.choices[0].message.content or "{}"
+        # Strip markdown code fences if present
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            raw = raw.strip()
+
+        parsed = _json.loads(raw)
+        topics = parsed.get("topics", [])
+
+        # Separate into MTH and NTH topics, validate skills
+        mth_set = {s.lower() for s in mth_skills}
+        nth_set = {s.lower() for s in nth_skills}
+        mth_clusters = []
+        nth_clusters = []
+
+        for t in topics:
+            category = (t.get("category", "MTH") or "MTH").upper()
+            raw_skills = t.get("skills") or []
+            priority = t.get("priority", 3)
+            if isinstance(priority, str):
+                priority = int(priority) if priority.isdigit() else 3
+            priority = max(1, min(5, priority))
+
+            topic_entry = {
+                "id": uid(),
+                "name": t.get("topic_name", "Unnamed Topic"),
+                "priority": priority,
+                "skills": raw_skills,  # Keep all skills as-is (topics are primary, not skills)
+                "reason": t.get("topic_details", ""),
+            }
+
+            if category == "NTH":
+                nth_clusters.append(topic_entry)
+            else:
+                mth_clusters.append(topic_entry)
+
+        # Sort by priority descending (highest priority first)
+        mth_clusters.sort(key=lambda x: x["priority"], reverse=True)
+        nth_clusters.sort(key=lambda x: x["priority"], reverse=True)
+
+        return {
+            "mth_clusters": mth_clusters,
+            "nth_clusters": nth_clusters,
+        }
+
+    except Exception as e:
+        logger.error(f"[AI Interview] generate_clusters error: {e}", exc_info=True)
+        # Fallback on any error
+        return _fallback_clustering(mth_skills, nth_skills)
+
+
+def _fallback_clustering(mth_skills: list, nth_skills: list) -> dict:
+    """Simple fallback clustering when AI is unavailable."""
+    def chunk(skills: list, category_prefix: str):
+        if not skills:
+            return []
+        n = min(3, max(1, len(skills) // 2))
+        size = max(1, len(skills) // n)
+        clusters = []
+        priorities = [5, 3, 1]
+        for i in range(n):
+            start = i * size
+            end = start + size if i < n - 1 else len(skills)
+            chunk_skills = skills[start:end]
+            if chunk_skills:
+                clusters.append({
+                    "id": uid(),
+                    "name": f"{category_prefix} Group {i+1}",
+                    "priority": priorities[i] if i < len(priorities) else 1,
+                    "skills": chunk_skills,
+                })
+        return clusters
+
+    return {
+        "mth_clusters": chunk(mth_skills, "MTH"),
+        "nth_clusters": chunk(nth_skills, "NTH"),
+    }
+
+
+def uid():
+    import random
+    return ''.join(random.choices('abcdefghijklmnopqrstuvwxyz0123456789', k=7))
+
+
 @router.get("/jds-for-interview")
 async def list_published_jds(
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),

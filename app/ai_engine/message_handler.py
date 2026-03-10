@@ -503,11 +503,39 @@ class MessageHandler:
             await self.llm_queue.put(None)
             return
 
-        # Enhance transcript — two-layer ASR correction:
-        # Layer 1: Fast regex (VB.NET, C#, jQuery, etc.)
-        # Layer 2: LLM contextual fix (GPT-4o-mini, catches everything else)
-        final_transcript = await enhance_transcript(final_transcript)
+        # Enhance transcript — context-aware LLM ASR correction.
+        # Passes full conversation context so the enhancer understands WHAT
+        # is being discussed right now and can correct accordingly.
+        # Last interviewer question = strongest context signal.
+        last_interviewer_question = ""
+        recent_candidate_answers = []
+        for msg in reversed(self.session.conversation_history):
+            if msg["role"] == "assistant" and not last_interviewer_question:
+                last_interviewer_question = msg["content"]
+            elif msg["role"] == "user" and len(recent_candidate_answers) < 2:
+                recent_candidate_answers.append(msg["content"])
+            if last_interviewer_question and len(recent_candidate_answers) >= 2:
+                break
 
+        enhanced_transcript = await enhance_transcript(
+            final_transcript,
+            position=self.session.position,
+            jd_skills=self.session.jd_skills,
+            candidate_skills=self.session.candidate_skills,
+            last_interviewer_question=last_interviewer_question,
+            recent_candidate_answers=recent_candidate_answers,
+        )
+
+        # Send the enhanced transcript to frontend so the UI shows the corrected version
+        if enhanced_transcript != final_transcript:
+            await self.send_json({
+                "type": "transcript",
+                "text": enhanced_transcript,
+                "is_final": True,
+                "is_enhanced": True,
+            })
+
+        final_transcript = enhanced_transcript
         print(f"[LLM] Transcript: {final_transcript}")
 
         # Language enforcement — reject responses NOT in any of the allowed languages.

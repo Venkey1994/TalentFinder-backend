@@ -1,45 +1,66 @@
 """
-Transcript Enhancer — LLM-based ASR correction.
+Transcript Enhancer — Dynamic, context-aware LLM-based ASR correction.
 
 Uses GPT-4o-mini to contextually fix technical terms, proper nouns,
 abbreviations, and domain-specific jargon misrecognized by ASR.
+
+Context-first approach:
+- The LAST INTERVIEWER QUESTION is the strongest signal — it tells you
+  what domain/topic the candidate is responding about.
+- JD skills + candidate skills tell you what terms to expect.
+- Recent candidate answers provide conversational continuity.
+- Full LLM knowledge catches everything else.
 
 Pipeline: ASR → LLM Enhancement → Interviewer LLM
 """
 
 import asyncio
+from typing import List, Optional
 
 from openai import AsyncOpenAI
 from app.config import settings
 
-_LLM_SYSTEM_PROMPT = """You are a speech-to-text post-processor for technical interviews. Your ONLY job is to fix ASR (Automatic Speech Recognition) errors in the transcript.
+_BASE_SYSTEM_PROMPT = """You are a speech-to-text post-processor for a live technical interview. Your ONLY job is to fix ASR (Automatic Speech Recognition) errors in the transcript.
 
 RULES:
-1. Fix misspelled/misheard technical terms (programming languages, frameworks, tools, databases, cloud services, design patterns, etc.)
-2. Fix broken acronyms and abbreviations (e.g. "A P I" → "API", "J W T" → "JWT")
-3. Fix proper nouns of technologies (e.g. "post gress" → "PostgreSQL", "coober netties" → "Kubernetes")
-4. Preserve the candidate's original meaning, sentence structure, and tone EXACTLY
-5. Do NOT add, remove, or rephrase words beyond correcting ASR errors
-6. Do NOT add punctuation or capitalization unless it's part of a technical term (e.g. "MongoDB", "GraphQL")
-7. If the transcript has no ASR errors, return it UNCHANGED
-8. Return ONLY the corrected text — no explanations, no quotes, no prefixes
+1. Preserve the candidate's original meaning, sentence structure, and tone EXACTLY
+2. Do NOT add, remove, or rephrase words beyond correcting ASR errors
+3. Do NOT add punctuation or capitalization unless it's part of a technical term
+4. If the transcript has no ASR errors, return it UNCHANGED
+5. Return ONLY the corrected text — no explanations, no quotes, no prefixes
+6. For non-English or code-mixed speech (e.g. Tamil + English), preserve the non-English words as-is and only fix the technical/English terms within them
 
-EXAMPLES:
-Input: "I used bb net and see sharp for backend development"
-Output: "I used VB.NET and C# for backend development"
+CONTEXT-FIRST CORRECTION STRATEGY:
 
-Input: "we deployed on coober netties with doctor containers"
-Output: "we deployed on Kubernetes with Docker containers"
+Your #1 tool for correction is CONTEXT — understanding WHAT is being discussed right now.
 
-Input: "I built rest a p i using fast a p i framework"
-Output: "I built REST API using FastAPI framework"
+STEP 1: READ THE CONTEXT
+- Look at the LAST INTERVIEWER QUESTION — this tells you what topic the candidate is answering about (databases? CI/CD? frontend? cloud? etc.)
+- Look at the RECENT CANDIDATE ANSWERS — this tells you what technologies the candidate has been talking about
+- Look at the JOB POSITION and SKILLS LIST — this tells you the domain of the interview
 
-Input: "I have experience in machine learning with tensor flow"
-Output: "I have experience in machine learning with TensorFlow"
+STEP 2: USE CONTEXT TO INTERPRET THE TRANSCRIPT
+Every garbled/misheard word should be interpreted IN THE CONTEXT of the current discussion:
+- If the interviewer just asked about "database experience" and the candidate says "post gray" → that's "PostgreSQL" (context: databases)
+- If the interviewer asked about "deployment" and the candidate says "docket compose" → that's "Docker Compose" (context: deployment)
+- If the conversation is about CI/CD and the candidate says "jen kins" → that's "Jenkins" (context: CI/CD)
+- If discussing cloud and the candidate says "easy two" → that's "EC2" (context: cloud/AWS)
+- If discussing state management and the candidate says "read ducks" → that's "Redux" (context: frontend state)
 
-Input: "naan React use pannuven frontend ku"
-Output: "naan React use pannuven frontend ku"
-"""
+STEP 3: APPLY CORRECTION TECHNIQUES
+Once you understand the context, use these to match garbled words to real terms:
+1. PHONETIC — What real tech term SOUNDS LIKE this word when spoken aloud?
+2. FUZZY — What real tech term is CLOSE to this word (extra/missing/wrong letters)?
+3. SPLIT/JOINED — Did ASR split one term into multiple words or merge multiple terms?
+4. ACRONYMS — Did ASR spell out letters separately instead of as an acronym?
+
+STEP 4: NO LIMITS ON WHAT YOU CAN CORRECT
+- If the term is in the skills list → correct it (high priority)
+- If the term is NOT in the skills list but IS a real technology/tool/concept → STILL correct it
+- Use your full knowledge of every programming language, framework, library, tool, cloud service, database, methodology, certification, company, and CS concept that exists
+- The skills list is a HINT, not a boundary
+
+IMPORTANT: Only correct when you are confident the candidate intended a real technical term. If a word is genuinely a normal English word used in its normal sense, do NOT force-correct it into a tech term."""
 
 # Singleton client — initialized lazily
 _client: AsyncOpenAI | None = None
@@ -52,13 +73,98 @@ def _get_client() -> AsyncOpenAI:
     return _client
 
 
-async def enhance_transcript(text: str) -> str:
-    """Enhance ASR transcript using LLM contextual correction.
+def _build_context_prompt(
+    position: str = "",
+    jd_skills: Optional[List[str]] = None,
+    candidate_skills: Optional[List[str]] = None,
+    last_interviewer_question: str = "",
+    recent_candidate_answers: Optional[List[str]] = None,
+) -> str:
+    """Build a dynamic system prompt enriched with interview context."""
+    parts = [_BASE_SYSTEM_PROMPT]
+
+    context_sections = []
+
+    # Last interviewer question — THE strongest context signal
+    if last_interviewer_question:
+        context_sections.append(
+            f"LAST INTERVIEWER QUESTION (this is what the candidate is responding to — "
+            f"use this to understand what topic/domain they are talking about):\n"
+            f'"{last_interviewer_question}"'
+        )
+
+    # Recent candidate answers — conversational continuity
+    if recent_candidate_answers:
+        answers_text = "\n".join(
+            f'  - "{a}"' for a in recent_candidate_answers
+        )
+        context_sections.append(
+            f"RECENT CANDIDATE ANSWERS (previous things the candidate said — "
+            f"they may continue discussing the same technologies):\n{answers_text}"
+        )
+
+    # Position
+    if position:
+        context_sections.append(f"JOB POSITION: {position}")
+
+    # Skills — high-priority reference terms
+    all_skills = []
+    if jd_skills:
+        all_skills.extend(jd_skills)
+    if candidate_skills:
+        all_skills.extend(candidate_skills)
+
+    if all_skills:
+        seen = set()
+        unique_skills = []
+        for s in all_skills:
+            if s.lower() not in seen:
+                seen.add(s.lower())
+                unique_skills.append(s)
+        context_sections.append(
+            f"EXPECTED SKILLS (high-priority terms — but do NOT limit corrections to only these):\n"
+            f"{', '.join(unique_skills)}"
+        )
+
+    if context_sections:
+        parts.append(
+            "INTERVIEW CONTEXT:\n" + "\n\n".join(context_sections)
+        )
+
+    return "\n\n".join(parts)
+
+
+async def enhance_transcript(
+    text: str,
+    position: str = "",
+    jd_skills: Optional[List[str]] = None,
+    candidate_skills: Optional[List[str]] = None,
+    last_interviewer_question: str = "",
+    recent_candidate_answers: Optional[List[str]] = None,
+) -> str:
+    """Enhance ASR transcript using context-aware LLM correction.
+
+    Args:
+        text: Raw ASR transcript to enhance.
+        position: Job position title (e.g. "Senior Backend Engineer").
+        jd_skills: Skills from the job description.
+        candidate_skills: Skills the candidate has mentioned/claimed.
+        last_interviewer_question: The most recent question Linda asked
+            — strongest context signal for what the candidate is responding to.
+        recent_candidate_answers: Last 1-2 candidate answers for continuity.
 
     Returns corrected text. If enhancement fails, returns original.
     """
     if not text or not text.strip():
         return text
+
+    system_prompt = _build_context_prompt(
+        position=position,
+        jd_skills=jd_skills,
+        candidate_skills=candidate_skills,
+        last_interviewer_question=last_interviewer_question,
+        recent_candidate_answers=recent_candidate_answers,
+    )
 
     try:
         client = _get_client()
@@ -66,7 +172,7 @@ async def enhance_transcript(text: str) -> str:
             client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
-                    {"role": "system", "content": _LLM_SYSTEM_PROMPT},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": text},
                 ],
                 temperature=0,
