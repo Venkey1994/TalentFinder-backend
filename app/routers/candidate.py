@@ -2493,6 +2493,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=False,  # Don't commit here, will commit below
                     actor_role="candidate",
+                    session_start_time=attempt.started_at or tz_now(),
                 )
 
                 await db.commit()
@@ -3631,6 +3632,9 @@ async def run_background_scoring(
     print(f"[BACKGROUND_SCORING] Starting background scoring for attempt {attempt_id} (task attempt {task_retry + 1}/{max_task_retries + 1})")
 
     try:
+        # ── PHASE 1: Read all data then release the connection ──────────────
+        # We close the DB session BEFORE running AI scoring (which can take 50+ seconds)
+        # to prevent "connection is closed" errors from idle connection timeouts.
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -3674,48 +3678,55 @@ async def run_background_scoring(
                 print(f"[BACKGROUND_SCORING] Assessment {assessment_id} not found")
                 return
 
-            # Build inputs for scoring agent
+            # Build inputs for scoring agent — capture everything needed before closing session
             scoring_input = build_scoring_input(attempt, quiz_answers)
             assessment_config = build_assessment_config_for_scoring(assessment)
+            attempt_invitation_tenant_id = str(attempt.invitation.tenant_id)
 
-            print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
+        # ── DB session closed — now run AI scoring (no open connection held) ─
+        print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
 
-            # Run scoring agent with retry mechanism
-            # PRIORITY: Accurate evaluation - allow multiple retries and sufficient time
-            MAX_SCORING_RETRIES = 5  # More retries for reliable completion
-            RETRY_DELAY_SECONDS = 10  # More wait time between retries
+        MAX_SCORING_RETRIES = 5
+        RETRY_DELAY_SECONDS = 10
 
-            scoring_result = None
-            last_error = None
+        scoring_result = None
+        last_error = None
 
-            for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
-                try:
-                    print(f"[BACKGROUND_SCORING] Scoring agent attempt {retry_attempt}/{MAX_SCORING_RETRIES}...")
-                    scoring_agent = ScoringAgent()
-                    scoring_result = await scoring_agent.evaluate_assessment(
-                        assessment_config, scoring_input
-                    )
+        for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
+            try:
+                print(f"[BACKGROUND_SCORING] Scoring agent attempt {retry_attempt}/{MAX_SCORING_RETRIES}...")
+                scoring_agent = ScoringAgent()
+                scoring_result = await scoring_agent.evaluate_assessment(
+                    assessment_config, scoring_input
+                )
 
-                    # Validate that we got a valid result
-                    if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
-                        print(f"[BACKGROUND_SCORING] Scoring agent succeeded on attempt {retry_attempt}")
-                        break
-                    else:
-                        raise ValueError(f"Invalid scoring result: {scoring_result}")
+                if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
+                    print(f"[BACKGROUND_SCORING] Scoring agent succeeded on attempt {retry_attempt}")
+                    break
+                else:
+                    raise ValueError(f"Invalid scoring result: {scoring_result}")
 
-                except Exception as scoring_error:
-                    last_error = scoring_error
-                    print(f"[BACKGROUND_SCORING] Attempt {retry_attempt} failed: {scoring_error}")
+            except Exception as scoring_error:
+                last_error = scoring_error
+                print(f"[BACKGROUND_SCORING] Attempt {retry_attempt} failed: {scoring_error}")
 
-                    if retry_attempt < MAX_SCORING_RETRIES:
-                        print(f"[BACKGROUND_SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
-                        await asyncio.sleep(RETRY_DELAY_SECONDS)
-                    else:
-                        print(f"[BACKGROUND_SCORING] All {MAX_SCORING_RETRIES} agent attempts failed. Raising error.")
-                        raise last_error
+                if retry_attempt < MAX_SCORING_RETRIES:
+                    print(f"[BACKGROUND_SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
+                    await asyncio.sleep(RETRY_DELAY_SECONDS)
+                else:
+                    print(f"[BACKGROUND_SCORING] All {MAX_SCORING_RETRIES} agent attempts failed. Raising error.")
+                    raise last_error
 
-            print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
+        print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
+        # ── PHASE 2: Fresh session to write results ──────────────────────────
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            tenant_port,
+            isolation_type,
+        ) as db:
             # Check if result already exists for this attempt
             existing_result = await db.execute(
                 select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
@@ -3958,7 +3969,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
+                        insights_agent.tenant_id = attempt_invitation_tenant_id
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),
@@ -4217,8 +4228,8 @@ async def exit_assessment(
             "status": "abandoned",
             "assessment_id": str(invitation.assessment_id),
             "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-            "candidate_email": invitation.candidate_email,
-            "candidate_name": invitation.candidate_name,
+            "candidate_email": mask_email(invitation.candidate_email or ''),  # GDPR: Masked
+            "candidate_name": mask_candidate_name(invitation.candidate_name or ''),  # GDPR: Masked
             "time_spent_seconds": attempt.time_spent_seconds,
             "current_question": attempt.current_question_index or 0,
             "total_questions": attempt.total_questions or 0,
@@ -4228,6 +4239,10 @@ async def exit_assessment(
             "billing_action": billing_action,
         }
         try:
+            _exit_time = tz_now()
+            _exit_duration = attempt.time_spent_seconds or (
+                int((_exit_time - attempt.started_at).total_seconds()) if attempt.started_at else None
+            )
             await log_audit(
                 db=db_audit,
                 tenant_id=invitation.tenant_id,
@@ -4240,8 +4255,10 @@ async def exit_assessment(
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=True,
                 actor_role="candidate",
-                session_end_time=tz_now(),
-                interruption_time=tz_now(),
+                session_start_time=attempt.started_at,
+                session_end_time=_exit_time,
+                interruption_time=_exit_time,
+                total_session_duration=_exit_duration,
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
@@ -4383,6 +4400,11 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             # GDPR/DPDP Compliance: Mask candidate PII in audit logs
             try:
                 total_units_consumed = float(invitation.units_consumed_amount or 0)
+                _completion_time = attempt.completed_at or tz_now()
+                _session_start = attempt.started_at
+                _session_duration = attempt.time_spent_seconds or (
+                    int((_completion_time - _session_start).total_seconds()) if _session_start else None
+                )
                 await log_audit(
                     db=db,
                     tenant_id=invitation.tenant_id,
@@ -4397,7 +4419,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                         "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "assessment_status": "completed",
-                        "end_time": attempt.completed_at.isoformat() if attempt.completed_at else None,
+                        "end_time": _completion_time.isoformat(),
                         "time_spent_seconds": attempt.time_spent_seconds,
                         "completion_percentage": round(completion_percentage, 2),
                         "questions_answered": answered_questions,
@@ -4410,6 +4432,9 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=True,  # Must commit — no further db.commit() in this block
                     actor_role="candidate",
+                    session_start_time=_session_start,
+                    session_end_time=_completion_time,
+                    total_session_duration=_session_duration,
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")

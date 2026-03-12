@@ -20,6 +20,7 @@ from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
 from app.config import settings
 from app.utils.tz import tz_now
+from app.utils.privacy import mask_candidate_name
 
 router = APIRouter()
 
@@ -894,7 +895,7 @@ async def score_resume(
                 "resume_id": str(request.resume_id),
                 "jd_id": str(request.jd_id),
                 "overall_score": score_overall_score,
-                "candidate_name": resume_candidate_name,
+                "candidate_name": mask_candidate_name(resume_candidate_name or ''),  # GDPR: Masked
                 "jd_title": jd_title,
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
                 "balance_after": max(0, (available_units or 1) - 1) if unit_actually_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),

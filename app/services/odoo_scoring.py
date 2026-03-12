@@ -439,16 +439,23 @@ class OdooScoringService:
         if essential_total > 0:
             if essential_eligible_count == 0:
                 # No essential criteria passed → always No Match
-                if match_status != "no_match":
-                    print(f"[ODOO-SCORING] Override to no_match: 0/{essential_total} essential criteria eligible")
-                    match_reasoning = f"0 out of {essential_total} essential criteria are Eligible. " + match_reasoning
-                    match_status = "no_match"
+                print(f"[ODOO-SCORING] Override to no_match: 0/{essential_total} essential criteria eligible")
+                match_reasoning = f"0 out of {essential_total} essential criteria are Eligible. " + match_reasoning
+                match_status = "no_match"
             elif essential_eligible_count == essential_total:
-                # All essential criteria passed → Exact Match
+                # All essential criteria passed → at minimum Partial Match (AI may say Exact or Partial)
                 if match_status == "no_match":
-                    print(f"[ODOO-SCORING] Override to exact_match: {essential_eligible_count}/{essential_total} essential criteria eligible")
-                    match_status = "exact_match"
-            # else: some passed, some failed → keep AI's partial_match or no_match decision
+                    print(f"[ODOO-SCORING] Override to partial_match: {essential_eligible_count}/{essential_total} essential eligible, AI said no_match")
+                    match_status = "partial_match"
+            else:
+                # SOME essential passed, some failed → always Partial Match
+                print(f"[ODOO-SCORING] Override to partial_match: {essential_eligible_count}/{essential_total} essential eligible")
+                match_status = "partial_match"
+        else:
+            # No essential criteria in JD → AI decides, but prevent no_match above 40%
+            if match_status == "no_match" and overall_score >= 40:
+                print(f"[ODOO-SCORING] Override to partial_match: no essential criteria, overall_score={overall_score}%")
+                match_status = "partial_match"
 
         print(f"[ODOO-SCORING] Match Status (final): {match_status} ({essential_eligible_count}/{essential_total} essential eligible)")
 
@@ -637,7 +644,7 @@ Note: If a candidate does not meet the 'Essential' criteria that means if Essent
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.15,
-                max_tokens=800,  # Increased for detailed reasoning
+                max_tokens=16000,
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0,
@@ -1357,22 +1364,11 @@ Resume:
     async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
-            # Append strict + detailed reasoning instruction (same scoring strictness as Odoo)
-            enhanced_system_prompt = system_prompt + (
-                "\n\nSTRICT SCORING + DETAILED REASONING REQUIRED:"
-                "\n- Your explanation MUST be 4-5 sentences minimum."
-                "\n- Be STRICT: if a required skill, qualification, or requirement is NOT EXPLICITLY STATED in the resume, treat it as ABSENT. Do NOT infer, assume, or give benefit of the doubt."
-                "\n- For each specific requirement from the JD, state clearly: PRESENT (explicitly mentioned in resume) or ABSENT (not mentioned)."
-                "\n- If ANY must-have requirement is absent, the score MUST be below 7 (Not Eligible). Do not compensate with other strengths."
-                "\n- Reference exact resume content only. Quote the actual resume text that proves presence or proves absence."
-                "\n- Your score must strictly reflect: all requirements met = 7-10, any requirement missing = 0-6."
-            )
-
             _start = time.time()
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": enhanced_system_prompt},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.1,

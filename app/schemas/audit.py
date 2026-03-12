@@ -115,6 +115,7 @@ class EntityTypeFilter(str, Enum):
     FOLDER = "folder"
     ASSESSMENT = "assessment"
     ROLE = "role"
+    USER_ROLE_ASSIGNMENT = "user_role_assignment"
     PERMISSION = "permission"
     MASTER_DATA = "master_data"
     SETTINGS = "settings"
@@ -135,6 +136,7 @@ class AuditLogResponse(BaseModel):
     id: str
     tenant_id: Optional[str] = None
     user_id: Optional[str] = None
+    user_display_id: Optional[str] = None
     user_name: Optional[str] = None
     user_email: Optional[str] = None
     action: str

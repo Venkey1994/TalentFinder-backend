@@ -662,6 +662,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
 
     return {
         "id": user.get("id"),
+        "user_display_id": user.get("user_display_id"),
         "tenant_id": tenant_id,
         "email": user.get("email"),
         "name": user.get("full_name") or user.get("email"),

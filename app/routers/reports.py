@@ -9,6 +9,7 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 from app.utils.tz import tz_now
+from app.utils.privacy import mask_candidate_name
 
 from app.database import get_db
 from app.services.reports import ReportService
@@ -279,7 +280,7 @@ async def export_assessment_report(
             entity_type="assessment_report",
             entity_id=assessment_id,
             details={
-                "candidate_name": pdf_result.get("candidate_name"),
+                "candidate_name": mask_candidate_name(pdf_result.get("candidate_name") or ''),  # GDPR: Masked
                 "candidate_id": pdf_result.get("candidate_id"),
                 "assessment_id": str(assessment_id),
                 "jd_title": pdf_result.get("jd_title"),

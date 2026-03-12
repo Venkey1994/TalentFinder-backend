@@ -34,6 +34,7 @@ class User(Base):
     # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
     # the tenants table is in the landlord database, not in tenant schemas
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    user_display_id = Column(String(20), nullable=True)  # Human-readable ID e.g. US-01
     email = Column(String(255), nullable=False)
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=False)

@@ -459,6 +459,53 @@ ACTION_MODULE_MAP = {
     "team_member_removed": "team_management",
     # Export
     "export_excel": "reports_export", "export_pdf": "reports_export", "export_csv": "reports_export",
+    # Master data
+    "master_create": "master_data", "master_update": "master_data", "master_delete": "master_data",
+    # Assessment (additional)
+    "assessment_email_bounced": "assessment",
+    "assessment_invitation_email_changed": "assessment",
+    # User limits (RBAC01)
+    "user_limit_exceeded": "user_management", "user_limit_approaching": "user_management",
+    "user_limit_notification_sent": "user_management", "user_count_check": "user_management",
+    # RBAC / access control (additional)
+    "standard_user_permission_granted": "rbac", "standard_user_permission_revoked": "rbac",
+    "standard_user_access_denied": "rbac", "feature_access_denied": "rbac",
+    "explicit_permission_required": "rbac",
+    "viewer_dashboard_accessed": "rbac", "viewer_report_accessed": "rbac",
+    "viewer_analytics_viewed": "rbac", "viewer_action_blocked": "rbac",
+    "viewer_modification_blocked": "rbac", "viewer_download_blocked": "rbac",
+    "viewer_permission_expansion_blocked": "rbac", "viewer_export_blocked": "rbac",
+    "unit_visibility_accessed": "rbac", "billing_visibility_accessed": "rbac",
+    "billing_permission_granted": "rbac",
+    "billing_operation_blocked": "billing", "operational_action_blocked": "billing",
+    # Feature management (additional)
+    "feature_flag_blocked_tenant_status": "feature_management",
+    "feature_access_check": "feature_management",
+    "feature_access_denied_flag": "feature_management", "feature_access_denied_plan": "feature_management",
+    "user_feature_permissions_updated": "feature_management",
+    "dependency_validation_failed": "feature_management", "dependency_plan_check_failed": "feature_management",
+    "dependency_matrix_applied": "feature_management",
+    "parent_permission_enabled": "feature_management", "dependent_permissions_enabled": "feature_management",
+    "dependency_chain_resolved": "feature_management",
+    # Team (additional)
+    "team_creation_blocked_plan": "team_management",
+    # Billing / access (additional)
+    "billing_data_accessed": "billing", "invoice_viewed": "billing",
+    "subscription_details_viewed": "billing", "usage_summary_viewed": "billing",
+    # Tenant lifecycle (additional)
+    "resource_provisioning": "tenant_lifecycle", "resource_provisioning_failed": "tenant_lifecycle",
+    "expiry_warning_sent": "tenant_lifecycle", "expiry_notification_sent": "tenant_lifecycle",
+    "plan_upgrade_immediate": "tenant_lifecycle", "plan_upgrade_failed": "tenant_lifecycle",
+    "resource_limits_increased": "tenant_lifecycle", "upgrade_notification_sent": "tenant_lifecycle",
+    "downgrade_notification_sent": "tenant_lifecycle",
+    # Billing activation
+    "activation_failed": "billing", "activation_alert_sent": "billing",
+    # Access / compliance
+    "read_only_mode_enabled": "access_control", "read_only_mode_disabled": "access_control",
+    "usage_compliance_check": "usage_tracking", "usage_violation_detected": "usage_tracking",
+    "compliance_restored": "usage_tracking",
+    # Search failures
+    "search_failed": "resume_management",
     # Generic
     "view": "general", "search": "general",
 }
@@ -531,9 +578,10 @@ class AuditService:
         action_str = action.value if hasattr(action, 'value') else str(action)
         action_str = action_str.lower()
 
-        # AL01: Auto-derive module_type from action if not provided
+        # AL01: Auto-derive module_type from action if not provided, then normalize to uppercase
         if not module_type:
             module_type = get_module_for_action(action_str)
+        module_type = module_type.upper() if module_type else None
 
         # AL01: Auto-derive error_origin for failure actions when not explicitly set
         if error_origin == "NONE" and any(
@@ -828,11 +876,11 @@ class AuditService:
             # Use raw SQL for users too since we're in tenant schema
             user_ids_str = [str(uid) for uid in user_ids]
             users_result = await self.db.execute(
-                text("SELECT id, full_name, email FROM users WHERE id = ANY(:user_ids)"),
+                text("SELECT id, full_name, email, user_display_id FROM users WHERE id = ANY(:user_ids)"),
                 {"user_ids": user_ids_str}
             )
             for row in users_result.fetchall():
-                users_dict[str(row.id)] = {"name": row.full_name, "email": row.email}
+                users_dict[str(row.id)] = {"name": row.full_name, "email": row.email, "user_display_id": getattr(row, 'user_display_id', None)}
 
         # Build response
         logs_with_users = []
@@ -853,6 +901,7 @@ class AuditService:
                 "id": str(log.id),
                 "tenant_id": str(log.tenant_id) if log.tenant_id else None,
                 "user_id": str(log.user_id) if log.user_id else None,
+                "user_display_id": user.get("user_display_id") if user else None,
                 "user_name": user_name,
                 "user_email": user_email,
                 "action": action_value,

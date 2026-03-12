@@ -679,7 +679,6 @@ Return JSON:
             }
 
     async def evaluate_education(self, jd: JobDescription, resume: Resume) -> Dict:
-        """Criterion 7: Education Match"""
         education_req = jd.education_requirements or {}
 
         prompt = f"""
@@ -727,7 +726,7 @@ Return JSON:
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=700  # Increased from 400 for detailed reasoning
+                max_tokens=2200  # Increased from 400 for detailed reasoning
             )
             if self.tenant_id:
                 asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))

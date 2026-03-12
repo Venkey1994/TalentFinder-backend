@@ -975,14 +975,29 @@ Return ONLY valid JSON matching the output format specified. No markdown, no cod
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
         """Parse the agent response into a dictionary."""
-        try:
-            # Clean up response if wrapped in markdown
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
+        import re
 
-            return json.loads(content.strip())
+        def clean_json(s: str) -> str:
+            s = s.lstrip('\ufeff\u200b')
+            s = re.sub(r',(\s*[}\]])', r'\1', s)
+            return s
+
+        def extract_json(s: str) -> str:
+            if "```json" in s:
+                return s.split("```json")[1].split("```")[0].strip()
+            if "```" in s:
+                parts = s.split("```")
+                if len(parts) >= 3:
+                    return re.sub(r'^\w+\s*\n', '', parts[1]).strip()
+            first = s.find('{')
+            last = s.rfind('}')
+            if first != -1 and last != -1 and last > first:
+                return s[first:last + 1].strip()
+            return s.strip()
+
+        try:
+            extracted = extract_json(content)
+            return json.loads(clean_json(extracted))
         except json.JSONDecodeError as e:
             print(f"[SCORING_AGENT] Failed to parse JSON: {e}")
             print(f"[SCORING_AGENT] Raw content: {content[:500]}...")

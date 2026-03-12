@@ -165,10 +165,41 @@ async def create_role(
             updated_at=role_dict["updated_at"],
         )
     except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
+        # TENANT classification: business rule violation (duplicate role code)
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+            session_end = tz_now()
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_CREATE,
+                entity_type="role",
+                details={
+                    "role_code": role_data.code,
+                    "error_classification": "TENANT_DUPLICATE_ROLE_CODE",
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                interruption_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="TENANT",
+                error_code="TENANT_DUPLICATE_ROLE_CODE",
+                refund_flag="NO",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -179,13 +210,19 @@ async def create_role(
 
             session_end = tz_now()
             err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            err_module = getattr(type(e), '__module__', '') or ''
+            err_str = str(e).lower()
+            _db_keywords = ("database", "sql", "asyncpg", "operational", "connection", "disconnect", "postgres", "timeout")
+            if (
+                any(kw in err_name for kw in _db_keywords)
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy", "psycopg"))
+                or any(kw in err_str for kw in ("connection", "database", "deadlock", "timeout"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-            await log_audit(
-                db=db,
+            _audit_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.ROLE_CREATE,
@@ -193,19 +230,38 @@ async def create_role(
                 details={
                     "role_code": role_data.code,
                     "error_classification": error_code,
+                    "error_message": type(e).__name__,  # Class name only — no stack trace or PII
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RBAC",
                 session_start_time=session_start,
                 session_end_time=session_end,
+                interruption_time=session_end,  # DB failure = session interrupted by system
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
-                refund_flag="YES",
+                refund_flag="NO",  # RBAC never consumes units — nothing to refund
             )
+            # Atomicity: open a fresh session so a dead main session doesn't drop the audit row
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
+                ) as fresh_db:
+                    await log_audit(db=fresh_db, **_audit_kwargs)
+            except Exception:
+                # Fall back to original session — retry/rollback handles aborted-state recovery
+                await log_audit(db=db, **_audit_kwargs)
         except Exception:
             pass  # Don't fail the error response if audit logging fails
 
@@ -282,10 +338,42 @@ async def update_role(
             updated_at=role_dict["updated_at"],
         )
     except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
+        # TENANT classification: business rule violation (invalid permission assignment)
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+            session_end = tz_now()
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_UPDATE,
+                entity_type="role",
+                entity_id=None,
+                details={
+                    "role_id": role_id,
+                    "error_classification": "TENANT_INVALID_PERMISSION_ASSIGNMENT",
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                interruption_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="TENANT",
+                error_code="TENANT_INVALID_PERMISSION_ASSIGNMENT",
+                refund_flag="NO",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -296,34 +384,59 @@ async def update_role(
 
             session_end = tz_now()
             err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            err_module = getattr(type(e), '__module__', '') or ''
+            err_str = str(e).lower()
+            _db_keywords = ("database", "sql", "asyncpg", "operational", "connection", "disconnect", "postgres", "timeout")
+            if (
+                any(kw in err_name for kw in _db_keywords)
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy", "psycopg"))
+                or any(kw in err_str for kw in ("connection", "database", "deadlock", "timeout"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-            await log_audit(
-                db=db,
+            _audit_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role_permission",
-                entity_id=role_id,
+                entity_type="role",
+                entity_id=None,  # role.id is integer, not UUID — stored in details instead
                 details={
                     "role_id": role_id,
                     "error_classification": error_code,
+                    "error_message": type(e).__name__,  # Class name only — no stack trace or PII
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RBAC",
                 session_start_time=session_start,
                 session_end_time=session_end,
+                interruption_time=session_end,  # DB failure = session interrupted by system
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
-                refund_flag="YES",
+                refund_flag="NO",  # RBAC never consumes units — nothing to refund
             )
+            # Atomicity: open a fresh session so a dead main session doesn't drop the audit row
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
+                ) as fresh_db:
+                    await log_audit(db=fresh_db, **_audit_kwargs)
+            except Exception:
+                # Fall back to original session — retry/rollback handles aborted-state recovery
+                await log_audit(db=db, **_audit_kwargs)
         except Exception:
             pass
 
@@ -341,6 +454,9 @@ async def delete_role(
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Delete a role (tenant admin only, system roles cannot be deleted)"""
+    from app.utils.tz import tz_now
+    session_start = tz_now()
+
     try:
         deleted = await RBACService.delete_role(
             db,
@@ -350,6 +466,8 @@ async def delete_role(
             tenant_id=current_user.tenant_id,
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
+            actor_role=current_user.role,
+            session_start_time=session_start,
         )
 
         if not deleted:
@@ -358,9 +476,108 @@ async def delete_role(
                 detail="Role not found"
             )
     except ValueError as e:
+        # TENANT classification: business rule violation (attempt to delete a system role)
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+            session_end = tz_now()
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_DELETE,
+                entity_type="role",
+                entity_id=None,
+                details={
+                    "role_id": role_id,
+                    "error_classification": "TENANT_SYSTEM_ROLE_PROTECTED",
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                interruption_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="TENANT",
+                error_code="TENANT_SYSTEM_ROLE_PROTECTED",
+                refund_flag="NO",
+            )
+        except Exception:
+            pass
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        # SYSTEM classification: infrastructure/DB failure during role deletion
+        try:
+            from app.services.audit import log_audit
+            from app.models.audit import AuditAction
+            session_end = tz_now()
+            err_name = type(e).__name__.lower()
+            err_module = getattr(type(e), '__module__', '') or ''
+            err_str = str(e).lower()
+            _db_keywords = ("database", "sql", "asyncpg", "operational", "connection", "disconnect", "postgres", "timeout")
+            if (
+                any(kw in err_name for kw in _db_keywords)
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy", "psycopg"))
+                or any(kw in err_str for kw in ("connection", "database", "deadlock", "timeout"))
+            ):
+                error_code = "SYSTEM_DATABASE_FAILURE"
+            else:
+                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+            _audit_kwargs = dict(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ROLE_DELETE,
+                entity_type="role",
+                entity_id=None,
+                details={
+                    "role_id": role_id,
+                    "error_classification": error_code,
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
+                auto_commit=True,
+                actor_role=current_user.role,
+                module_type="RBAC",
+                session_start_time=session_start,
+                session_end_time=session_end,
+                interruption_time=session_end,
+                total_session_duration=int((session_end - session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=error_code,
+                refund_flag="NO",
+            )
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
+                ) as fresh_db:
+                    await log_audit(db=fresh_db, **_audit_kwargs)
+            except Exception:
+                await log_audit(db=db, **_audit_kwargs)
+        except Exception:
+            pass
+
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete role"
         )
 
 
@@ -464,13 +681,19 @@ async def assign_user_roles(
 
             session_end = tz_now()
             err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            err_module = getattr(type(e), '__module__', '') or ''
+            err_str = str(e).lower()
+            _db_keywords = ("database", "sql", "asyncpg", "operational", "connection", "disconnect", "postgres", "timeout")
+            if (
+                any(kw in err_name for kw in _db_keywords)
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy", "psycopg"))
+                or any(kw in err_str for kw in ("connection", "database", "deadlock", "timeout"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-            await log_audit(
-                db=db,
+            _audit_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_ROLE_CHANGE,
@@ -480,19 +703,38 @@ async def assign_user_roles(
                     "target_user_id": str(user_id),
                     "role_ids": assignment.role_ids,
                     "error_classification": error_code,
+                    "error_message": type(e).__name__,  # Class name only — no stack trace or PII
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RBAC",
                 session_start_time=session_start,
                 session_end_time=session_end,
+                interruption_time=session_end,  # DB failure = session interrupted by system
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
-                refund_flag="YES",
+                refund_flag="NO",  # RBAC never consumes units — nothing to refund
             )
+            # Atomicity: open a fresh session so a dead main session doesn't drop the audit row
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
+                ) as fresh_db:
+                    await log_audit(db=fresh_db, **_audit_kwargs)
+            except Exception:
+                # Fall back to original session — retry/rollback handles aborted-state recovery
+                await log_audit(db=db, **_audit_kwargs)
         except Exception:
             pass
 

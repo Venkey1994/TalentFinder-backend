@@ -167,6 +167,7 @@ class PermissionsResponse(BaseModel):
 
 class UserResponse(BaseModel):
     id: UUID
+    user_display_id: Optional[str] = None  # Human-readable ID e.g. US-01
     tenant_id: UUID
     email: str
     name: str

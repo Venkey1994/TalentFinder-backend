@@ -56,6 +56,7 @@ from app.services.plan_downgrade import ReadOnlyModeException
 
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 from app.services.email import send_resume_share_email
 from pydantic import BaseModel, EmailStr
 
@@ -669,7 +670,7 @@ async def get_resume(
             entity_type="resume",
             entity_id=resume_id,
             details={
-                "candidate_name": resume_dict.get("candidate_name", "Unknown"),
+                "candidate_name": mask_candidate_name(resume_dict.get("candidate_name") or ''),  # GDPR: Masked
                 "source": "internal-db" if (current_user.can_access_internal_db or current_user.can_view_internal_db) else "my-resumes",
             },
             actor_role=current_user.role,
@@ -2544,8 +2545,8 @@ async def resolve_duplicate_and_upload(
                 entity_id=existing_resume_id,
                 details={
                     "resolution": "discard",
-                    "candidate_name": existing.candidate_name,
-                    "candidate_email": existing.candidate_email,
+                    "candidate_name": mask_candidate_name(existing.candidate_name or ''),  # GDPR: Masked
+                    "candidate_email": mask_email(existing.candidate_email or ''),          # GDPR: Masked
                     "existing_resume_id": str(existing_resume_id),
                     "file_name": file.filename,
                 },
@@ -2718,8 +2719,8 @@ async def resolve_duplicate_and_upload(
             entity_id=resume_id,
             details={
                 "resolution": action,
-                "candidate_name": existing.candidate_name,
-                "candidate_email": existing.candidate_email,
+                "candidate_name": mask_candidate_name(existing.candidate_name or ''),  # GDPR: Masked
+                "candidate_email": mask_email(existing.candidate_email or ''),          # GDPR: Masked
                 "existing_resume_id": str(existing_resume_id),
                 "new_resume_id": str(resume_id),
                 "file_name": file.filename,
@@ -2778,7 +2779,7 @@ async def move_resume_to_folder(
                 entity_type="resume",
                 entity_id=resume_id,
                 details={
-                    "candidate_name": candidate_name,
+                    "candidate_name": mask_candidate_name(candidate_name or ''),  # GDPR: Masked
                     "target_folder_id": str(folder_id) if folder_id else None,
                     "target_folder_name": folder_name,
                     "error": "Could not move resume",
@@ -2803,7 +2804,7 @@ async def move_resume_to_folder(
             entity_type="resume",
             entity_id=resume_id,
             details={
-                "candidate_name": candidate_name,
+                "candidate_name": mask_candidate_name(candidate_name or ''),  # GDPR: Masked
                 "target_folder_id": str(folder_id) if folder_id else None,
                 "target_folder_name": folder_name or "Root",
             },
@@ -2911,8 +2912,8 @@ async def delete_resume(
         entity_id=resume_id,
         details={
             "resume_id": str(resume_id),
-            "candidate_name": resume_name,
-            "candidate_email": resume_email,
+            "candidate_name": mask_candidate_name(resume_name or ''),  # GDPR: Masked
+            "candidate_email": mask_email(resume_email or ''),          # GDPR: Masked
             "deleted_by": current_user.email,
             "deletion_type": "soft",
         },

@@ -238,6 +238,7 @@ class UserUpdate(BaseModel):
 
 class UserListResponse(BaseModel):
     id: UUID
+    user_display_id: Optional[str] = None  # Human-readable ID e.g. US-01
     email: str
     name: str
     role: str  # Return string to support dynamic roles

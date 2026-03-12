@@ -207,20 +207,35 @@ class RBACService:
             if session_start_time:
                 total_duration = int((session_end - session_start_time).total_seconds())
 
+            # Fetch permission codes for audit trail (human-readable, not raw IDs)
+            permission_codes = []
+            if role_data.permission_ids:
+                perm_result = await db.execute(
+                    select(Permission.code).where(Permission.id.in_(role_data.permission_ids))
+                )
+                permission_codes = [row[0] for row in perm_result.fetchall()]
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=created_by,
                 action=AuditAction.ROLE_CREATE,
                 entity_type="role",
-                entity_id=role_dict["id"],
+                entity_id=None,  # role.id is integer, not UUID — stored in details instead
                 details={
+                    "role_id": role_dict["id"],
                     "role_name": role_dict["name"],
                     "role_code": role_dict["code"],
-                    "permissions": role_data.permission_ids or [],
+                    "description": role_dict["description"],
+                    "permission_codes": permission_codes,
+                    "permission_count": len(permission_codes),
+                    "parent_role_id": role_dict["parent_role_id"],
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=actor_role or "system",
                 module_type="RBAC",
@@ -342,15 +357,19 @@ class RBACService:
                 tenant_id=tenant_id,
                 user_id=updated_by,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role_permission",
-                entity_id=role_dict["id"],
+                entity_type="role",
+                entity_id=None,  # role.id is integer, not UUID — stored in details instead
                 details={
+                    "role_id": role_dict["id"],
                     "role_name": role_dict["name"],
                     "role_code": role_dict["code"],
                     "changes": changes,
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=actor_role or "system",
                 module_type="RBAC",
@@ -462,6 +481,8 @@ class RBACService:
         tenant_id: UUID = None,
         ip_address: str = None,
         user_agent: str = None,
+        actor_role: str = None,
+        session_start_time=None,
     ) -> bool:
         """Delete a role (only non-system roles)"""
         role = await RBACService.get_role_by_id(db, role_id)
@@ -474,12 +495,19 @@ class RBACService:
         # Store role info for audit log before deletion
         role_name = role.name
         role_code = role.code
+        role_description = role.description
+        permission_count = len(role.role_permissions)
+
+        _delete_start = session_start_time or tz_now()
 
         await db.delete(role)
         await db.commit()
 
         # Create audit log using existing audit system
         if tenant_id:
+            _delete_end = tz_now()
+            _delete_duration = int((_delete_end - _delete_start).total_seconds())
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
@@ -491,12 +519,24 @@ class RBACService:
                     "role_id": role_id,
                     "role_name": role_name,
                     "role_code": role_code,
-                    "deleted_by_name": deleted_by_name,
+                    "description": role_description,
+                    "permission_count": permission_count,
+                    "deleted_by_id": str(deleted_by),  # Use ID only — name resolved from user_id column (GDPR: no PII in details)
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
-                actor_role="system",
+                actor_role=actor_role or "system",
+                module_type="RBAC",
+                session_start_time=_delete_start,
+                session_end_time=_delete_end,
+                total_session_duration=_delete_duration,
+                error_origin="NONE",
+                error_code=None,
+                refund_flag="NO",
             )
 
         return True
@@ -608,9 +648,12 @@ class RBACService:
                     "new_roles": new_role_names,
                     "old_role_ids": old_role_ids,
                     "new_role_ids": role_ids,
+                    "units_deducted": 0,  # RBAC operations are never billable
                 },
                 ip_address=ip_address,
                 user_agent=user_agent,
+                units_consumed=0,
+                unit_type=None,
                 auto_commit=True,
                 actor_role=actor_role or "system",
                 module_type="RBAC",
