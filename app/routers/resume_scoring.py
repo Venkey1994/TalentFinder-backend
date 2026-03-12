@@ -25,24 +25,107 @@ router = APIRouter()
 
 
 # ============================================================================
-# STANDARD 10 EVALUATION CRITERIA
-# These criteria are ALWAYS returned in scoring responses
+# STANDARD CRITERIA NAME MAPPING (display only)
 # ============================================================================
-# Odoo-style scoring: ONLY must_have_skills and must_have_comments are REQUIRED (essential)
-# All other 8 criteria are PREFERRED (non-essential)
-# Formula: Required % = sum(required)/20*100, Preferred % = sum(preferred)/80*100, Final = (Req + Pref)/2
 STANDARD_EVALUATION_CRITERIA = [
-    {"key": "job_title", "name": "Job Title", "is_essential": False},  # Preferred
-    {"key": "experience", "name": "Experience", "is_essential": False},  # Preferred
-    {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},  # REQUIRED
-    {"key": "education", "name": "Education", "is_essential": False},  # Preferred
-    {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},  # REQUIRED
-    {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},  # Preferred
-    {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},  # Preferred
-    {"key": "industry", "name": "Industry", "is_essential": False},  # Preferred
-    {"key": "location", "name": "Location", "is_essential": False},  # Preferred
-    {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},  # Preferred
+    {"key": "job_title", "name": "Job Title", "is_essential": False},
+    {"key": "experience", "name": "Experience", "is_essential": False},
+    {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
+    {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
+    {"key": "education", "name": "Education", "is_essential": False},
+    {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
+    {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
+    {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
+    {"key": "industry", "name": "Industry", "is_essential": False},
+    {"key": "location", "name": "Location", "is_essential": False},
 ]
+
+CRITERIA_DISPLAY_NAMES = {c["key"]: c["name"] for c in STANDARD_EVALUATION_CRITERIA}
+
+CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+
+
+def compute_odoo_scores(scoring_details: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Compute Odoo-style scores from stored scoring_details.
+    Uses the stored is_essential flag per criterion (set by odoo_scoring_service based on JD mandatory flags).
+    Applies Odoo pass/fail cliff at 7 and the 60/40 weighted formula.
+    If essential_result < 60 (any essential failed), non-essential is IGNORED.
+    Returns: essential_keys, non_essential_keys, essential_result, non_essential_result,
+             essential_score_pct, non_essential_score_pct, overall, match_status
+    """
+    essential_keys = []
+    non_essential_keys = []
+    for key, data in scoring_details.items():
+        if key.startswith("_") or not isinstance(data, dict) or data.get("score") is None:
+            continue
+        if data.get("is_essential", False):
+            essential_keys.append(key)
+        else:
+            non_essential_keys.append(key)
+
+    num_essential = len(essential_keys)
+    num_non_essential = len(non_essential_keys)
+    pct_one_ess = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+    pct_one_non = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
+
+    ess_raw = 0.0
+    non_raw = 0.0
+    ess_result = 0.0
+    non_result = 0.0
+
+    for key in essential_keys:
+        s = float(scoring_details[key].get("score") or 0)
+        ess_raw += s
+        if s >= 7:
+            ess_result += pct_one_ess
+
+    for key in non_essential_keys:
+        s = float(scoring_details[key].get("score") or 0)
+        non_raw += s
+        if s >= 7:
+            non_result += pct_one_non
+
+    ess_result = min(round(ess_result, 2), 60.0)
+    non_result = min(round(non_result, 2), 40.0)
+
+    ess_pct = round((ess_raw / (num_essential * 10)) * 100) if num_essential > 0 else 0
+    non_pct = round((non_raw / (num_non_essential * 10)) * 100) if num_non_essential > 0 else 0
+
+    # Odoo final formula: non-essential ignored if essential < 60
+    if num_essential > 0 and num_non_essential > 0:
+        overall = round(ess_result + non_result) if ess_result >= 60.0 else round(ess_result)
+    elif num_essential > 0:
+        overall = ess_pct
+    elif num_non_essential > 0:
+        overall = non_pct
+    else:
+        overall = 0
+
+    # Deterministic match status based on essential eligibility
+    ess_eligible = sum(1 for k in essential_keys if float(scoring_details[k].get("score") or 0) >= 7)
+    if num_essential == 0:
+        match_status = scoring_details.get("_match_status", "no_match")
+    elif ess_eligible == 0:
+        match_status = "no_match"
+    elif ess_eligible == num_essential:
+        match_status = "exact_match"
+    else:
+        match_status = "partial_match"
+
+    return {
+        "essential_keys": essential_keys,
+        "non_essential_keys": non_essential_keys,
+        "num_essential": num_essential,
+        "num_non_essential": num_non_essential,
+        "essential_score_pct": ess_pct,
+        "non_essential_score_pct": non_pct,
+        "essential_result": ess_result,
+        "non_essential_result": non_result,
+        "overall": overall,
+        "match_status": match_status,
+    }
 
 
 def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -57,10 +140,12 @@ def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, 
     for criterion in STANDARD_EVALUATION_CRITERIA:
         key = criterion["key"]
         name = criterion["name"]
-        is_essential = criterion["is_essential"]
 
         # Get data for this criterion (may be missing)
         data = criteria_data.get(key, {})
+
+        # Prefer stored is_essential (set dynamically at scoring time based on JD mandatory flags)
+        is_essential = data.get("is_essential", criterion["is_essential"]) if isinstance(data, dict) else criterion["is_essential"]
 
         if isinstance(data, dict):
             score_value = data.get("score", 0) or 0
@@ -856,33 +941,17 @@ async def score_resume(
     if "| AI:" in recommendation:
         stored_match_reasoning = recommendation.split("| AI:")[-1].strip()
 
-    # Determine match_status: Use DevRMS logic with must_have_skills as HARD requirement
-    # CRITICAL: If must_have_skills fails (score < 7), result is ALWAYS "no_match"
-    essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-
-    # Check must_have_skills first - it's a HARD requirement
-    must_have_skills_data = criteria_data.get("must_have_skills", {})
-    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
-
-    if must_have_skills_score < 7:
-        # must_have_skills failed - ALWAYS no_match regardless of other criteria
-        match_status = "no_match"
-        print(f"[SCORING-API] Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
+    # Determine match_status: Use AI-determined status stored at scoring time first,
+    # then fallback to Odoo-style essential criteria check (all 6 criteria)
+    stored_ai_match = criteria_data.get("_match_status")
+    if stored_ai_match in ["exact_match", "partial_match", "no_match"]:
+        match_status = stored_ai_match
+        print(f"[SCORING-API] Using stored AI match_status: {match_status}")
     else:
-        # must_have_skills passed, check other essential criteria
-        all_essential_passed = True
-        for key in essential_criteria_keys:
-            crit_data = criteria_data.get(key, {})
-            if isinstance(crit_data, dict):
-                crit_score = float(crit_data.get("score", 0) or 0)
-                if crit_score < 7:
-                    all_essential_passed = False
-
-        # Match status logic (DevRMS style)
-        if all_essential_passed:
-            match_status = "exact_match"
-        else:
-            match_status = "partial_match"
+        # Fallback: use dynamic is_essential from stored scoring_details
+        _computed = compute_odoo_scores(criteria_data)
+        match_status = _computed["match_status"]
+        print(f"[SCORING-API] Fallback match_status (dynamic): {match_status}")
 
     # Persist the computed match_status to DB so /scoring/all returns consistent data
     try:
@@ -909,58 +978,73 @@ async def score_resume(
     except Exception as e:
         print(f"[SCORING-API] Warning: Failed to persist _match_status to DB: {e}")
 
-    # Required criteria (dynamic based on what was evaluated)
-    essential_criteria = ["must_have_skills", "must_have_comments"]
-    # Preferred criteria (8)
-    non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
-                              "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+    # ============================================================
+    # ODOO SCORING FORMULA (exact replica of devrms-staging)
+    # Use stored is_essential flag per criterion (set by odoo_scoring_service based on mandatory flags)
+    # Pass/fail cliff at 7: score >= 7 → full credit, score < 7 → 0 credit
+    # If essential_result < 60 (any essential failed), non-essential is IGNORED
+    # Overall = essential_result (if essential < 60) OR essential + non_essential (if essential = 60)
+    # ============================================================
+    # Derive essential vs non-essential from stored is_essential field
+    essential_keys = []
+    non_essential_keys = []
+    for key, data in criteria_data.items():
+        if key.startswith("_") or not isinstance(data, dict) or data.get("score") is None:
+            continue
+        if data.get("is_essential", False):
+            essential_keys.append(key)
+        else:
+            non_essential_keys.append(key)
 
-    # Count only criteria that were actually evaluated
-    num_essential = sum(1 for k in essential_criteria if k in criteria_data and criteria_data[k])
-    num_non_essential = sum(1 for k in non_essential_criteria if k in criteria_data and criteria_data[k])
+    num_essential = len(essential_keys)
+    num_non_essential = len(non_essential_keys)
 
-    # ============================================================
-    # DEVRMS SCORING FORMULA (EXACT REPLICA)
-    # ============================================================
-    # Step 1: Sum ALL raw scores (NOT pass/fail weighted!)
-    # Step 2: Normalize to percentage (0-100%)
-    # Step 3: Cap at 60% (essential) and 40% (non-essential)
-    # Step 4: Final = Sum of capped scores (max 100%)
-    #
-    # NOTE: Pass/fail (score >= 7) is ONLY for jd_score display,
-    #       NOT for the actual score calculation!
-    # ============================================================
+    percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+    percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
 
     essential_raw_total = 0.0
     non_essential_raw_total = 0.0
+    essential_result = 0.0
+    non_essential_result = 0.0
 
-    for key in essential_criteria:
+    for key in essential_keys:
         crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            essential_raw_total += crit_score
+        crit_score = float(crit_data.get("score", 0) or 0)
+        essential_raw_total += crit_score
+        # ODOO PASS/FAIL AT 7: full credit or zero
+        if crit_score >= 7:
+            essential_result += percentage_for_one_essential
 
-    for key in non_essential_criteria:
+    for key in non_essential_keys:
         crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            non_essential_raw_total += crit_score
+        crit_score = float(crit_data.get("score", 0) or 0)
+        non_essential_raw_total += crit_score
+        if crit_score >= 7:
+            non_essential_result += percentage_for_one_non_essential
 
-    # Step 2: Normalize to percentage (0-100%)
+    # Cap at max values
+    essential_result = min(round(essential_result, 2), 60.0)
+    non_essential_result = min(round(non_essential_result, 2), 40.0)
+
+    # Normalized raw percentages (0-100%) for display only
     essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
     non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-    # Round to integers for display consistency
     essential_score = round(essential_score_pct)
     non_essential_score = round(non_essential_score_pct)
 
-    # Recalculate overall from rounded values so math is consistent
+    # ODOO FINAL FORMULA: if essential < 60 (any essential failed), non-essential IGNORED
     if num_essential > 0 and num_non_essential > 0:
-        overall = round((essential_score + non_essential_score) / 2)
+        if essential_result >= 60.0:
+            overall = round(essential_result + non_essential_result)
+        else:
+            overall = round(essential_result)  # Non-essential ignored
     elif num_essential > 0:
         overall = essential_score
     elif num_non_essential > 0:
         overall = non_essential_score
+    else:
+        overall = score_overall_score or 0
 
     # Build required/preferred criteria lists for score table display
     required_criteria_list = []
@@ -1036,7 +1120,7 @@ async def score_resume(
         "required_percentage": essential_score,
         "preferred_percentage": non_essential_score,
         # Formula explanation
-        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+        "score_formula": f"Required: {essential_raw_total:.0f}/{num_essential*10} = {essential_score:.0f}% (60%→{essential_result:.1f}pts) + Preferred: {non_essential_raw_total:.0f}/{num_non_essential*10} = {non_essential_score:.0f}% (40%→{non_essential_result:.1f}pts) = {overall:.0f}%",
         "match_status": match_status,
         "match_reasoning": stored_match_reasoning,
         "ai_summary": score_ai_summary,
@@ -1050,7 +1134,7 @@ async def score_resume(
                 "score": essential_score,
                 "rating": essential_raw_total,
                 "max_rating": num_essential * 10,
-                "reasoning": f"{essential_raw_total}/{num_essential*10} = {essential_score:.0f}%",
+                "reasoning": f"{essential_raw_total:.0f}/{num_essential*10} = {essential_score:.0f}% (60% weight → {essential_result:.1f}pts)",
                 "is_essential": True,
                 "requirement": "Required",
                 "eligible": essential_score >= 70,
@@ -1065,7 +1149,7 @@ async def score_resume(
                 "score": non_essential_score,
                 "rating": non_essential_raw_total,
                 "max_rating": num_non_essential * 10,
-                "reasoning": f"{non_essential_raw_total}/{num_non_essential*10} = {non_essential_score:.0f}%",
+                "reasoning": f"{non_essential_raw_total:.0f}/{num_non_essential*10} = {non_essential_score:.0f}% (40% weight → {non_essential_result:.1f}pts)",
                 "is_essential": False,
                 "requirement": "Preferred",
                 "eligible": non_essential_score >= 70,
@@ -1080,7 +1164,7 @@ async def score_resume(
                 "score": overall,
                 "rating": overall / 10,
                 "max_rating": 100,
-                "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+                "reasoning": f"{essential_result:.1f}pts (required) + {non_essential_result:.1f}pts (preferred) = {overall:.0f}%",
                 "is_essential": True,
                 "requirement": "Final",
                 "eligible": overall >= 70,
@@ -1110,7 +1194,7 @@ async def score_resume(
             },
             "final": {
                 "label": "Final Score",
-                "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+                "formula": f"{essential_result:.1f}pts + {non_essential_result:.1f}pts = {overall:.0f}%",
                 "percentage": overall,
             }
         },
@@ -1555,47 +1639,57 @@ async def list_all_scored_resumes(
         score = row[0]  # ResumeScore object
 
         # ============================================================
-        # RECALCULATE overall_score using DevRMS formula from stored criteria
-        # This ensures correct scores even for old data stored with wrong formula
+        # RECALCULATE overall_score using Odoo formula from stored criteria
+        # Uses is_essential stored per criterion + pass/fail cliff at 7
         # ============================================================
         scoring_details = score.scoring_details or {}
 
-        # Essential criteria (always required)
-        essential_criteria = {"must_have_skills", "must_have_comments"}
-        non_essential_criteria = {"job_title", "experience", "education", "nice_to_have_skills",
-                                   "nice_to_have_comments", "industry", "location", "job_hopping"}
+        # Use stored is_essential flag per criterion
+        _ess_keys = []
+        _non_ess_keys = []
+        for _key, _data in scoring_details.items():
+            if _key.startswith("_") or not isinstance(_data, dict) or _data.get("score") is None:
+                continue
+            if _data.get("is_essential", False):
+                _ess_keys.append(_key)
+            else:
+                _non_ess_keys.append(_key)
 
-        # Calculate raw totals from stored criteria scores
+        num_essential = len(_ess_keys)
+        num_non_essential = len(_non_ess_keys)
+
+        _pct_one_ess = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+        _pct_one_non = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
+
         essential_raw_total = 0.0
         non_essential_raw_total = 0.0
-        num_essential = 0
-        num_non_essential = 0
+        _ess_result = 0.0
+        _non_result = 0.0
 
-        for key, data in scoring_details.items():
-            if key.startswith("_"):  # Skip metadata keys like _match_status
-                continue
-            if not isinstance(data, dict):
-                continue
-            crit_score = float(data.get("score", 0) or 0)
+        for _key in _ess_keys:
+            _s = float((scoring_details[_key].get("score") or 0))
+            essential_raw_total += _s
+            if _s >= 7:
+                _ess_result += _pct_one_ess
 
-            if key in essential_criteria:
-                essential_raw_total += crit_score
-                num_essential += 1
-            elif key in non_essential_criteria:
-                non_essential_raw_total += crit_score
-                num_non_essential += 1
+        for _key in _non_ess_keys:
+            _s = float((scoring_details[_key].get("score") or 0))
+            non_essential_raw_total += _s
+            if _s >= 7:
+                _non_result += _pct_one_non
 
-        # Calculate percentages
-        essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-        non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+        _ess_result = min(round(_ess_result, 2), 60.0)
+        _non_result = min(round(_non_result, 2), 40.0)
 
-        # Round to integers for display consistency
-        essential_score_pct = round(essential_score_pct)
-        non_essential_score_pct = round(non_essential_score_pct)
+        essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100) if num_essential > 0 else 0
+        non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100) if num_non_essential > 0 else 0
 
-        # Overall = (Required% + Preferred%) / 2
+        # ODOO FORMULA: non-essential ignored if essential < 60
         if num_essential > 0 and num_non_essential > 0:
-            overall = round((essential_score_pct + non_essential_score_pct) / 2)
+            if _ess_result >= 60.0:
+                overall = round(_ess_result + _non_result)
+            else:
+                overall = round(_ess_result)
         elif num_essential > 0:
             overall = essential_score_pct
         elif num_non_essential > 0:
@@ -1792,76 +1886,16 @@ async def get_score_detail(
     criteria_data = score.scoring_details or {}
     overall = float(score.overall_score) if score.overall_score else 0
 
-    # Determine match_status based on essential criteria pass/fail (DevRMS logic)
-    # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
-    essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-
-    # Check must_have_skills first - it's a HARD requirement
-    must_have_skills_data = criteria_data.get("must_have_skills", {})
-    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
-
-    if must_have_skills_score < 7:
-        # must_have_skills failed - ALWAYS no_match regardless of other criteria
-        match_status = "no_match"
-    else:
-        # must_have_skills passed, now check other essential criteria
-        all_essential_passed = True
-        any_essential_passed = False
-
-        for key in essential_criteria_keys:
-            crit_data = criteria_data.get(key, {})
-            if isinstance(crit_data, dict):
-                crit_score = float(crit_data.get("score", 0) or 0)
-                if crit_score >= 7:
-                    any_essential_passed = True
-                else:
-                    all_essential_passed = False
-
-        if all_essential_passed:
-            match_status = "exact_match"
-        elif any_essential_passed:
-            match_status = "partial_match"
-        else:
-            match_status = "no_match"
-
-    essential_criteria = ["must_have_skills", "must_have_comments"]
-    non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
-                              "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
-
-    num_essential = sum(1 for k in essential_criteria if k in criteria_data and criteria_data[k])
-    num_non_essential = sum(1 for k in non_essential_criteria if k in criteria_data and criteria_data[k])
-
-    # DevRMS capped scoring (sum all → normalize → cap at 60/40)
-    essential_raw_total = 0.0
-    non_essential_raw_total = 0.0
-
-    for key in essential_criteria:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            essential_raw_total += crit_score
-
-    for key in non_essential_criteria:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            non_essential_raw_total += crit_score
-
-    # Normalize to percentage
-    essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-    non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
-
-    # Round to integers for display consistency
-    essential_score = round(essential_score_pct)
-    non_essential_score = round(non_essential_score_pct)
-
-    # Recalculate overall from rounded values
-    if num_essential > 0 and num_non_essential > 0:
-        overall = round((essential_score + non_essential_score) / 2)
-    elif num_essential > 0:
-        overall = essential_score
-    elif num_non_essential > 0:
-        overall = non_essential_score
+    # Use dynamic Odoo formula from stored is_essential flags
+    _sc = compute_odoo_scores(criteria_data)
+    match_status = _sc["match_status"]
+    essential_score = _sc["essential_score_pct"]
+    non_essential_score = _sc["non_essential_score_pct"]
+    overall = _sc["overall"]
+    num_essential = _sc["num_essential"]
+    num_non_essential = _sc["num_non_essential"]
+    essential_result = _sc["essential_result"]
+    non_essential_result = _sc["non_essential_result"]
 
     # Resume Scoring Usage Logging: Audit log for VIEW access
     from app.middleware.unit_validation import log_scoring_log_access
@@ -1888,7 +1922,7 @@ async def get_score_detail(
         # For UI display
         "required_percentage": essential_score,
         "preferred_percentage": non_essential_score,
-        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+        "score_formula": f"Required: {essential_score:.0f}% (60%→{essential_result:.1f}pts) + Preferred: {non_essential_score:.0f}% (40%→{non_essential_result:.1f}pts) = {overall:.0f}%",
         "match_status": match_status,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],
@@ -2381,84 +2415,32 @@ async def bulk_download_scorecards(
                     "job_hopping": "Job Hopping",
                 }
 
-                # Use fixed essential criteria (same as API response - DevRMS standard)
-                essential_criteria_keys = {"must_have_skills", "must_have_comments"}
-                non_essential_criteria_keys = {"job_title", "experience", "education", "job_hopping",
-                                               "nice_to_have_skills", "nice_to_have_comments", "industry", "location"}
-
                 criteria_scores = score.scoring_details or {}
+
+                # Build breakdown using stored is_essential flag
                 breakdown = []
-
                 for key, data in criteria_scores.items():
-                    if key not in CRITERIA_NAMES:
+                    if key.startswith("_") or not isinstance(data, dict):
                         continue
-
-                    name = CRITERIA_NAMES[key]
-                    is_essential = key in essential_criteria_keys
-
-                    if isinstance(data, dict):
-                        score_value = data.get("score", 0) or 0
-                        reasoning = data.get("reasoning", "Not evaluated")
-                    else:
-                        score_value = 0
-                        reasoning = "Not evaluated"
-
-                    score_float = float(score_value) if score_value is not None else 0.0
-
+                    name = CRITERIA_DISPLAY_NAMES.get(key, key.replace("_", " ").title())
+                    is_essential = data.get("is_essential", False)
+                    score_float = float(data.get("score") or 0)
                     breakdown.append({
-                        "category": name,
-                        "key": key,
-                        "rating": int(score_float),
-                        "max_rating": 10,
+                        "category": name, "key": key,
+                        "rating": int(score_float), "max_rating": 10,
                         "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
                         "requirement": "Required" if is_essential else "Preferred",
                         "score": int(score_float * 10),
-                        "reasoning": reasoning,
-                        "is_essential": is_essential
+                        "reasoning": data.get("reasoning", "Not evaluated"),
+                        "is_essential": is_essential,
                     })
-
-                # Sort by consistent order
-                CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
-                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
                 breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-                # Calculate scores using DevRMS formula (same as list API endpoint)
-                essential_raw_total = 0.0
-                non_essential_raw_total = 0.0
-                num_essential = 0
-                num_non_essential = 0
-
-                for key, data in criteria_scores.items():
-                    if key.startswith("_"):
-                        continue
-                    if not isinstance(data, dict):
-                        continue
-                    crit_score = float(data.get("score", 0) or 0)
-
-                    if key in essential_criteria_keys:
-                        essential_raw_total += crit_score
-                        num_essential += 1
-                    elif key in non_essential_criteria_keys:
-                        non_essential_raw_total += crit_score
-                        num_non_essential += 1
-
-                # Normalize to percentage
-                essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-                non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
-
-                # Round to integers for display consistency
-                required_percentage = round(essential_score_pct)
-                preferred_percentage = round(non_essential_score_pct)
-
-                # Overall = (Required + Preferred) / 2
-                if num_essential > 0 and num_non_essential > 0:
-                    calculated_overall = round((required_percentage + preferred_percentage) / 2)
-                elif num_essential > 0:
-                    calculated_overall = required_percentage
-                elif num_non_essential > 0:
-                    calculated_overall = preferred_percentage
-                else:
-                    calculated_overall = round(float(score.overall_score or 0))
+                # Odoo formula using stored is_essential
+                _sc = compute_odoo_scores(criteria_scores)
+                required_percentage = _sc["essential_score_pct"]
+                preferred_percentage = _sc["non_essential_score_pct"]
+                calculated_overall = _sc["overall"]
 
                 # Get scored_by user name (users are in tenant schema, not main db)
                 scored_by_name = ""
@@ -2671,84 +2653,32 @@ async def download_scorecard_pdf(
         "job_hopping": "Job Hopping",
     }
 
-    # Use fixed essential criteria (same as API response - DevRMS standard)
-    essential_criteria_keys = {"must_have_skills", "must_have_comments"}
-    non_essential_criteria_keys = {"job_title", "experience", "education", "job_hopping",
-                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location"}
-
     criteria_scores = score.scoring_details or {}
+
+    # Build breakdown using stored is_essential flag (dynamic)
     breakdown = []
-
     for key, data in criteria_scores.items():
-        if key not in CRITERIA_NAMES:
+        if key.startswith("_") or not isinstance(data, dict):
             continue
-
-        name = CRITERIA_NAMES[key]
-        is_essential = key in essential_criteria_keys
-
-        if isinstance(data, dict):
-            score_value = data.get("score", 0) or 0
-            reasoning = data.get("reasoning", "Not evaluated")
-        else:
-            score_value = 0
-            reasoning = "Not evaluated"
-
-        score_float = float(score_value) if score_value is not None else 0.0
-
+        name = CRITERIA_DISPLAY_NAMES.get(key, key.replace("_", " ").title())
+        is_essential = data.get("is_essential", False)
+        score_float = float(data.get("score") or 0)
         breakdown.append({
-            "category": name,
-            "key": key,
-            "rating": int(score_float),
-            "max_rating": 10,
+            "category": name, "key": key,
+            "rating": int(score_float), "max_rating": 10,
             "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
             "requirement": "Required" if is_essential else "Preferred",
             "score": int(score_float * 10),
-            "reasoning": reasoning,
-            "is_essential": is_essential
+            "reasoning": data.get("reasoning", "Not evaluated"),
+            "is_essential": is_essential,
         })
-
-    # Sort by consistent order
-    CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
-                      "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
     breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-    # Calculate scores using DevRMS formula (same as list API endpoint)
-    essential_raw_total = 0.0
-    non_essential_raw_total = 0.0
-    num_essential = 0
-    num_non_essential = 0
-
-    for key, data in criteria_scores.items():
-        if key.startswith("_"):
-            continue
-        if not isinstance(data, dict):
-            continue
-        crit_score = float(data.get("score", 0) or 0)
-
-        if key in essential_criteria_keys:
-            essential_raw_total += crit_score
-            num_essential += 1
-        elif key in non_essential_criteria_keys:
-            non_essential_raw_total += crit_score
-            num_non_essential += 1
-
-    # Normalize to percentage
-    essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-    non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
-
-    # Round to integers for display consistency
-    required_percentage = round(essential_score_pct)
-    preferred_percentage = round(non_essential_score_pct)
-
-    # Overall = (Required + Preferred) / 2
-    if num_essential > 0 and num_non_essential > 0:
-        calculated_overall = round((required_percentage + preferred_percentage) / 2)
-    elif num_essential > 0:
-        calculated_overall = required_percentage
-    elif num_non_essential > 0:
-        calculated_overall = preferred_percentage
-    else:
-        calculated_overall = round(float(score.overall_score or 0))
+    # Odoo formula using stored is_essential
+    _sc = compute_odoo_scores(criteria_scores)
+    required_percentage = _sc["essential_score_pct"]
+    preferred_percentage = _sc["non_essential_score_pct"]
+    calculated_overall = _sc["overall"]
 
     # Get scored_by user name (users are in tenant schema, not main db)
     scored_by_name = ""
@@ -2773,13 +2703,9 @@ async def download_scorecard_pdf(
         except Exception:
             scoring_timestamp = str(score.created_at)
 
-    # Compute match status
-    if calculated_overall >= 70:
-        match_status_label = "Exact Match"
-    elif calculated_overall >= 50:
-        match_status_label = "Partial Match"
-    else:
-        match_status_label = "No Match"
+    # Compute match status using Odoo deterministic logic
+    _raw_status = _sc.get("match_status", "no_match")
+    match_status_label = {"exact_match": "Exact Match", "partial_match": "Partial Match", "no_match": "No Match"}.get(_raw_status, "No Match")
 
     # Build JD experience range
     jd_experience_range = ""

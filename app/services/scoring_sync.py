@@ -147,7 +147,7 @@ def score_resume_sync(
             weaknesses=score_data.get("gaps", score_data.get("weaknesses", [])),
             recommendation=recommendation,
             scoring_details=criteria_scores,  # Full 10-criteria breakdown
-            scoring_model="gpt-4o-mini-celery-10criteria",
+            scoring_model="gpt-4o-mini",
         )
 
         db.add(resume_score)

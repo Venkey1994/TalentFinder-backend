@@ -241,27 +241,28 @@ class OdooScoringService:
         # If no preferred criteria provided, use only required score
         # ============================================================
 
-        # Build essential criteria list based on mandatory flags from JD stage 2
-        # Must-have skills and comments are always required if provided
-        essential_criteria_base = ["must_have_skills", "must_have_comments"]
-
-        # Add other criteria to essential if marked as mandatory in JD
+        # ============================================================
+        # ODOO ESSENTIAL CRITERIA (from devrms-staging compute_important_criteria)
+        # ALWAYS essential if data provided: must_have_skills, must_have_comments
+        # Conditional (essential only if mandatory flag = True): experience, education, industry, location
+        # NEVER essential: job_title, job_hopping, nice_to_have_skills, nice_to_have_comments
+        # ============================================================
+        essential_criteria = []
+        if "must_have_skills" in criterion_names:
+            essential_criteria.append("must_have_skills")
+        if "must_have_comments" in criterion_names:
+            essential_criteria.append("must_have_comments")
         if experience_mandatory and "experience" in criterion_names:
-            essential_criteria_base.append("experience")
+            essential_criteria.append("experience")
         if education_mandatory and "education" in criterion_names:
-            essential_criteria_base.append("education")
+            essential_criteria.append("education")
         if industry_mandatory and "industry" in criterion_names:
-            essential_criteria_base.append("industry")
+            essential_criteria.append("industry")
         if location_mandatory and "location" in criterion_names:
-            essential_criteria_base.append("location")
+            essential_criteria.append("location")
 
-        # Required criteria - only count if they were actually evaluated
-        essential_criteria = [c for c in essential_criteria_base if c in criterion_names]
-
-        # Preferred criteria - all others that are not essential and were evaluated
-        all_possible_criteria = ["job_title", "experience", "education", "job_hopping",
-                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
-        non_essential_criteria = [c for c in all_possible_criteria if c in criterion_names and c not in essential_criteria]
+        # Everything not in essential_criteria is non-essential (Preferred)
+        non_essential_criteria = [c for c in criterion_names if c not in essential_criteria]
 
         num_essential = len(essential_criteria)
         num_non_essential = len(non_essential_criteria)
@@ -270,23 +271,17 @@ class OdooScoringService:
         print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
         # ============================================================
-        # AVERAGE-BASED SCORING FORMULA
-        # ============================================================
-        # Step 1: Calculate raw scores for each criterion (0-10 scale)
-        # Step 2: Calculate Required % = (sum of required scores / max) × 100
-        # Step 3: Calculate Preferred % = (sum of preferred scores / max) × 100
-        # Step 4: Final Score = (Required % + Preferred %) / 2
-        # ============================================================
-        # Note: Legacy weighted calculations (60/40 split) are kept for
-        #       backward compatibility with older code but NOT used for
-        #       final score calculation
+        # ODOO SCORING FORMULA (exact replica of devrms-staging)
+        # Essential (6 criteria) = 60% weight total
+        # Non-Essential (4 criteria) = 40% weight total
+        # Per-criterion max weight = 60/num_essential or 40/num_non_essential
+        # Earned = (score/10) * max_weight (proportional, no pass/fail cliff)
+        # Overall = essential_result + non_essential_result (max 100)
         # ============================================================
 
-        # Track raw scores (used for final calculation)
-        essential_raw_total = 0
-        non_essential_raw_total = 0
+        essential_raw_total = 0.0
+        non_essential_raw_total = 0.0
 
-        # Legacy weighted scores (kept for compatibility, not used in final score)
         percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
         percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
         essential_result = 0.0
@@ -313,19 +308,19 @@ class OdooScoringService:
             else:
                 non_essential_raw_total += score_val
 
-            # PROPORTIONAL SCORING - No threshold, use actual score percentage
-            # Calculate earned percentage based on actual score (0-10 scale)
-            # If score is 6/10 and max percentage is 30%, earned = (6/10) * 30 = 18%
+            # ODOO PASS/FAIL CLIFF AT 7 - Exact replica of devrms-staging
+            # If score >= 7: Eligible → full percentage credit
+            # If score < 7: Not Eligible → zero credit (no partial credit)
+            is_eligible = score_val >= 7
             if is_essential:
                 max_pct = percentage_for_one_essential
-                earned_pct = (score_val / 10.0) * max_pct
+                earned_pct = max_pct if is_eligible else 0.0
                 essential_result += earned_pct
             else:
                 max_pct = percentage_for_one_non_essential
-                earned_pct = (score_val / 10.0) * max_pct
+                earned_pct = max_pct if is_eligible else 0.0
                 non_essential_result += earned_pct
 
-            # Display score value directly without pass/fail threshold
             jd_score = f"{score_val:.1f}/10"
 
             # Calculate percentage string for display (earned/max)
@@ -336,7 +331,7 @@ class OdooScoringService:
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
-                "eligible": True,  # Always true now (no threshold)
+                "eligible": score_val >= 7,  # 7+ is eligible (same as Odoo)
                 "reasoning": reasoning,
                 "is_essential": is_essential,
                 "jd_score": jd_score,
@@ -359,7 +354,7 @@ class OdooScoringService:
             })
 
         # ============================================================
-        # CALCULATE FINAL SCORES - DEVRMS PASS/FAIL WEIGHTED
+        # CALCULATE FINAL SCORES - ODOO WEIGHTED 60/40 FORMULA
         # ============================================================
         required_max = num_essential * 10
         preferred_max = num_non_essential * 10
@@ -368,7 +363,7 @@ class OdooScoringService:
         essential_result = min(round(essential_result, 2), 60.0)
         non_essential_result = min(round(non_essential_result, 2), 40.0)
 
-        # Raw score percentages - used for final calculation
+        # Raw score percentages (0-100%) for display
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
@@ -376,91 +371,113 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # NEW FORMULA: Overall Score = (Required % + Preferred %) / 2
-        # Calculate average of required and preferred percentages
-        print(f"[ODOO-SCORING] ========== FORMULA CALCULATION START ==========")
-        print(f"[ODOO-SCORING] num_essential={num_essential}, num_non_essential={num_non_essential}")
-        print(f"[ODOO-SCORING] essential_score_pct={essential_score_pct}%, non_essential_score_pct={non_essential_score_pct}%")
-
-        # Round to integers first for display consistency
         essential_score_rounded = round(essential_score_pct)
         non_essential_score_rounded = round(non_essential_score_pct)
 
+        # ============================================================
+        # ODOO EXACT FORMULA (from devrms-staging hr_applicant.py):
+        # essential_result = sum of full credits for essential criteria that passed (>= 7)
+        # non_essential_result = sum of full credits for non-essential criteria that passed (>= 7)
+        # CRITICAL: If essential_result < 60 (any essential failed),
+        #           non-essential is COMPLETELY IGNORED → overall = essential_result only
+        # If essential_result >= 60 (all essential passed):
+        #           overall = essential_result + non_essential_result (max 100)
+        # ============================================================
+        print(f"[ODOO-SCORING] ========== FORMULA CALCULATION START ==========")
+        print(f"[ODOO-SCORING] num_essential={num_essential}, num_non_essential={num_non_essential}")
+        print(f"[ODOO-SCORING] essential_result={essential_result}/60, non_essential_result={non_essential_result}/40")
+
         if num_essential > 0 and num_non_essential > 0:
-            overall_score = round((essential_score_rounded + non_essential_score_rounded) / 2)
-            print(f"[ODOO-SCORING] USING AVERAGE FORMULA: ({essential_score_rounded} + {non_essential_score_rounded}) / 2 = {overall_score}")
+            if essential_result >= 60.0:
+                # All essential criteria passed → add non-essential
+                overall_score = round(essential_result + non_essential_result)
+                print(f"[ODOO-SCORING] ALL ESSENTIAL PASSED: {essential_result:.1f} + {non_essential_result:.1f} = {overall_score}%")
+            else:
+                # Some essential failed → non-essential IGNORED
+                overall_score = round(essential_result)
+                print(f"[ODOO-SCORING] ESSENTIAL INCOMPLETE ({essential_result:.1f}/60): non-essential ignored → {overall_score}%")
         elif num_essential > 0:
+            # Only essential criteria exist → normalize to 100
             overall_score = essential_score_rounded
-            print(f"[ODOO-SCORING] USING ESSENTIAL ONLY: {essential_score_rounded} = {overall_score}")
+            print(f"[ODOO-SCORING] ESSENTIAL ONLY: {essential_score_rounded}% = {overall_score}%")
         elif num_non_essential > 0:
+            # Only non-essential criteria exist → normalize to 100
             overall_score = non_essential_score_rounded
-            print(f"[ODOO-SCORING] USING PREFERRED ONLY: {non_essential_score_rounded} = {overall_score}")
+            print(f"[ODOO-SCORING] PREFERRED ONLY: {non_essential_score_rounded}% = {overall_score}%")
         else:
             overall_score = 0
             print(f"[ODOO-SCORING] NO CRITERIA: overall_score = 0")
 
-        print(f"[ODOO-SCORING] ========== FINAL CALCULATION ==========")
-        print(f"[ODOO-SCORING] Essential (Required): raw={essential_raw_total}/{required_max} = {essential_score_pct}%")
-        print(f"[ODOO-SCORING] Non-Essential (Preferred): raw={non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
         print(f"[ODOO-SCORING] Overall Score RESULT: {overall_score}%")
         print(f"[ODOO-SCORING] ==========================================")
 
         # ============================================================
-        # Determine match status based on overall score (proportional scoring)
+        # ODOO-STYLE AI MATCH STATUS (like find_relavant_irrelavant)
+        # AI holistically evaluates essential criteria eligibility
         # ============================================================
-        # Use overall_score (0-100%) to determine match status
-        if overall_score >= 70:
-            match_status = "exact_match"
-            match_reasoning = f"Strong match with {overall_score:.0f}% overall score. Candidate meets requirements well."
-        elif overall_score >= 50:
-            match_status = "partial_match"
-            match_reasoning = f"Partial match with {overall_score:.0f}% overall score. Candidate shows potential with some gaps."
-        else:
-            match_status = "no_match"
-            match_reasoning = f"Limited match with {overall_score:.0f}% overall score. Significant gaps in key requirements."
+        match_status, match_reasoning = await self.determine_match_status_with_ai(
+            criteria_scores=criteria_scores,
+            essential_criteria=essential_criteria,
+            jd_description=jd_description,
+        )
+        print(f"[ODOO-SCORING] Match Status (AI raw): {match_status}")
 
-        print(f"[ODOO-SCORING] Match Status: {match_status} (based on {overall_score:.0f}% score)")
+        # ============================================================
+        # ODOO DETERMINISTIC MATCH STATUS OVERRIDE
+        # In Odoo: match status is directly tied to essential criteria eligibility:
+        #   - 0 essential eligible → always No Match (cannot be partial)
+        #   - ALL essential eligible → Exact Match
+        #   - SOME essential eligible → Partial Match
+        # This overrides the AI when the outcome is unambiguous.
+        # ============================================================
+        essential_eligible_count = sum(
+            1 for k in essential_criteria
+            if criteria_scores.get(k, {}).get("score", 0) >= 7
+        )
+        essential_total = len(essential_criteria)
 
-        # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
+        if essential_total > 0:
+            if essential_eligible_count == 0:
+                # No essential criteria passed → always No Match
+                if match_status != "no_match":
+                    print(f"[ODOO-SCORING] Override to no_match: 0/{essential_total} essential criteria eligible")
+                    match_reasoning = f"0 out of {essential_total} essential criteria are Eligible. " + match_reasoning
+                    match_status = "no_match"
+            elif essential_eligible_count == essential_total:
+                # All essential criteria passed → Exact Match
+                if match_status == "no_match":
+                    print(f"[ODOO-SCORING] Override to exact_match: {essential_eligible_count}/{essential_total} essential criteria eligible")
+                    match_status = "exact_match"
+            # else: some passed, some failed → keep AI's partial_match or no_match decision
+
+        print(f"[ODOO-SCORING] Match Status (final): {match_status} ({essential_eligible_count}/{essential_total} essential eligible)")
+
+        # Build detailed breakdown for UI using dynamic essential/non-essential lists
         required_breakdown = []
-        if "must_have_skills" in criterion_names:
-            required_breakdown.append({"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10})
-        if "must_have_comments" in criterion_names:
-            required_breakdown.append({"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10})
+        for key in essential_criteria:
+            name = key.replace("_", " ").title()
+            required_breakdown.append({"name": name, "score": criteria_scores.get(key, {}).get("score", 0), "max": 10})
 
         preferred_breakdown = []
-        if "job_title" in criterion_names:
-            preferred_breakdown.append({"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10})
-        if "experience" in criterion_names:
-            preferred_breakdown.append({"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10})
-        if "education" in criterion_names:
-            preferred_breakdown.append({"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10})
-        if "job_hopping" in criterion_names:
-            preferred_breakdown.append({"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10})
-        if "nice_to_have_skills" in criterion_names:
-            preferred_breakdown.append({"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10})
-        if "nice_to_have_comments" in criterion_names:
-            preferred_breakdown.append({"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10})
-        if "industry" in criterion_names:
-            preferred_breakdown.append({"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10})
-        if "location" in criterion_names:
-            preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
+        for key in non_essential_criteria:
+            name = key.replace("_", " ").title()
+            preferred_breakdown.append({"name": name, "score": criteria_scores.get(key, {}).get("score", 0), "max": 10})
 
-        # Build evaluation reasoning string (Average method)
+        # Build evaluation reasoning string (Odoo-style weighted formula)
         if num_essential > 0 and num_non_essential > 0:
             eval_reasoning = (
-                f"Required: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% | "
-                f"Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% | "
-                f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+                f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% (60% weight → {essential_result:.1f}pts) | "
+                f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% (40% weight → {non_essential_result:.1f}pts) | "
+                f"Final = {essential_result:.1f}pts + {non_essential_result:.1f}pts = {overall_score:.0f}%"
             )
         elif num_essential > 0:
-            eval_reasoning = f"Required: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% = {overall_score:.0f}% (No preferred criteria)"
+            eval_reasoning = f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% = {overall_score:.0f}% (No preferred criteria evaluated)"
         elif num_non_essential > 0:
-            eval_reasoning = f"Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% = {overall_score:.0f}% (No required criteria)"
+            eval_reasoning = f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% = {overall_score:.0f}% (No required criteria evaluated)"
         else:
             eval_reasoning = "No criteria provided to evaluate"
 
-        # Add match reasoning from AI
+        # Add AI match reasoning
         if match_reasoning:
             eval_reasoning += f" | AI: {match_reasoning}"
 
@@ -539,94 +556,76 @@ class OdooScoringService:
 
         evaluation_summary = "\n\n".join(evaluation_lines)
 
+        # EXACT ODOO PROMPT (from devrms-staging find_relavant_irrelavant)
         system_prompt = """
-You are an AI-powered Candidate Selection Assistant. Evaluate job applications and classify resumes as: Exact Match, Partial Match, or No Match.
+You are an AI-powered Candidate Selection Assistant responsible for evaluating job applications based on a Job Description (JD) and candidate resumes. Your role is to analyze and compare a candidate's qualifications against the job requirements and classify their resume as Relevant, Partially Relevant, or Irrelevant while ensuring a fair, adaptable, and human-like approach to screening.
 
-### CRITICAL RULES FOR MATCH DETERMINATION ###
+### Rule ###
+Before proceeding, first check whether the candidate's resume content is:
+- Realistic (e.g., no exaggerated claims like "100 years of experience")
+- Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
+- Humanly plausible and internally consistent
 
-**ESSENTIAL CRITERIA = "esst" (Must Have Skills, Must Have Comments)**
-**NON-ESSENTIAL CRITERIA = "non_esst" (all other criteria)**
+You must provide one of the match results: Exact Match, Partial Match, No Match
 
-*** STRICT MATCHING RULES - FOLLOW EXACTLY ***
+Consider 'Criteria' from "Resume score"(user input).
+*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate.***
+*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
 
-1. **NO MATCH** - Use when:
-   - ALL essential criteria (esst) are "Not Eligible" (score < 7)
-   - The candidate completely lacks the must-have skills required for the job
-   - There is NO overlap between candidate's skills and job requirements
-   - Example: Job requires Java, Python, AWS but candidate only has HTML, CSS
+Key Screening Principles:
 
-2. **PARTIAL MATCH** - Use when:
-   - SOME essential criteria are "Eligible" and SOME are "Not Eligible"
-   - The candidate has SOME of the must-have skills but is missing others
-   - At least ONE essential criteria is "Eligible" (score >= 7)
-   - Example: Job requires 5 skills, candidate has 2-3 of them
+1. No Resume Matches 100% of the JD
+   • In the real world, no candidate's resume will perfectly match the job description.
+   • A human recruiter quickly assesses a resume by checking past roles, skills, platforms, and industry experience and often decides that the candidate is worth interviewing despite some gaps.
+   • Your evaluation should mimic this approach, considering potential fit and adaptability rather than strictly eliminating candidates based on missing keywords.
 
-3. **EXACT MATCH** - Use when:
-   - ALL essential criteria (esst) are "Eligible" (score >= 7)
-   - The candidate meets all the must-have requirements
-   - Non-essential criteria being low is OK for Exact Match
+2. The Interview Matters More Than Just Resume Screening
+   • Resume screening is only a preliminary step—the real selection happens during the interview, where a deeper understanding of the candidate is gained.
+   • If a candidate shows strong potential (e.g., similar industry experience, transferable skills, or the ability to learn missing skills quickly), they should be considered for an interview rather than rejected outright.
 
-*** KEY DECISION LOGIC ***
-- Look at "Eligible Status" for criteria marked as "esst" (essential)
-- If ALL esst criteria show "Not Eligible" → NO MATCH (reject)
-- If MIXED esst criteria (some Eligible, some Not Eligible) → PARTIAL MATCH
-- If ALL esst criteria show "Eligible" → EXACT MATCH
+3. Contextual & Semantic Understanding
+   • Analyze the Job Description (JD) beyond just matching keywords—understand:
+     ◦ Required skills (both technical and soft skills)
+     ◦ Experience level ***(Overqualification is not penalized) ***
+     ◦ Certifications, education, and licenses
+     ◦ Roles and responsibilities
+     ◦ Industry and platform relevance
+     ◦ Job nature (full-time, contract, remote, industry-specific needs)
+   • Interpret resume information holistically, even if some qualifications are not explicitly mentioned but can be inferred from experience.
 
-*** NON-ESSENTIAL CRITERIA RULES ***
-- Non-essential (non_esst) criteria do NOT affect the match decision
-- A candidate can be "Exact Match" even if non-essential criteria are low
-- Only use non-essential for additional context, not for match determination
+4. Handling Resume Gaps & Incomplete Information
+   • Recognize that candidates may omit certain details but still possess the necessary experience or skills.
+   • If a required skill is missing but a candidate has similar experience or the ability to adapt, consider them for further evaluation rather than rejecting outright.
+   • Prioritize potential over rigid keyword matching.
 
-*** OVERQUALIFICATION ***
-- Overqualification is NOT penalized
-- A senior candidate applying for junior role can still be Exact Match
+Matching Definitions:
+- Exact Match: The candidate sufficiently aligns with the job requirements based on their overall experience, skills, industry exposure, and ability to perform the role effectively.
+- Partial Match: The candidate possesses several important qualifications but has gaps that may require upskilling, adaptation, or further clarification in an interview. These gaps could be in skills, experience, certifications, industry background, role exposure, or other key areas.
+- No Match: The candidate lacks fundamental alignment with the job requirements, even after considering transferable skills, adaptability, and potential for upskilling. Marking a resume as irrelevant means rejecting the candidate, so this decision must be made cautiously to avoid unfair disqualifications.
 
-Example Outputs:
+Final Instruction:
+When making a decision, if there is uncertainty, favor giving promising candidates a chance rather than rejecting them too quickly. Consider potential, adaptability, and transferable skills instead of focusing only on strict resume-JD matches.
+Your ultimate goal is to enhance the candidate selection process by focusing on potential, adaptability, and fairness, ensuring that qualified candidates are not overlooked due to minor omissions in their resumes.
+*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate.***
+*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
 
-NO MATCH Example:
+Example Output:
 {
-    "matching": "no match",
-    "reasoning": "The candidate does not meet ANY of the essential criteria. Must Have Skills shows 'Not Eligible' with score 3/10 - the candidate lacks Java, Python, and AWS which are mandatory requirements. Must Have Comments also shows 'Not Eligible'. Without the core required skills, this candidate cannot be considered for the role."
-}
-
-PARTIAL MATCH Example:
-{
-    "matching": "partial match",
-    "reasoning": "The candidate meets SOME essential criteria but not all. Must Have Skills shows 'Eligible' with score 7/10 - they have Java and Python. However, Must Have Comments shows 'Not Eligible' with score 5/10 - missing AWS experience. With partial alignment to requirements, they may be considered with additional training."
-}
-
-EXACT MATCH Example:
-{
-    "matching": "exact match",
-    "reasoning": "The candidate meets ALL essential criteria. Must Have Skills shows 'Eligible' with score 8/10 - strong match on Java, Python, AWS. Must Have Comments shows 'Eligible' with score 7/10. All mandatory requirements are satisfied, making this candidate a strong fit for the role."
+  "matching": "Exact Match",
+  "reasoning": "The candidate's experience aligns well with the job description, possessing the necessary skills, industry knowledge, and relevant past roles. They are well-suited for the position and should be considered for an interview."
 }
 
 Note:
-- Provide result only in lower case for matching field
-- Do not mention ```json in your response
-- Be SPECIFIC about which skills are matched/missing
+- First Analyse that is that a proper resume content or not, Only Evaluate the resume content if others result as "No Match"
+- Provide result only in lower case.
+- ***Overqualification is not penalized***
+- *** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate.***
+- *** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
 """
 
-        user_prompt = f"""Job Description: {jd_description if jd_description else "Not provided"}
-
-Resume Score (Evaluation Results):
-{evaluation_summary}
-
-*** FOLLOW THESE STEPS EXACTLY ***
-
-STEP 1: Find all criteria marked as "Criteria: esst" (essential)
-STEP 2: Check their "Eligible Status" - is it "Eligible" or "Not Eligible"?
-STEP 3: Apply the matching rule:
-   - If ALL esst criteria are "Not Eligible" → Return "no match"
-   - If SOME esst criteria are "Eligible", SOME are "Not Eligible" → Return "partial match"
-   - If ALL esst criteria are "Eligible" → Return "exact match"
-
-STEP 4: Write reasoning that explains:
-   - Which essential skills/requirements are MET (Eligible)
-   - Which essential skills/requirements are MISSING (Not Eligible)
-   - Be SPECIFIC - name the actual skills from the Score Reasoning
-
-*** CRITICAL: If Must Have Skills AND Must Have Comments are BOTH "Not Eligible", you MUST return "no match" ***
+        user_prompt = f"""Job Description: {jd_description if jd_description else None}
+Resume score: {evaluation_summary}
+Note: If a candidate does not meet the 'Essential' criteria that means if Essential attributes are 'Not Eligible', then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial fit candidate.
 """
 
         try:
@@ -868,12 +867,6 @@ Resume:
         system_prompt = """
 Must have skills:
 
-#####CRITICAL NON-NEGOTIABLE RULES (READ FIRST):######
-*** OVERQUALIFICATION IS REWARDED, NOT PENALIZED ***
-*** If candidate has MORE skills than required, score 8-10 ***
-*** If candidate exceeds skill requirements, score 8-10 ***
-*** Only score below 7 if candidate is MISSING required skills ***
-
 To evaluate how closely the candidate's skills align with the must-have skills listed in the Job Description (JD). You will score the relevance of the candidate's skills on a scale from 0 to 10, with 10 representing perfect alignment and 0 indicating no alignment.
 
 1. Understand the Context:
@@ -962,10 +955,8 @@ Resume:
 Must have comments:
 
 Action:
-If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means,score based on that, do not give full score, mean time you have to think contaxual based.
-Analys the candidate's Loaction and the recruiter's requirement and score accordinlgy.
-
-***CRITICAL: Overqualification is NOT penalized. If the requirement says "mid-level (5-7 years)" and the candidate has 10+ years, this is STILL a match - score > 6.***
+If any one of the requirement mentioned in "Must have comments" are not met by the candidate's Resume means, score based on that, do not give full score.
+If requirements are not explicitly evidenced in the resume, they must be treated as absent and scored accordingly.
 
 To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role. These must-have qualifications are non-negotiable and typically include key skills, experience, certifications, or personal qualities that the company considers crucial to the success of the role.
 
@@ -1366,8 +1357,16 @@ Resume:
     async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
-            # Append consistent reasoning length instruction to all criterion prompts
-            enhanced_system_prompt = system_prompt + "\n\nIMPORTANT: The explanation/reasoning MUST be exactly 2-3 sentences. Not too short (no single phrases) and not too long (no paragraphs). Provide specific details about what matched or didn't match."
+            # Append strict + detailed reasoning instruction (same scoring strictness as Odoo)
+            enhanced_system_prompt = system_prompt + (
+                "\n\nSTRICT SCORING + DETAILED REASONING REQUIRED:"
+                "\n- Your explanation MUST be 4-5 sentences minimum."
+                "\n- Be STRICT: if a required skill, qualification, or requirement is NOT EXPLICITLY STATED in the resume, treat it as ABSENT. Do NOT infer, assume, or give benefit of the doubt."
+                "\n- For each specific requirement from the JD, state clearly: PRESENT (explicitly mentioned in resume) or ABSENT (not mentioned)."
+                "\n- If ANY must-have requirement is absent, the score MUST be below 7 (Not Eligible). Do not compensate with other strengths."
+                "\n- Reference exact resume content only. Quote the actual resume text that proves presence or proves absence."
+                "\n- Your score must strictly reflect: all requirements met = 7-10, any requirement missing = 0-6."
+            )
 
             _start = time.time()
             response = await self.client.chat.completions.create(
@@ -1466,11 +1465,45 @@ Resume:
                 return (criterion_name, 0, f"Unexpected response format from AI: {str(parsed)[:100]}")
 
             except json.JSONDecodeError as e:
-                print(f"[ODOO-SCORING] {criterion_name} JSON parse error: {e}, data: {data[:200]}")
-                # Try to extract score from non-JSON response
-                if "score" in data.lower():
-                    return (criterion_name, 0, f"AI response (non-JSON): {data[:200]}")
-                return (criterion_name, 0, f"Could not parse AI response")
+                print(f"[ODOO-SCORING] {criterion_name} JSON parse error: {e}, trying regex extraction...")
+                # AI may have added text before/after the JSON — extract the JSON portion
+                import re
+                # Try to find a JSON array [...] or object {...} in the response
+                json_array_match = re.search(r'\[.*\]', data, re.DOTALL)
+                json_obj_match = re.search(r'\{.*\}', data, re.DOTALL)
+                for match in filter(None, [json_array_match, json_obj_match]):
+                    try:
+                        extracted = json.loads(match.group(0))
+                        # Re-run the same parsing logic on the extracted JSON
+                        if isinstance(extracted, list) and len(extracted) > 0:
+                            item = extracted[0]
+                            if isinstance(item, dict):
+                                for key, value in item.items():
+                                    if isinstance(value, list) and len(value) >= 3:
+                                        score = float(value[1]) if value[1] is not None else 0
+                                        reasoning = value[2] if value[2] else "No reasoning provided"
+                                        print(f"[ODOO-SCORING] {criterion_name} parsed via regex: score={score}")
+                                        return (value[0], score, reasoning)
+                                    elif isinstance(value, list) and len(value) >= 2:
+                                        score = float(value[0]) if value[0] is not None else 0
+                                        reasoning = value[1] if value[1] else "No reasoning provided"
+                                        print(f"[ODOO-SCORING] {criterion_name} parsed via regex (2-item): score={score}")
+                                        return (key, score, reasoning)
+                        if isinstance(extracted, dict):
+                            for key, value in extracted.items():
+                                if isinstance(value, list) and len(value) >= 3:
+                                    score = float(value[1]) if value[1] is not None else 0
+                                    reasoning = value[2] if value[2] else "No reasoning provided"
+                                    print(f"[ODOO-SCORING] {criterion_name} parsed via regex dict: score={score}")
+                                    return (value[0], score, reasoning)
+                            if "score" in extracted:
+                                score = float(extracted.get("score", 0))
+                                reasoning = extracted.get("reasoning", extracted.get("explanation", "No reasoning"))
+                                return (criterion_name, score, reasoning)
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        continue
+                print(f"[ODOO-SCORING] {criterion_name} all parse attempts failed, data: {data[:300]}")
+                return (criterion_name, 0, f"Could not parse AI response: {data[:150]}")
 
         except Exception as e:
             print(f"[ODOO-SCORING] Error evaluating {criterion_name}: {e}")
