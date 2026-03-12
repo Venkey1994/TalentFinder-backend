@@ -106,6 +106,11 @@ class AIInterviewSession(Base):
     custom_questions = Column(JSONB, default=list)
     special_instructions = Column(Text)
 
+    # Identity verification
+    identity_name = Column(String(255), nullable=True)
+    identity_verified = Column(Boolean, default=False)
+    identity_photo_path = Column(Text, nullable=True)
+
     # Introduction video (optional)
     introduction_video_url = Column(String(500), nullable=True)
 

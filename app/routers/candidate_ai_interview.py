@@ -82,6 +82,7 @@ async def find_ai_interview_tenant(token: str):
 class CandidateInterviewInfo(BaseModel):
     id: str
     candidate_name: str = ""
+    candidate_email: str = ""
     position: str = ""
     interview_type: str
     duration_minutes: int
@@ -91,6 +92,25 @@ class CandidateInterviewInfo(BaseModel):
     system_check_passed: bool = False
     available_languages: Optional[list] = None
     selected_language: Optional[str] = None
+    # JD info for Step 2 (JD Review)
+    jd_title: Optional[str] = None
+    jd_experience_level: Optional[str] = None
+    jd_description: Optional[str] = None
+    jd_department: Optional[str] = None
+    jd_location: Optional[str] = None
+    jd_employment_type: Optional[str] = None
+    jd_remote_type: Optional[str] = None
+    jd_must_have_skills: Optional[list] = None
+    jd_nice_to_have_skills: Optional[list] = None
+    jd_experience_min: Optional[int] = None
+    jd_experience_max: Optional[int] = None
+    jd_job_level: Optional[str] = None
+    jd_industry_type: Optional[str] = None
+    # Introduction video for Step 6
+    introduction_video_url: Optional[str] = None
+    # Identity verification for Step 3
+    identity_verified: bool = False
+    identity_name: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -132,6 +152,75 @@ class AIInterviewProctorEventRequest(BaseModel):
     details: Optional[Dict[str, Any]] = None
 
 
+class CandidateIdentityVerifyRequest(BaseModel):
+    name: str
+    email: str
+    candidate_id: Optional[str] = None
+
+
+async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
+    """Build CandidateInterviewInfo from an interview model instance.
+    If db is provided and interview has jd_id, fetches full JD data."""
+    # Try to get JD description from special_instructions or rounds_config
+    jd_description = None
+    if interview.special_instructions:
+        try:
+            si = json.loads(interview.special_instructions)
+            jd_description = si.get("jd_description")
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    # Fetch full JD data if linked
+    jd_data = {}
+    jd_id = getattr(interview, 'jd_id', None)
+    if jd_id and db:
+        try:
+            from app.models.job_description import JobDescription
+            result = await db.execute(
+                select(JobDescription).where(JobDescription.id == jd_id)
+            )
+            jd = result.scalar_one_or_none()
+            if jd:
+                if not jd_description and jd.description:
+                    jd_description = jd.description
+                jd_data = {
+                    "jd_department": jd.department,
+                    "jd_location": jd.location,
+                    "jd_employment_type": jd.employment_type,
+                    "jd_remote_type": jd.remote_type,
+                    "jd_must_have_skills": jd.must_have_skills or [],
+                    "jd_nice_to_have_skills": jd.nice_to_have_skills or [],
+                    "jd_experience_min": jd.experience_min,
+                    "jd_experience_max": jd.experience_max,
+                    "jd_job_level": jd.job_level,
+                    "jd_industry_type": jd.industry_type,
+                }
+        except Exception as e:
+            logger.debug(f"[CANDIDATE-AI] Failed to fetch JD {jd_id}: {e}")
+
+    return CandidateInterviewInfo(
+        id=str(interview.id),
+        candidate_name=interview.candidate_name or "",
+        candidate_email=interview.candidate_email or "",
+        position=interview.position or "",
+        interview_type=str(interview.interview_type.value) if hasattr(interview.interview_type, 'value') else str(interview.interview_type),
+        duration_minutes=interview.duration_minutes,
+        total_questions=interview.total_questions,
+        status=str(interview.status.value) if hasattr(interview.status, 'value') else str(interview.status),
+        consent_accepted_at=interview.consent_accepted_at.isoformat() if interview.consent_accepted_at else None,
+        system_check_passed=interview.system_check_passed or False,
+        available_languages=getattr(interview, 'available_languages', None) or ["English"],
+        selected_language=getattr(interview, 'selected_language', None),
+        jd_title=getattr(interview, 'jd_title', None),
+        jd_experience_level=getattr(interview, 'jd_experience_level', None),
+        jd_description=jd_description,
+        introduction_video_url=getattr(interview, 'introduction_video_url', None),
+        identity_verified=getattr(interview, 'identity_verified', False) or False,
+        identity_name=getattr(interview, 'identity_name', None),
+        **jd_data,
+    )
+
+
 # ==================== Endpoints ====================
 
 @router.get("/ai-interview/{token}", response_model=CandidateInterviewInfo)
@@ -152,19 +241,7 @@ async def get_interview_info(token: str, request: Request):
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
 
-        return CandidateInterviewInfo(
-            id=str(interview.id),
-            candidate_name=interview.candidate_name or "",
-            position=interview.position or "",
-            interview_type=str(interview.interview_type.value) if hasattr(interview.interview_type, 'value') else str(interview.interview_type),
-            duration_minutes=interview.duration_minutes,
-            total_questions=interview.total_questions,
-            status=str(interview.status.value) if hasattr(interview.status, 'value') else str(interview.status),
-            consent_accepted_at=interview.consent_accepted_at.isoformat() if interview.consent_accepted_at else None,
-            system_check_passed=interview.system_check_passed or False,
-            available_languages=getattr(interview, 'available_languages', None) or ["English"],
-            selected_language=getattr(interview, 'selected_language', None),
-        )
+        return await _build_candidate_info(interview, db)
 
 
 @router.get("/ai-interview/{token}/ai-health", response_model=AIHealthResponse)
@@ -222,19 +299,7 @@ async def record_consent(token: str, data: CandidateConsentRequest, request: Req
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-        return CandidateInterviewInfo(
-            id=str(result.id),
-            candidate_name=result.candidate_name or "",
-            position=result.position or "",
-            interview_type=str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
-            duration_minutes=result.duration_minutes,
-            total_questions=result.total_questions,
-            status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
-            consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
-            system_check_passed=result.system_check_passed or False,
-            available_languages=getattr(result, 'available_languages', None) or ["English"],
-            selected_language=getattr(result, 'selected_language', None),
-        )
+        return await _build_candidate_info(result, db)
 
 
 @router.post("/ai-interview/{token}/system-check", response_model=CandidateInterviewInfo)
@@ -264,19 +329,7 @@ async def record_system_check(token: str, data: CandidateSystemCheckRequest):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-        return CandidateInterviewInfo(
-            id=str(result.id),
-            candidate_name=result.candidate_name or "",
-            position=result.position or "",
-            interview_type=str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
-            duration_minutes=result.duration_minutes,
-            total_questions=result.total_questions,
-            status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
-            consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
-            system_check_passed=result.system_check_passed or False,
-            available_languages=getattr(result, 'available_languages', None) or ["English"],
-            selected_language=getattr(result, 'selected_language', None),
-        )
+        return await _build_candidate_info(result, db)
 
 
 @router.post("/ai-interview/{token}/start", response_model=CandidateInterviewInfo)
@@ -355,19 +408,7 @@ async def start_interview(token: str):
         except Exception:
             pass
 
-        return CandidateInterviewInfo(
-            id=str(result.id),
-            candidate_name=result.candidate_name or "",
-            position=result.position or "",
-            interview_type=str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
-            duration_minutes=result.duration_minutes,
-            total_questions=result.total_questions,
-            status=str(result.status.value) if hasattr(result.status, 'value') else str(result.status),
-            consent_accepted_at=result.consent_accepted_at.isoformat() if result.consent_accepted_at else None,
-            system_check_passed=result.system_check_passed or False,
-            available_languages=getattr(result, 'available_languages', None) or ["English"],
-            selected_language=getattr(result, 'selected_language', None),
-        )
+        return await _build_candidate_info(result, db)
 
 
 @router.get("/ai-interview/{token}/languages")
@@ -612,3 +653,78 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 "message": "Failed to log proctoring event",
             },
         )
+
+
+@router.post("/ai-interview/{token}/identity-verify")
+async def verify_identity(
+    token: str,
+    name: str = "",
+    email: str = "",
+    candidate_id: str = "",
+    photo: Optional[UploadFile] = File(None),
+):
+    """Verify candidate identity with name, email, and optional photo (public)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        # Validate email matches (if candidate_email is set)
+        if interview.candidate_email and email:
+            if email.lower().strip() != interview.candidate_email.lower().strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Email does not match the invitation email",
+                )
+
+        # Save photo if provided
+        photo_path = None
+        if photo:
+            from app.config import settings
+            tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(interview.tenant_id), "identity")
+            os.makedirs(tenant_upload_dir, exist_ok=True)
+
+            file_id = str(uuid4())
+            ext = os.path.splitext(photo.filename or "photo.jpg")[1] or ".jpg"
+            full_path = os.path.join(tenant_upload_dir, f"{file_id}{ext}")
+
+            content = await photo.read()
+            with open(full_path, "wb") as f:
+                f.write(content)
+
+            photo_path = f"{interview.tenant_id}/identity/{file_id}{ext}"
+
+        # Update DB
+        update_fields = {
+            "name": name.strip() if name else (interview.candidate_name or ""),
+            "photo_path": photo_path,
+            "id": str(interview.id),
+        }
+
+        sql = (
+            "UPDATE ai_interview_sessions "
+            "SET identity_name = :name, identity_verified = true"
+        )
+        if photo_path:
+            sql += ", identity_photo_path = :photo_path"
+        sql += " WHERE id = :id"
+
+        await db.execute(text(sql), update_fields)
+        await db.commit()
+
+        # Refresh interview
+        interview = await service.get_by_token(UUID(token))
+
+        logger.info(f"[IDENTITY] Verified identity for interview {interview.id}: {name}")
+
+        return await _build_candidate_info(interview, db)
