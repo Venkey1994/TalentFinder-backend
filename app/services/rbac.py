@@ -789,20 +789,35 @@ class RBACService:
             existing_db_columns = set(permission_mapping.values())  # fallback: try all
 
         # Build SET clause to update all boolean columns — only for columns that exist
-        columns_to_set_true = []
-        columns_to_set_false = []
-
-        # Get all possible columns
-        all_columns = set(permission_mapping.values())
+        # Use a set for columns_to_set_true to avoid duplicates when multiple codes map to
+        # the same column (e.g. resumes:create AND my_resumes:upload both → can_upload_resumes)
+        columns_to_set_true = set()
 
         for permission_code, column_name in permission_mapping.items():
             if column_name not in existing_db_columns:
                 print(f"[SYNC] Skipping column '{column_name}' — does not exist in users table")
                 continue
             if permission_code in permissions:
-                columns_to_set_true.append(column_name)
-            elif column_name in all_columns:
-                columns_to_set_false.append(column_name)
+                columns_to_set_true.add(column_name)
+
+        # Handle columns that can be enabled by multiple permission codes.
+        # The mapping dict uses only one code per column (no duplicate keys), so we
+        # supplement it here for columns where the RBAC code in the permissions table
+        # may differ from the code stored in permission_mapping.
+        multi_code_checks = [
+            # can_upload_resumes: enabled by resumes:create OR resumes:upload (RBAC codes
+            # used in the UI) in addition to the legacy my_resumes:upload code.
+            ({"resumes:create", "resumes:upload", "my_resumes:upload"}, "can_upload_resumes"),
+            # can_view_resumes: enabled by resumes:read (granular) in addition to my_resumes:read
+            ({"resumes:read", "my_resumes:read"}, "can_view_resumes"),
+        ]
+        for codes, column_name in multi_code_checks:
+            if column_name in existing_db_columns and any(code in permissions for code in codes):
+                columns_to_set_true.add(column_name)
+
+        # Only reset columns that are in the mapping AND were not set true by any code above
+        all_mapped_columns = {col for col in permission_mapping.values() if col in existing_db_columns}
+        columns_to_set_false = list(all_mapped_columns - columns_to_set_true)
 
         print(f"[SYNC] Setting {len(columns_to_set_true)} columns to TRUE")
         print(f"[SYNC] Setting {len(columns_to_set_false)} columns to FALSE")

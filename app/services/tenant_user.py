@@ -308,6 +308,7 @@ class TenantUserService:
             'can_export', 'can_api_access',
             # Teams
             'can_view_teams',
+            'can_download_assessment_pdf',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',
@@ -732,6 +733,7 @@ class TenantUserService:
                 'can_bulk_operations': getattr(data, 'can_bulk_operations', False),
                 'can_export': getattr(data, 'can_export', False),
                 'can_api_access': getattr(data, 'can_api_access', False),
+                'can_download_assessment_pdf': getattr(data, 'can_download_assessment_pdf', False),
             }
 
         # Fallback: Use RBAC role permissions (only role defaults, no extra permissions)
@@ -1373,6 +1375,7 @@ class TenantUserService:
             'can_export', 'can_api_access',
             # Teams
             'can_view_teams',
+            'can_download_assessment_pdf',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',

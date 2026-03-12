@@ -202,6 +202,7 @@ class AssessmentInfoResponse(BaseModel):
     can_resume: bool  # ADDED - was missing!
     message: str  # ADDED - was missing!
     session_token: Optional[str] = None  # Return session token for page refresh support
+    proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring settings for resume path
 
 
 class ConsentRequest(BaseModel):
@@ -1246,6 +1247,28 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     print(f"[COMPILER-CHECK] ⚠️ coding_enabled=True but NO compilers available for {assessment.coding_languages}")
                     print(f"[COMPILER-CHECK] ⚠️ Coding round will be hidden - only languages with compilers can execute code")
 
+            # Fetch proctoring settings to include in response (needed for resume path)
+            proctoring_info_dict = None
+            try:
+                proctoring_info_result = await db.execute(
+                    select(ProctoringSettings).where(ProctoringSettings.tenant_id == invitation.tenant_id)
+                )
+                proctoring_info_obj = proctoring_info_result.scalar_one_or_none()
+                if proctoring_info_obj:
+                    proctoring_info_dict = {
+                        "proctoring_enabled": proctoring_info_obj.proctoring_enabled,
+                        "webcam_monitoring": proctoring_info_obj.webcam_monitoring,
+                        "screen_recording": proctoring_info_obj.screen_recording,
+                        "tab_switch_detection": proctoring_info_obj.tab_switch_detection,
+                        "copy_paste_blocking": proctoring_info_obj.copy_paste_blocking,
+                        "browser_lockdown": proctoring_info_obj.browser_lockdown,
+                        "ai_cheating_prevention": proctoring_info_obj.ai_cheating_prevention,
+                        "max_tab_switches": proctoring_info_obj.max_tab_switches,
+                        "max_violations_before_flag": proctoring_info_obj.max_violations_before_flag,
+                    }
+            except Exception:
+                pass  # Non-critical — proctoring settings will default in frontend
+
             return AssessmentInfoResponse(
                 assessment_id=str(assessment.id),
                 assessment_title=assessment.title,  # Renamed from 'title'
@@ -1271,6 +1294,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 can_resume=can_resume,  # CRITICAL - was missing!
                 message=message,  # CRITICAL - was missing!
                 session_token=existing_session_token,  # Return for page refresh support
+                proctoring_settings=proctoring_info_dict,
             )
 
     except HTTPException:

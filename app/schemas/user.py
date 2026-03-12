@@ -85,6 +85,7 @@ class UserCreate(BaseModel):
     can_view_support: bool = True
     # Teams
     can_view_teams: bool = False
+    can_download_assessment_pdf: bool = False
     must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
     @field_validator('email', mode='before')
@@ -222,6 +223,7 @@ class UserUpdate(BaseModel):
     can_view_support: Optional[bool] = None
     # Teams
     can_view_teams: Optional[bool] = None
+    can_download_assessment_pdf: Optional[bool] = None
 
     @field_validator('role', mode='before')
     @classmethod

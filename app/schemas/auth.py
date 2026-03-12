@@ -162,6 +162,7 @@ class PermissionsResponse(BaseModel):
 
     # Teams
     can_view_teams: Optional[bool] = False
+    can_download_assessment_pdf: Optional[bool] = False
 
 
 class UserResponse(BaseModel):

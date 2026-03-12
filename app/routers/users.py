@@ -714,13 +714,13 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             # Settings permissions - from boolean columns
             "can_view_settings": get_bool('can_view_settings'),
             "can_update_settings": get_bool('can_update_settings'),
-            "can_delete_settings": False,  # No delete for settings
+            "can_delete_settings": get_bool('can_delete_settings'),
             # Legacy field for backward compatibility
-            "can_manage_settings": get_bool('can_update_settings'),
+            "can_manage_settings": get_bool('can_manage_settings'),
 
             # Analytics permissions - from boolean columns
             "can_view_analytics_granular": get_bool('can_view_analytics_granular'),
-            "can_export_analytics": False,  # Not in boolean columns yet
+            "can_export_analytics": get_bool('can_export_analytics'),
             # Legacy field for backward compatibility
             "can_view_analytics": get_bool('can_view_analytics_granular'),
 
@@ -735,7 +735,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_create_invoices": get_bool('can_create_invoices'),
             "can_view_invoices_granular": get_bool('can_view_invoices_granular'),
             "can_update_invoices": get_bool('can_update_invoices'),
-            "can_delete_invoices": False,  # Not in boolean columns yet
+            "can_delete_invoices": get_bool('can_delete_invoices'),
             # Legacy field for backward compatibility
             "can_view_invoices": get_bool('can_view_invoices_granular'),
 
@@ -747,11 +747,11 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
 
             # Internal DB permissions - from boolean columns
             "can_view_internal_db": get_bool('can_view_internal_db'),
-            "can_create_internal_db": False,  # Not in boolean columns yet
-            "can_update_internal_db": False,  # Not in boolean columns yet
-            "can_delete_internal_db": False,  # Not in boolean columns yet
+            "can_create_internal_db": get_bool('can_create_internal_db'),
+            "can_update_internal_db": get_bool('can_update_internal_db'),
+            "can_delete_internal_db": get_bool('can_delete_internal_db'),
             # Legacy field for backward compatibility
-            "can_access_internal_db": get_bool('can_view_internal_db'),
+            "can_access_internal_db": get_bool('can_access_internal_db'),
 
             # Feature Flags - from boolean columns
             "can_view_scoring": get_bool('can_view_scoring'),
@@ -2675,6 +2675,19 @@ async def create_user(
     except Exception as e:
         print(f"[AUDIT] Failed to log user creation: {e}")
 
+    # Re-fetch user from DB to reflect final state after all sync operations.
+    # The `user` variable may be stale if sync_user_permissions_to_columns overwrote
+    # boolean columns after the initial create_user service call.
+    try:
+        new_user_id = user.get("id")
+        if new_user_id:
+            fresh_user = await user_service.get_user_by_id(new_user_id)
+            if fresh_user:
+                user = fresh_user
+                print(f"[CREATE USER] ✅ Re-fetched user from DB for accurate response")
+    except Exception as refetch_err:
+        print(f"[CREATE USER] ⚠️ Failed to re-fetch user after sync: {refetch_err}")
+
     return dict_to_response(user, current_user.tenant_id)
 
 
@@ -3674,6 +3687,18 @@ async def update_user(
             print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
         except Exception as e:
             print(f"[AUDIT] Failed to log role change: {e}")
+
+    # Re-fetch user from DB to reflect final state after all sync operations.
+    # The `user` variable captured earlier may be stale (sync_user_permissions_to_columns
+    # can overwrite boolean columns after update_user service runs).
+    try:
+        fresh_user = await user_service.get_user_by_id(user_id)
+        if fresh_user:
+            user = fresh_user
+            print(f"[UPDATE USER] ✅ Re-fetched user from DB for accurate response")
+    except Exception as refetch_err:
+        print(f"[UPDATE USER] ⚠️ Failed to re-fetch user after sync: {refetch_err}")
+        # Fall back to pre-sync user data
 
     # Fetch updated permission_ids to include in response (like GET endpoint does)
     print(f"[UPDATE USER] Fetching updated permission_ids for response...")

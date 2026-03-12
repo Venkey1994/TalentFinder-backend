@@ -197,7 +197,10 @@ MIGRATION_TABLES = {
             can_manage_permissions_roles BOOLEAN DEFAULT FALSE,
             can_manage_api_management BOOLEAN DEFAULT FALSE,
             can_manage_branding BOOLEAN DEFAULT FALSE,
-            can_manage_security_settings BOOLEAN DEFAULT FALSE
+            can_manage_security_settings BOOLEAN DEFAULT FALSE,
+
+            -- Invite / password reset flow
+            must_reset_password BOOLEAN DEFAULT FALSE
         )
     """,
 
@@ -3048,6 +3051,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     BEGIN
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID;
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE;
                         CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
