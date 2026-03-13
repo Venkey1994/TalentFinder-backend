@@ -215,13 +215,16 @@ class RBACService:
                 )
                 permission_codes = [row[0] for row in perm_result.fetchall()]
 
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid
+            _role_entity_id = await _build_eid(db, tenant_id, "role")
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=created_by,
                 action=AuditAction.ROLE_CREATE,
                 entity_type="role",
-                entity_id=None,  # role.id is integer, not UUID — stored in details instead
+                entity_id=_role_entity_id,  # e.g. ROLE-778
                 details={
                     "role_id": role_dict["id"],
                     "role_name": role_dict["name"],
@@ -261,6 +264,7 @@ class RBACService:
         user_agent: str = None,
         actor_role: str = None,
         session_start_time=None,
+        subscription_check: Optional[dict] = None,
     ) -> Optional[dict]:
         """Update an existing role. Returns dict with role data since ORM object is detached after commit."""
         role = await RBACService.get_role_by_id(db, role_id)
@@ -344,28 +348,67 @@ class RBACService:
 
         await db.commit()
 
+        # TC2: Verify role-permission mapping was applied correctly after commit
+        _mapping_verified = None
+        _actual_perm_count = None
+        _expected_perm_count = None
+        if role_data.permission_ids is not None:
+            try:
+                _verify_result = await db.execute(
+                    select(func.count(RolePermission.id)).where(RolePermission.role_id == role_id)
+                )
+                _actual_perm_count = _verify_result.scalar() or 0
+                _expected_perm_count = len(role_data.permission_ids)
+                _mapping_verified = _actual_perm_count == _expected_perm_count
+                if _mapping_verified:
+                    print(f"[RBAC] ✅ Role-permission mapping verified: {_actual_perm_count} permissions in DB (expected {_expected_perm_count})")
+                else:
+                    print(f"[RBAC] ⚠️ Role-permission mapping MISMATCH: {_actual_perm_count} in DB vs {_expected_perm_count} expected for role {role_id}")
+            except Exception as _verify_e:
+                print(f"[RBAC] ⚠️ Could not verify role-permission mapping: {_verify_e}")
+
         # Create audit log using existing audit system
         if tenant_id:
             from app.utils.tz import tz_now
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid
             _update_end = tz_now()
             _update_duration = None
             if session_start_time:
                 _update_duration = int((_update_end - session_start_time).total_seconds())
+            _role_update_entity_id = await _build_eid(db, tenant_id, "role")
 
-            await log_audit(
+            # Classification: when permissions changed → ROLE_PERMISSION / UPDATE_PERMISSION.
+            # Only "NONE" (success) is valid here — the only path that reaches this point
+            # is the commit-succeeded path; failures are caught and audited in the router.
+            _is_perm_update = "permissions" in changes
+            _role_audit_entity_type = "ROLE_PERMISSION" if _is_perm_update else "role"
+            _role_audit_details = {
+                "role_id": role_dict["id"],
+                "role_name": role_dict["name"],
+                "role_code": role_dict["code"],
+                "changes": changes,
+                "units_deducted": 0,  # RBAC operations are never billable
+            }
+            if _is_perm_update:
+                _role_audit_details["action_type"] = "UPDATE_PERMISSION"
+                # TC2: role-permission mapping verification result
+                _role_audit_details["role_permission_mapping"] = {
+                    "verified": _mapping_verified,
+                    "permissions_expected": _expected_perm_count,
+                    "permissions_count_after": _actual_perm_count,
+                }
+            # TC3: subscription limits check result
+            if subscription_check is not None:
+                _role_audit_details["subscription_limits_check"] = subscription_check
+
+            _role_audit_entry = await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=updated_by,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role",
-                entity_id=None,  # role.id is integer, not UUID — stored in details instead
-                details={
-                    "role_id": role_dict["id"],
-                    "role_name": role_dict["name"],
-                    "role_code": role_dict["code"],
-                    "changes": changes,
-                    "units_deducted": 0,  # RBAC operations are never billable
-                },
+                entity_type=_role_audit_entity_type,
+                entity_id=_role_update_entity_id,  # e.g. ROLE-779
+                details=_role_audit_details,
                 ip_address=ip_address,
                 user_agent=user_agent,
                 units_consumed=0,
@@ -380,6 +423,15 @@ class RBACService:
                 error_code=None,
                 refund_flag="NO",
             )
+            # Validate audit entry was actually persisted and session times were recorded
+            if _role_audit_entry is not None:
+                print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=role_update, "
+                      f"entity_type={_role_audit_entity_type}, id={_role_audit_entry.id}, "
+                      f"session_start={session_start_time}, session_end={_update_end}, "
+                      f"duration={_update_duration}s, units_consumed=0, error_origin=NONE, refund_flag=NO")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — role_update INSERT failed silently for role {role_id}. "
+                      f"Check [AUDIT-ERROR] logs for root cause.")
 
         # ✅ SYNC: Update users.role column for all users with this role
         # This ensures role tags are up-to-date in the UI
@@ -508,13 +560,16 @@ class RBACService:
             _delete_end = tz_now()
             _delete_duration = int((_delete_end - _delete_start).total_seconds())
 
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid
+            _role_delete_entity_id = await _build_eid(db, tenant_id, "role")
+
             await log_audit(
                 db=db,
                 tenant_id=tenant_id,
                 user_id=deleted_by,
                 action=AuditAction.ROLE_DELETE,
                 entity_type="role",
-                entity_id=None,  # Role is deleted, no ID to reference
+                entity_id=_role_delete_entity_id,  # e.g. ROLE-780
                 details={
                     "role_id": role_id,
                     "role_name": role_name,
@@ -630,10 +685,12 @@ class RBACService:
         # Create audit log using existing audit system
         if tenant_id:
             from app.utils.tz import tz_now
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid
             _assign_end = tz_now()
             _assign_duration = None
             if session_start_time:
                 _assign_duration = int((_assign_end - session_start_time).total_seconds())
+            _assign_entity_id = await _build_eid(db, tenant_id, "user_role_assignment")
 
             await log_audit(
                 db=db,
@@ -641,7 +698,7 @@ class RBACService:
                 user_id=assigned_by,
                 action=AuditAction.USER_ROLE_CHANGE,
                 entity_type="user_role_assignment",
-                entity_id=user_id,
+                entity_id=_assign_entity_id,  # e.g. ASSIGN-330
                 details={
                     "target_user_id": str(user_id),
                     "old_roles": old_role_names,

@@ -819,7 +819,7 @@ class TenantUserService:
             'can_api_access': getattr(data, 'can_api_access', False),
         }
 
-    async def create_user(self, data: UserCreate) -> Dict[str, Any]:
+    async def create_user(self, data: UserCreate, tenant_id=None) -> Dict[str, Any]:
         """Create a new user in tenant database"""
         # Get the current schema from search_path
         current_schema = await self._get_current_schema()
@@ -893,23 +893,12 @@ class TenantUserService:
         user_id = uuid4()
         now = tz_now()
 
-        # Generate sequential human-readable display ID (US-001, US-002, ...)
-        # Use MAX of existing numeric part to ensure IDs never reuse numbers,
-        # even if users are deactivated or deleted.
+        # Generate unified sequential display ID (US-001, US-002, …) — no duplicates per tenant.
+        # Uses entity_display_id_sequences table for atomic, race-safe counter.
         try:
-            count_result = await self.db.execute(
-                text(f"""
-                    SELECT COALESCE(MAX(
-                        CASE WHEN user_display_id ~ '^US-[0-9]+$'
-                             THEN CAST(SUBSTRING(user_display_id FROM 4) AS INTEGER)
-                             ELSE 0 END
-                    ), 0)
-                    FROM "{current_schema}".users
-                """)
-            )
-            max_num = count_result.scalar() or 0
-            user_display_id = f"US-{max_num + 1:03d}"
-            print(f"[DEBUG] Generated user_display_id: {user_display_id} (max existing: {max_num})")
+            from app.utils.entity_display_id import generate_user_display_id as _gen_uid
+            user_display_id = await _gen_uid(self.db, tenant_id)
+            print(f"[DEBUG] Generated user_display_id: {user_display_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to generate user_display_id: {e}")
             user_display_id = None

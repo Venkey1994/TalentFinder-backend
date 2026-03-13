@@ -116,6 +116,7 @@ class EntityTypeFilter(str, Enum):
     ASSESSMENT = "assessment"
     ROLE = "role"
     USER_ROLE_ASSIGNMENT = "user_role_assignment"
+    USER_INVITATION = "user_invitation"
     PERMISSION = "permission"
     MASTER_DATA = "master_data"
     SETTINGS = "settings"

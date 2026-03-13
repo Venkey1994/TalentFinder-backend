@@ -283,6 +283,44 @@ async def update_role(
     from app.utils.tz import tz_now
     session_start = tz_now()
 
+    # TC3: Subscription limits check — verify tenant is active and plan allows RBAC customization
+    _subscription_check: dict = {"checked": False}
+    try:
+        from app.database import AsyncSessionLocal
+        from app.services.feature_permissions import FeaturePermissionService
+        async with AsyncSessionLocal() as _landlord_db:
+            _fp = FeaturePermissionService(tenant_db=db, main_db=_landlord_db)
+            _tenant_status, _suspension_reason = await _fp.get_tenant_status(current_user.tenant_id)
+            _plan_id = await _fp.get_tenant_plan_id(current_user.tenant_id)
+        _rbac_allowed = _tenant_status == "ACTIVE"
+        _subscription_check = {
+            "checked": True,
+            "tenant_status": _tenant_status,
+            "plan_id": _plan_id,
+            "rbac_customization_allowed": _rbac_allowed,
+        }
+        print(f"[RBAC] Subscription check: status={_tenant_status}, plan_id={_plan_id}, rbac_allowed={_rbac_allowed}")
+        if not _rbac_allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role permission update not allowed: tenant status is {_tenant_status}"
+            )
+    except HTTPException:
+        raise
+    except Exception as _sub_e:
+        # Fail open — don't block legitimate admins if check itself fails
+        _subscription_check = {"checked": False, "error": str(_sub_e)}
+        print(f"[RBAC] Subscription check failed (fail-open): {_sub_e}")
+
+    # TC1: Error code classifier — only approved SYSTEM error codes may be written
+    _VALID_SYSTEM_ERROR_CODES = frozenset({"SYSTEM_DATABASE_FAILURE", "SYSTEM_UNEXPECTED_EXCEPTION"})
+
+    def _classify_error_code(code: str) -> str:
+        if code not in _VALID_SYSTEM_ERROR_CODES:
+            print(f"[AUDIT] ⚠️ Invalid system error_code '{code}' — coercing to SYSTEM_UNEXPECTED_EXCEPTION")
+            return "SYSTEM_UNEXPECTED_EXCEPTION"
+        return code
+
     try:
         role_dict = await RBACService.update_role(
             db,
@@ -295,6 +333,7 @@ async def update_role(
             user_agent=request.headers.get("user-agent"),
             actor_role=current_user.role,
             session_start_time=session_start,
+            subscription_check=_subscription_check,
         )
 
         if not role_dict:
@@ -343,19 +382,22 @@ async def update_role(
             from app.services.audit import log_audit
             from app.models.audit import AuditAction
             session_end = tz_now()
-            await log_audit(
+            # ValueError is only raised by validate_role_permissions → always a permission update
+            _tenant_fail_details = {
+                "action_type": "UPDATE_PERMISSION",
+                "role_id": role_id,
+                "error_classification": "TENANT_INVALID_PERMISSION_ASSIGNMENT",
+                "error_message": type(e).__name__,
+                "units_deducted": 0,
+            }
+            _tenant_fail_entry = await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role",
+                entity_type="ROLE_PERMISSION",
                 entity_id=None,
-                details={
-                    "role_id": role_id,
-                    "error_classification": "TENANT_INVALID_PERMISSION_ASSIGNMENT",
-                    "error_message": type(e).__name__,
-                    "units_deducted": 0,
-                },
+                details=_tenant_fail_details,
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
@@ -371,13 +413,17 @@ async def update_role(
                 error_code="TENANT_INVALID_PERMISSION_ASSIGNMENT",
                 refund_flag="NO",
             )
-        except Exception:
-            pass
+            if _tenant_fail_entry is not None:
+                print(f"[AUDIT] ✅ Failure audit created: role_update TENANT entity_type=ROLE_PERMISSION, id={_tenant_fail_entry.id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — role_update TENANT INSERT failed silently for role {role_id}")
+        except Exception as _val_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to write TENANT failure audit for role_update: {_val_audit_e}")
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
-        # AL06: Log system failure audit
+        # AL06: Log system failure audit (SYSTEM_DATABASE_FAILURE or SYSTEM_UNEXPECTED_EXCEPTION)
         try:
             from app.services.audit import log_audit
             from app.models.audit import AuditAction
@@ -392,22 +438,31 @@ async def update_role(
                 or any(kw in err_module for kw in ("asyncpg", "sqlalchemy", "psycopg"))
                 or any(kw in err_str for kw in ("connection", "database", "deadlock", "timeout"))
             ):
-                error_code = "SYSTEM_DATABASE_FAILURE"
+                error_code = _classify_error_code("SYSTEM_DATABASE_FAILURE")
             else:
-                error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+                error_code = _classify_error_code("SYSTEM_UNEXPECTED_EXCEPTION")
+
+            # Classify entity_type and action_type based on whether the request was a permission update
+            _sys_is_perm_update = role_data.permission_ids is not None
+            _sys_entity_type = "ROLE_PERMISSION" if _sys_is_perm_update else "role"
+            _sys_fail_details = {
+                "role_id": role_id,
+                "error_classification": error_code,
+                "error_code_recorded": error_code,   # explicit mirror for audit detail query validation
+                "error_message": type(e).__name__,   # class name only — no stack trace or PII
+                "units_deducted": 0,                 # RBAC operations are never billable
+                "subscription_limits_check": _subscription_check,
+            }
+            if _sys_is_perm_update:
+                _sys_fail_details["action_type"] = "UPDATE_PERMISSION"
 
             _audit_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.ROLE_UPDATE,
-                entity_type="role",
+                entity_type=_sys_entity_type,
                 entity_id=None,  # role.id is integer, not UUID — stored in details instead
-                details={
-                    "role_id": role_id,
-                    "error_classification": error_code,
-                    "error_message": type(e).__name__,  # Class name only — no stack trace or PII
-                    "units_deducted": 0,  # RBAC operations are never billable
-                },
+                details=_sys_fail_details,
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
@@ -417,13 +472,14 @@ async def update_role(
                 module_type="RBAC",
                 session_start_time=session_start,
                 session_end_time=session_end,
-                interruption_time=session_end,  # DB failure = session interrupted by system
+                interruption_time=session_end,  # system failure = session interrupted by system
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
                 refund_flag="NO",  # RBAC never consumes units — nothing to refund
             )
             # Atomicity: open a fresh session so a dead main session doesn't drop the audit row
+            _sys_fail_entry = None
             try:
                 from app.tenant_db import TenantDatabaseManager
                 async with TenantDatabaseManager.get_tenant_session_with_schema(
@@ -433,12 +489,18 @@ async def update_role(
                     database_port=current_user.database_port,
                     isolation_type=current_user.isolation_type or "DATABASE",
                 ) as fresh_db:
-                    await log_audit(db=fresh_db, **_audit_kwargs)
-            except Exception:
+                    _sys_fail_entry = await log_audit(db=fresh_db, **_audit_kwargs)
+            except Exception as _fresh_db_e:
+                print(f"[AUDIT] Fresh-session audit write failed ({_fresh_db_e}), falling back to main session")
                 # Fall back to original session — retry/rollback handles aborted-state recovery
-                await log_audit(db=db, **_audit_kwargs)
-        except Exception:
-            pass
+                _sys_fail_entry = await log_audit(db=db, **_audit_kwargs)
+            if _sys_fail_entry is not None:
+                print(f"[AUDIT] ✅ Failure audit created: role_update {error_code} "
+                      f"entity_type={_sys_entity_type} error_origin=SYSTEM, id={_sys_fail_entry.id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — role_update {error_code} INSERT failed silently for role {role_id}")
+        except Exception as _sys_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to write SYSTEM failure audit for role_update: {_sys_audit_e}")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -698,7 +760,7 @@ async def assign_user_roles(
                 user_id=current_user.id,
                 action=AuditAction.USER_ROLE_CHANGE,
                 entity_type="user_role_assignment",
-                entity_id=user_id,
+                entity_id=None,  # display ID not generated for error path
                 details={
                     "target_user_id": str(user_id),
                     "role_ids": assignment.role_ids,

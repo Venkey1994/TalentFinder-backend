@@ -309,7 +309,7 @@ class AuditLog(Base):
 
     # Related entities
     entity_type = Column(String(50))
-    entity_id = Column(UUID(as_uuid=True))
+    entity_id = Column(String(100))  # Human-readable display ID (e.g. REC-221, INV-REC-221, BATCH-9001)
 
     # Details
     details = Column(JSONB, default={})

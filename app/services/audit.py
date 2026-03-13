@@ -17,6 +17,38 @@ from app.dependencies import normalize_ip
 
 logger = logging.getLogger(__name__)
 
+# Module-level cache: engines where audit_logs.entity_id has been migrated to VARCHAR(100)
+_entity_id_migrated: set = set()
+
+
+async def _ensure_entity_id_varchar(db) -> None:
+    """
+    Self-healing: ALTER audit_logs.entity_id UUID → VARCHAR(100) if needed.
+    Runs at most once per engine URL (cached in _entity_id_migrated).
+    asyncpg infers parameter types from column types in prepared statements —
+    if entity_id is still UUID, passing a display ID string (e.g. 'REC-2') raises
+    DataError before the INSERT reaches PostgreSQL.
+    """
+    from sqlalchemy import text as _text
+    try:
+        engine = db.sync_session.get_bind()
+        key = str(engine.url)
+    except Exception:
+        key = "default"
+    if key in _entity_id_migrated:
+        return
+    try:
+        await db.execute(_text(
+            "ALTER TABLE audit_logs ALTER COLUMN entity_id TYPE VARCHAR(100) USING entity_id::text"
+        ))
+        await db.commit()
+        logger.info("Self-healing: audit_logs.entity_id migrated to VARCHAR(100)")
+    except Exception as e:
+        # Column may already be VARCHAR, or DDL not permitted — safe to ignore
+        logger.debug(f"_ensure_entity_id_varchar: {e}")
+    _entity_id_migrated.add(key)
+
+
 # Map Python enum values to PostgreSQL enum values (landlord DB has uppercase)
 PYTHON_TO_PG_ACTION_MAP = {
     # Authentication - map to landlord's uppercase enum values
@@ -526,7 +558,7 @@ class AuditService:
         user_id: Optional[UUID],
         action: AuditAction,
         entity_type: Optional[str] = None,
-        entity_id: Optional[UUID] = None,
+        entity_id: Optional[Any] = None,
         details: Optional[Dict[str, Any]] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
@@ -589,7 +621,34 @@ class AuditService:
         ):
             error_origin = "SYSTEM"
 
-        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+        # Auto-generate human-readable display ID when entity_id is a raw UUID or None
+        entity_id_str: Optional[str] = str(entity_id) if entity_id else None
+        if entity_type and tenant_id:
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid, is_uuid as _is_uuid
+            _raw_uuid: Optional[str] = None
+            if entity_id_str is None:
+                # No entity_id — let build_audit_entity_id use its counter fallback
+                _raw_uuid = None
+                _should_build = True
+            elif _is_uuid(entity_id_str):
+                # Caller passed a raw UUID — use it as lookup hint
+                _raw_uuid = entity_id_str
+                _should_build = True
+            else:
+                # Already a display ID (e.g. "REC-221") — use as-is
+                _should_build = False
+            if _should_build:
+                try:
+                    _display_id = await _build_eid(
+                        self.db, tenant_id, entity_type,
+                        entity_uuid=_raw_uuid,
+                    )
+                    if _display_id:
+                        entity_id_str = _display_id
+                except Exception:
+                    pass  # Keep original value on any lookup failure
+
+        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id_str}, tenant_id={tenant_id}")
 
         # Skip audit logging if no tenant_id - can't track audit without knowing the tenant
         if tenant_id is None:
@@ -607,6 +666,9 @@ class AuditService:
 
         from sqlalchemy import text as _text
 
+        # Self-healing: ensure entity_id column is VARCHAR(100), not UUID
+        await _ensure_entity_id_varchar(self.db)
+
         sql = _text("""
             INSERT INTO audit_logs (
                 id, tenant_id, user_id, action, entity_type, entity_id,
@@ -620,7 +682,7 @@ class AuditService:
                 CAST(:user_id AS uuid),
                 :action,
                 :entity_type,
-                CAST(:entity_id AS uuid),
+                CAST(:entity_id AS TEXT),
                 CAST(:details AS jsonb),
                 :ip_address,
                 :user_agent,
@@ -645,7 +707,7 @@ class AuditService:
             "user_id": str(user_id) if user_id else None,
             "action": action_str,
             "entity_type": entity_type,
-            "entity_id": str(entity_id) if entity_id else None,
+            "entity_id": entity_id_str,
             "details": details_json,
             "ip_address": ip_address,
             "user_agent": user_agent,
@@ -705,7 +767,7 @@ class AuditService:
             user_id=user_id,
             action=action,
             entity_type=entity_type,
-            entity_id=entity_id,
+            entity_id=entity_id_str,
             details=details or {},
             ip_address=ip_address,
             user_agent=user_agent,
@@ -1226,7 +1288,7 @@ async def log_audit(
     user_id: Optional[UUID],
     action: AuditAction,
     entity_type: Optional[str] = None,
-    entity_id: Optional[UUID] = None,
+    entity_id: Optional[Any] = None,
     details: Optional[Dict[str, Any]] = None,
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,

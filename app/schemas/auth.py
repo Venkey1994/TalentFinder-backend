@@ -195,6 +195,7 @@ class UserResponse(BaseModel):
     suspension_notes: Optional[str] = None
     suspended_at: Optional[datetime] = None
     tenant_subdomain: Optional[str] = None
+    must_reset_password: bool = False  # True for invited users who haven't set a password yet
 
     class Config:
         from_attributes = True

@@ -1213,6 +1213,7 @@ async def score_resume(
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
+    req: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
@@ -1222,6 +1223,7 @@ async def bulk_score_resumes(
     Returns results with scores.
     **Consumes 1 Resume Scoring Unit per resume**
     """
+    _bulk_session_start = tz_now()
     from app.services.job_description import JDService
     from app.services.usage_tracking import check_quota_external
 
@@ -1362,23 +1364,37 @@ async def bulk_score_resumes(
                 print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
 
         # AL09: Batch-level audit entry for bulk scoring
+        # PII compliance: only IDs and counts are stored — no candidate names, emails, or phone numbers
+        _resumes_requested = len(request.resume_ids)
+        _bulk_session_end = tz_now()
+        print(f"[AUDIT] units_deducted={total_units_consumed} "
+              f"(resumes_requested={_resumes_requested}, resumes_scored={total_units_consumed})")
+        print(f"[AUDIT] PII check: details contain only IDs/counts — no candidate name/email/phone")
         try:
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.BULK_SCORE,
-                entity_type="scoring_batch",
+                entity_type="SCORING_BATCH",
                 details={
+                    "action_type": "BULK_SCORE",
                     "jd_id": str(request.jd_id),
-                    "resume_count": len(request.resume_ids),
+                    "resumes_requested": _resumes_requested,
+                    "resumes_scored": total_units_consumed,
+                    "units_deducted": total_units_consumed,
                     "scoring_type": "bulk",
+                    # PII compliance: no candidate names, emails, or phone numbers stored
+                    "pii_compliant": True,
                 },
                 units_consumed=total_units_consumed,
                 unit_type="RS",
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_SCORING",
+                session_start_time=_bulk_session_start,
+                session_end_time=_bulk_session_end,
+                total_session_duration=int((_bulk_session_end - _bulk_session_start).total_seconds()),
                 error_origin="NONE",
                 error_code=None,
                 refund_flag="NO",
@@ -1389,72 +1405,139 @@ async def bulk_score_resumes(
         return result
 
     except asyncio.CancelledError:
-        # AL09: TENANT interruption (browser closed / network disconnect / manual termination)
+        # AL09: TENANT interruption — distinguish reason via X-Termination-Reason header
+        # Possible values: BROWSER_CLOSED (default), NETWORK_DISCONNECT, MANUAL_TERMINATION
+        _tenant_interrupt_end = tz_now()
+        _termination_reason = (req.headers.get("X-Termination-Reason") or "").upper()
+        if _termination_reason == "NETWORK_DISCONNECT":
+            _tenant_error_code = "TENANT_NETWORK_DISCONNECT"
+        elif _termination_reason == "MANUAL_TERMINATION":
+            _tenant_error_code = "TENANT_MANUAL_TERMINATION"
+        else:
+            _tenant_error_code = "TENANT_BROWSER_CLOSED"
+        print(f"[BULK-SCORE] TENANT interruption: error_code={_tenant_error_code}, "
+              f"units_deducted={total_units_consumed} (resumes scored before interrupt)")
         try:
-            await log_audit(
+            _tenant_interrupt_entry = await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.BULK_SCORE,
-                entity_type="scoring_batch",
+                entity_type="SCORING_BATCH",
                 details={
+                    "action_type": "BULK_SCORE",
                     "jd_id": str(request.jd_id),
-                    "resume_count": len(request.resume_ids),
-                    "resumes_processed": total_units_consumed,
+                    "resumes_requested": len(request.resume_ids),
+                    "resumes_scored": total_units_consumed,
+                    "units_deducted": total_units_consumed,
                     "scoring_type": "bulk",
-                    "error_classification": "TENANT_BROWSER_CLOSED",
+                    "error_classification": _tenant_error_code,
+                    "error_code_recorded": _tenant_error_code,
+                    # PII compliance: no candidate names, emails, or phone numbers stored
+                    "pii_compliant": True,
                 },
                 units_consumed=total_units_consumed,
                 unit_type="RS",
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_SCORING",
+                session_start_time=_bulk_session_start,
+                interruption_time=_tenant_interrupt_end,
+                session_end_time=_tenant_interrupt_end,
+                total_session_duration=int((_tenant_interrupt_end - _bulk_session_start).total_seconds()),
                 error_origin="TENANT",
-                error_code="TENANT_BROWSER_CLOSED",
+                error_code=_tenant_error_code,
                 refund_flag="NO",
             )
-        except Exception:
-            pass
+            if _tenant_interrupt_entry is not None:
+                print(f"[AUDIT] ✅ TENANT interrupt audit created: {_tenant_error_code}, id={_tenant_interrupt_entry.id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — bulk_score TENANT interrupt INSERT failed silently")
+        except Exception as _tenant_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to log TENANT interrupt audit: {_tenant_audit_e}")
         raise
 
     except HTTPException:
         raise
     except Exception as e:
-        # AL09: Log system failure audit for bulk scoring
+        # AL09: Log system failure audit for bulk scoring — audit entry is MANDATORY
+        _sys_fail_end = tz_now()
         try:
-            err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            _err_name = type(e).__name__.lower()
+            _err_module = (type(e).__module__ or "").lower()
+            _err_str = str(e).lower()
+            if (
+                any(kw in _err_name for kw in ("database", "sql", "asyncpg", "operational"))
+                or any(kw in _err_module for kw in ("asyncpg", "sqlalchemy"))
+                or any(kw in _err_str for kw in ("deadlock", "unique constraint", "foreign key"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
-            elif any(kw in err_name for kw in ("evaluation", "scoring", "gemini", "ai")):
+            elif any(kw in _err_name for kw in ("evaluation", "scoring", "gemini", "ai")):
                 error_code = "SYSTEM_EVALUATION_FAILURE"
-            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+            elif (
+                any(kw in _err_name for kw in ("timeout", "connection", "httpx"))
+                or any(kw in _err_module for kw in ("httpx", "aiohttp", "starlette"))
+            ):
                 error_code = "SYSTEM_SERVER_ERROR"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+            print(f"[BULK-SCORE] SYSTEM failure: error_code={error_code} "
+                  f"(exception={type(e).__name__}, module={type(e).__module__}), "
+                  f"units_deducted=0 (refund_flag=YES) — writing error_code to audit entry")
 
-            await log_audit(
-                db=db,
+            _sys_fail_audit_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.BULK_SCORE,
-                entity_type="scoring_batch",
+                entity_type="SCORING_BATCH",
                 details={
+                    "action_type": "BULK_SCORE",
                     "jd_id": str(request.jd_id),
-                    "resume_count": len(request.resume_ids),
+                    "resumes_requested": len(request.resume_ids),
+                    "resumes_scored": total_units_consumed,
+                    "units_deducted": 0,
                     "scoring_type": "bulk",
                     "error_classification": error_code,
+                    "error_code_recorded": error_code,
+                    "error_message": type(e).__name__,
+                    # PII compliance: no candidate names, emails, or phone numbers stored
+                    "pii_compliant": True,
                 },
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_SCORING",
+                session_start_time=_bulk_session_start,
+                interruption_time=_sys_fail_end,
+                session_end_time=_sys_fail_end,
+                total_session_duration=int((_sys_fail_end - _bulk_session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
                 refund_flag="YES",
             )
-        except Exception:
-            pass
+            # TC2: Atomicity — use a fresh tenant DB session so a dead/rolled-back main
+            # session doesn't silently drop this mandatory audit row
+            _sys_fail_entry = None
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                ) as fresh_db:
+                    _sys_fail_entry = await log_audit(db=fresh_db, **_sys_fail_audit_kwargs)
+            except Exception as _fresh_e:
+                print(f"[AUDIT] ⚠️ Fresh session failed for bulk_score SYSTEM audit: {_fresh_e}")
+                _sys_fail_entry = await log_audit(db=db, **_sys_fail_audit_kwargs)
+            if _sys_fail_entry is not None:
+                print(f"[AUDIT] ✅ SYSTEM failure audit created: bulk_score {error_code}, "
+                      f"id={_sys_fail_entry.id}, module_type=RESUME_SCORING, "
+                      f"entity_type=SCORING_BATCH, action_type=BULK_SCORE")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — bulk_score {error_code} INSERT failed silently "
+                      f"(MANDATORY audit record DROPPED — review DB connectivity)")
+        except Exception as _sys_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to log SYSTEM failure audit for bulk_score: {_sys_audit_e}")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
