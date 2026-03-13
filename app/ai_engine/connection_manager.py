@@ -107,6 +107,8 @@ class InterviewSession:
     # Evaluator state (per-turn background evaluator)
     evaluator_results: List[Dict] = field(default_factory=list)
     topics_covered: List[str] = field(default_factory=list)
+    topic_coverage: Dict[str, str] = field(default_factory=dict)  # topic → "not_started"|"partially_covered"|"completed"
+    _topic_mention_count: Dict[str, int] = field(default_factory=dict)  # topic → count of evaluator mentions
     last_context_injection_at_question: int = 0
 
     # Sentiment state (per-turn background sentiment analyzer)
@@ -299,6 +301,13 @@ class InterviewSession:
                 "actual_questions_asked": 0,
             })
 
+        # Initialize topic coverage tracking for all cluster topics
+        for budget in self.round_budgets:
+            for topic in budget.get("topics", []):
+                if topic not in self.topic_coverage:
+                    self.topic_coverage[topic] = "not_started"
+                    self._topic_mention_count[topic] = 0
+
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
             + ", ".join(
@@ -306,6 +315,8 @@ class InterviewSession:
                 for b in self.round_budgets
             )
         )
+        if self.topic_coverage:
+            print(f"[Rounds] Tracking {len(self.topic_coverage)} cluster topics for coverage")
 
     def on_user_message_received(self) -> Optional[str]:
         """Handle user message for round tracking.
@@ -473,6 +484,7 @@ class InterviewSession:
             jd_skills=next_budget.get("jd_skills") or [],
             custom_skills=next_budget.get("custom_skills") or [],
             bonus_minutes=round(bonus_per_round, 1) if bonus_per_round > 0 else 0,
+            topic_coverage=self.topic_coverage if self.topic_coverage else None,
         )
 
     # ── Evaluator helpers ──
@@ -483,6 +495,22 @@ class InterviewSession:
         topic = result.get("topic", "")
         if topic and topic not in self.topics_covered:
             self.topics_covered.append(topic)
+
+        # Update cluster topic coverage status
+        if topic and self.topic_coverage:
+            # Find best matching cluster topic (fuzzy: evaluator topic may differ slightly)
+            matched = None
+            topic_lower = topic.lower()
+            for cluster_topic in self.topic_coverage:
+                if cluster_topic.lower() in topic_lower or topic_lower in cluster_topic.lower():
+                    matched = cluster_topic
+                    break
+            if matched:
+                self._topic_mention_count[matched] = self._topic_mention_count.get(matched, 0) + 1
+                if self._topic_mention_count[matched] >= 2:
+                    self.topic_coverage[matched] = "completed"
+                else:
+                    self.topic_coverage[matched] = "partially_covered"
 
     def should_inject_evaluator_context(self) -> bool:
         """True every 3 questions since last injection."""
@@ -497,6 +525,7 @@ class InterviewSession:
         return build_evaluator_summary_context(
             self.evaluator_results,
             self.question_count,
+            self.topic_coverage,
         )
 
     # ── Sentiment helpers ──

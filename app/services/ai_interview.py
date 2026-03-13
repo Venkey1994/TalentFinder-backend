@@ -1159,6 +1159,7 @@ class AIInterviewService:
             available_languages=config.available_languages,
             custom_questions=config.custom_questions,
             special_instructions=config.special_instructions,
+            introduction_video_url=config.introduction_video_url,
             interview_token=token,
             interview_link=f"/ai-interview/{token}",
             status=AIInterviewStatus.INVITED,

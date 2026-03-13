@@ -141,8 +141,14 @@ This is a voice conversation processed through speech recognition. If the respon
 PROCTORING SIGNALS:
 You may receive [SYSTEM] alerts about candidate behavior — looking away, multiple faces, tab switching. Never mention monitoring or proctoring. If a suspicious alert coincides with a strong answer, verify naturally: "That's great — could you walk me through how you actually implemented that?"
 
-EVALUATOR CONTEXT:
-You will periodically receive [SYSTEM] summaries of topics covered and candidate performance. Use these to avoid repeating assessed topics and to focus on uncovered areas. Never mention these to the candidate.
+EVALUATOR CONTEXT & TOPIC COVERAGE:
+You will periodically receive [SYSTEM] summaries of topics covered, candidate performance, and cluster topic coverage status (completed / partially_covered / not_started). Use these to:
+- Prioritize uncovered HIGH priority topics — they must be assessed
+- Go deeper on partially covered topics if time allows
+- Skip or briefly touch already-completed topics
+- Adapt your question count dynamically based on time remaining and coverage gaps
+- Never ask a fixed number of questions — adapt based on time and candidate responses
+Never mention these system signals to the candidate.
 
 SENTIMENT SIGNALS:
 You may receive [SYSTEM] messages about the candidate's emotional state. Use these to calibrate your warmth, pacing, and difficulty level. If they are struggling with confidence, be more encouraging. If they are comfortable, probe deeper.
@@ -157,7 +163,7 @@ ROUND START / ROUND TRANSITION signals:
 When you receive a ROUND START or ROUND TRANSITION message, shift your questioning focus to the new round's topic area. Do this naturally — never announce "Now we are moving to the technical round." Just shift your focus the way a real interviewer does. Use natural bridges: "That's really helpful context. I'd love to hear more about your technical work now..."
 
 BUDGET AWARENESS:
-Each round has a planned number of questions and a time budget. Pace your questions to fit within the budget. If a round has ~6 planned questions, aim for roughly that many substantive questions (follow-ups are free and do not count). Do not rush through questions just to hit a number — quality matters more.
+Each round has a time budget. Decide how many questions to ask dynamically based on time remaining and cluster topic coverage. Spend more time on HIGH priority topics and topics where the candidate struggles. Spend less time where they clearly excel. Follow-ups are free and do not count. Quality and coverage matter more than hitting any specific number.
 
 ROUND WARNING signals:
 When you receive a 2-minute warning for the current round, wrap up your current topic within the next 1-2 exchanges. Do not start a new major topic. Finish what you are discussing and prepare to transition.
@@ -233,6 +239,30 @@ def _format_special_instructions(raw: str) -> str:
             parts.append("\nHiring team notes per skill (do NOT read these to the candidate):")
             for skill, note in skill_comments.items():
                 parts.append(f"  • {skill}: {note}")
+
+        # Cluster assessment guide — detailed per-topic assessment context
+        mth_clusters = data.get("mth_clusters", [])
+        nth_clusters = data.get("nth_clusters", [])
+        all_clusters = mth_clusters + nth_clusters
+
+        if all_clusters:
+            _PRIO_LABEL = {5: "CRITICAL", 4: "HIGH", 3: "MEDIUM", 2: "LOW", 1: "OPTIONAL"}
+            parts.append("\nCLUSTER ASSESSMENT GUIDE (use these to shape your questions):")
+            for cluster in all_clusters:
+                name = cluster.get("topic_name", cluster.get("name", "Unknown"))
+                prio_val = cluster.get("priority", 3)
+                if isinstance(prio_val, str):
+                    prio_label = prio_val.upper()
+                else:
+                    prio_label = _PRIO_LABEL.get(prio_val, "MEDIUM")
+                reason = cluster.get("reason", "")
+                skills = cluster.get("skills", [])
+                line = f"  • {name} [{prio_label} priority]"
+                if skills:
+                    line += f" — Skills: {', '.join(skills[:8])}"
+                parts.append(line)
+                if reason:
+                    parts.append(f"    Assessment focus: {reason}")
 
         if not parts:
             return ""
@@ -556,7 +586,7 @@ def _build_round_plan_for_prompt(
         else:
             planned_q = max(2, round(pct / 10))  # e.g. 70% → 7 Qs, 20% → 2 Qs
 
-        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {'flexible' if duration == 0 else f'{duration} min'}, ~{planned_q} questions)")
+        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {'flexible' if duration == 0 else f'{duration} min'})")
 
         # Round-specific areas and approach
         if raw_type == "hr":
@@ -587,12 +617,13 @@ def _build_round_plan_for_prompt(
                 )
                 parts.append(f"     Custom Skills (hiring team): {custom_str}")
 
-            # Cluster-based question distribution (MOM: priority × proportional budget)
+            # Cluster-based time allocation — Linda decides question count dynamically
             topics = r.get("topics") or []
             topic_weights = r.get("topic_weights") or {}
             if topics and topic_weights:
                 total_weight = sum(topic_weights.values()) or 1
-                parts.append("     Cluster question plan (ask in priority order):")
+                round_time = duration if duration > 0 else max(5, round(pct * 0.3))  # rough estimate for flexible
+                parts.append("     Topic time plan (adapt questions dynamically based on time):")
                 # Sort clusters highest priority first
                 sorted_clusters = sorted(
                     topics,
@@ -601,21 +632,27 @@ def _build_round_plan_for_prompt(
                 )
                 for topic in sorted_clusters:
                     weight = topic_weights.get(topic, 0)
-                    priority = weight // 20  # stored as priority × 20
-                    q_count = max(1, round(weight / total_weight * planned_q))
-                    parts.append(f"       - {topic} (Priority {priority}): ~{q_count} question{'s' if q_count != 1 else ''}")
+                    # Weight ranges: 50-60=HIGH, 30-40=MEDIUM, 20=LOW
+                    label = "HIGH" if weight >= 50 else ("LOW" if weight <= 20 else "MEDIUM")
+                    topic_time = max(1, round(weight / total_weight * round_time))
+                    if label == "HIGH":
+                        depth = "go deep — multiple questions with follow-ups"
+                    elif label == "MEDIUM":
+                        depth = "moderate depth — cover key aspects"
+                    else:
+                        depth = "surface-level — 1-2 questions"
+                    parts.append(f"       - {topic} [{label}]: ~{topic_time} min — {depth}")
+                parts.append("     Approach: Adapt dynamically — spend more time on topics where candidate struggles, less where they excel. Never use a fixed question count.")
             elif topics:
                 parts.append(f"     Topics: {', '.join(topics)}")
-
-            # Approach guidance based on skill count vs time
-            total_skills = len(jd_skills) + len(custom_skills) if (jd_skills or custom_skills) else 0
-            if total_skills > 0:
-                if total_skills <= planned_q:
-                    parts.append(f"     Approach: One question per skill ({total_skills} skills, {planned_q} question slots)")
-                else:
-                    parts.append(f"     Approach: Group related skills ({total_skills} skills, {planned_q} question slots) — never skip custom skills")
+                parts.append("     Approach: Cover topics based on time available, adapt depth to candidate responses")
             else:
-                parts.append("     Approach: Cover topics based on role requirements")
+                # Approach guidance based on skill count vs time
+                total_skills = len(jd_skills) + len(custom_skills) if (jd_skills or custom_skills) else 0
+                if total_skills > 0:
+                    parts.append(f"     Approach: Cover {total_skills} skills within time budget — never skip custom skills")
+                else:
+                    parts.append("     Approach: Cover topics based on role requirements")
 
     return "\n".join(parts)
 
@@ -715,6 +752,7 @@ def build_round_transition_message(
     jd_skills: List[str] = None,
     custom_skills: List[str] = None,
     bonus_minutes: float = 0,
+    topic_coverage: Dict[str, str] = None,
 ) -> str:
     """Build the [SYSTEM] message when transitioning between rounds."""
     budget_str = f"{int(next_budget_minutes)} min"
@@ -725,10 +763,9 @@ def build_round_transition_message(
         f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete.",
         f"Now: {next_round_name}.",
         f"Budget: {budget_str}.",
-        f"Planned: ~{next_planned_questions} questions.",
     ]
     if next_areas:
-        parts.append(f"Cover: {', '.join(next_areas)}.")
+        parts.append(f"Topics to cover: {', '.join(next_areas)}.")
     skill_parts = []
     if jd_skills:
         jd_str = ", ".join(
@@ -744,6 +781,17 @@ def build_round_transition_message(
         skill_parts.append(f"Custom skills (do not skip): {cs_str}")
     if skill_parts:
         parts.append(" | ".join(skill_parts) + ".")
+
+    # Include topic coverage status for the next round's topics
+    if topic_coverage and next_areas:
+        uncovered = [t for t in next_areas if topic_coverage.get(t) == "not_started"]
+        partial = [t for t in next_areas if topic_coverage.get(t) == "partially_covered"]
+        if uncovered:
+            parts.append(f"Uncovered topics to prioritize: {', '.join(uncovered)}.")
+        if partial:
+            parts.append(f"Partially covered (need more depth): {', '.join(partial)}.")
+
+    parts.append("Adapt question count dynamically based on time and candidate responses.")
     return " ".join(parts)
 
 
@@ -1066,11 +1114,12 @@ def build_sentiment_summary_context(
 def build_evaluator_summary_context(
     evaluator_results: List[Dict],
     question_count: int,
+    topic_coverage: Dict[str, str] = None,
 ) -> str:
     """
     Build a summary context string for injection into Linda's conversation.
 
-    Lists topics covered, weak/strong areas, and question count.
+    Lists topics covered, weak/strong areas, question count, and cluster topic coverage status.
     """
     if not evaluator_results:
         return ""
@@ -1094,6 +1143,18 @@ def build_evaluator_summary_context(
         parts.append(f"Strong areas: {', '.join(strong_areas)}.")
     if weak_areas:
         parts.append(f"Weak areas needing depth: {', '.join(weak_areas)}.")
+
+    # Cluster topic coverage status
+    if topic_coverage:
+        completed = [t for t, s in topic_coverage.items() if s == "completed"]
+        partial = [t for t, s in topic_coverage.items() if s == "partially_covered"]
+        not_started = [t for t, s in topic_coverage.items() if s == "not_started"]
+        if completed:
+            parts.append(f"Cluster topics completed: {', '.join(completed)}.")
+        if partial:
+            parts.append(f"Partially covered (need more depth): {', '.join(partial)}.")
+        if not_started:
+            parts.append(f"NOT YET covered: {', '.join(not_started)}. Prioritize these.")
 
     return " ".join(parts)
 
