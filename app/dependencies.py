@@ -180,6 +180,8 @@ class CurrentUser:
     can_manage_api_management: bool = False
     can_manage_branding: bool = False
     can_manage_security_settings: bool = False
+    # User display ID (human-readable, e.g. US-01)
+    user_display_id: Optional[str] = None
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None
@@ -825,6 +827,7 @@ async def get_current_user(
             can_manage_api_management=True,
             can_manage_branding=True,
             can_manage_security_settings=True,
+            user_display_id=None,
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1037,6 +1040,7 @@ async def get_current_user(
             can_manage_api_management=get_permission('can_manage_api_management'),
             can_manage_branding=get_permission('can_manage_branding'),
             can_manage_security_settings=get_permission('can_manage_security_settings'),
+            user_display_id=getattr(tenant_user, 'user_display_id', None),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1086,6 +1090,7 @@ async def get_current_user(
             can_view_analytics=user.can_view_analytics,
             can_manage_settings=user.can_manage_settings,
             can_manage_users=user.can_manage_users,
+            user_display_id=getattr(user, 'user_display_id', None),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
