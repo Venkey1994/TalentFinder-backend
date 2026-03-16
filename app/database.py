@@ -976,25 +976,74 @@ async def migrate_database_based_tenants():
         print(f"[MIGRATION] Warning during dedicated database migration: {e}")
 
 
+# ---------------------------------------------------------------------------
+# LANDLORD DB — INTENTIONAL SYSTEM-OWNED TABLES (no SQLAlchemy model)
+# These tables exist in the landlord DB but are owned and managed by external
+# systems, not by app models.  Future orphan-table scans must NOT drop them.
+#
+#   alembic_version_dataplane  — Alembic migration version tracking
+#   celery_taskmeta            — Celery result backend (task results)
+#   celery_tasksetmeta         — Celery task-set metadata
+#   kombu_message              — Celery SQLAlchemy broker message queue
+#   kombu_queue                — Celery SQLAlchemy broker queue registry
+#
+# user_permissions and usage_records are dead CREATE TABLE stubs in
+# migrations.py with no active queries anywhere — safe to leave dropped.
+# ---------------------------------------------------------------------------
+
+
 async def init_db():
     """
     Initialize database (create tables)
     """
-    # Import all models to ensure they're registered with Base.metadata
+    # Only import landlord-specific models — tenant-specific models must NOT be
+    # registered with Base here, otherwise create_all will recreate their tables
+    # in the landlord database on every startup.
     from app.models import (
         Tenant, Plan, Subscription, User, UserSession,
         TenantUser, TenantUserRole, CompanySettings,
-        JobDescription, Resume, Folder, ResumeUploadAttempt,
-        AITalentMatchSession, AITalentMatchResult,
-        ResumeScore, BulkScoringJob, BulkScoringItem,
-        Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuizAns, AssessmentResult,
-        AuditLog, EmailVerification, PendingRegistration,
-        TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
-        Team,  # Team Management
-        AIInterviewSession, AIInterviewInvitation, AIInterviewSettings,  # AI Interview
+        EmailVerification, PendingRegistration,
     )
 
     async with engine.begin() as conn:
+        # Drop any tenant-specific tables that were previously created in the
+        # landlord DB by mistake.  Using IF EXISTS + CASCADE so this is safe
+        # to run repeatedly even after they have been removed.
+        _TENANT_TABLES_IN_LANDLORD = [
+            "scoring_batch_items", "scoring_batches",
+            "bulk_scoring_items", "bulk_scoring_jobs",
+            "resume_score_details", "resume_scores",
+            "ai_talent_match_results", "ai_talent_match_sessions",
+            "ai_interview_version_history", "ai_interview_settings",
+            "ai_interview_invitations", "ai_interview_sessions",
+            "assessment_version_history", "assessment_results",
+            "assessment_quiz_ans", "assessment_attempts",
+            "assessment_invitations", "assessments",
+            "proctoring_events", "proctoring_settings",
+            "jd_versions", "jd_locations", "job_descriptions",
+            "resume_upload_attempts", "resume_upload_items",
+            "resume_upload_batches", "resumes", "folders",
+            "unit_addons", "manual_refund_logs", "unit_pool_summaries",
+            "unit_adjustment_logs", "unit_consumption_logs", "tenant_unit_pools",
+            "agreement_audit_logs", "consent_audit_logs", "compliance_metadata",
+            "audit_corrections", "audit_modification_attempts",
+            "activity_logs",
+            "team_members", "team_membership_history", "teams",
+            "user_column_preferences",
+            "agreement_versions",
+            "candidate_consent_logs",
+            "internal_support_tickets", "internal_ticket_responses",
+            "tenant_agreement_logs",
+            "usage_records",
+            "user_permissions",
+        ]
+        from sqlalchemy import text as _text
+        for _tbl in _TENANT_TABLES_IN_LANDLORD:
+            try:
+                await conn.execute(_text(f"DROP TABLE IF EXISTS {_tbl} CASCADE"))
+            except Exception as _e:
+                print(f"[MIGRATION] Warning dropping {_tbl} from landlord DB: {_e}")
+
         await conn.run_sync(Base.metadata.create_all)
         print("[MIGRATION] Created/verified all database tables")
 
