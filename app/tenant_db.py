@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 18  # Bumped to 18 for AI Interview tables (ai_interview_sessions, invitations, etc.)
+SCHEMA_VERSION = 19  # Bumped to 19 for user_sessions and audit_logs column backfill
 
 
 class TenantDatabaseManager:
@@ -683,8 +683,23 @@ class TenantDatabaseManager:
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
+            # user_sessions table - add columns added after initial schema
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)",
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS user_agent TEXT",
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS is_current BOOLEAN DEFAULT false",
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
             # audit_logs table - add category column for existing tenants
             "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT 'DATA_ACCESS'",
+            # audit_logs table - add extended audit columns for existing tenants
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS actor_role VARCHAR(50)",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS module_type VARCHAR(50)",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS session_start_time TIMESTAMP WITH TIME ZONE",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS interruption_time TIMESTAMP WITH TIME ZONE",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS session_end_time TIMESTAMP WITH TIME ZONE",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS total_session_duration INTEGER",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS error_origin VARCHAR(50)",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS error_code VARCHAR(100)",
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS refund_flag VARCHAR(10)",
             # jd_locations table - add radius_km for existing tenants
             "ALTER TABLE jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER",
             # jd_versions table
@@ -969,28 +984,35 @@ class TenantDatabaseManager:
                 # DATA MIGRATION: Populate job_id for existing JDs that don't have it
                 try:
                     async with conn.begin_nested():
-                        result = await conn.execute(text("""
-                            SELECT id FROM job_descriptions
-                            WHERE job_id IS NULL
-                            ORDER BY created_at ASC
+                        _has_jd_table = await conn.execute(text("""
+                            SELECT EXISTS (
+                                SELECT FROM information_schema.tables
+                                WHERE table_schema = current_schema() AND table_name = 'job_descriptions'
+                            )
                         """))
-                        jds_without_job_id = result.fetchall()
-
-                        if jds_without_job_id:
-                            max_result = await conn.execute(text("""
-                                SELECT COALESCE(MAX(CAST(REPLACE(job_id, 'JD-', '') AS INTEGER)), 0)
-                                FROM job_descriptions
-                                WHERE job_id IS NOT NULL AND job_id LIKE 'JD-%%'
+                        if _has_jd_table.scalar():
+                            result = await conn.execute(text("""
+                                SELECT id FROM job_descriptions
+                                WHERE job_id IS NULL
+                                ORDER BY created_at ASC
                             """))
-                            current_max = max_result.scalar() or 0
+                            jds_without_job_id = result.fetchall()
 
-                            for idx, (jd_id,) in enumerate(jds_without_job_id, start=1):
-                                new_job_id = f"JD-{str(current_max + idx).zfill(3)}"
-                                await conn.execute(text("""
-                                    UPDATE job_descriptions SET job_id = :job_id WHERE id = :id
-                                """), {"job_id": new_job_id, "id": jd_id})
+                            if jds_without_job_id:
+                                max_result = await conn.execute(text("""
+                                    SELECT COALESCE(MAX(CAST(REPLACE(job_id, 'JD-', '') AS INTEGER)), 0)
+                                    FROM job_descriptions
+                                    WHERE job_id IS NOT NULL AND job_id LIKE 'JD-%%'
+                                """))
+                                current_max = max_result.scalar() or 0
 
-                            print(f"[AUTO-MIGRATION] Populated job_id for {len(jds_without_job_id)} existing JDs")
+                                for idx, (jd_id,) in enumerate(jds_without_job_id, start=1):
+                                    new_job_id = f"JD-{str(current_max + idx).zfill(3)}"
+                                    await conn.execute(text("""
+                                        UPDATE job_descriptions SET job_id = :job_id WHERE id = :id
+                                    """), {"job_id": new_job_id, "id": jd_id})
+
+                                print(f"[AUTO-MIGRATION] Populated job_id for {len(jds_without_job_id)} existing JDs")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] job_id population warning: {e}")
 
@@ -1028,7 +1050,7 @@ class TenantDatabaseManager:
                         has_users_table = await conn.execute(text("""
                             SELECT EXISTS (
                                 SELECT FROM information_schema.tables
-                                WHERE table_name = 'users'
+                                WHERE table_schema = current_schema() AND table_name = 'users'
                             )
                         """))
                         if has_users_table.scalar():
@@ -1938,8 +1960,23 @@ class TenantDatabaseManager:
 
         # ALTER statements to add missing columns to existing tables
         ALTER_STATEMENTS = [
+            # user_sessions table - add columns added after initial schema
+            f'ALTER TABLE "{schema_name}".user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)',
+            f'ALTER TABLE "{schema_name}".user_sessions ADD COLUMN IF NOT EXISTS user_agent TEXT',
+            f'ALTER TABLE "{schema_name}".user_sessions ADD COLUMN IF NOT EXISTS is_current BOOLEAN DEFAULT false',
+            f'ALTER TABLE "{schema_name}".user_sessions ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
             # audit_logs table - add category column for existing tenants
             f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT \'DATA_ACCESS\'',
+            # audit_logs table - add extended audit columns for existing tenants
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS actor_role VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS module_type VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS session_start_time TIMESTAMP WITH TIME ZONE',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS interruption_time TIMESTAMP WITH TIME ZONE',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS session_end_time TIMESTAMP WITH TIME ZONE',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS total_session_duration INTEGER',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS error_origin VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS error_code VARCHAR(100)',
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS refund_flag VARCHAR(10)',
             # jd_locations table - add radius_km for existing tenants
             f'ALTER TABLE "{schema_name}".jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER',
             # jd_versions table
