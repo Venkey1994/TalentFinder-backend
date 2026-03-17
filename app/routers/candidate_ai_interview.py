@@ -533,6 +533,46 @@ async def upload_recording(token: str, file: UploadFile = File(...)):
         return {"message": "Recording uploaded", "path": relative_path}
 
 
+@router.get("/ai-interview/{token}/intro-video")
+async def serve_candidate_intro_video(token: str):
+    """Serve introduction video for a candidate interview (public, token-auth)."""
+    from fastapi.responses import FileResponse
+    from app.config import settings
+
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        video_path = getattr(interview, 'introduction_video_url', None)
+        if not video_path:
+            raise HTTPException(status_code=404, detail="No introduction video")
+
+        full_path = os.path.join(settings.UPLOAD_DIR, video_path)
+        if not os.path.isfile(full_path):
+            raise HTTPException(status_code=404, detail="Video file not found")
+
+        # Detect media type from extension
+        ext = os.path.splitext(full_path)[1].lower()
+        media_types = {
+            ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+            ".avi": "video/x-msvideo", ".mkv": "video/x-matroska", ".ogg": "video/ogg",
+        }
+        media_type = media_types.get(ext, "video/mp4")
+
+        return FileResponse(full_path, media_type=media_type)
+
+
 @router.post("/ai-interview/{token}/proctor-event")
 async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest):
     """Log a proctoring event during an AI interview (public)."""
