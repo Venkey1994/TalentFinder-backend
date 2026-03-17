@@ -126,10 +126,14 @@ def upgrade() -> None:
     db_name = conn.execute(text("SELECT current_database()")).scalar()
     print(f"[MIGRATION] Running add_entity_display_id_system on database: {db_name}")
 
+    # Landlord DB — control plane only, no tenant data
+    if db_name == "talentflow_landlord":
+        print("[MIGRATION] Landlord DB detected — skipping (no tenant data)")
+        print("[MIGRATION] add_entity_display_id_system complete!")
+        return
+
     # Standalone tenant database (own DB, public schema)
-    if db_name and (
-        db_name.startswith("bion_tenant_") or db_name.startswith("crms_tenant_")
-    ):
+    if db_name and db_name.startswith("bion_tenant_"):
         print(f"[MIGRATION] Processing standalone tenant DB: {db_name}")
         savepoint = conn.begin_nested()
         try:
@@ -140,13 +144,15 @@ def upgrade() -> None:
             print(f"[MIGRATION] ⚠️  Error processing public schema: {e}")
         return
 
-    # Multi-schema database — find all schemas with audit_logs or users
+    # Multi-schema database (talentflow_shared / talentflow_trail) —
+    # only process tenant_* schemas, never public
     result = conn.execute(text(
         "SELECT DISTINCT table_schema FROM information_schema.tables "
-        "WHERE table_name IN ('audit_logs', 'users') ORDER BY table_schema"
+        "WHERE table_name IN ('audit_logs', 'users') "
+        "AND table_schema LIKE 'tenant_%' ORDER BY table_schema"
     ))
     schemas = [row[0] for row in result.fetchall()]
-    print(f"[MIGRATION] Found {len(schemas)} schemas to process: {schemas}")
+    print(f"[MIGRATION] Found {len(schemas)} tenant schemas to process: {schemas}")
 
     for schema in schemas:
         print(f"[MIGRATION] Processing schema: {schema}")
@@ -178,9 +184,7 @@ def downgrade() -> None:
             f'DROP TABLE IF EXISTS "{schema}".entity_display_id_sequences'
         ))
 
-    if db_name and (
-        db_name.startswith("bion_tenant_") or db_name.startswith("crms_tenant_")
-    ):
+    if db_name and db_name.startswith("bion_tenant_"):
         _downgrade_schema(conn, "public")
         return
 
