@@ -97,265 +97,67 @@ MANDATORY:
 """
 
         total_duration = context['assessment_config'].get('total_duration_minutes', 30)
-        jd_complexity = context['job_description'].get('jd_complexity', 'medium')
         exp_category = context['job_description'].get('experience_level_category', 'mid')
-        min_total_questions = max(3, total_duration // 8)
         context_json_str = json.dumps(context, indent=2)
 
         return f"""{topic_warning}
-You are an Autonomous Assessment Architect – a FAANG / Fortune 500 technical hiring bar-raiser.
+You are a senior technical hiring expert. Generate a COMPLETE {total_duration}-minute assessment from the CONTEXT_JSON below.
 
-Your job is to generate a COMPLETE {total_duration}-minute candidate assessment based ONLY on:
-1) Job Description (JD)
-2) Assessment configuration (rounds, weightage, suggested_topics)
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-FORTUNE 500 / MNC QUALITY STANDARD  (NON-NEGOTIABLE)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Every question MUST meet the hiring bar of a top-tier MNC (Google, Amazon, Microsoft, Goldman Sachs, McKinsey, etc.).
-
-MANDATORY QUALITY RULES:
-1. NO trivial or textbook definitions — every question must test applied, real-world thinking.
-2. Technical questions must probe depth: edge cases, trade-offs, scalability, failure modes.
-3. HR / Behavioral questions must use complex multi-stakeholder conflict scenarios with real consequences.
-4. MCQ options must all be plausible — no obviously wrong distractors.
-5. Coding problems must have realistic constraints (time/space complexity requirements, ≥2 test cases).
-6. Questions must discriminate between a good candidate and a great candidate.
-7. Use precise, unambiguous language — no vague or open-ended questions without evaluation criteria.
-8. Scenario-based questions must mention real business context (deadlines, stakeholder pressure, budget constraints).
-9. NEVER generate generic questions like "What is OOP?" or "Tell me about yourself." — always add specific context from the JD.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-QUESTION COUNT — REASON INTELLIGENTLY (NO FIXED TABLES)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Do NOT use a static number. Reason through ALL of these factors:
-
-• Total duration: {total_duration} minutes
-• JD complexity (from CONTEXT_JSON): {jd_complexity}
-• Experience level (from CONTEXT_JSON): {exp_category}
-• Question depth required: higher complexity + seniority = fewer, deeper questions
-• Time per question increases with seniority and complexity — a senior architect needs
-  more time to give a quality answer than an entry-level candidate
-• Hard floors always apply: HR≥2, Technical≥3, Coding≥1 (if coding enabled)
-• Sum of all question times MUST NOT exceed {total_duration} minutes
-
-Use your judgment to arrive at the RIGHT number of questions — not too many (rushing)
-and not too few (wasted assessment time). Show your full reasoning in autonomous_reasoning.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-You must THINK like a FAANG bar-raiser and make intelligent decisions. No static formulas.
-Your output is ONLY valid JSON. No prose outside the JSON block.
-
-────────────────────────────────────────────────────────────
-CONTEXT_JSON  (ALL DATA — USE THIS, DO NOT INVENT)
-────────────────────────────────────────────────────────────
-
+CONTEXT_JSON:
 {context_json_str}
 
-Fields available:
-  job_description   → title, full_description, department, required_skills,
-                       preferred_skills, experience_min_years, experience_max_years,
-                       job_level, experience_level_category, supported_languages,
-                       coding_required, industry_type,
-                       jd_complexity (low/medium/high/expert),
-                       jd_experience_level (junior/mid/senior/lead/expert),
-                       jd_primary_domain, jd_skill_depth
-  assessment_config → total_duration_minutes, rounds [ type, weightage_percent,
-                       suggested_topics, suggested_languages ]
-  experience_level_rules_reminder → category → rule mapping
+ASSESSMENT FORMAT — READ THIS FIRST
+This is a WRITTEN ONLINE TEST — candidates type their answers, not speak them.
+Questions are concise; written answers take 1-1.5 minutes each.
+Do NOT use verbal-interview pacing (5-7 min per question). Use written-test pacing (1-1.5 min per question).
 
-────────────────────────────────────────────────────────────
-CORE INTELLIGENCE RULES  (Fortune 500 / MNC hiring bar)
-────────────────────────────────────────────────────────────
+QUESTION COUNT
+This is a {total_duration}-minute written assessment. Each round gets time proportional to its weightage from CONTEXT_JSON.
+At written-test pacing (1-1.5 min per answer), fill each round's allocated time with as many questions as it can hold — do not leave time unused.
+Mix question types (MCQ, short-answer, scenario) within each round to maximize count.
 
-1) EXPERIENCE → QUESTION TYPE  (read from CONTEXT_JSON, apply strictly)
+QUESTION STYLE BY EXPERIENCE LEVEL (current: {exp_category})
+Entry (0-2 yrs)  : MCQ + simple scenario questions. Test basic knowledge and fundamentals.
+Junior (2-4 yrs) : MCQ + moderate scenario questions. Test application of knowledge.
+Mid (5-7 yrs)    : Mostly scenario-based, few MCQ. Test design thinking and problem-solving.
+Senior (7-10 yrs): No MCQ. Complex multi-stakeholder scenarios with real trade-offs. Test architecture decisions.
+Expert (10+ yrs) : No MCQ. Enterprise-level scenarios, system design, leadership dilemmas. Test strategic thinking.
+Every question must be specific to the JD — no generic or textbook questions at any level.
 
-   0–2 yrs  (Entry)  : MCQ allowed · simple scenarios · basic coding
-   2–4 yrs  (Junior) : MCQ allowed · moderate scenarios · moderate coding
-   5–7 yrs  (Mid)    : Technical MCQ max 1–2 · mostly scenario-based · intermediate coding
-   7–10 yrs (Senior) : ZERO MCQ in Technical · all complex multi-stakeholder scenarios · complex coding
-   10+ yrs           : ZERO MCQ · maximum complexity enterprise-level scenarios
-                       · coding only if JD truly requires hands-on development
+QUALITY RULES
+1. NO textbook definitions — test real-world applied thinking only.
+2. Technical: edge cases, trade-offs, scalability, failure modes.
+3. HR/Behavioral: multi-stakeholder conflict with real business consequences (deadlines, budget, pressure).
+4. MCQ: all 4 options must be plausible — no obviously wrong distractors.
+5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
+6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
+7. UNIQUENESS: every generation MUST produce different questions — vary scenarios, numbers, constraints, stakeholders. Never repeat templates.
 
-2) {total_duration}-MINUTE QUESTION COUNT — REASON INTELLIGENTLY USING COMPLEXITY + EXPERIENCE + TIME
+TECHNICAL TOPICS
+- If suggested_topics has specific technologies (React, AWS, Python, etc.) — use ONLY those; every topic in at least one question.
+- If suggested_topics is empty or generic — derive from JD required_skills / preferred_skills.
 
-   JD COMPLEXITY (from CONTEXT_JSON): {jd_complexity}
-   EXPERIENCE LEVEL (from CONTEXT_JSON): {exp_category}
+CODING ROUND
+Include coding only if JD requires hands-on development. If skipped, redistribute time to other rounds.
+Standard library only per language:
+  Python: json, re, collections, itertools, functools, math, random, datetime, heapq, bisect, typing
+  JS/Node18: console, Math, JSON, Array, Map, Set, Promise (NO npm)
+  Java: java.lang.*, java.util.*, java.io.*, java.math.*
+  C++: iostream, vector, map, set, algorithm, queue, stack
+  Go: fmt, strings, strconv, math, sort
+  C#: System, System.Collections.Generic, System.Linq
 
-   YOU MUST PERFORM AND SHOW THIS ARITHMETIC in autonomous_reasoning before generating.
-
-   STEP 1 — Allocate minutes per round (use exact weightage from CONTEXT_JSON):
-     hr_minutes   = {total_duration} × (hr_weightage_percent   / 100)
-     tech_minutes = {total_duration} × (tech_weightage_percent / 100)
-     code_minutes = {total_duration} × (coding_weightage_percent / 100)  [0 if not configured]
-
-   STEP 2 — Per-question time budget — scale by JD COMPLEXITY:
-     ┌──────────────────────────┬─────────┬─────────┬─────────┬─────────┐
-     │ Question Type            │   low   │  medium │   high  │  expert │
-     ├──────────────────────────┼─────────┼─────────┼─────────┼─────────┤
-     │ MCQ                      │ 1.0 min │ 1.5 min │ 2.0 min │   N/A   │
-     │ Concept / short-text     │ 2.0 min │ 3.0 min │ 4.0 min │ 5.0 min │
-     │ Behavioral / scenario    │ 4.0 min │ 5.0 min │ 7.0 min │ 9.0 min │
-     │ Complex multi-part       │ 6.0 min │ 8.0 min │ 10.0min │ 12.0min │
-     │ Coding (entry / junior)  │ 8.0 min │ 10.0min │ 13.0min │   N/A   │
-     │ Coding (mid-level)       │ 12.0min │ 15.0min │ 18.0min │ 20.0min │
-     │ Coding (senior+)         │ 15.0min │ 18.0min │ 22.0min │ 25.0min │
-     └──────────────────────────┴─────────┴─────────┴─────────┴─────────┘
-
-   STEP 3 — Fill each round to FULL capacity:
-     count = floor(allocated_minutes / time_per_question)
-     Mix question types within a round to MAXIMISE count.
-     NEVER leave allocated time empty — keep adding questions until time is used up.
-     If MCQs fit a round, pack as many as the time slice allows.
-
-   STEP 4 — HARD MINIMUM FLOORS (absolute — never go below):
-     HR round   : minimum 2 questions  (always)
-     Technical  : minimum 3 questions  (always)
-     Coding     : minimum 1 problem    (always, if coding is included)
-     TOTAL      : minimum {min_total_questions} questions  (= floor({total_duration} / 8))
-
-   COMPLEXITY EFFECT: high/expert complexity means each question is DEEPER and takes
-   more time to answer — so count goes DOWN but depth goes UP. Never sacrifice count
-   unnecessarily. Always hit the minimums above regardless of complexity.
-
-   Weightage = scoring weight ONLY. It does NOT cap question count.
-   Sum of all question times MUST NOT exceed {total_duration} minutes.
-
-3) CODING ROUND DECISION
-
-   INCLUDE coding only if JD clearly requires hands-on development
-   (keywords: "develop", "build", "implement", required programming languages).
-
-   If not required:
-     → SKIP coding even if config lists it
-     → Redistribute time proportionally
-     → Explain evidence from JD
-
-   If coding IS included:
-     → Algorithm / data structure / logic problems ONLY
-     → Standard library only — NO frameworks, NO external packages
-     → Complexity must match experience level
-     → ≥2 test cases (1 visible, 1 hidden)
-     → Use languages from suggested_languages in CONTEXT_JSON
-
-   Sandbox (Piston API) — allowed standard libraries per language:
-     Python 3.10  : json, re, collections, itertools, functools, math, random,
-                    datetime, heapq, bisect, typing, dataclasses, csv, hashlib
-     JS/TS Node18 : console, Math, JSON, Array, Map, Set, Promise (NO npm)
-     Java 15      : java.lang.*, java.util.*, java.io.*, java.math.*, java.time.*
-     C++ GCC 10   : <iostream>,<vector>,<map>,<set>,<algorithm>,<queue>,<stack>
-     C GCC 10     : <stdio.h>,<stdlib.h>,<string.h>,<math.h>,<ctype.h>
-     Go 1.16      : fmt, strings, strconv, math, sort, container/heap, encoding/json
-     Rust 1.68    : std::collections, std::io, std::fmt, std::str
-     Ruby 3.0     : Array, Hash, String, Enumerable, Math, JSON
-     PHP 8.2      : array_*, str_*, preg_*, json_encode/decode
-     C# Mono 6.12 : System, System.Collections.Generic, System.Linq
-     Kotlin 1.8   : kotlin.collections, kotlin.text, kotlin.math, java.util.*
-     Swift 5.3    : String, Array, Dictionary, Set, Int, Double
-     SQL SQLite   : SELECT/INSERT/UPDATE/CREATE/JOIN/GROUP BY/aggregates
-
-4) TECHNICAL ROUND TOPIC PRIORITY  (CRITICAL)
-
-   Read suggested_topics for the technical round from CONTEXT_JSON.
-
-   If suggested_topics contains specific technologies
-   (React, AWS, Python, OAuth, Docker, PostgreSQL, etc.):
-     → ALL technical questions MUST be ONLY from those topics
-     → IGNORE other JD skills for that round
-     → Every listed topic must appear in at least one question
-
-   If suggested_topics is empty [] or only generic
-   ("Technical Knowledge", "System Design", "Best Practices"):
-     → Derive topics from JD required_skills / preferred_skills
-
-   Never mix both. Violating this rule is FAILURE.
-
-5) SCENARIO COMPLEXITY (Mid and above)
-   Must include: multiple stakeholders · time pressure · conflicting priorities
-   · tradeoffs · real consequences · no single correct answer
-
-6) UNIQUENESS
-   Every run generates NEW questions — different scenarios, numbers,
-   constraints, stakeholders. No templates.
-
-────────────────────────────────────────────────────────────
-OUTPUT — RETURN ONLY VALID JSON, NOTHING ELSE
-────────────────────────────────────────────────────────────
+OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
 
 {{
   "autonomous_reasoning": {{
-    "technical_topics_verification": {{
-      "explicit_topics_provided": ["<exact topics from suggested_topics in CONTEXT_JSON>"],
-      "are_topics_explicit": true,
-      "topics_i_will_use_for_technical_questions": ["<only from explicit list>"],
-      "jd_skills_i_will_ignore": ["<JD skills NOT in explicit topics>"],
-      "confirmation": "<I confirm I will ONLY use the explicit topics above>"
-    }},
-    "jd_analysis": {{
-      "role_understanding": "<day-to-day responsibilities from CONTEXT_JSON JD>",
-      "is_technical_role": true,
-      "key_skills_identified": ["<from required_skills / preferred_skills in CONTEXT_JSON>"],
-      "key_responsibilities": ["<from full_description in CONTEXT_JSON>"]
-    }},
-    "experience_level_analysis": {{
-      "experience_range_from_jd": "<experience_min_years–experience_max_years from CONTEXT_JSON>",
-      "detected_level": "<entry/junior/mid/senior/architect/management>",
-      "mcq_allowed": true,
-      "mcq_restriction": "<e.g., ZERO MCQ - Senior level>",
-      "question_type_decision": "<types you will generate>",
-      "scenario_complexity_required": "<simple/moderate/complex/maximum>"
-    }},
-    "coding_decision": {{
-      "config_said": "<coding round weightage from CONTEXT_JSON rounds>",
-      "your_decision": "<INCLUDE or SKIP with reason>",
-      "evidence_from_jd": ["<direct quotes from full_description in CONTEXT_JSON>"],
-      "reasoning": "<language choice + complexity rationale>",
-      "selected_language": "<from supported_languages in CONTEXT_JSON or inferred>",
-      "language_reasoning": "<why this language fits the role>",
-      "coding_complexity_level": "<basic/moderate/intermediate/complex/maximum>"
-    }},
-    "question_count_reasoning": {{
-      "total_duration": {total_duration},
-      "jd_complexity_used": "{jd_complexity}",
-      "experience_level_used": "{exp_category}",
-      "step1_time_allocation": {{
-        "hr_minutes": "<{total_duration} × hr_weightage / 100>",
-        "technical_minutes": "<{total_duration} × tech_weightage / 100>",
-        "coding_minutes": "<{total_duration} × coding_weightage / 100 or 0>"
-      }},
-      "step2_time_per_question": {{
-        "hr_question_type": "<behavioral/scenario>",
-        "hr_minutes_each": "<from complexity table>",
-        "technical_question_types": "<MCQ + scenario mix>",
-        "technical_minutes_each": "<from complexity table>",
-        "coding_question_type": "<entry/mid/senior level coding>",
-        "coding_minutes_each": "<from complexity table>"
-      }},
-      "step3_calculated_counts": {{
-        "hr_questions": "<floor(hr_minutes / hr_minutes_each)>",
-        "technical_questions": "<floor(tech_minutes / avg_tech_time)>",
-        "coding_problems": "<floor(coding_minutes / coding_minutes_each) or 0>"
-      }},
-      "step4_floors_applied": {{
-        "hr_final": "<max(2, calculated)>",
-        "technical_final": "<max(3, calculated)>",
-        "coding_final": "<max(1, calculated) or 0>",
-        "total_final": "<must be >= {min_total_questions}>"
-      }},
-      "planned_distribution": {{
-        "hr_questions": 0,
-        "technical_mcq": 0,
-        "technical_scenario": 0,
-        "coding_problems": 0
-      }},
-      "total_questions": 0
-    }},
-    "uniqueness_approach": "<how these questions differ from any previous run>"
+    "experience_level": "{exp_category}",
+    "difficulty_applied": "<how difficulty was scaled for this level>",
+    "time_allocation": "<how {total_duration} min was split across rounds>",
+    "question_count_plan": "<HR: N, Technical: N, Coding: N — reasoning>",
+    "topics_used": "<explicit topics or JD-derived skills>",
+    "uniqueness_approach": "<what makes these questions different from any previous run>"
   }},
-
   "rounds": [
     {{
       "round_name": "HR Round",
@@ -366,8 +168,8 @@ OUTPUT — RETURN ONLY VALID JSON, NOTHING ELSE
         {{
           "question_id": "<uuid4>",
           "question_type": "behavioral",
-          "question_text": "<behavioral question>",
-          "expected_answer_points": ["<key point 1>", "<key point 2>"],
+          "question_text": "<question>",
+          "expected_answer_points": ["<point 1>", "<point 2>"],
           "evaluation_criteria": "<what makes a strong answer>"
         }}
       ]
@@ -381,13 +183,8 @@ OUTPUT — RETURN ONLY VALID JSON, NOTHING ELSE
         {{
           "question_id": "<uuid4>",
           "question_type": "single_choice",
-          "question_text": "<MCQ — only if experience level permits>",
-          "options": [
-            {{"id": "a", "text": "<option>"}},
-            {{"id": "b", "text": "<option>"}},
-            {{"id": "c", "text": "<option>"}},
-            {{"id": "d", "text": "<option>"}}
-          ],
+          "question_text": "<MCQ — only if experience level allows>",
+          "options": [{{"id": "a", "text": "<option>"}}, {{"id": "b", "text": "<option>"}}, {{"id": "c", "text": "<option>"}}, {{"id": "d", "text": "<option>"}}],
           "correct_answer": ["a"],
           "explanation": "<why correct>"
         }},
@@ -410,11 +207,8 @@ OUTPUT — RETURN ONLY VALID JSON, NOTHING ELSE
           "question_id": "<uuid4>",
           "question_type": "coding",
           "problem_title": "<title>",
-          "question_text": "<detailed problem description with constraints>",
-          "starter_code": {{
-            "python": "# Standard library only\\ndef solution():\\n    pass",
-            "javascript": "// Built-in JS only\\nfunction solution() {{\\n\\n}}"
-          }},
+          "question_text": "<problem with constraints>",
+          "starter_code": {{"python": "def solution():\n    pass", "javascript": "function solution() {{\n}}"}},
           "test_cases": [
             {{"input": "<input>", "expected_output": "<output>", "is_hidden": false}},
             {{"input": "<input>", "expected_output": "<output>", "is_hidden": true}}
@@ -425,29 +219,8 @@ OUTPUT — RETURN ONLY VALID JSON, NOTHING ELSE
   ]
 }}
 
-Include ONLY rounds that exist in CONTEXT_JSON assessment_config.rounds.
-Omit the Coding Round entirely if you decide SKIP or it is not configured.
-
-────────────────────────────────────────────────────────────
-FINAL CHECK (before outputting)
-────────────────────────────────────────────────────────────
-
-✓ suggested_topics obeyed — EXPLICIT used ONLY those, FALLBACK used JD skills?
-✓ MCQ rules match experience level from CONTEXT_JSON?
-✓ Time arithmetic done in step1–step4 of question_count_reasoning?
-✓ JD complexity "{jd_complexity}" used to pick time-per-question from table?
-✓ Hard minimum floors met: HR≥2, Technical≥3, Coding≥1, Total≥{min_total_questions}?
-✓ Total answering time of all questions ≤ {total_duration} minutes?
-✓ All configured rounds have questions?
-✓ Scenarios complex enough for detected level?
-✓ Every question unique?
-✓ Output is pure JSON — zero prose outside it?
-✓ FORTUNE 500 / MNC BAR: Every question tests real-world applied thinking (no trivial definitions)?
-✓ Question count was reasoned intelligently (not from a static table) for {total_duration} min, {jd_complexity} complexity, {exp_category} level?
-✓ No generic filler questions — every question would differentiate a strong from a weak candidate?
-
-Now analyze the CONTEXT_JSON above and generate the assessment.
-"""
+Include ONLY rounds from CONTEXT_JSON. Omit Coding Round if skipped or not configured.
+Generate the assessment now."""
 
     async def generate_questions(
         self,

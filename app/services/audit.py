@@ -17,6 +17,47 @@ from app.dependencies import normalize_ip
 
 logger = logging.getLogger(__name__)
 
+# Module-level cache: engines where audit_logs.entity_id has been migrated to VARCHAR(100)
+_entity_id_migrated: set = set()
+
+
+async def _ensure_entity_id_varchar(db) -> None:
+    """
+    Self-healing: ALTER audit_logs.entity_id UUID → VARCHAR(100) if needed.
+    Runs at most once per engine+schema (cached in _entity_id_migrated).
+
+    Cache key MUST include the active schema: in SCHEMA-isolation tenancies every
+    tenant shares the same engine URL but uses a different search_path, so a
+    per-URL key would let tenant A's migration mark all other tenants as done,
+    leaving their schemas still UUID-typed.
+    """
+    from sqlalchemy import text as _text
+    try:
+        engine = db.sync_session.get_bind()
+        url_key = str(engine.url)
+    except Exception:
+        url_key = "default"
+    # Resolve the active schema so each tenant schema is migrated independently
+    try:
+        _schema_result = await db.execute(_text("SELECT current_schema()"))
+        _schema = _schema_result.scalar() or "public"
+    except Exception:
+        _schema = "unknown"
+    key = f"{url_key}#{_schema}"
+    if key in _entity_id_migrated:
+        return
+    try:
+        await db.execute(_text(
+            "ALTER TABLE audit_logs ALTER COLUMN entity_id TYPE VARCHAR(100) USING entity_id::text"
+        ))
+        await db.commit()
+        logger.info(f"Self-healing: audit_logs.entity_id migrated to VARCHAR(100) in schema '{_schema}'")
+    except Exception as e:
+        # Column may already be VARCHAR, or DDL not permitted — safe to ignore
+        logger.debug(f"_ensure_entity_id_varchar (schema={_schema}): {e}")
+    _entity_id_migrated.add(key)
+
+
 # Map Python enum values to PostgreSQL enum values (landlord DB has uppercase)
 PYTHON_TO_PG_ACTION_MAP = {
     # Authentication - map to landlord's uppercase enum values
@@ -459,6 +500,53 @@ ACTION_MODULE_MAP = {
     "team_member_removed": "team_management",
     # Export
     "export_excel": "reports_export", "export_pdf": "reports_export", "export_csv": "reports_export",
+    # Master data
+    "master_create": "master_data", "master_update": "master_data", "master_delete": "master_data",
+    # Assessment (additional)
+    "assessment_email_bounced": "assessment",
+    "assessment_invitation_email_changed": "assessment",
+    # User limits (RBAC01)
+    "user_limit_exceeded": "user_management", "user_limit_approaching": "user_management",
+    "user_limit_notification_sent": "user_management", "user_count_check": "user_management",
+    # RBAC / access control (additional)
+    "standard_user_permission_granted": "rbac", "standard_user_permission_revoked": "rbac",
+    "standard_user_access_denied": "rbac", "feature_access_denied": "rbac",
+    "explicit_permission_required": "rbac",
+    "viewer_dashboard_accessed": "rbac", "viewer_report_accessed": "rbac",
+    "viewer_analytics_viewed": "rbac", "viewer_action_blocked": "rbac",
+    "viewer_modification_blocked": "rbac", "viewer_download_blocked": "rbac",
+    "viewer_permission_expansion_blocked": "rbac", "viewer_export_blocked": "rbac",
+    "unit_visibility_accessed": "rbac", "billing_visibility_accessed": "rbac",
+    "billing_permission_granted": "rbac",
+    "billing_operation_blocked": "billing", "operational_action_blocked": "billing",
+    # Feature management (additional)
+    "feature_flag_blocked_tenant_status": "feature_management",
+    "feature_access_check": "feature_management",
+    "feature_access_denied_flag": "feature_management", "feature_access_denied_plan": "feature_management",
+    "user_feature_permissions_updated": "feature_management",
+    "dependency_validation_failed": "feature_management", "dependency_plan_check_failed": "feature_management",
+    "dependency_matrix_applied": "feature_management",
+    "parent_permission_enabled": "feature_management", "dependent_permissions_enabled": "feature_management",
+    "dependency_chain_resolved": "feature_management",
+    # Team (additional)
+    "team_creation_blocked_plan": "team_management",
+    # Billing / access (additional)
+    "billing_data_accessed": "billing", "invoice_viewed": "billing",
+    "subscription_details_viewed": "billing", "usage_summary_viewed": "billing",
+    # Tenant lifecycle (additional)
+    "resource_provisioning": "tenant_lifecycle", "resource_provisioning_failed": "tenant_lifecycle",
+    "expiry_warning_sent": "tenant_lifecycle", "expiry_notification_sent": "tenant_lifecycle",
+    "plan_upgrade_immediate": "tenant_lifecycle", "plan_upgrade_failed": "tenant_lifecycle",
+    "resource_limits_increased": "tenant_lifecycle", "upgrade_notification_sent": "tenant_lifecycle",
+    "downgrade_notification_sent": "tenant_lifecycle",
+    # Billing activation
+    "activation_failed": "billing", "activation_alert_sent": "billing",
+    # Access / compliance
+    "read_only_mode_enabled": "access_control", "read_only_mode_disabled": "access_control",
+    "usage_compliance_check": "usage_tracking", "usage_violation_detected": "usage_tracking",
+    "compliance_restored": "usage_tracking",
+    # Search failures
+    "search_failed": "resume_management",
     # Generic
     "view": "general", "search": "general",
 }
@@ -479,7 +567,7 @@ class AuditService:
         user_id: Optional[UUID],
         action: AuditAction,
         entity_type: Optional[str] = None,
-        entity_id: Optional[UUID] = None,
+        entity_id: Optional[Any] = None,
         details: Optional[Dict[str, Any]] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
@@ -531,9 +619,10 @@ class AuditService:
         action_str = action.value if hasattr(action, 'value') else str(action)
         action_str = action_str.lower()
 
-        # AL01: Auto-derive module_type from action if not provided
+        # AL01: Auto-derive module_type from action if not provided, then normalize to uppercase
         if not module_type:
             module_type = get_module_for_action(action_str)
+        module_type = module_type.upper() if module_type else None
 
         # AL01: Auto-derive error_origin for failure actions when not explicitly set
         if error_origin == "NONE" and any(
@@ -541,7 +630,34 @@ class AuditService:
         ):
             error_origin = "SYSTEM"
 
-        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+        # Auto-generate human-readable display ID when entity_id is a raw UUID or None
+        entity_id_str: Optional[str] = str(entity_id) if entity_id else None
+        if entity_type and tenant_id:
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid, is_uuid as _is_uuid
+            _raw_uuid: Optional[str] = None
+            if entity_id_str is None:
+                # No entity_id — let build_audit_entity_id use its counter fallback
+                _raw_uuid = None
+                _should_build = True
+            elif _is_uuid(entity_id_str):
+                # Caller passed a raw UUID — use it as lookup hint
+                _raw_uuid = entity_id_str
+                _should_build = True
+            else:
+                # Already a display ID (e.g. "REC-221") — use as-is
+                _should_build = False
+            if _should_build:
+                try:
+                    _display_id = await _build_eid(
+                        self.db, tenant_id, entity_type,
+                        entity_uuid=_raw_uuid,
+                    )
+                    if _display_id:
+                        entity_id_str = _display_id
+                except Exception:
+                    pass  # Keep original value on any lookup failure
+
+        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str}, entity_type={entity_type}, entity_id={entity_id_str}, tenant_id={tenant_id}")
 
         # Skip audit logging if no tenant_id - can't track audit without knowing the tenant
         if tenant_id is None:
@@ -559,6 +675,9 @@ class AuditService:
 
         from sqlalchemy import text as _text
 
+        # Self-healing: ensure entity_id column is VARCHAR(100), not UUID
+        await _ensure_entity_id_varchar(self.db)
+
         sql = _text("""
             INSERT INTO audit_logs (
                 id, tenant_id, user_id, action, entity_type, entity_id,
@@ -572,7 +691,7 @@ class AuditService:
                 CAST(:user_id AS uuid),
                 :action,
                 :entity_type,
-                CAST(:entity_id AS uuid),
+                CAST(:entity_id AS TEXT),
                 CAST(:details AS jsonb),
                 :ip_address,
                 :user_agent,
@@ -597,7 +716,7 @@ class AuditService:
             "user_id": str(user_id) if user_id else None,
             "action": action_str,
             "entity_type": entity_type,
-            "entity_id": str(entity_id) if entity_id else None,
+            "entity_id": entity_id_str,
             "details": details_json,
             "ip_address": ip_address,
             "user_agent": user_agent,
@@ -657,7 +776,7 @@ class AuditService:
             user_id=user_id,
             action=action,
             entity_type=entity_type,
-            entity_id=entity_id,
+            entity_id=entity_id_str,
             details=details or {},
             ip_address=ip_address,
             user_agent=user_agent,
@@ -828,11 +947,11 @@ class AuditService:
             # Use raw SQL for users too since we're in tenant schema
             user_ids_str = [str(uid) for uid in user_ids]
             users_result = await self.db.execute(
-                text("SELECT id, full_name, email FROM users WHERE id = ANY(:user_ids)"),
+                text("SELECT id, full_name, email, user_display_id FROM users WHERE id = ANY(:user_ids)"),
                 {"user_ids": user_ids_str}
             )
             for row in users_result.fetchall():
-                users_dict[str(row.id)] = {"name": row.full_name, "email": row.email}
+                users_dict[str(row.id)] = {"name": row.full_name, "email": row.email, "user_display_id": getattr(row, 'user_display_id', None)}
 
         # Build response
         logs_with_users = []
@@ -853,6 +972,7 @@ class AuditService:
                 "id": str(log.id),
                 "tenant_id": str(log.tenant_id) if log.tenant_id else None,
                 "user_id": str(log.user_id) if log.user_id else None,
+                "user_display_id": user.get("user_display_id") if user else None,
                 "user_name": user_name,
                 "user_email": user_email,
                 "action": action_value,
@@ -1177,7 +1297,7 @@ async def log_audit(
     user_id: Optional[UUID],
     action: AuditAction,
     entity_type: Optional[str] = None,
-    entity_id: Optional[UUID] = None,
+    entity_id: Optional[Any] = None,
     details: Optional[Dict[str, Any]] = None,
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,

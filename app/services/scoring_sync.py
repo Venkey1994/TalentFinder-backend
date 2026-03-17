@@ -58,7 +58,7 @@ def score_resume_sync(
         )
         response_text = response.choices[0].message.content.strip()
         if tenant_id:
-            track_openai_chat_sync(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini", int((time.time() - _start) * 1000))
+            track_openai_chat_sync(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=str(resume.id))
 
         # Clean up response
         if response_text.startswith("```json"):
@@ -147,7 +147,7 @@ def score_resume_sync(
             weaknesses=score_data.get("gaps", score_data.get("weaknesses", [])),
             recommendation=recommendation,
             scoring_details=criteria_scores,  # Full 10-criteria breakdown
-            scoring_model="gpt-4o-mini-celery-10criteria",
+            scoring_model="gpt-4o-mini",
         )
 
         db.add(resume_score)

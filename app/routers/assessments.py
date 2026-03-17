@@ -160,6 +160,35 @@ async def validate_assessment_time(
 
 
 # ==========================================
+# HELPER FUNCTION: Build session fields for ASSESSMENT_ERROR audit
+# ==========================================
+
+def _build_error_session_fields(time_info: Optional[dict]) -> dict:
+    """
+    Parse time_info from validate_assessment_time and return session kwargs
+    for log_audit: session_start_time, session_end_time, interruption_time,
+    total_session_duration.
+    """
+    from datetime import datetime as _dt
+    interruption_now = tz_now()
+    session_start = None
+    session_duration = None
+    started_at_str = time_info.get("started_at") if time_info else None
+    if started_at_str:
+        try:
+            session_start = _dt.fromisoformat(started_at_str.replace("Z", "+00:00"))
+            session_duration = int((interruption_now - session_start).total_seconds())
+        except Exception:
+            pass
+    return {
+        "session_start_time": session_start,
+        "session_end_time": interruption_now,
+        "interruption_time": interruption_now,
+        "total_session_duration": session_duration,
+    }
+
+
+# ==========================================
 # HELPER FUNCTION: Calculate scores from questions
 # ==========================================
 
@@ -2687,7 +2716,7 @@ async def update_invitation_email(
                 "old_email": mask_email(old_email),
                 "new_email": mask_email(new_email),
                 "assessment_id": str(assessment_id),
-                "candidate_name": invitation.candidate_name,
+                "candidate_name": mask_candidate_name(invitation.candidate_name or ''),  # GDPR: Masked
                 "resend_success": success,
             },
             ip_address=get_client_ip(http_request),
@@ -4228,7 +4257,7 @@ async def start_candidate_assessment(
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
                 actor_role="system",
-                session_start_time=tz_now(),
+                session_start_time=progress.started_at or tz_now(),
             )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment start: {e}")
@@ -4274,8 +4303,7 @@ async def save_candidate_answer_draft(
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
                 actor_role="system",
-                session_end_time=tz_now(),
-                interruption_time=tz_now(),
+                **_build_error_session_fields(time_info),
                 error_origin="SYSTEM",
                 error_code="time_expired",
             )
@@ -4354,8 +4382,7 @@ async def submit_candidate_answer(
                 details={"status": "interrupted", "reason": "time_expired", "error": error_msg, "time_info": time_info},
                 auto_commit=True,
                 actor_role="system",
-                session_end_time=tz_now(),
-                interruption_time=tz_now(),
+                **_build_error_session_fields(time_info),
                 error_origin="SYSTEM",
                 error_code="time_expired",
             )
@@ -4574,6 +4601,9 @@ async def complete_candidate_assessment(
 
     # Log to tenant audit trail for assessment completion
     try:
+        _completion_time = tz_now()
+        _session_start = attempt.started_at
+        _session_duration = int((_completion_time - _session_start).total_seconds()) if _session_start else None
         await log_audit(
             db=db,
             tenant_id=assessment.tenant_id,
@@ -4594,7 +4624,7 @@ async def complete_candidate_assessment(
                 "technical_score": float(result.technical_score) if result.technical_score else None,
                 "coding_score": float(result.coding_score) if result.coding_score else None,
                 "passed": result.passed,
-                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                "end_time": result.completed_at.strftime('%Y-%m-%d %H:%M:%S UTC') if result.completed_at else _completion_time.strftime('%Y-%m-%d %H:%M:%S UTC'),
                 "answered_questions": answered_questions,
                 "total_questions": total_questions,
                 "units_consumed_actual": float(units_to_deduct),
@@ -4605,7 +4635,9 @@ async def complete_candidate_assessment(
             unit_type="AS",
             auto_commit=True,
             actor_role="system",
-            session_end_time=tz_now(),
+            session_start_time=_session_start,
+            session_end_time=_completion_time,
+            total_session_duration=_session_duration,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment completion: {e}")

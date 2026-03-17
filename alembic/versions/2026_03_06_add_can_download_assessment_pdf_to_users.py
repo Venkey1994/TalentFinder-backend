@@ -150,13 +150,10 @@ def upgrade() -> None:
         print(f"[MIGRATION] Processing schema: {schema}")
         savepoint = conn.begin_nested()
         try:
-            conn.execute(text("SAVEPOINT sp_dl_pdf_schema"))
             _process_schema(conn, schema)
             savepoint.commit()
-            conn.execute(text("RELEASE SAVEPOINT sp_dl_pdf_schema"))
             print(f"[MIGRATION] ✅ Done: {schema}")
         except Exception as e:
-            conn.execute(text("ROLLBACK TO SAVEPOINT sp_dl_pdf_schema"))
             savepoint.rollback()
             print(f"[MIGRATION] ⚠️  Error in schema {schema}: {e}")
 

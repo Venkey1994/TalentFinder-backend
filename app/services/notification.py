@@ -82,11 +82,11 @@ class NotificationService:
         result = await self.db.execute(
             text("""
                 INSERT INTO notifications (
-                    tenant_id, user_id, type, category, title, message,
+                    id, tenant_id, user_id, type, category, title, message,
                     action_label, action_url, entity_type, entity_id,
                     extra_data, expires_at
                 ) VALUES (
-                    :tenant_id, :user_id, :type, :category, :title, :message,
+                    gen_random_uuid(), :tenant_id, :user_id, :type, :category, :title, :message,
                     :action_label, :action_url, :entity_type, :entity_id,
                     :extra_data, :expires_at
                 )
@@ -131,10 +131,10 @@ class NotificationService:
             await self.db.execute(
                 text("""
                     INSERT INTO notifications (
-                        tenant_id, user_id, type, category, title, message,
+                        id, tenant_id, user_id, type, category, title, message,
                         action_label, action_url, entity_type, entity_id, extra_data
                     ) VALUES (
-                        :tenant_id, :user_id, :type, :category, :title, :message,
+                        gen_random_uuid(), :tenant_id, :user_id, :type, :category, :title, :message,
                         :action_label, :action_url, :entity_type, :entity_id, :extra_data
                     )
                 """),

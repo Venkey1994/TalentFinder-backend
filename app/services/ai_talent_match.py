@@ -192,6 +192,7 @@ class AITalentMatchService:
         self.openai_client = None
         self.openai_model = "gpt-4o-mini"  # For optional AI summary only
         self.tenant_id = None
+        self.resource_id = None
 
         if OPENAI_AVAILABLE and self.openai_api_key:
             try:
@@ -272,7 +273,7 @@ Only return the structured format above. No explanations."""
 
             result = response.choices[0].message.content
             if self.tenant_id:
-                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000))
+                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000), resource_id=self.resource_id)
             log_match(f"JD Boolean string generated: {result[:200]}...")
             return result
 
@@ -612,7 +613,7 @@ Include ALL candidates. Return valid JSON only."""
             )
             response_text = response.choices[0].message.content
             if self.tenant_id:
-                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000))
+                track_openai_chat_sync(self.tenant_id, AIModule.AI_TALENT_MATCH, response, self.openai_model, int((time.time() - _start) * 1000), resource_id=self.resource_id)
 
             print(f"[AI-MATCH DEBUG] Raw AI response: {response_text[:500]}...")
 

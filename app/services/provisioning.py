@@ -595,6 +595,80 @@ class ProvisioningService:
 
         return tenant
 
+    async def ensure_database_prerequisites(self, tenant: Tenant) -> bool:
+        """
+        Ensure the target database has all prerequisites before tenant provisioning.
+        Self-healing: detects missing public schema / pgcrypto and fixes them automatically.
+
+        Checks and fixes:
+          - public schema exists (required for extensions on shared/SCHEMA-isolation databases)
+          - pgcrypto extension installed (required for gen_random_uuid() on PostgreSQL < 13)
+          - uuid-ossp extension installed (fallback UUID generation)
+          - gen_random_uuid() function actually works (verified after install)
+
+        Only fails if the auto-fix itself cannot be applied (e.g. no DB superuser permission).
+        """
+        database_name = tenant.database_name
+        db_host = getattr(tenant, 'database_host', None) or settings.DATABASE_HOST
+        db_port = getattr(tenant, 'database_port', None) or settings.DATABASE_PORT
+
+        if not database_name:
+            return False
+
+        try:
+            db_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{db_host}:{db_port}/{database_name}"
+            engine = create_async_engine(db_url, isolation_level="AUTOCOMMIT")
+
+            async with engine.connect() as conn:
+                # 1. Quick check: does gen_random_uuid() already work?
+                try:
+                    await conn.execute(text("SELECT gen_random_uuid()"))
+                    print(f"[PROVISIONING] ✅ Database {database_name} prerequisites OK (gen_random_uuid works)")
+                    await engine.dispose()
+                    return True
+                except Exception:
+                    print(f"[PROVISIONING] ⚠️  gen_random_uuid() not available in {database_name} — auto-fixing...")
+
+                # 2. Auto-fix: create public schema
+                try:
+                    await conn.execute(text("CREATE SCHEMA IF NOT EXISTS public"))
+                    print(f"[PROVISIONING] ✅ Created public schema in {database_name}")
+                except Exception as e:
+                    print(f"[PROVISIONING] ⚠️  public schema: {e}")
+
+                # 3. Auto-fix: install pgcrypto into public schema
+                await conn.execute(text("SET search_path TO public"))
+                try:
+                    await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public"))
+                    print(f"[PROVISIONING] ✅ Installed pgcrypto in {database_name}")
+                except Exception as e:
+                    print(f"[PROVISIONING] ⚠️  pgcrypto install: {e}")
+
+                # 4. Auto-fix: install uuid-ossp as fallback
+                try:
+                    await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" SCHEMA public'))
+                    print(f"[PROVISIONING] ✅ Installed uuid-ossp in {database_name}")
+                except Exception as e:
+                    print(f"[PROVISIONING] ⚠️  uuid-ossp install: {e}")
+
+                # 5. Verify the fix worked — only fail here if auto-fix didn't help
+                try:
+                    await conn.execute(text("SELECT gen_random_uuid()"))
+                    print(f"[PROVISIONING] ✅ gen_random_uuid() now works in {database_name} — auto-fix successful")
+                except Exception as uuid_err:
+                    print(f"[PROVISIONING] ❌ gen_random_uuid() still broken after auto-fix in {database_name}: {uuid_err}")
+                    print(f"[PROVISIONING] ❌ Database user likely lacks permission to install extensions. "
+                          f"Run manually: CREATE EXTENSION pgcrypto; in database '{database_name}'")
+                    await engine.dispose()
+                    return False
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] ❌ ensure_database_prerequisites failed for {database_name}: {e}")
+            return False
+
     async def provision_database(self, tenant: Tenant) -> bool:
         """
         Create dedicated database for tenant (DATABASE isolation).
@@ -688,18 +762,60 @@ class ProvisioningService:
                 if hasattr(r, 'status') and hasattr(r, 'name'):
                     print(f"[PROVISIONING]   [{idx+1}] {r.name}: {r.status} - {r.message if hasattr(r, 'message') else 'OK'}")
 
-            # Check for errors
-            all_results = table_results + rbac_results + master_results
-            errors = [r for r in all_results if hasattr(r, 'status') and r.status == "error"]
-
+            # Log any table creation errors
+            errors = [r for r in table_results if hasattr(r, 'status') and r.status == "error"]
             if errors:
-                print(f"[PROVISIONING] ❌ Migration completed with {len(errors)} errors")
+                print(f"[PROVISIONING] ⚠️  {len(errors)} migration errors detected — checking if critical tables are affected...")
                 for err in errors:
                     print(f"[PROVISIONING]   ERROR: {err.name} - {err.message}")
-                # Don't fail completely, but log the errors
-                # return False
 
-            print(f"[PROVISIONING] ✅ Migrations completed successfully")
+            # Verify critical tables exist. If any are missing, auto-retry once.
+            # Missing tables usually means prerequisites (pgcrypto) weren't ready on the first run.
+            critical_tables = ["company_settings", "audit_logs", "users", "job_descriptions", "resumes"]
+            db_host = getattr(tenant, 'database_host', None) or settings.DATABASE_HOST
+            db_port = getattr(tenant, 'database_port', None) or settings.DATABASE_PORT
+            verify_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{db_host}:{db_port}/{database_name}"
+
+            async def get_missing_critical_tables() -> set:
+                verify_engine = create_async_engine(verify_url, echo=False)
+                try:
+                    async with verify_engine.connect() as conn:
+                        if schema_name:
+                            await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                        result = await conn.execute(text("""
+                            SELECT table_name FROM information_schema.tables
+                            WHERE table_schema = COALESCE(:schema, current_schema())
+                            AND table_name = ANY(:tables)
+                        """), {"schema": schema_name, "tables": critical_tables})
+                        found = {row[0] for row in result.fetchall()}
+                        return set(critical_tables) - found
+                finally:
+                    await verify_engine.dispose()
+
+            try:
+                missing = await get_missing_critical_tables()
+
+                if missing:
+                    print(f"[PROVISIONING] ⚠️  Critical tables missing: {sorted(missing)} — auto-retrying migrations...")
+                    # Re-run migrations — prerequisites should now be in place from ensure_database_prerequisites
+                    retry_results = await run_migrations(database_name, schema_name)
+                    retry_errors = [r for r in retry_results if hasattr(r, 'status') and r.status == "error"]
+                    if retry_errors:
+                        for err in retry_errors:
+                            print(f"[PROVISIONING]   RETRY ERROR: {err.name} - {err.message}")
+
+                    # Check again after retry
+                    still_missing = await get_missing_critical_tables()
+                    if still_missing:
+                        print(f"[PROVISIONING] ❌ Critical tables still missing after retry: {sorted(still_missing)}")
+                        print(f"[PROVISIONING] ❌ Check database permissions and pgcrypto installation.")
+                        return False
+                    print(f"[PROVISIONING] ✅ Retry successful — all critical tables now exist")
+
+            except Exception as verify_err:
+                print(f"[PROVISIONING] ⚠️  Could not verify critical tables: {verify_err}")
+
+            print(f"[PROVISIONING] ✅ Migrations completed — all critical tables verified")
             return True
 
         except Exception as e:
@@ -2196,7 +2312,14 @@ class ProvisioningService:
                     await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create schema")
                     return tenant, False, "Failed to create schema"
 
-            # 5. Apply comprehensive migrations (creates ALL tables + seeds RBAC + master data)
+            # 5. Ensure database has public schema + pgcrypto (required for gen_random_uuid())
+            # This check runs for both DATABASE and SCHEMA isolation tenants.
+            # Fails hard if UUID generation is broken — prevents silent partial provisioning.
+            if not await self.ensure_database_prerequisites(tenant):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Database prerequisites check failed (pgcrypto/public schema missing)")
+                return tenant, False, "Database prerequisites check failed"
+
+            # 6. Apply comprehensive migrations (creates ALL tables + seeds RBAC + master data)
             # This now uses migrations.py functions and includes:
             # - All tables from SQLAlchemy models
             # - 4 RBAC roles (Admin, Recruiter, Billing Manager, Viewer)

@@ -9,7 +9,7 @@ from datetime import datetime
 from app.utils.tz import tz_now
 import uuid
 
-from app.database import Base
+from app.database import TenantBase as Base
 
 
 class AITalentMatchSession(Base):

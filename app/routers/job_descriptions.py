@@ -885,7 +885,7 @@ async def reformat_jd_with_parameters(
     safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
-    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id))
+    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id), jd_id=str(jd_id))
 
     safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
     safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")
@@ -1273,6 +1273,11 @@ async def delete_job_description(
     3. ALLOWED: If no assessments - deletes successfully
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # Fetch JD title before deletion for audit metadata
+    _jd_for_audit = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    _jd_title = _jd_for_audit.title if _jd_for_audit and hasattr(_jd_for_audit, "title") else None
+
     result = await jd_service.delete_jd(jd_id, current_user.tenant_id)
 
     if not result["success"]:
@@ -1306,7 +1311,7 @@ async def delete_job_description(
             action=AuditAction.JD_DELETE,
             entity_type="job_description",
             entity_id=jd_id,
-            details={},
+            details={"jd_id": str(jd_id), "title": _jd_title},
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,

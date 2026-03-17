@@ -100,7 +100,7 @@ async def fetch_users_by_ids(db: AsyncSession, user_ids: List[UUID]) -> Dict[UUI
     params = {f'uid_{i}': str(uid) for i, uid in enumerate(user_ids)}
 
     query = text(f"""
-        SELECT id, email, full_name, role, phone, avatar_url, is_active,
+        SELECT id, email, name, role, phone, avatar_url, is_active,
                last_login, permissions, created_at, updated_at
         FROM users
         WHERE id IN ({placeholders})
@@ -114,7 +114,7 @@ async def fetch_users_by_ids(db: AsyncSession, user_ids: List[UUID]) -> Dict[UUI
         users_dict[row.id] = {
             'id': row.id,
             'email': row.email,
-            'name': row.full_name,
+            'name': row.name,
             'role': row.role,
             'phone': row.phone,
             'avatar_url': row.avatar_url,
@@ -481,8 +481,8 @@ async def create_team(
         # Create team
         result = await db.execute(
             text("""
-                INSERT INTO teams (tenant_id, name, description, team_lead_id, created_by, is_active, created_at, updated_at)
-                VALUES (:tenant_id, :name, :description, :team_lead_id, :created_by, true, NOW(), NOW())
+                INSERT INTO teams (id, tenant_id, name, description, team_lead_id, created_by, is_active, created_at, updated_at)
+                VALUES (gen_random_uuid(), :tenant_id, :name, :description, :team_lead_id, :created_by, true, NOW(), NOW())
                 RETURNING id, tenant_id, name, description, team_lead_id, is_active, created_by, created_at, updated_at
             """),
             {

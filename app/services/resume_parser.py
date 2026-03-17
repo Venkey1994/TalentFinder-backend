@@ -450,6 +450,7 @@ class ResumeParserService:
             self.client = None
             self.sync_client = None
         self.tenant_id = None
+        self.resource_id = None
 
     def extract_text_from_pdf(self, file_content: bytes) -> str:
         """
@@ -1642,7 +1643,7 @@ CRITICAL RULES:
             )
             if self.tenant_id:
                 import asyncio
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             content = response.choices[0].message.content
             data = json.loads(content)
@@ -2063,7 +2064,7 @@ CRITICAL RULES:
                 temperature=0.1
             )
             if self.tenant_id:
-                track_openai_chat_sync(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000))
+                track_openai_chat_sync(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id)
 
             content = response.choices[0].message.content
             data = json.loads(content)
@@ -2183,7 +2184,7 @@ CRITICAL RULES:
             )
             if self.tenant_id:
                 import asyncio
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_PARSING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             data = json.loads(response.choices[0].message.content)
             return {

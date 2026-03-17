@@ -23,6 +23,7 @@ from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_candidate_name
 from app.tenant_db import TenantDatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -336,7 +337,7 @@ async def start_interview(token: str):
                 entity_type="ai_interview_session", entity_id=result.id,
                 details={
                     "status": "completed",
-                    "candidate_name": result.candidate_name,
+                    "candidate_name": mask_candidate_name(result.candidate_name or ''),  # GDPR: Masked
                     "position": result.position,
                     "interview_type": str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
                 },
