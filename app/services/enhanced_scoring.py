@@ -51,6 +51,7 @@ class EnhancedScoringService:
         self.db = db
         self.client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         self.tenant_id = None
+        self.resource_id = None
 
     async def score_resume_detailed(
         self,
@@ -64,6 +65,7 @@ class EnhancedScoringService:
         Creates detailed scoring breakdown in resume_score_details table.
         """
         self.tenant_id = tenant_id
+        self.resource_id = str(resume_id)
 
         # Get JD and Resume
         jd = await self._get_jd(jd_id)
@@ -275,7 +277,7 @@ Return ONLY a JSON object with this exact structure:
                 max_tokens=700  # Increased from 500 for detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -288,7 +290,7 @@ Return ONLY a JSON object with this exact structure:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             print(f"Error in evaluate_job_title: {e}")
             return {
                 "name": "Job Title Match",
@@ -379,7 +381,7 @@ Return JSON:
                 max_tokens=700  # Increased from 500 for detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -392,7 +394,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             print(f"Error in evaluate_experience_level: {e}")
             return {
                 "name": "Experience Level",
@@ -461,7 +463,7 @@ Return JSON:
                 max_tokens=700  # Increased from 300 for detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -474,7 +476,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Industry Alignment",
                 "type": "preferred",
@@ -570,7 +572,7 @@ Return JSON with skill-by-skill breakdown:
                 max_tokens=800
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -583,7 +585,7 @@ Return JSON with skill-by-skill breakdown:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             print(f"Error in evaluate_must_have_skills: {e}")
             return {
                 "name": "Must Have Skills",
@@ -656,7 +658,7 @@ Return JSON:
                 max_tokens=700
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -669,7 +671,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Must Have Requirements",
                 "type": "essential",
@@ -729,7 +731,7 @@ Return JSON:
                 max_tokens=2200  # Increased from 400 for detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -742,7 +744,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Education Match",
                 "type": "essential",
@@ -851,7 +853,7 @@ Return JSON:
                 max_tokens=600  # Increased from 400 to allow more detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -864,7 +866,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Career Stability",
                 "type": "essential",
@@ -934,7 +936,7 @@ Return JSON with skill breakdown:
                 max_tokens=700  # Increased from 500 for detailed reasoning
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -947,7 +949,7 @@ Return JSON with skill breakdown:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Nice To Have Skills",
                 "type": "preferred",
@@ -1000,7 +1002,7 @@ Return JSON:
                 max_tokens=600
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             result = json.loads(response.choices[0].message.content)
 
@@ -1015,7 +1017,7 @@ Return JSON:
             }
         except Exception as e:
             if self.tenant_id:
-                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini"))
+                asyncio.create_task(track_error(self.tenant_id, AIModule.RESUME_SCORING, "gpt-4o-mini", resource_id=self.resource_id))
             return {
                 "name": "Strength & Weakness Analysis",
                 "type": "analysis",

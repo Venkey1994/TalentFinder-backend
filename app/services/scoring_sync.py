@@ -58,7 +58,7 @@ def score_resume_sync(
         )
         response_text = response.choices[0].message.content.strip()
         if tenant_id:
-            track_openai_chat_sync(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini", int((time.time() - _start) * 1000))
+            track_openai_chat_sync(tenant_id, AIModule.RESUME_SCORING, response, settings.LLM_MODEL if hasattr(settings, 'LLM_MODEL') else "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=str(resume.id))
 
         # Clean up response
         if response_text.startswith("```json"):

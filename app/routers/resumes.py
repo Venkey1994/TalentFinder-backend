@@ -952,6 +952,7 @@ async def upload_single_resume(
         print(f"[RESUME-VALIDATION] Starting for file: {file.filename}")
         parser = get_resume_parser()
         parser.tenant_id = str(current_user.tenant_id)
+        parser.resource_id = None  # no resume ID at validation stage
         parsed_data = await parser.parse_resume(file_content, file.filename)
 
         # ==========================================

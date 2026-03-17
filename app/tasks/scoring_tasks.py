@@ -238,8 +238,9 @@ def score_resume_task(
         ind_mandatory = getattr(jd, 'industry_mandatory', False) or False
         loc_mandatory = getattr(jd, 'location_mandatory', False) or False
 
-        # Pass tenant_id for AI usage tracking
+        # Pass tenant_id and resume resource_id for AI usage tracking
         odoo_scoring_service.tenant_id = tenant_id
+        odoo_scoring_service.resource_id = str(resume_id)
 
         # Run async odoo scoring in sync Celery context using asyncio.run()
         odoo_score_data = asyncio.run(odoo_scoring_service.score_resume_odoo_style(

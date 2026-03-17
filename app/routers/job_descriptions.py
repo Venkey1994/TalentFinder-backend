@@ -885,7 +885,7 @@ async def reformat_jd_with_parameters(
     safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
-    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id))
+    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id), jd_id=str(jd_id))
 
     safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
     safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")

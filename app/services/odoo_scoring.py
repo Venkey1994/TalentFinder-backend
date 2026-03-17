@@ -31,6 +31,7 @@ class OdooScoringService:
         self.model = "gpt-4o-mini"  # Same as Odoo
         self.client = None
         self.tenant_id = None
+        self.resource_id = None
         if OPENAI_AVAILABLE and settings.OPENAI_API_KEY:
             self.client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
 
@@ -650,7 +651,7 @@ Note: If a candidate does not meet the 'Essential' criteria that means if Essent
                 presence_penalty=0,
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] Match Status AI Response: {data[:300]}...")
@@ -1378,7 +1379,7 @@ Resume:
                 presence_penalty=0,
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] {criterion_name} raw response: {data[:500]}...")
@@ -1607,7 +1608,7 @@ Please generate a detailed AI Summary, Key Strengths, and Gaps/Development Areas
                 top_p=1,
             )
             if self.tenant_id:
-                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000)))
+                asyncio.create_task(track_openai_chat(self.tenant_id, AIModule.RESUME_SCORING, response, self.model, int((time.time() - _start) * 1000), resource_id=self.resource_id))
 
             data = response.choices[0].message.content
             print(f"[ODOO-SCORING] AI Insights raw response: {data[:500]}...")
