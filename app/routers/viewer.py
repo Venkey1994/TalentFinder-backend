@@ -110,7 +110,7 @@ async def log_viewer_access(
             user_id=user_id,
             action=audit_action,
             entity_type=resource_type,
-            entity_id=resource_id,
+            entity_id=str(resource_id) if resource_id else None,
             details={
                 "resource_type": resource_type,
                 "action": action,

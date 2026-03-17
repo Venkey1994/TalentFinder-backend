@@ -11,7 +11,7 @@ from app.utils.tz import tz_now
 import uuid
 import enum
 
-from app.database import Base
+from app.database import TenantBase as Base
 
 
 class InternalTicketCategory(str, enum.Enum):
