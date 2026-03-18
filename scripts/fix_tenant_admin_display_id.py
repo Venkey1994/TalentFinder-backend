@@ -21,7 +21,7 @@ DATABASE_PASSWORD = os.getenv('DATABASE_PASSWORD', 'test1234')
 LANDLORD_DB = os.getenv('DATABASE_NAME', 'talentflow_landlord_stg')
 
 
-async def fix_tenant_admin_display_id(tenant_name: str, database_name: str, schema_name: str) -> bool:
+async def fix_tenant_admin_display_id(tenant_name: str, database_name: str, schema_name: str, tenant_id: str) -> bool:
     try:
         conn = await asyncpg.connect(
             host=DATABASE_HOST,
@@ -83,10 +83,32 @@ async def fix_tenant_admin_display_id(tenant_name: str, database_name: str, sche
                 """, next_id, row['id'])
                 print(f'  [{tenant_name}] FIXED — {row["email"]} assigned {next_id} (US-001 was taken)')
             else:
+                next_id = 'US-001'
                 await conn.execute("""
                     UPDATE users SET user_display_id = 'US-001' WHERE id = $1
                 """, row['id'])
                 print(f'  [{tenant_name}] FIXED — {row["email"]} assigned US-001')
+
+            # Sync entity_display_id_sequences so the next user gets US-002 (not another US-001)
+            assigned_seq = int(next_id.split('-')[1])
+            try:
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS entity_display_id_sequences (
+                        tenant_id UUID        NOT NULL,
+                        prefix    VARCHAR(20) NOT NULL,
+                        last_seq  INTEGER     NOT NULL DEFAULT 1,
+                        PRIMARY KEY (tenant_id, prefix)
+                    )
+                """)
+                await conn.execute("""
+                    INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                    VALUES ($1::uuid, 'US', $2)
+                    ON CONFLICT (tenant_id, prefix) DO UPDATE
+                        SET last_seq = GREATEST(entity_display_id_sequences.last_seq, $2)
+                """, tenant_id, assigned_seq)
+                print(f'  [{tenant_name}] SYNCED — entity_display_id_sequences.last_seq set to {assigned_seq}')
+            except Exception as seq_err:
+                print(f'  [{tenant_name}] WARNING — could not sync sequences table: {seq_err}')
 
         await conn.close()
         return True
@@ -138,6 +160,7 @@ async def main():
             tenant['name'],
             tenant['database_name'],
             tenant['schema_name'],
+            str(tenant['id']),
         )
         if success:
             success_count += 1

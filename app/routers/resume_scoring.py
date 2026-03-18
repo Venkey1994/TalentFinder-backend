@@ -1309,7 +1309,23 @@ async def bulk_score_resumes(
         from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
         _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
 
+        # Deduct only for resumes that were actually scored (status == "completed").
+        # The DB query inside bulk_score() filters out archived/inactive resumes, so
+        # result["items"] may be a subset of request.resume_ids. Iterating request.resume_ids
+        # instead would cause over-deduction (archived resumes) or miss the TOCTOU window
+        # where the Admin API rejects mid-batch due to quota exhaustion from a concurrent request.
+        actually_scored_ids = {
+            item["resume_id"]
+            for item in result.get("items", [])
+            if item.get("status") == "completed"
+        }
+        print(f"[USAGE-SCORING] Requested={len(request.resume_ids)}, actually_scored={len(actually_scored_ids)}")
+
         for resume_id in request.resume_ids:
+            if str(resume_id) not in actually_scored_ids:
+                print(f"[USAGE-SCORING] Skipping deduction for {resume_id} — not scored (archived/inactive/failed)")
+                continue
+
             # Track locally
             await track_resume_scoring(
                 db=db,
@@ -1332,7 +1348,6 @@ async def bulk_score_resumes(
                         "jd_id": str(request.jd_id),
                     }
                 )
-                print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
                 if ext_result.get("recorded", False):
                     total_units_consumed += 1
 
@@ -1359,8 +1374,12 @@ async def bulk_score_resumes(
                         await main_db.commit()
                     except Exception as log_err:
                         print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
+                else:
+                    print(f"[USAGE-SCORING] WARNING: Admin API did not record deduction for resume {resume_id} "
+                          f"(recorded=False, error={ext_result.get('error')}). Resume was scored but unit not deducted.")
             except Exception as e:
-                print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+                print(f"[USAGE-SCORING] ERROR: Failed to track to Admin API for resume {resume_id}: {e}. "
+                      f"Resume was scored but unit not deducted.")
 
         # AL09: Batch-level audit entry for bulk scoring
         # PII compliance: only IDs and counts are stored — no candidate names, emails, or phone numbers
@@ -2990,18 +3009,25 @@ async def start_bulk_scoring_async(
     await db.flush()
     await db.commit()
 
-    # Now dispatch Celery tasks after commit (data is visible to workers)
-    for item in batch_items:
-        task = score_resume_task.delay(
-            batch_id=str(batch.id),
-            batch_item_id=str(item.id),
-            resume_id=str(item.resume_id),
-            jd_id=str(request.jd_id),
-            tenant_id=str(current_user.tenant_id),
-            user_id=str(current_user.id),
-            database_name=database_name,
-            schema_name=schema_name,
-            actor_role=current_user.role,
+    # Now dispatch Celery tasks after commit (data is visible to workers).
+    # Stagger task dispatch by 1 second each (countdown=i) to prevent concurrent
+    # Celery workers from hitting the control plane's usage tracking endpoint
+    # simultaneously, which causes a non-atomic read-modify-write race condition
+    # that drops unit increments (e.g. 9 scored but only 8 rs_used recorded).
+    for i, item in enumerate(batch_items):
+        task = score_resume_task.apply_async(
+            kwargs=dict(
+                batch_id=str(batch.id),
+                batch_item_id=str(item.id),
+                resume_id=str(item.resume_id),
+                jd_id=str(request.jd_id),
+                tenant_id=str(current_user.tenant_id),
+                user_id=str(current_user.id),
+                database_name=database_name,
+                schema_name=schema_name,
+                actor_role=current_user.role,
+            ),
+            countdown=i,  # 0s, 1s, 2s, ... stagger to avoid concurrent usage tracking
         )
         # Update celery_task_id (optional, for tracking)
         try:

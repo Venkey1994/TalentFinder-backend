@@ -618,17 +618,14 @@ async def get_quota_status(
                             current_user.isolation_type or "DATABASE",
                         ) as tenant_db:
                             # First, ensure addon columns exist (for existing databases)
-                            # PostgreSQL requires separate ALTER TABLE statements for each column
-                            try:
-                                for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
-                                    try:
-                                        await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
-                                    except Exception:
-                                        pass  # Column may already exist
-                                await tenant_db.commit()
-                            except Exception as alter_err:
-                                print(f"[USAGE] Addon columns check: {alter_err}")
-                                await tenant_db.rollback()
+                            # PostgreSQL requires separate ALTER TABLE statements for each column.
+                            # Do NOT commit here — committing releases the connection to the pool and
+                            # loses the tenant search_path. All DDL and queries run in one transaction.
+                            for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
+                                try:
+                                    await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
+                                except Exception:
+                                    pass  # Column may already exist
 
                             # Query plan dates and trial dates from company_settings for billing period display
                             cs_row = None
@@ -693,7 +690,6 @@ async def get_quota_status(
                                         print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}, total_remaining={ru_quota['total_remaining']}")
                             except Exception as ru_err:
                                 print(f"[USAGE] RU count override failed: {ru_err}")
-                                await tenant_db.rollback()
 
                             # Override max_seats "used" with actual active user count
                             try:
@@ -733,6 +729,12 @@ async def get_quota_status(
                                         print(f"[USAGE] max_seats override: used={actual_user_count}, limit={limit_val}, addon_remaining={addon_remaining}, total_remaining={seats_quota['total_remaining']}")
                             except Exception as seats_err:
                                 print(f"[USAGE] max_seats count override failed: {seats_err}")
+
+                            # Commit the ALTER TABLE DDL (addon columns) now that all reads are done
+                            try:
+                                await tenant_db.commit()
+                            except Exception:
+                                await tenant_db.rollback()
 
                     except Exception as local_err:
                         import traceback

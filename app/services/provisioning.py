@@ -2039,11 +2039,18 @@ class ProvisioningService:
                     ON CONFLICT (role_id, permission_id) DO NOTHING
                 """))
 
-                # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB permissions
+                # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB, Scoring, AI Match permissions
                 await conn.execute(text("""
                     INSERT INTO role_permissions (role_id, permission_id)
                     SELECT r.id, p.id FROM roles r, permissions p
-                    WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+                    WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match')
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+                # Recruiter gets users:read so they can view the user list (e.g. for assignment/team visibility)
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p
+                    WHERE r.code = 'recruiter' AND p.module = 'users' AND p.action = 'read'
                     ON CONFLICT (role_id, permission_id) DO NOTHING
                 """))
 
@@ -2114,16 +2121,44 @@ class ProvisioningService:
                     await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
 
+                # Generate US-001 for tenant_admin and seed the sequence counter so
+                # the next user created via the API gets US-002 (not another US-001).
+                try:
+                    await conn.execute(text("""
+                        CREATE TABLE IF NOT EXISTS entity_display_id_sequences (
+                            tenant_id UUID        NOT NULL,
+                            prefix    VARCHAR(20) NOT NULL,
+                            last_seq  INTEGER     NOT NULL DEFAULT 1,
+                            PRIMARY KEY (tenant_id, prefix)
+                        )
+                    """))
+                    seq_result = await conn.execute(
+                        text("""
+                            INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                            VALUES (CAST(:tenant_id AS uuid), 'US', 1)
+                            ON CONFLICT (tenant_id, prefix) DO UPDATE
+                                SET last_seq = entity_display_id_sequences.last_seq + 1
+                            RETURNING last_seq
+                        """),
+                        {"tenant_id": str(tenant.id)},
+                    )
+                    seq_row = seq_result.fetchone()
+                    admin_display_id = f"US-{seq_row[0]:03d}"
+                except Exception as _seq_err:
+                    print(f"[PROVISIONING] Warning: could not generate display_id for admin: {_seq_err}")
+                    admin_display_id = None
+
                 # CRITICAL: Use tenant.id as user ID so:
                 # 1. Token will have user_id == tenant_id
                 # 2. get_current_user recognizes tenant admin without DB lookup
                 # 3. FK constraint on created_by is satisfied (this user ID exists in users table)
                 await conn.execute(
                     text("""
-                        INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, tenant_id)
-                        VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, :tenant_id)
+                        INSERT INTO users (id, user_display_id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, tenant_id)
+                        VALUES (:id, :user_display_id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, :tenant_id)
                         ON CONFLICT (email) DO UPDATE SET
                             id = EXCLUDED.id,
+                            user_display_id = COALESCE(users.user_display_id, EXCLUDED.user_display_id),
                             password = EXCLUDED.password,
                             password_hash = EXCLUDED.password_hash,
                             full_name = EXCLUDED.full_name,
@@ -2132,6 +2167,7 @@ class ProvisioningService:
                     """),
                     {
                         "id": tenant.id,  # Use tenant.id as admin user ID
+                        "user_display_id": admin_display_id,
                         "email": tenant.admin_email,
                         "password": password_hash,  # Store hash in both columns
                         "password_hash": password_hash,  # Bcrypt hash
@@ -2141,7 +2177,7 @@ class ProvisioningService:
                         "tenant_id": tenant.id,
                     }
                 )
-                print(f"[PROVISIONING] Created admin user with ID={tenant.id}: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
+                print(f"[PROVISIONING] Created admin user with ID={tenant.id} display_id={admin_display_id}: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
 
             await engine.dispose()
             return True

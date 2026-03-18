@@ -233,6 +233,7 @@ class UsageTransparencyResponse(BaseModel):
 async def get_unit_pool_status(
     request: Request,
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -280,14 +281,14 @@ async def get_unit_pool_status(
 
     # UN06 AC6: Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
         data_scope="pool_status",
         endpoint="/status",
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return {
         "tenant_id": tenant_id,
@@ -330,6 +331,7 @@ async def get_consumption_history(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -399,7 +401,7 @@ async def get_consumption_history(
 
     # UN06 AC6: Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -412,7 +414,7 @@ async def get_consumption_history(
             "end_date": end_date.isoformat() if end_date else None,
         },
     )
-    await db.commit()
+    await tenant_db.commit()
 
     # If unit_consumption_logs has no data, fall back to audit_logs in tenant schema
     # This handles the case where TenantUnitPool was never allocated (common for trials/new tenants)
@@ -544,6 +546,7 @@ async def get_usage_summary(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -610,7 +613,7 @@ async def get_usage_summary(
 
     # UN06 AC6: Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -618,7 +621,7 @@ async def get_usage_summary(
         endpoint="/usage-summary",
         filters_applied={"days": days},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return filtered_summary
 
@@ -635,6 +638,7 @@ async def get_usage_transparency(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -723,7 +727,7 @@ async def get_usage_transparency(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -738,7 +742,7 @@ async def get_usage_transparency(
             "deduction_category": deduction_category,
         },
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return UsageTransparencyResponse(
         items=data["items"],
@@ -754,6 +758,7 @@ async def get_usage_transparency_summary(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -813,7 +818,7 @@ async def get_usage_transparency_summary(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -821,7 +826,7 @@ async def get_usage_transparency_summary(
         endpoint="/usage-transparency/summary",
         filters_applied={"days": days},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return {
         "tenant_id": tenant_id,
@@ -850,6 +855,7 @@ async def export_consumption_history(
     start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -912,7 +918,7 @@ async def export_consumption_history(
 
     # Audit log the export
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -928,7 +934,7 @@ async def export_consumption_history(
             "record_count": len(history),
         },
     )
-    await db.commit()
+    await tenant_db.commit()
 
     if format.lower() == "csv":
         # Generate CSV
@@ -1052,6 +1058,7 @@ async def export_usage_summary(
     format: str = Query("csv", description="Export format: csv or excel"),
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -1103,7 +1110,7 @@ async def export_usage_summary(
 
     # Audit log the export
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -1111,7 +1118,7 @@ async def export_usage_summary(
         endpoint="/export/usage-summary",
         filters_applied={"format": format, "days": days},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     if format.lower() == "csv":
         output = StringIO()
@@ -2338,7 +2345,7 @@ async def get_team_usage_summary(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -2346,7 +2353,7 @@ async def get_team_usage_summary(
         endpoint=f"/teams/{team_id}/usage",
         filters_applied={"days": days, "team_id": team_id},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return summary
 
@@ -2412,7 +2419,7 @@ async def get_all_teams_usage_summary(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -2420,7 +2427,7 @@ async def get_all_teams_usage_summary(
         endpoint="/teams/usage",
         filters_applied={"days": days},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return {
         "tenant_id": tenant_id,
@@ -2522,7 +2529,7 @@ async def get_my_teams_usage_summary(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -2530,7 +2537,7 @@ async def get_my_teams_usage_summary(
         endpoint="/my-teams/usage",
         filters_applied={"days": days},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return {
         "tenant_id": tenant_id,
@@ -2753,7 +2760,7 @@ async def get_team_members_usage(
 
     # Audit log
     await log_data_access(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -2761,7 +2768,7 @@ async def get_team_members_usage(
         endpoint=f"/teams/{team_id}/members/usage",
         filters_applied={"days": days, "team_id": team_id},
     )
-    await db.commit()
+    await tenant_db.commit()
 
     return {
         "team_id": team_id,

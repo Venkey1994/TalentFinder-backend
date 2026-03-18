@@ -707,7 +707,7 @@ class AuditService:
                 :error_origin,
                 :error_code,
                 :refund_flag,
-                CURRENT_TIMESTAMP
+                :created_at
             )
         """)
         sql_params = {
@@ -732,6 +732,7 @@ class AuditService:
             "error_origin": error_origin or "NONE",
             "error_code": error_code,
             "refund_flag": refund_flag or "NO",
+            "created_at": tz_now(),
         }
 
         max_retries = 3

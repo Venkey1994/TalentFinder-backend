@@ -1,0 +1,105 @@
+2026-03-18 16:24:05 | ========== STAGE 1: BI-ENCODER RETRIEVAL ==========
+2026-03-18 16:24:05 | Search text length: 4259 chars
+2026-03-18 16:24:05 | Search text preview: Job Title: senior Python Developer (15+ years experience)**: | Description: Here’s a **comprehensive Job Description (JD)** for a **Senior Python Developer (15+ years experience)**:  ---  ## **Job Title:** Senior Python Developer (15+ Years Experience)  ### **Location:** [Specify Location / Remote /...
+2026-03-18 16:24:11 | Generated embedding with 384 dimensions using bge-small-en-v1.5 (centralized service)
+2026-03-18 16:24:11 | JD Embedding GENERATED and STORED for future reuse (model: bge-small-en-v1.5 v1.5)
+2026-03-18 16:24:11 | JD Embedding generated: 384 dimensions | Sample: [-0.10643456876277924, -0.011451776139438152, -0.026437506079673767]
+2026-03-18 16:24:11 | Enforcing minimum threshold: 0.5 -> 0.68
+2026-03-18 16:24:11 | ================================================================================
+2026-03-18 16:24:11 | STAGE 1: BI-ENCODER RETRIEVAL | Threshold: 0.68 | Top K: 10000
+2026-03-18 16:24:11 | Query embedding: 384 dimensions | Sample: [-0.10643456876277924, -0.011451776139438152, -0.026437506079673767]
+2026-03-18 16:24:11 | Total resumes for tenant: 0
+2026-03-18 16:24:11 | Latest version resumes with embeddings: 0
+2026-03-18 16:24:11 | Resume statuses: {}
+2026-03-18 16:24:11 | --------------------------------------------------------------------------------
+2026-03-18 16:24:11 | Scanning 0 resumes with embeddings...
+2026-03-18 16:24:11 | 
+2026-03-18 16:24:11 | EMBEDDING SEARCH: Comparing JD embedding vs Resume embeddings using Cosine Similarity
+2026-03-18 16:24:11 | Formula: similarity = dot(JD, Resume) / (||JD|| × ||Resume||)
+2026-03-18 16:24:11 |   - dot(JD, Resume) = sum of (JD[i] × Resume[i]) for all 384 dimensions
+2026-03-18 16:24:11 |   - ||JD|| = magnitude of JD vector = sqrt(sum of JD[i]²)
+2026-03-18 16:24:11 |   - ||Resume|| = magnitude of Resume vector = sqrt(sum of Resume[i]²)
+2026-03-18 16:24:11 |   - Result: 0 to 1 (0 = no match, 1 = perfect match)
+2026-03-18 16:24:11 |   - Threshold: 0.68 (only return if similarity >= 0.68)
+2026-03-18 16:24:11 | 
+2026-03-18 16:24:11 | NAME                      | TITLE                     | SKILLS                         | SIMILARITY | MATCH
+2026-03-18 16:24:11 | ------------------------------------------------------------------------------------------------------------------------
+2026-03-18 16:24:11 | ------------------------------------------------------------------------------------------------------------------------
+2026-03-18 16:24:11 | STAGE 1 SUMMARY: 0 scanned → 0 matched (>= 0.68) → 0 returned
+2026-03-18 16:24:11 | ================================================================================
+2026-03-18 16:24:11 | Stage 1 complete: 0 candidates retrieved
+2026-03-18 16:24:17 | get_session_results: 0 results for session 7a495d64-d83e-415e-b316-0a6beb800ca5
+2026-03-18 16:31:01 | get_session_results: 0 results for session 7a495d64-d83e-415e-b316-0a6beb800ca5
+2026-03-18 16:31:36 | get_session_results: 0 results for session 7a495d64-d83e-415e-b316-0a6beb800ca5
+2026-03-18 16:39:42 | get_session_results: 0 results for session 7a495d64-d83e-415e-b316-0a6beb800ca5
+2026-03-18 16:56:15 | ========== STAGE 1: BI-ENCODER RETRIEVAL ==========
+2026-03-18 16:56:15 | Search text length: 4259 chars
+2026-03-18 16:56:15 | Search text preview: Job Title: senior Python Developer (15+ years experience)**: | Description: Here’s a **comprehensive Job Description (JD)** for a **Senior Python Developer (15+ years experience)**:  ---  ## **Job Title:** Senior Python Developer (15+ Years Experience)  ### **Location:** [Specify Location / Remote /...
+2026-03-18 16:56:15 | JD Embedding REUSED: existing embedding found with matching hash
+2026-03-18 16:56:15 |   - Model: bge-small-en-v1.5
+2026-03-18 16:56:15 |   - Created: 2026-03-18 16:24:11.505609
+2026-03-18 16:56:15 | JD Embedding reused: 384 dimensions | Sample: [-0.10643456876277924, -0.011451776139438152, -0.026437506079673767]
+2026-03-18 16:56:15 | Enforcing minimum threshold: 0.5 -> 0.68
+2026-03-18 16:56:15 | ================================================================================
+2026-03-18 16:56:15 | STAGE 1: BI-ENCODER RETRIEVAL | Threshold: 0.68 | Top K: 10000
+2026-03-18 16:56:15 | Query embedding: 384 dimensions | Sample: [-0.10643456876277924, -0.011451776139438152, -0.026437506079673767]
+2026-03-18 16:56:15 | Total resumes for tenant: 9
+2026-03-18 16:56:15 | Latest version resumes with embeddings: 9
+2026-03-18 16:56:15 | Resume statuses: {'ready': 9}
+2026-03-18 16:56:15 | --------------------------------------------------------------------------------
+2026-03-18 16:56:16 | Scanning 9 resumes with embeddings...
+2026-03-18 16:56:16 | 
+2026-03-18 16:56:16 | EMBEDDING SEARCH: Comparing JD embedding vs Resume embeddings using Cosine Similarity
+2026-03-18 16:56:16 | Formula: similarity = dot(JD, Resume) / (||JD|| × ||Resume||)
+2026-03-18 16:56:16 |   - dot(JD, Resume) = sum of (JD[i] × Resume[i]) for all 384 dimensions
+2026-03-18 16:56:16 |   - ||JD|| = magnitude of JD vector = sqrt(sum of JD[i]²)
+2026-03-18 16:56:16 |   - ||Resume|| = magnitude of Resume vector = sqrt(sum of Resume[i]²)
+2026-03-18 16:56:16 |   - Result: 0 to 1 (0 = no match, 1 = perfect match)
+2026-03-18 16:56:16 |   - Threshold: 0.68 (only return if similarity >= 0.68)
+2026-03-18 16:56:16 | 
+2026-03-18 16:56:16 | NAME                      | TITLE                     | SKILLS                         | SIMILARITY | MATCH
+2026-03-18 16:56:16 | ------------------------------------------------------------------------------------------------------------------------
+2026-03-18 16:56:16 | Match score for Pooja Kulkarni            | Similarity: 0.7898
+2026-03-18 16:56:16 | Pooja Kulkarni            | Senior Python Developer   | Python, Flask, SQLAlchemy      | 0.7898 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Manoj Patel               | Similarity: 0.8451
+2026-03-18 16:56:16 | Manoj Patel               | Senior Python Developer   | Python, Flask, MongoDB         | 0.8451 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Neha Verma                | Similarity: 0.8153
+2026-03-18 16:56:16 | Neha Verma                | Senior Python Developer   | Python, Django, PostgreSQL     | 0.8153 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Siddharth Rao             | Similarity: 0.8431
+2026-03-18 16:56:16 | Siddharth Rao             | Senior Python Developer   | Python, FastAPI, Microservices | 0.8431 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Ritesh Yadav              | Similarity: 0.8208
+2026-03-18 16:56:16 | Ritesh Yadav              | Senior Python Developer   | Python, Django REST Framework, Celery | 0.8208 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for jack                      | Similarity: 0.8240
+2026-03-18 16:56:16 | jack                      | Junior Python Developer   | Python Programming, oops, Web Development (Django, Flask) | 0.8240 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for NOEL                      | Similarity: 0.8346
+2026-03-18 16:56:16 | NOEL                      | Python Developer          | Python (Django, Flask), RESTful API Development, Database Management (MySQL, PostgreSQL, MongoDB) | 0.8346 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Tanvi Shah                | Similarity: 0.8405
+2026-03-18 16:56:16 | Tanvi Shah                | Senior Python Developer   | Python, Django, REST APIs      | 0.8405 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | Match score for Victoria                  | Similarity: 0.8608
+2026-03-18 16:56:16 | Victoria                  | Senior Python Developer   | Python (Django, Flask, FastAPI), RESTful API Development, Database Management (PostgreSQL, MySQL, MongoDB) | 0.8608 | Emb: 384 | ✓ MATCH
+2026-03-18 16:56:16 | ------------------------------------------------------------------------------------------------------------------------
+2026-03-18 16:56:16 | STAGE 1 SUMMARY: 9 scanned → 9 matched (>= 0.68) → 9 returned
+2026-03-18 16:56:16 | ================================================================================
+2026-03-18 16:56:16 | Stage 1 complete: 9 candidates retrieved
+2026-03-18 16:56:16 | ========== STAGE 2: SCORE NORMALIZATION ==========
+2026-03-18 16:56:16 | Similarity range: Smin=0.7898, Smax=0.8608
+2026-03-18 16:56:16 | Normalization formula: Rating = 1 + 9 × (S - 0.7898) / (0.8608 - 0.7898)
+2026-03-18 16:56:16 | 
+2026-03-18 16:56:16 | NAME                      | TITLE                     | SIMILARITY  | RATING  
+2026-03-18 16:56:16 | --------------------------------------------------------------------------------
+2026-03-18 16:56:16 | Victoria                  | Senior Python Developer   | 0.8608 | 10.0/10
+2026-03-18 16:56:16 | Manoj Patel               | Senior Python Developer   | 0.8451 | 8.0/10
+2026-03-18 16:56:16 | Siddharth Rao             | Senior Python Developer   | 0.8431 | 7.8/10
+2026-03-18 16:56:16 | Tanvi Shah                | Senior Python Developer   | 0.8405 | 7.4/10
+2026-03-18 16:56:16 | NOEL                      | Python Developer          | 0.8346 | 6.7/10
+2026-03-18 16:56:16 | jack                      | Junior Python Developer   | 0.8240 | 5.3/10
+2026-03-18 16:56:16 | Ritesh Yadav              | Senior Python Developer   | 0.8208 | 4.9/10
+2026-03-18 16:56:16 | Neha Verma                | Senior Python Developer   | 0.8153 | 4.2/10
+2026-03-18 16:56:16 | Pooja Kulkarni            | Senior Python Developer   | 0.7898 | 1.0/10
+2026-03-18 16:56:16 | --------------------------------------------------------------------------------
+2026-03-18 16:56:16 | Stage 2 complete: 9 candidates with normalized ratings (1-10 scale)
+2026-03-18 16:56:16 | ================================================================================
+2026-03-18 16:56:16 | Pipeline complete: 9 candidates retrieved → normalized to 1-10 scale → 9 returned
+2026-03-18 17:10:47 | get_session_results: 9 results for session 4bb91cf9-385b-4bb7-9517-abea4f41e820
+2026-03-18 17:12:19 | get_session_results: 9 results for session 4bb91cf9-385b-4bb7-9517-abea4f41e820
+2026-03-18 17:18:31 | get_session_results: 9 results for session 4bb91cf9-385b-4bb7-9517-abea4f41e820
