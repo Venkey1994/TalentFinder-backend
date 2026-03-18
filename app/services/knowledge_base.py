@@ -193,6 +193,7 @@ class KnowledgeBaseService:
         user_id: Optional[UUID],
         db: AsyncSession,
         metadata: Optional[Dict] = None,
+        actor_role: Optional[str] = None,
     ) -> bool:
         """
         Add a single resume file to the knowledge base with audit logging.
@@ -261,7 +262,7 @@ class KnowledgeBaseService:
                         "source": "knowledge_base",
                         "vector_db": "pgvector",
                     },
-                    actor_role="system",
+                    actor_role=actor_role,
                 )
             except Exception as audit_error:
                 print(f"[WARNING] Failed to log embedding success audit: {audit_error}")
@@ -289,7 +290,7 @@ class KnowledgeBaseService:
                     entity_type="resume",
                     entity_id=resume_id,
                     details=error_details,
-                    actor_role="system",
+                    actor_role=actor_role,
                 )
             except Exception as audit_error:
                 print(f"[WARNING] Failed to log embedding failure audit: {audit_error}")

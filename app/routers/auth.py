@@ -28,6 +28,7 @@ from app.schemas.auth import (
     ResetPasswordResponse,
     TwoFactorRequiredResponse,
     Verify2FALoginRequest,
+    LogoutRequest,
 )
 from app.services.auth import AuthService
 from app.services.password_reset import PasswordResetService
@@ -913,10 +914,24 @@ async def logout(
     req: Request,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    body: LogoutRequest = None,
 ):
     """
     Logout current user and invalidate tokens.
+    Accepts optional body with logout_type and inactivity metadata for audit logging.
     """
+    # Parse optional body (defaults to manual logout if no body provided)
+    logout_type = "manual"
+    audit_details: dict = {"logout_type": "manual", "sessions_invalidated": "all"}
+    if body:
+        logout_type = body.logout_type or "manual"
+        audit_details["logout_type"] = logout_type
+        if logout_type == "inactivity":
+            if body.inactive_duration_seconds is not None:
+                audit_details["inactive_duration_seconds"] = body.inactive_duration_seconds
+            if body.configured_timeout_minutes is not None:
+                audit_details["configured_timeout_minutes"] = body.configured_timeout_minutes
+
     # Determine isolation type
     isolation_type = current_user.isolation_type
     if not isolation_type:
@@ -953,7 +968,7 @@ async def logout(
                 except Exception as e:
                     print(f"[SESSION] Could not fetch session start time for duration: {e}")
 
-                # Log audit
+                # Log audit with full metadata (includes inactivity details when applicable)
                 await log_audit(
                     db=tenant_db,
                     tenant_id=current_user.tenant_id,
@@ -961,7 +976,7 @@ async def logout(
                     action=AuditAction.LOGOUT,
                     entity_type="user",
                     entity_id=current_user.id,
-                    details={"logout_type": "manual", "sessions_invalidated": "all"},
+                    details=audit_details,
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,

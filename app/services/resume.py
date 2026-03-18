@@ -378,6 +378,7 @@ class ResumeService:
         database_name: Optional[str] = None,
         parsed_data: Optional[Any] = None,  # Pre-parsed data to avoid double parsing
         tenant_name: Optional[str] = None,
+        actor_role: Optional[str] = None,
     ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload and process a resume file with duplicate detection.
@@ -583,7 +584,7 @@ class ResumeService:
                                 "dimension": len(embedding),
                             },
                             auto_commit=False,  # Will commit with main transaction
-                            actor_role="system",
+                            actor_role=actor_role,
                         )
                     except Exception as log_err:
                         print(f"[AUDIT] Failed to log embedding generation: {log_err}")
@@ -607,7 +608,7 @@ class ResumeService:
                                 "error_reason": "Embedding generation returned None",
                             },
                             auto_commit=False,  # Will commit with main transaction
-                            actor_role="system",
+                            actor_role=actor_role,
                             error_origin="SYSTEM",
                             error_code="embedding_returned_none",
                         )
@@ -636,7 +637,7 @@ class ResumeService:
                             "error_reason": str(e)[:500],
                         },
                         auto_commit=False,  # Will commit with main transaction
-                        actor_role="system",
+                        actor_role=actor_role,
                         error_origin="SYSTEM",
                         error_code="embedding_exception",
                     )

@@ -348,7 +348,7 @@ class ChatService:
                 "content": request.content,
                 "message_type": request.message_type,
                 "reply_to_id": request.reply_to_id,
-                "message_metadata": request.metadata,  # Note: renamed from 'metadata' to avoid SQLAlchemy conflict
+                "metadata": request.metadata,
             }
         )
         row = result.fetchone()

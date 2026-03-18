@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from app.utils.tz import tz_now
 import uuid
 
-from app.database import TenantBase as Base
+from app.database import Base
 
 
 class PendingRegistration(Base):

@@ -1485,7 +1485,7 @@ def block_viewer_operation(operation: str, operation_type: str = "operational"):
                                 "reason": "Viewer role does not have permission",
                             },
                             auto_commit=True,
-                            actor_role="system",
+                            actor_role=current_user.role,
                         )
             except Exception:
                 pass  # Don't block the error response if audit fails
@@ -1541,7 +1541,7 @@ def block_viewer_download(export_type: str = "data"):
                                 "reason": "Viewer role cannot export data",
                             },
                             auto_commit=True,
-                            actor_role="system",
+                            actor_role=current_user.role,
                         )
             except Exception:
                 pass

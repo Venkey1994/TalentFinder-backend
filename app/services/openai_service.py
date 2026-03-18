@@ -1706,6 +1706,9 @@ In Industry if no matching industry means you should return "others", and strict
         nice_to_have_comments = jd_data.get("nice_to_have_comments", [])
         industry = jd_data.get("industry_type")
         job_level = jd_data.get("job_level")
+        salary_min = jd_data.get("salary_min")
+        salary_max = jd_data.get("salary_max")
+        compensation_type = jd_data.get("compensation_type", "yearly")
 
         system_prompt = """You are a professional HR writer. Your task is to REGENERATE a job description
 using the provided skills and requirements. While you should maintain a professional writing style,
@@ -1732,6 +1735,9 @@ IMPORTANT: Remove any skills or requirements from the original that are NOT in t
 **NICE-TO-HAVE COMMENTS (EACH as SEPARATE bullet in Preferred Skills):**
 {chr(10).join(['  ✓ ' + comment for comment in nice_to_have_comments]) if nice_to_have_comments else '  None'}
 
+**SALARY (USE THESE EXACT VALUES - override any salary in the original description):**
+{f'  ₹{salary_min:,} - ₹{salary_max:,} per {compensation_type}' if salary_min and salary_max else (f'  ₹{salary_min:,} per {compensation_type}' if salary_min else (f'  Up to ₹{salary_max:,} per {compensation_type}' if salary_max else '  Not specified - do NOT include any salary in the JD'))}
+
 **CRITICAL INSTRUCTIONS - YOU MUST FOLLOW ALL:**
 
 1. **MANDATORY SKILL INCLUSION - ONLY FROM LISTS:**
@@ -1749,12 +1755,17 @@ IMPORTANT: Remove any skills or requirements from the original that are NOT in t
    - Each Nice-to-Have Comment = ONE separate bullet point in Preferred Skills
    - DO NOT merge multiple comments into one sentence
 
-4. **WRITING STYLE:**
+4. **SALARY:**
+   - Use ONLY the salary provided above in the SALARY section
+   - If salary is specified, include a ## Compensation section with those exact values
+   - If salary is "Not specified", do NOT include any salary or compensation section
+
+5. **WRITING STYLE:**
    - Keep natural flowing sentences, not robotic
    - Use "Strong experience with X" or "Solid background in X"
    - NOT "Proficiency in X" (too robotic)
 
-5. **VERIFICATION CHECKLIST:**
+6. **VERIFICATION CHECKLIST:**
    Before returning, verify:
    - ONLY these Must-Have skills appear: {', '.join(must_have_skills) if must_have_skills else 'None'}
    - ONLY these Nice-to-Have skills appear: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}

@@ -116,6 +116,9 @@ class JDCreate(BaseModel):
     industry_mandatory: bool = False    # If True, industry is a Required criterion
     location_mandatory: bool = False    # If True, location is a Required criterion
 
+    # Pre-generated UUID (from frontend) to match AI usage tracking records to this JD
+    pre_generated_id: Optional[UUID] = None
+
     # Stage tracking for drafts
     creation_stage: Optional[str] = "create"  # create, extract, review
 
@@ -285,6 +288,7 @@ class JDListResponse(BaseModel):
 class JDGenerateRequest(BaseModel):
     """Request for AI-based JD generation"""
     prompt: str = Field(..., min_length=10, description="Brief description of the job role")
+    pre_generated_id: Optional[UUID] = Field(None, description="Pre-generated UUID from frontend to link AI usage tracking to the JD that will be created")
 
 
 class ExtractedLocation(BaseModel):

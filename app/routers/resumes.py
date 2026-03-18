@@ -1153,6 +1153,7 @@ async def upload_single_resume(
             database_name=current_user.database_name,
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
+            actor_role=current_user.role,
         )
     except ValueError as _val_err:
         error_msg = str(_val_err)
@@ -1672,6 +1673,7 @@ async def upload_bulk_resumes(
                 schema_name=current_user.schema_name,
                 store_in_internal_db=True,
                 pre_consumed=_bulk_pre_consumed,
+                actor_role=current_user.role,
             ))
 
             print(f"[BULK-UPLOAD] Staged: {file.filename}")

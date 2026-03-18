@@ -17,7 +17,7 @@ from app.utils.tz import tz_now
 import uuid
 import enum
 
-from app.database import TenantBase as Base
+from app.database import Base
 
 
 class AgreementType(str, enum.Enum):

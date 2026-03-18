@@ -36,7 +36,6 @@ STANDARD_EVALUATION_CRITERIA = [
     {"key": "education", "name": "Education", "is_essential": False},
     {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
     {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
-    {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
     {"key": "industry", "name": "Industry", "is_essential": False},
     {"key": "location", "name": "Location", "is_essential": False},
 ]
@@ -44,7 +43,7 @@ STANDARD_EVALUATION_CRITERIA = [
 CRITERIA_DISPLAY_NAMES = {c["key"]: c["name"] for c in STANDARD_EVALUATION_CRITERIA}
 
 CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
-                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+                  "nice_to_have_skills", "industry", "location", "job_hopping"]
 
 
 def compute_odoo_scores(scoring_details: Dict[str, Any]) -> Dict[str, Any]:
@@ -1590,7 +1589,7 @@ async def list_all_scored_resumes(
     # Resume Scoring Usage Logging: Audit log for GLOBAL_LIST access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW_GLOBAL_LIST",
@@ -1879,7 +1878,7 @@ async def list_jd_scored_resumes(
     # Resume Scoring Usage Logging: Audit log for LIST access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW_LIST",
@@ -1984,7 +1983,7 @@ async def get_score_detail(
     # Resume Scoring Usage Logging: Audit log for VIEW access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW",
@@ -2448,7 +2447,7 @@ async def bulk_download_scorecards(
     # Resume Scoring Usage Logging: Audit log for BULK_DOWNLOAD access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="BULK_DOWNLOAD",
@@ -2493,7 +2492,6 @@ async def bulk_download_scorecards(
                     "education": "Education",
                     "must_have_comments": "Must Have Comments",
                     "nice_to_have_skills": "Nice To Have Skills",
-                    "nice_to_have_comments": "Nice To Have Comments",
                     "industry": "Industry",
                     "location": "Location",
                     "job_hopping": "Job Hopping",
@@ -2692,7 +2690,7 @@ async def download_scorecard_pdf(
     # Resume Scoring Usage Logging: Audit log for DOWNLOAD_PDF access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="DOWNLOAD_PDF",
@@ -2731,7 +2729,6 @@ async def download_scorecard_pdf(
         "education": "Education",
         "must_have_comments": "Must Have Comments",
         "nice_to_have_skills": "Nice To Have Skills",
-        "nice_to_have_comments": "Nice To Have Comments",
         "industry": "Industry",
         "location": "Location",
         "job_hopping": "Job Hopping",
