@@ -24,17 +24,26 @@ _entity_id_migrated: set = set()
 async def _ensure_entity_id_varchar(db) -> None:
     """
     Self-healing: ALTER audit_logs.entity_id UUID → VARCHAR(100) if needed.
-    Runs at most once per engine URL (cached in _entity_id_migrated).
-    asyncpg infers parameter types from column types in prepared statements —
-    if entity_id is still UUID, passing a display ID string (e.g. 'REC-2') raises
-    DataError before the INSERT reaches PostgreSQL.
+    Runs at most once per engine+schema (cached in _entity_id_migrated).
+
+    Cache key MUST include the active schema: in SCHEMA-isolation tenancies every
+    tenant shares the same engine URL but uses a different search_path, so a
+    per-URL key would let tenant A's migration mark all other tenants as done,
+    leaving their schemas still UUID-typed.
     """
     from sqlalchemy import text as _text
     try:
         engine = db.sync_session.get_bind()
-        key = str(engine.url)
+        url_key = str(engine.url)
     except Exception:
-        key = "default"
+        url_key = "default"
+    # Resolve the active schema so each tenant schema is migrated independently
+    try:
+        _schema_result = await db.execute(_text("SELECT current_schema()"))
+        _schema = _schema_result.scalar() or "public"
+    except Exception:
+        _schema = "unknown"
+    key = f"{url_key}#{_schema}"
     if key in _entity_id_migrated:
         return
     try:
@@ -42,10 +51,10 @@ async def _ensure_entity_id_varchar(db) -> None:
             "ALTER TABLE audit_logs ALTER COLUMN entity_id TYPE VARCHAR(100) USING entity_id::text"
         ))
         await db.commit()
-        logger.info("Self-healing: audit_logs.entity_id migrated to VARCHAR(100)")
+        logger.info(f"Self-healing: audit_logs.entity_id migrated to VARCHAR(100) in schema '{_schema}'")
     except Exception as e:
         # Column may already be VARCHAR, or DDL not permitted — safe to ignore
-        logger.debug(f"_ensure_entity_id_varchar: {e}")
+        logger.debug(f"_ensure_entity_id_varchar (schema={_schema}): {e}")
     _entity_id_migrated.add(key)
 
 

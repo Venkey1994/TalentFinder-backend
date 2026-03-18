@@ -281,6 +281,13 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str
 
 
+class LogoutRequest(BaseModel):
+    """Optional body for logout — used to pass inactivity metadata for audit logging."""
+    logout_type: Optional[str] = "manual"  # "manual" | "inactivity"
+    inactive_duration_seconds: Optional[int] = None
+    configured_timeout_minutes: Optional[int] = None
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=6)

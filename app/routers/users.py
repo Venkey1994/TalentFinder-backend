@@ -2618,22 +2618,27 @@ async def create_user(
             # Rollback to clear failed transaction state
             await db.rollback()
 
-    # Log audit
+    # Log audit (single entry covering both creation and seat consumption)
     try:
         _create_end = tz_now()
         _role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None
-        # entity_id = user's own display ID (e.g. REC-221)
-        _create_entity_id = user.get("user_display_id")
+        _audit_details = {
+            "role": _role_str,
+            "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
+            "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
+        }
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_CREATE,
             entity_type="user",
-            entity_id=_create_entity_id,
-            details={"role": _role_str},
+            entity_id=user.get("user_display_id"),
+            details=_audit_details,
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            units_consumed=1,
+            unit_type="max_seats",
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
@@ -2657,36 +2662,6 @@ async def create_user(
         )
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
-
-    # Log to local audit trail (seat consumption)
-    role_str_log = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
-    try:
-        _seat_end = tz_now()
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.USER_CREATE,
-            entity_type="user",
-            entity_id=user.get("user_display_id"),  # e.g. REC-221
-            details={
-                "role": role_str_log,
-                "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
-                "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
-            },
-            ip_address=get_client_ip(req),
-            user_agent=req.headers.get("user-agent"),
-            units_consumed=1,
-            unit_type="max_seats",
-            auto_commit=True,
-            actor_role=current_user.role,
-            module_type="USER_MANAGEMENT",
-            session_start_time=session_start,
-            session_end_time=_seat_end,
-            total_session_duration=int((_seat_end - session_start).total_seconds()),
-        )
-    except Exception as e:
-        print(f"[AUDIT] Failed to log user creation: {e}")
 
     # Re-fetch user from DB to reflect final state after all sync operations.
     # The `user` variable may be stale if sync_user_permissions_to_columns overwrote
@@ -2937,6 +2912,7 @@ async def update_user(
             new_role=new_role,
             current_user_id=current_user.id,
             request=req,
+            current_user_role=current_user.role,
         )
         if not is_valid:
             raise HTTPException(
@@ -3929,6 +3905,7 @@ async def deactivate_user_post(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(
@@ -4148,6 +4125,7 @@ async def deactivate_user(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(

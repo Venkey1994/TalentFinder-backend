@@ -238,8 +238,9 @@ def score_resume_task(
         ind_mandatory = getattr(jd, 'industry_mandatory', False) or False
         loc_mandatory = getattr(jd, 'location_mandatory', False) or False
 
-        # Pass tenant_id for AI usage tracking
+        # Pass tenant_id and resume resource_id for AI usage tracking
         odoo_scoring_service.tenant_id = tenant_id
+        odoo_scoring_service.resource_id = str(resume_id)
 
         # Run async odoo scoring in sync Celery context using asyncio.run()
         odoo_score_data = asyncio.run(odoo_scoring_service.score_resume_odoo_style(
@@ -249,7 +250,7 @@ def score_resume_task(
             must_have_skills=jd.must_have_skills or [],
             nice_to_have_skills=jd.nice_to_have_skills or [],
             must_have_comments=jd.must_have_comments or [],
-            nice_to_have_comments=jd.nice_to_have_comments or [],
+            nice_to_have_comments=[],
             experience_level=experience_level,
             education_level=education_level,
             industry_type=jd.industry_type or "",
@@ -284,7 +285,6 @@ def score_resume_task(
                 "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
                 "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
                 "nice_to_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
-                "nice_to_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
                 "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
                 "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
                 "job_hopping": {"score": 7, "eligible": True, "reasoning": "AI evaluation not available", "is_essential": False},

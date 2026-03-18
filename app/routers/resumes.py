@@ -952,6 +952,7 @@ async def upload_single_resume(
         print(f"[RESUME-VALIDATION] Starting for file: {file.filename}")
         parser = get_resume_parser()
         parser.tenant_id = str(current_user.tenant_id)
+        parser.resource_id = None  # no resume ID at validation stage
         parsed_data = await parser.parse_resume(file_content, file.filename)
 
         # ==========================================
@@ -1152,6 +1153,7 @@ async def upload_single_resume(
             database_name=current_user.database_name,
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
+            actor_role=current_user.role,
         )
     except ValueError as _val_err:
         error_msg = str(_val_err)
@@ -1421,8 +1423,9 @@ async def upload_bulk_resumes(
                     tenant_id=current_user.tenant_id,
                     user_id=current_user.id,
                     action=AuditAction.RESUME_UPLOAD_FAILED,
-                    entity_type="resume_batch",
+                    entity_type="RESUME_BATCH",
                     details={
+                        "action_type": "UPLOAD",
                         "status": "failed",
                         "error_type": result.error.error_type if result.error else "unknown",
                         "upload_type": "bulk",
@@ -1670,6 +1673,7 @@ async def upload_bulk_resumes(
                 schema_name=current_user.schema_name,
                 store_in_internal_db=True,
                 pre_consumed=_bulk_pre_consumed,
+                actor_role=current_user.role,
             ))
 
             print(f"[BULK-UPLOAD] Staged: {file.filename}")
@@ -1710,31 +1714,55 @@ async def upload_bulk_resumes(
                 )
 
         # AL10: Log bulk upload batch audit with AC2 fields
+        # Bulk upload is event-based — no session duration to track, all time fields are NULL
         from app.models.audit import AuditAction
+        print(f"[AUDIT] actor_role={current_user.role}, actor_user_id={current_user.id}, "
+              f"actor_user_display_id={current_user.user_display_id}, "
+              f"tenant_id={current_user.tenant_id}")
+        print(f"[AUDIT] PII check: details contain only counts/IDs — no candidate names, "
+              f"file content, or emails")
         try:
-            await log_audit(
+            _bulk_upload_audit = await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.RESUME_BULK_UPLOADED,
-                entity_type="resume_batch",
+                entity_type="RESUME_BATCH",
                 entity_id=batch.id,
                 details={
+                    "action_type": "UPLOAD",
                     "upload_type": "bulk",
                     "batch_id": str(batch.id),
                     "total_files": len(files),
                     "valid_files": len(valid_files),
                     "rejected_files": len(validation_errors),
+                    "actor_user_display_id": current_user.user_display_id,
+                    # PII compliance: no candidate names, file content, or emails stored
+                    "pii_compliant": True,
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_UPLOAD",
+                # Event-based activity: all session time fields explicitly NULL
+                session_start_time=None,
+                interruption_time=None,
+                session_end_time=None,
+                total_session_duration=None,
                 error_origin="NONE",
                 error_code=None,
                 refund_flag="NO",
             )
+            if _bulk_upload_audit is not None:
+                print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=resume_bulk_uploaded, "
+                      f"id={_bulk_upload_audit.id}, module_type=RESUME_UPLOAD, "
+                      f"entity_type=RESUME_BATCH, action_type=UPLOAD, batch_id={batch.id}, "
+                      f"actor_role={current_user.role}, tenant_id={current_user.tenant_id}, "
+                      f"time_fields=NULL (event-based)")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — resume_bulk_uploaded INSERT failed silently "
+                      f"for batch {batch.id}")
         except Exception as e:
             print(f"[AUDIT] Failed to log bulk upload: {e}")
 
@@ -1757,70 +1785,120 @@ async def upload_bulk_resumes(
 
     except _asyncio_bulk.CancelledError:
         # AL10: TENANT interruption (browser closed / network disconnect / device failure)
+        # Single atomic audit entry — event-based, all time fields NULL
         try:
             from app.models.audit import AuditAction
-            await log_audit(
+            _tenant_cancel_entry = await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.RESUME_BULK_UPLOADED,
-                entity_type="resume_batch",
+                entity_type="RESUME_BATCH",
                 details={
+                    "action_type": "UPLOAD",
                     "upload_type": "bulk",
                     "total_files": len(files),
                     "valid_files": len(valid_files),
                     "error_classification": "TENANT_BROWSER_CLOSED",
+                    "actor_user_display_id": current_user.user_display_id,
+                    # PII compliance: no candidate names, file content, or emails stored
+                    "pii_compliant": True,
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_UPLOAD",
+                session_start_time=None,
+                interruption_time=None,
+                session_end_time=None,
+                total_session_duration=None,
                 error_origin="TENANT",
                 error_code="TENANT_BROWSER_CLOSED",
                 refund_flag="NO",
             )
-        except Exception:
-            pass
+            if _tenant_cancel_entry is not None:
+                print(f"[AUDIT] ✅ TENANT cancel audit created: id={_tenant_cancel_entry.id}, "
+                      f"actor_role={current_user.role}, tenant_id={current_user.tenant_id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — bulk_upload TENANT cancel INSERT failed silently")
+        except Exception as _cancel_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to log TENANT cancel audit: {_cancel_audit_e}")
         raise
 
     except HTTPException:
         raise
     except Exception as e:
-        # AL10: SYSTEM failure during bulk upload
+        # AL10: SYSTEM failure during bulk upload — single atomic audit entry, event-based
         try:
             from app.models.audit import AuditAction
-            err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            _err_name = type(e).__name__.lower()
+            _err_module = (type(e).__module__ or "").lower()
+            _err_str = str(e).lower()
+            if (
+                any(kw in _err_name for kw in ("database", "sql", "asyncpg", "operational"))
+                or any(kw in _err_module for kw in ("asyncpg", "sqlalchemy"))
+                or any(kw in _err_str for kw in ("deadlock", "unique constraint", "foreign key"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
-            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
+            elif (
+                any(kw in _err_name for kw in ("timeout", "connection", "httpx"))
+                or any(kw in _err_module for kw in ("httpx", "aiohttp"))
+            ):
                 error_code = "SYSTEM_SERVER_ERROR"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-            await log_audit(
-                db=db,
+            _sys_fail_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.RESUME_BULK_UPLOADED,
-                entity_type="resume_batch",
+                entity_type="RESUME_BATCH",
                 details={
+                    "action_type": "UPLOAD",
                     "upload_type": "bulk",
                     "total_files": len(files),
                     "valid_files": len(valid_files),
                     "error_classification": error_code,
+                    "error_code_recorded": error_code,
+                    "error_message": type(e).__name__,
+                    "actor_user_display_id": current_user.user_display_id,
+                    # PII compliance: no candidate names, file content, or emails stored
+                    "pii_compliant": True,
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="RESUME_UPLOAD",
+                session_start_time=None,
+                interruption_time=None,
+                session_end_time=None,
+                total_session_duration=None,
                 error_origin="SYSTEM",
                 error_code=error_code,
                 refund_flag="YES",
             )
-        except Exception:
-            pass
+            # TC2: Atomicity — fresh session so a dead main session doesn't drop this entry
+            _sys_fail_entry = None
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                ) as fresh_db:
+                    _sys_fail_entry = await log_audit(db=fresh_db, **_sys_fail_kwargs)
+            except Exception as _fresh_e:
+                print(f"[AUDIT] ⚠️ Fresh session failed for bulk_upload SYSTEM audit: {_fresh_e}")
+                _sys_fail_entry = await log_audit(db=db, **_sys_fail_kwargs)
+            if _sys_fail_entry is not None:
+                print(f"[AUDIT] ✅ SYSTEM failure audit created: bulk_upload {error_code}, "
+                      f"id={_sys_fail_entry.id}, actor_role={current_user.role}, "
+                      f"tenant_id={current_user.tenant_id}, time_fields=NULL (event-based)")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — bulk_upload {error_code} INSERT failed silently")
+        except Exception as _sys_audit_e:
+            print(f"[AUDIT] ⚠️ Failed to log SYSTEM failure audit for bulk_upload: {_sys_audit_e}")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

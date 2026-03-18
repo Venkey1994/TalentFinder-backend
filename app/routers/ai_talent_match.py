@@ -103,6 +103,7 @@ async def run_ai_talent_match(
 
     ai_match_service = AITalentMatchService(db, embedding_model=request.embedding_model)
     ai_match_service.tenant_id = str(current_user.tenant_id)
+    ai_match_service.resource_id = str(request.jd_id) if request.jd_id else None
     _start_time = _time.time()
 
     try:

@@ -494,6 +494,7 @@ async def validate_tenant_admin_deactivation(
     user_id: UUID,
     current_user_id: UUID,
     request=None,
+    current_user_role: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Validate that deactivating a user won't leave the tenant without a Tenant Admin.
@@ -518,7 +519,7 @@ async def validate_tenant_admin_deactivation(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
-                actor_role="system",
+                actor_role=current_user_role,
             )
         except Exception as e:
             logger.error(f"Failed to log LAST_ADMIN_REVOKE_BLOCKED audit: {e}")
@@ -534,6 +535,7 @@ async def validate_tenant_admin_role_change(
     new_role: str,
     current_user_id: UUID,
     request=None,
+    current_user_role: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Validate that changing a user's role won't leave the tenant without a Tenant Admin.
@@ -559,7 +561,7 @@ async def validate_tenant_admin_role_change(
                 },
                 ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
-                actor_role="system",
+                actor_role=current_user_role,
             )
         except Exception as e:
             logger.error(f"Failed to log LAST_ADMIN_REVOKE_BLOCKED audit: {e}")

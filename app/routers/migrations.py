@@ -3699,13 +3699,14 @@ async def copy_tenant_admin_to_users(
             admin_id = str(uuid4())
             await conn.execute(
                 text("""
-                    INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified)
-                    VALUES (:id, :email, :password, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE)
+                    INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified, user_display_id)
+                    VALUES (:id, :email, :password, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE, :user_display_id)
                     ON CONFLICT (email) DO UPDATE SET
                         password = EXCLUDED.password,
                         full_name = EXCLUDED.full_name,
                         role = EXCLUDED.role,
                         permissions = EXCLUDED.permissions,
+                        user_display_id = COALESCE(users.user_display_id, EXCLUDED.user_display_id),
                         updated_at = CURRENT_TIMESTAMP
                 """),
                 {
@@ -3715,6 +3716,7 @@ async def copy_tenant_admin_to_users(
                     "full_name": admin_name,
                     "role": "tenant_admin",
                     "permissions": json.dumps(permissions),
+                    "user_display_id": "US-001",
                 }
             )
 

@@ -307,7 +307,12 @@ class JDService:
         # Generate human-readable job_id
         job_id = await self._generate_job_id(tenant_id)
 
+        jd_kwargs = {}
+        if getattr(data, 'pre_generated_id', None):
+            jd_kwargs['id'] = data.pre_generated_id
+
         jd = JobDescription(
+            **jd_kwargs,
             job_id=job_id,
             tenant_id=tenant_id,
             created_by=user_id,
@@ -638,88 +643,21 @@ class JDService:
         return jd_list, total
 
     async def publish_jd(self, jd_id: UUID, tenant_id: UUID, user_id: UUID) -> Optional[Dict[str, Any]]:
-        from sqlalchemy import text
+        # Fetch the JD via ORM (handles UUID/tenant filtering correctly)
+        jd = await self.get_jd_by_id(jd_id, tenant_id)
+        if not jd:
+            return None
 
         # Get the next version number for this JD
         next_version = await self._get_next_version_number(jd_id)
 
-        # First, update the status and version directly using raw SQL - this is the most reliable approach
-        result = await self.db.execute(
-            text("UPDATE job_descriptions SET status = 'published', published_at = NOW(), current_version = :version WHERE id = :jd_id RETURNING id, status"),
-            {"jd_id": str(jd_id), "version": next_version}
-        )
-        row = result.fetchone()
+        # Update status, timestamp, and version via ORM
+        jd.status = "published"
+        jd.published_at = tz_now()
+        jd.current_version = next_version
 
-        if not row:
-            return None
-
-        # Commit the update immediately
-        await self.db.commit()
-
-        # Expire all cached objects so the next query fetches fresh data
-        self.db.expire_all()
-
-        # Now fetch the updated JD for response
-        jd = await self.get_jd_by_id(jd_id, tenant_id)
-        if not jd:
-            # Try fetching without tenant filter as fallback
-            result = await self.db.execute(
-                text("""
-                    SELECT id, tenant_id, created_by, title, description, department, location,
-                           employment_type, remote_type, experience_min, experience_max,
-                           salary_min, salary_max, compensation_type, must_have_skills, nice_to_have_skills,
-                           education_requirements, industry_type, certifications, domain_keywords,
-                           assessment_guidance, internal_comments, must_have_comments,
-                           status, published_at, created_at, updated_at,
-                           creation_method, creation_stage, coding_required, supported_languages,
-                           allow_overqualified, job_level
-                    FROM job_descriptions WHERE id = :jd_id
-                """),
-                {"jd_id": str(jd_id)}
-            )
-            row = result.fetchone()
-            if row:
-                return {
-                    "id": str(row.id),
-                    "tenant_id": str(row.tenant_id) if row.tenant_id else None,
-                    "created_by": str(row.created_by) if row.created_by else None,
-                    "title": row.title,
-                    "description": row.description,
-                    "department": row.department,
-                    "location": row.location,
-                    "employment_type": row.employment_type,
-                    "remote_type": row.remote_type,
-                    "experience_min": row.experience_min,
-                    "experience_max": row.experience_max,
-                    "salary_min": row.salary_min,
-                    "salary_max": row.salary_max,
-                    "compensation_type": row.compensation_type,
-                    "must_have_skills": row.must_have_skills or [],
-                    "nice_to_have_skills": row.nice_to_have_skills or [],
-                    "education_requirements": row.education_requirements,
-                    "industry_type": row.industry_type,
-                    "certifications": row.certifications or [],
-                    "domain_keywords": row.domain_keywords or [],
-                    "assessment_guidance": row.assessment_guidance,
-                    "internal_comments": row.internal_comments,
-                    "must_have_comments": row.must_have_comments or [],
-                    "status": row.status,
-                    "published_at": row.published_at.isoformat() if row.published_at else None,
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
-                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                    "creation_method": row.creation_method,
-                    "creation_stage": row.creation_stage,
-                    "coding_required": row.coding_required,
-                    "supported_languages": row.supported_languages or [],
-                    "allow_overqualified": row.allow_overqualified,
-                    "job_level": row.job_level,
-                    "locations": [],
-                }
-            return None
-
-        # Get locations for response
+        # Get locations for response and version snapshot
         locations = await self._get_jd_locations(jd.id)
-        jd_dict = self._jd_to_dict(jd, locations)
 
         # Create version snapshot (optional - don't fail if it errors)
         try:
@@ -737,7 +675,6 @@ class JDService:
                 for loc in locations
             ]
             await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
-            await self.db.commit()
             safe_print(f"[JD PUBLISH] Created version {next_version} for JD {jd_id}")
         except Exception as e:
             safe_print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
@@ -745,7 +682,16 @@ class JDService:
                 await self.db.rollback()
             except:
                 pass
+            # Re-fetch jd after rollback since ORM object may be stale
+            jd = await self.get_jd_by_id(jd_id, tenant_id)
+            if not jd:
+                return None
+            jd.status = "published"
+            jd.published_at = tz_now()
+            jd.current_version = next_version
 
+        jd_dict = self._jd_to_dict(jd, locations)
+        await self.db.commit()
         return jd_dict
 
     async def get_published_jds_for_downstream(
@@ -905,12 +851,9 @@ class JDService:
             max_version = result.scalar()
             return (max_version or 0) + 1
         except Exception as e:
-            # If query fails (e.g., table doesn't exist yet), rollback and return 1
+            # If query fails (e.g., table doesn't exist yet), return 1
+            # Do NOT rollback here — callers manage their own transaction state
             safe_print(f"[VERSION] Error getting max version, defaulting to 1: {e}")
-            try:
-                await self.db.rollback()
-            except:
-                pass
             return 1
 
     async def get_version_history(self, jd_id: UUID, tenant_id: UUID) -> List[Dict[str, Any]]:
@@ -1291,13 +1234,13 @@ class JDService:
         from app.services.openai_service import openai_service
         return await openai_service.generate_jd(title, department, level, requirements, tenant_id=tenant_id)
 
-    async def generate_jd_with_ai(self, prompt: str, tenant_id: Optional[str] = None) -> dict:
+    async def generate_jd_with_ai(self, prompt: str, tenant_id: Optional[str] = None, jd_id: Optional[str] = None) -> dict:
         """
         Generate a complete JD with AI from a prompt.
         Returns title, description, and extracted parameters.
         """
         from app.services.openai_service import openai_service
-        return await openai_service.generate_jd_from_prompt(prompt, tenant_id=tenant_id)
+        return await openai_service.generate_jd_from_prompt(prompt, tenant_id=tenant_id, jd_id=jd_id)
 
     async def extract_parameters(self, description: str, tenant_id: Optional[str] = None) -> dict:
         """

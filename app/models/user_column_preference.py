@@ -6,7 +6,6 @@ import uuid
 from datetime import datetime
 from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, UniqueConstraint, DateTime
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -63,9 +62,6 @@ class UserColumnPreference(Base):
         onupdate=func.now(),
         nullable=False
     )
-
-    # Relationships
-    user = relationship("User", backref="column_preferences")
 
     # Constraints
     __table_args__ = (
