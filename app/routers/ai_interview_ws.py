@@ -15,7 +15,7 @@ from sqlalchemy import select, text
 from app.routers.candidate_ai_interview import find_ai_interview_tenant
 from app.tenant_db import TenantDatabaseManager
 from app.services.ai_interview import AIInterviewService
-from app.ai_engine.prompts import build_agent_prompt
+from app.ai_engine.prompts import build_agent_prompt, build_question_auto_skip_message, build_round_buffer_message
 from app.ai_engine.connection_manager import ConnectionManager
 from app.ai_engine.message_handler import MessageHandler
 from app.ai_engine.languages import get_whisper_code
@@ -271,6 +271,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Initialize per-round time budgets for backend round tracking
     session.initialize_round_budgets()
 
+    # Timed mode: fixed-duration interviews use 2-min per question
+    session.timed_mode = not is_flexible
+    if session.timed_mode:
+        print(f"[AI-WS] Timed mode enabled: {session.question_duration_seconds}s per question")
+
     # Ensure max_questions covers ALL planned round questions so no round is skipped
     if session.round_budgets:
         total_planned = sum(b["planned_questions"] for b in session.round_budgets)
@@ -293,6 +298,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         allowed_languages=available_languages,
     )
 
+    question_timer_task = None
+
     try:
         # Step 10: Send connected message with config
         await handler.send_json({
@@ -305,12 +312,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             },
         })
 
-        # Step 11: Send agent-generated greeting (via LLM + TTS)
-        await handler.send_greeting()
-
-        # Step 12: Hard cutoff background task (skip for flexible mode — no time limit)
+        # Step 12: Hard cutoff + per-question timer tasks
         BUFFER_MINUTES = 5  # MOM: 5-minute buffer when allocated time expires
+        QUESTION_DURATION_SECONDS = 120  # Timed mode: 2 min per question
         cutoff_task = None
+        question_timer_task = None
 
         if not is_flexible:
             async def enforce_hard_cutoff():
@@ -318,19 +324,16 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 await asyncio.sleep(session.max_duration_minutes * 60)
                 if not session.closing_initiated:
                     print(f"[AI-WS] Time limit reached: {session.max_duration_minutes} min — starting {BUFFER_MINUTES}-min buffer")
-                    # Notify frontend so the timer can show buffer countdown
                     await handler.send_json({
                         "type": "buffer_started",
                         "buffer_minutes": BUFFER_MINUTES,
                         "message": f"Time is up. {BUFFER_MINUTES}-minute buffer started.",
                     })
-                    # Inject system message so Linda wraps up
                     session.add_system_message(
                         f"[SYSTEM] The allocated interview time has ended. "
                         f"You have a {BUFFER_MINUTES}-minute buffer to finish the current question and close. "
                         "Complete the current topic, then end the interview warmly. Do not start new topics."
                     )
-                    # Wait the buffer
                     await asyncio.sleep(BUFFER_MINUTES * 60)
                     if not session.closing_initiated:
                         print(f"[AI-WS] Buffer expired — hard ending interview")
@@ -338,6 +341,68 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         await handler.handle_end_interview()
 
             cutoff_task = asyncio.create_task(enforce_hard_cutoff())
+
+        # Question timer helpers (timed mode only)
+        async def _start_question_timer():
+            nonlocal question_timer_task
+            if question_timer_task and not question_timer_task.done():
+                question_timer_task.cancel()
+                try:
+                    await question_timer_task
+                except asyncio.CancelledError:
+                    pass
+            question_timer_task = None
+            if not session.timed_mode or session.closing_initiated:
+                return
+            session.start_question_timer()
+            await handler.send_json({
+                "type": "question_timer_started",
+                "seconds": QUESTION_DURATION_SECONDS,
+            })
+
+            async def _auto_skip():
+                await asyncio.sleep(QUESTION_DURATION_SECONDS)
+                if session.closing_initiated:
+                    return
+                print(f"[Timed] Question timer expired — session {session_id}")
+                await handler.send_json({
+                    "type": "question_timer_expired",
+                    "seconds": QUESTION_DURATION_SECONDS,
+                })
+                uncovered = session.get_uncovered_skills_for_current_round()
+                next_skill = uncovered[0] if uncovered else ""
+                is_medium = session.get_current_uncovered_skill_priority() == "nice_to_have"
+                session.add_system_message(build_question_auto_skip_message(next_skill, is_medium_priority=is_medium))
+                await handler.handle_skip_question(source="timer_expired")
+                # Timer auto-restarts via on_speaking_done callback after audio_end
+
+            question_timer_task = asyncio.create_task(_auto_skip())
+
+        async def _stop_question_timer():
+            nonlocal question_timer_task
+            if question_timer_task and not question_timer_task.done():
+                question_timer_task.cancel()
+                try:
+                    await question_timer_task
+                except asyncio.CancelledError:
+                    pass
+            question_timer_task = None
+            session.stop_question_timer()
+
+        # Wire the on_speaking_done callback now that all closures are defined
+        handler.on_speaking_done = _start_question_timer
+
+        # Step 11: Send agent-generated greeting (via LLM + TTS)
+        await handler.send_greeting()
+
+        # Send initial skill coverage so the frontend panel appears immediately
+        if session.timed_mode and session.skill_coverage_map:
+            initial_coverage = session.get_skill_coverage_for_ws()
+            if initial_coverage:
+                await handler.send_json({"type": "skill_coverage_update", **initial_coverage})
+
+        # NOTE: question timer is started automatically via handler.on_speaking_done
+        # (fires after audio_end inside _speak()) — no explicit call needed here
 
         # Step 13: Enter receive-and-process loop
         while True:
@@ -350,12 +415,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             if message.get("type") == "websocket.disconnect":
                 break
 
-            # Binary = audio data
             if "bytes" in message and message["bytes"]:
                 await handler.handle_audio_chunk(message["bytes"])
                 continue
 
-            # Text = JSON command
             if "text" in message and message["text"]:
                 try:
                     data = json.loads(message["text"])
@@ -365,46 +428,44 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 msg_type = data.get("type", "")
 
                 if msg_type == "end_turn":
+                    await _stop_question_timer()
                     await handler.handle_end_turn()
-                    # Run the pipeline for this turn
                     await handler.run_pipeline()
-
-                    # If interview ended, break out
                     if session.closing_initiated:
-                        # Give client time to receive the final messages
                         await asyncio.sleep(2)
                         break
+                    # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "text_input":
                     text = data.get("text", "").strip()
                     if text:
+                        await _stop_question_timer()
                         await handler.run_text_pipeline(text)
                         if session.closing_initiated:
                             await asyncio.sleep(2)
                             break
+                        # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "end_interview":
+                    await _stop_question_timer()
                     if not session.closing_initiated:
                         await handler.handle_end_interview()
                         await asyncio.sleep(2)
                         break
 
                 elif msg_type == "skip_question":
-                    await handler.handle_skip_question(
-                        source=data.get("source", "auto")
-                    )
+                    await _stop_question_timer()
+                    await handler.handle_skip_question(source=data.get("source", "auto"))
+                    # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "proctor_alert":
                     await handler.handle_proctor_alert(data)
-                    # If auto-terminate was triggered, break
                     if session.closing_initiated:
+                        await _stop_question_timer()
                         await asyncio.sleep(2)
                         break
 
                 elif msg_type == "speak_text":
-                    # Synthesize exact text via TTS (no LLM) — used for
-                    # "Are you there?" and closing prompts so the voice
-                    # stays consistent (Nova) instead of browser SpeechSynthesis.
                     text = data.get("text", "").strip()
                     if text:
                         await handler._speak(text)
@@ -422,6 +483,12 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         import traceback
         traceback.print_exc()
     finally:
+        if question_timer_task:
+            question_timer_task.cancel()
+            try:
+                await question_timer_task
+            except asyncio.CancelledError:
+                pass
         if cutoff_task:
             cutoff_task.cancel()
             try:
