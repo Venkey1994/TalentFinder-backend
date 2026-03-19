@@ -677,8 +677,12 @@ async def get_current_user(
         db_host = settings.DATABASE_HOST
     db_port = tenant.database_port or settings.DATABASE_PORT
     schema_name = tenant.schema_name
-    # Use SCHEMA isolation when schema_name exists (tables are in schema)
-    isolation_type = "SCHEMA" if schema_name else (tenant.isolation_type or "DATABASE")
+    # Use SCHEMA isolation only when a real tenant schema exists (not "public").
+    # schema_name="public" means the tenant uses DATABASE isolation with tables in the
+    # default public schema — it should NOT trigger SCHEMA mode, which would keep the
+    # connection on the shared/main database instead of the tenant's dedicated database.
+    _is_real_schema = schema_name and schema_name.lower() != "public"
+    isolation_type = "SCHEMA" if _is_real_schema else (tenant.isolation_type or "DATABASE")
 
     # SECURITY CHECK: Validate tenant isolation (database_name + schema_name must be unique)
     # For SCHEMA isolation: multiple tenants can share database_name if schema_name is unique

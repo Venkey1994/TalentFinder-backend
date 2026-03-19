@@ -19,7 +19,6 @@ import uuid as uuid_module
 import math
 import json
 
-from app.database import get_db
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser
 from app.models.internal_ticket import InternalSupportTicket, InternalTicketResponse as InternalTicketResponseModel
 from app.schemas.internal_ticket import (
@@ -480,7 +479,7 @@ async def list_my_tickets(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     List internal tickets.
@@ -563,7 +562,7 @@ async def list_my_tickets(
 @router.get("/stats", response_model=InternalTicketStatsResponse)
 async def get_my_ticket_stats(
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get ticket statistics.
@@ -632,7 +631,7 @@ async def get_my_ticket_stats(
 async def get_ticket(
     ticket_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get a specific internal ticket with all responses.
@@ -672,8 +671,7 @@ async def get_ticket(
 async def create_ticket(
     request: CreateInternalTicketRequest,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Create a new internal support ticket.
@@ -718,7 +716,7 @@ async def create_ticket(
 
     # Send notification to all tenant admins
     await notify_admins_new_ticket(
-        tenant_db=tenant_db,
+        tenant_db=db,
         tenant_id=current_user.tenant_id,
         ticket=ticket,
         creator_name=current_user.name,
@@ -740,8 +738,7 @@ async def add_response(
     ticket_id: UUID,
     request: CreateInternalTicketResponseRequest,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Add a response/reply to a ticket.
@@ -791,7 +788,7 @@ async def add_response(
     # Send notification to user if admin is responding
     if current_user.is_tenant_admin and ticket.created_by_id != current_user.id:
         await notify_user_admin_response(
-            tenant_db=tenant_db,
+            tenant_db=db,
             tenant_id=current_user.tenant_id,
             ticket=ticket,
             admin_name=current_user.name,
@@ -800,7 +797,7 @@ async def add_response(
     # Send notification to admin(s) if user is responding
     if not current_user.is_tenant_admin:
         await notify_admins_user_response(
-            tenant_db=tenant_db,
+            tenant_db=db,
             tenant_id=current_user.tenant_id,
             ticket=ticket,
             user_name=current_user.name,
@@ -833,7 +830,7 @@ async def admin_list_all_tickets(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Admin endpoint to list all internal tickets from team members.
@@ -924,7 +921,7 @@ async def admin_list_all_tickets(
 @router.get("/admin/stats", response_model=InternalTicketAdminStatsResponse)
 async def admin_get_ticket_stats(
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Admin endpoint to get comprehensive ticket statistics.
@@ -1015,8 +1012,7 @@ async def admin_get_ticket_stats(
 async def assign_ticket(
     ticket_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Assign a ticket to the current admin (self-assign).
@@ -1059,7 +1055,7 @@ async def assign_ticket(
     # Notify user if status changed
     if old_status != ticket.status:
         await notify_user_ticket_status_change(
-            tenant_db=tenant_db,
+            tenant_db=db,
             tenant_id=current_user.tenant_id,
             ticket=ticket,
             new_status=ticket.status,
@@ -1082,7 +1078,7 @@ async def update_ticket(
     ticket_id: UUID,
     request: UpdateInternalTicketRequest,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Update a ticket (status, priority, etc.).
@@ -1146,8 +1142,7 @@ async def update_ticket(
 async def close_ticket(
     ticket_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Close an internal support ticket.
@@ -1181,7 +1176,7 @@ async def close_ticket(
 
     # Notify user
     await notify_user_ticket_status_change(
-        tenant_db=tenant_db,
+        tenant_db=db,
         tenant_id=current_user.tenant_id,
         ticket=ticket,
         new_status="closed",
@@ -1203,8 +1198,7 @@ async def close_ticket(
 async def resolve_ticket(
     ticket_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Mark a ticket as resolved.
@@ -1238,7 +1232,7 @@ async def resolve_ticket(
 
     # Notify user
     await notify_user_ticket_status_change(
-        tenant_db=tenant_db,
+        tenant_db=db,
         tenant_id=current_user.tenant_id,
         ticket=ticket,
         new_status="resolved",
@@ -1260,8 +1254,7 @@ async def resolve_ticket(
 async def reopen_ticket(
     ticket_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Reopen a resolved or closed ticket.
@@ -1301,7 +1294,7 @@ async def reopen_ticket(
 
     # Notify user
     await notify_user_ticket_status_change(
-        tenant_db=tenant_db,
+        tenant_db=db,
         tenant_id=current_user.tenant_id,
         ticket=ticket,
         new_status="open",

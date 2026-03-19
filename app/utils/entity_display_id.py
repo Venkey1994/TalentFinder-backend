@@ -143,7 +143,8 @@ async def _next_seq(db, tenant_id, prefix: str) -> int:
                 PRIMARY KEY (tenant_id, prefix)
             )
         """))
-        await db.flush()
+        if hasattr(db, 'flush'):
+            await db.flush()
     except Exception:
         pass  # Table may already exist or DDL not permitted — proceed anyway
 
@@ -157,7 +158,8 @@ async def _next_seq(db, tenant_id, prefix: str) -> int:
         """),
         {"tenant_id": str(tenant_id), "prefix": prefix},
     )
-    await db.flush()
+    if hasattr(db, 'flush'):
+        await db.flush()
     row = result.fetchone()
     return row[0]
 

@@ -97,9 +97,13 @@ async def create_user_session(
     location = await get_location_from_ip(ip_address)
     print(f"[SESSION] Location: {location}")
 
-    # Create table if it doesn't exist (inline to avoid transaction issues)
+    # Run all DDL and DML in a single transaction to preserve the search_path.
+    # SQLAlchemy releases the connection back to the pool after each commit(), which
+    # loses the tenant search_path set by get_tenant_session_with_schema(). By keeping
+    # everything in one transaction we stay on the same connection throughout.
+    session_id = uuid.uuid4()
     try:
-        create_table_sql = text("""
+        await tenant_db.execute(text("""
             CREATE TABLE IF NOT EXISTS user_sessions (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id UUID NOT NULL,
@@ -114,56 +118,42 @@ async def create_user_session(
                 expires_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
-        """)
-        await tenant_db.execute(create_table_sql)
-        await tenant_db.commit()
-        print("[SESSION] Table user_sessions ensured")
-    except Exception as table_error:
-        print(f"[SESSION] Table creation note: {table_error}")
-        # Table might already exist, continue
-        try:
-            await tenant_db.rollback()
-        except:
-            pass
+        """))
 
-    # Ensure all expected columns exist (handles tables created before migrations added new columns).
-    # Each column is altered in its own transaction so a failure on one does not roll back the rest.
-    expected_columns = [
-        ("refresh_token", "VARCHAR(512)"),
-        ("is_valid", "BOOLEAN DEFAULT true"),
-        ("device_info", "VARCHAR(255)"),
-        ("ip_address", "VARCHAR(50)"),
-        ("location", "VARCHAR(255)"),
-        ("user_agent", "TEXT"),
-        ("is_current", "BOOLEAN DEFAULT false"),
-        ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
-        ("expires_at", "TIMESTAMP"),
-    ]
-    for col_name, col_def in expected_columns:
-        try:
+        # Ensure all expected columns exist (handles tables created before migrations added new columns).
+        expected_columns = [
+            ("refresh_token", "VARCHAR(512)"),
+            ("is_valid", "BOOLEAN DEFAULT true"),
+            ("device_info", "VARCHAR(255)"),
+            ("ip_address", "VARCHAR(50)"),
+            ("location", "VARCHAR(255)"),
+            ("user_agent", "TEXT"),
+            ("is_current", "BOOLEAN DEFAULT false"),
+            ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+            ("expires_at", "TIMESTAMP"),
+        ]
+        for col_name, col_def in expected_columns:
             await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
-            await tenant_db.commit()
-        except Exception:
-            try:
-                await tenant_db.rollback()
-            except Exception:
-                pass
 
-    # Create session record
-    session_id = uuid.uuid4()
-    insert_sql = text("""
-        INSERT INTO user_sessions (
-            id, user_id, refresh_token, is_valid, device_info,
-            ip_address, location, user_agent, is_current, last_active_at, expires_at, created_at
-        ) VALUES (
-            :id, :user_id, :refresh_token, true, :device_info,
-            :ip_address, :location, :user_agent, true, CURRENT_TIMESTAMP, :expires_at, CURRENT_TIMESTAMP
-        )
-        RETURNING id
-    """)
+        # Ensure refresh_token is nullable — older schemas created it with NOT NULL,
+        # which causes IntegrityError when a session is recorded without a token
+        # (e.g. set-password / account-activation flow).
+        await tenant_db.execute(text(
+            "ALTER TABLE user_sessions ALTER COLUMN refresh_token DROP NOT NULL"
+        ))
 
-    try:
-        result = await tenant_db.execute(insert_sql, {
+        now = tz_now()
+        insert_sql = text("""
+            INSERT INTO user_sessions (
+                id, user_id, refresh_token, is_valid, device_info,
+                ip_address, location, user_agent, is_current, last_active_at, expires_at, created_at
+            ) VALUES (
+                :id, :user_id, :refresh_token, true, :device_info,
+                :ip_address, :location, :user_agent, true, :last_active_at, :expires_at, :created_at
+            )
+            RETURNING id
+        """)
+        await tenant_db.execute(insert_sql, {
             "id": session_id,
             "user_id": uuid.UUID(user_id) if isinstance(user_id, str) else user_id,
             "refresh_token": refresh_token[:100] if refresh_token else None,
@@ -171,7 +161,9 @@ async def create_user_session(
             "ip_address": ip_address,
             "location": location,
             "user_agent": user_agent[:500] if user_agent else None,
-            "expires_at": expires_at or (tz_now() + timedelta(days=30)),
+            "last_active_at": now,
+            "expires_at": expires_at or (now + timedelta(days=30)),
+            "created_at": now,
         })
         await tenant_db.commit()
         print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
