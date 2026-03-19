@@ -435,6 +435,13 @@ async def delete_team(
     """
     from sqlalchemy import text
     try:
+        # Fetch team name before soft-delete for audit metadata
+        _team_row = (await db.execute(
+            text("SELECT name FROM teams WHERE id = :team_id AND is_active = true"),
+            {"team_id": team_id}
+        )).fetchone()
+        _team_name = _team_row.name if _team_row else None
+
         result = await db.execute(
             text("UPDATE teams SET is_active = false WHERE id = :team_id"),
             {"team_id": team_id}
@@ -456,7 +463,7 @@ async def delete_team(
                 action=AuditAction.TEAM_DELETED,
                 entity_type="team",
                 entity_id=team_id,
-                details={},
+                details={"team_id": str(team_id), "team_name": _team_name},
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
                 actor_role=current_user.role,
@@ -613,6 +620,7 @@ async def revoke_tenant_admin_role(
         new_role=new_role,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(

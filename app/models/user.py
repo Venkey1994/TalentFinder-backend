@@ -9,7 +9,7 @@ from app.utils.tz import tz_now
 import uuid
 import enum
 
-from app.database import Base
+from app.database import Base, TenantBase
 
 
 class UserRole(str, enum.Enum):
@@ -34,6 +34,7 @@ class User(Base):
     # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
     # the tenants table is in the landlord database, not in tenant schemas
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    user_display_id = Column(String(20), nullable=True)  # Human-readable ID e.g. US-01
     email = Column(String(255), nullable=False)
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=False)
@@ -298,8 +299,7 @@ class User(Base):
             'can_view_teams': self.can_view_teams,
         }
 
-    # Relationships (removed back_populates to Tenant since it uses different DB)
-    sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
+    # Note: UserSession is on TenantBase — no ORM relationship across registries
 
     def set_permissions_for_role(self):
         """
@@ -559,17 +559,14 @@ class User(Base):
         self.can_view_resumes_granular = True  # View resumes (granular) - set granular field too
 
 
-class UserSession(Base):
+class UserSession(TenantBase):
     __tablename__ = "user_sessions"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(UUID(as_uuid=True), nullable=False)  # No FK — users table is in a different registry
     refresh_token = Column(String(512), nullable=False)  # Store full token for comparison
     is_valid = Column(Boolean, default=True)
     device_info = Column(Text)
     ip_address = Column(String(50))
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=tz_now)
-
-    # Relationships
-    user = relationship("User", back_populates="sessions")

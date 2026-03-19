@@ -156,6 +156,15 @@ class UserService:
         # Convert enum to string value for PostgreSQL enum column
         role_value = data.role.value if hasattr(data.role, 'value') else str(data.role)
 
+        # Generate sequential human-readable display ID (US-01, US-02, ...)
+        from sqlalchemy import func, text as sa_text
+        count_result = await self.db.execute(
+            sa_text("SELECT COUNT(*) FROM users WHERE tenant_id = :tid"),
+            {"tid": str(tenant_id)}
+        )
+        user_count = count_result.scalar() or 0
+        user_display_id = f"US-{user_count + 1:02d}"
+
         # ✅ PERMISSION FIX: Validate and auto-enable permissions for new user
         permissions = {
             'can_create_jd': data.can_create_jd,
@@ -177,6 +186,7 @@ class UserService:
 
         user = User(
             tenant_id=tenant_id,
+            user_display_id=user_display_id,
             email=data.email,
             password_hash=auth_service.hash_password(data.password),
             name=data.name,

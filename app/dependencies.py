@@ -180,6 +180,8 @@ class CurrentUser:
     can_manage_api_management: bool = False
     can_manage_branding: bool = False
     can_manage_security_settings: bool = False
+    # User display ID (human-readable, e.g. US-01)
+    user_display_id: Optional[str] = None
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None
@@ -675,8 +677,12 @@ async def get_current_user(
         db_host = settings.DATABASE_HOST
     db_port = tenant.database_port or settings.DATABASE_PORT
     schema_name = tenant.schema_name
-    # Use SCHEMA isolation when schema_name exists (tables are in schema)
-    isolation_type = "SCHEMA" if schema_name else (tenant.isolation_type or "DATABASE")
+    # Use SCHEMA isolation only when a real tenant schema exists (not "public").
+    # schema_name="public" means the tenant uses DATABASE isolation with tables in the
+    # default public schema — it should NOT trigger SCHEMA mode, which would keep the
+    # connection on the shared/main database instead of the tenant's dedicated database.
+    _is_real_schema = schema_name and schema_name.lower() != "public"
+    isolation_type = "SCHEMA" if _is_real_schema else (tenant.isolation_type or "DATABASE")
 
     # SECURITY CHECK: Validate tenant isolation (database_name + schema_name must be unique)
     # For SCHEMA isolation: multiple tenants can share database_name if schema_name is unique
@@ -825,6 +831,7 @@ async def get_current_user(
             can_manage_api_management=True,
             can_manage_branding=True,
             can_manage_security_settings=True,
+            user_display_id=None,
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1037,6 +1044,7 @@ async def get_current_user(
             can_manage_api_management=get_permission('can_manage_api_management'),
             can_manage_branding=get_permission('can_manage_branding'),
             can_manage_security_settings=get_permission('can_manage_security_settings'),
+            user_display_id=getattr(tenant_user, 'user_display_id', None),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1086,6 +1094,7 @@ async def get_current_user(
             can_view_analytics=user.can_view_analytics,
             can_manage_settings=user.can_manage_settings,
             can_manage_users=user.can_manage_users,
+            user_display_id=getattr(user, 'user_display_id', None),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1480,7 +1489,7 @@ def block_viewer_operation(operation: str, operation_type: str = "operational"):
                                 "reason": "Viewer role does not have permission",
                             },
                             auto_commit=True,
-                            actor_role="system",
+                            actor_role=current_user.role,
                         )
             except Exception:
                 pass  # Don't block the error response if audit fails
@@ -1536,7 +1545,7 @@ def block_viewer_download(export_type: str = "data"):
                                 "reason": "Viewer role cannot export data",
                             },
                             auto_commit=True,
-                            actor_role="system",
+                            actor_role=current_user.role,
                         )
             except Exception:
                 pass

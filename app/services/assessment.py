@@ -493,18 +493,20 @@ class AssessmentService:
                 print(f"  Coding topics in DB: {assessment.coding_topics}")
 
                 # Log assessment creation for "total created" tracking (never decreases)
-                # Use AuditLog (not ActivityLog) for proper audit trail that persists
+                # Use log_audit (not direct AuditLog) so entity_id gets resolved to display ID (e.g. AS-001)
                 try:
-                    from app.models.audit import AuditLog, AuditAction
-                    audit_log = AuditLog(
+                    from app.models.audit import AuditAction
+                    from app.services.audit import log_audit
+                    await log_audit(
+                        db=self.db,
                         tenant_id=tenant_id,
                         user_id=user_id,
                         action=AuditAction.ASSESSMENT_CREATE,
                         entity_type="assessment",
                         entity_id=assessment.id,
-                        details={"jd_id": str(data.jd_id), "title": data.title}
+                        details={"jd_id": str(data.jd_id), "title": data.title},
+                        auto_commit=False,
                     )
-                    self.db.add(audit_log)
                     print(f"[ASSESSMENT] Logged ASSESSMENT_CREATE audit for assessment {assessment.id}")
                 except Exception as e:
                     print(f"[ASSESSMENT] Failed to log audit: {e}")
@@ -843,18 +845,20 @@ class AssessmentService:
             return False
 
         # Log deletion BEFORE deleting (so we have access to assessment title)
-        # Use AuditLog (not ActivityLog) for proper audit trail that persists
+        # Use log_audit (not direct AuditLog) so entity_id gets resolved to display ID (e.g. AS-001)
         try:
-            from app.models.audit import AuditLog, AuditAction
-            audit_log = AuditLog(
+            from app.models.audit import AuditAction
+            from app.services.audit import log_audit
+            await log_audit(
+                db=self.db,
                 tenant_id=tenant_id,
                 user_id=deleted_by,
                 action=AuditAction.ASSESSMENT_DELETE,
                 entity_type="assessment",
                 entity_id=assessment_id,
-                details={"title": assessment.title, "status": str(assessment.status)}
+                details={"title": assessment.title, "status": str(assessment.status)},
+                auto_commit=False,
             )
-            self.db.add(audit_log)
             print(f"[ASSESSMENT] Logged ASSESSMENT_DELETE audit for assessment {assessment_id}")
         except Exception as e:
             print(f"[ASSESSMENT] Failed to log deletion audit: {e}")
@@ -1338,8 +1342,8 @@ class AssessmentService:
             # Calculate total possible marks (each question = 10 marks)
             total_possible_marks = sum(float(q.points) if q.points else 10.0 for q in all_questions)
 
-            # Calculate total marks earned
-            total_marks_earned = sum(float(q.score) if q.score else 0.0 for q in all_questions)
+            # Calculate total marks earned — use points_earned (actual marks), NOT score (which is a %)
+            total_marks_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in all_questions)
 
             # Overall score = (earned / possible) * 100
             overall_score = (total_marks_earned / total_possible_marks * 100) if total_possible_marks > 0 else 0.0

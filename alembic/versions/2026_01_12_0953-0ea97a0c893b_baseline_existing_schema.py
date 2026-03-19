@@ -37,29 +37,36 @@ def upgrade() -> None:
     import app.models.support_ticket  # noqa: F401
     import app.models.admin_user  # noqa: F401
 
-    from app.database import Base
-    from app.models.tenant_user import TenantBase
+    from app.database import Base, TenantBase
 
     conn = op.get_bind()
+    db_name = conn.execute(sa.text("SELECT current_database()")).scalar()
 
-    # Some PostgreSQL ENUM types are declared with create_type=False in the models,
-    # meaning SQLAlchemy will never auto-create them. Create them explicitly here.
-    conn.execute(sa.text("""
-        DO $$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'user_role') THEN
-                CREATE TYPE user_role AS ENUM (
-                    'tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user'
-                );
-            END IF;
-        END $$;
-    """))
+    # Landlord DB — only create landlord tables (Base), never tenant tables
+    is_landlord = db_name and db_name.startswith("talentflow_landlord")
+    # Standalone tenant DB — only create tenant tables (TenantBase), never landlord tables
+    is_standalone_tenant = db_name and db_name.startswith("bion_tenant_")
 
-    # Create all tables registered with Base (most models).
-    Base.metadata.create_all(bind=conn, checkfirst=True)
-
-    # Create tables registered with TenantBase (CompanySettings, BillingTransaction, TenantUser).
-    TenantBase.metadata.create_all(bind=conn, checkfirst=True)
+    if is_landlord:
+        # Some PostgreSQL ENUM types are declared with create_type=False in the models,
+        # meaning SQLAlchemy will never auto-create them. Create them explicitly here.
+        conn.execute(sa.text("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'user_role') THEN
+                    CREATE TYPE user_role AS ENUM (
+                        'tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user'
+                    );
+                END IF;
+            END $$;
+        """))
+        Base.metadata.create_all(bind=conn, checkfirst=True)
+    elif is_standalone_tenant:
+        TenantBase.metadata.create_all(bind=conn, checkfirst=True)
+    else:
+        # talentflow_shared / talentflow_trail — schema-based tenants
+        # Tables are created per-schema by the tenant provisioning flow, not here
+        pass
 
 
 def downgrade() -> None:

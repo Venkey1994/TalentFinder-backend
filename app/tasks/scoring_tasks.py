@@ -203,16 +203,123 @@ def score_resume_task(
                 "existing": True,
             }
 
-        # Perform scoring using sync Gemini call
-        from app.services.scoring_sync import score_resume_sync
+        # Perform scoring using Odoo-style OpenAI scoring (same as devrms-staging)
+        import asyncio
+        import uuid as uuid_module
+        from app.services.odoo_scoring import odoo_scoring_service
+        from app.models.resume_score import ResumeScore as ResumeScoreModel
 
-        score_result = score_resume_sync(
-            db=db,
-            resume=resume,
-            jd=jd,
-            user_id=UUID(user_id),
-            tenant_id=tenant_id,
+        # Build experience level string from min/max (same as resume_scoring.py)
+        exp_min = jd.experience_min or 0
+        exp_max = jd.experience_max or 0
+        if exp_min == 0 and exp_max == 0:
+            experience_level = "Entry Level"
+        elif exp_min <= 2:
+            experience_level = f"Junior Level ({exp_min}-{exp_max} years)"
+        elif exp_min <= 5:
+            experience_level = f"Mid Level ({exp_min}-{exp_max} years)"
+        else:
+            experience_level = f"Senior Level ({exp_min}-{exp_max} years)"
+
+        # Build education level string
+        edu_req = jd.education_requirements or {}
+        education_level = edu_req.get("degree", "") if isinstance(edu_req, dict) else str(edu_req)
+
+        # Build location string
+        location = jd.location or ""
+        if not location and hasattr(jd, 'locations') and jd.locations:
+            locs = jd.locations if isinstance(jd.locations, list) else []
+            location_parts = [loc.get('city', '') for loc in locs if isinstance(loc, dict) and loc.get('city')]
+            location = ", ".join(location_parts)
+
+        # Get mandatory flags from JD
+        exp_mandatory = getattr(jd, 'experience_mandatory', False) or False
+        edu_mandatory = getattr(jd, 'education_mandatory', False) or False
+        ind_mandatory = getattr(jd, 'industry_mandatory', False) or False
+        loc_mandatory = getattr(jd, 'location_mandatory', False) or False
+
+        # Pass tenant_id and resume resource_id for AI usage tracking
+        odoo_scoring_service.tenant_id = tenant_id
+        odoo_scoring_service.resource_id = str(resume_id)
+
+        # Run async odoo scoring in sync Celery context using asyncio.run()
+        odoo_score_data = asyncio.run(odoo_scoring_service.score_resume_odoo_style(
+            resume_text=resume.extracted_text or "",
+            jd_title=jd.title or "",
+            jd_description=jd.description or "",
+            must_have_skills=jd.must_have_skills or [],
+            nice_to_have_skills=jd.nice_to_have_skills or [],
+            must_have_comments=jd.must_have_comments or [],
+            nice_to_have_comments=[],
+            experience_level=experience_level,
+            education_level=education_level,
+            industry_type=jd.industry_type or "",
+            location=location,
+            experience_mandatory=exp_mandatory,
+            education_mandatory=edu_mandatory,
+            industry_mandatory=ind_mandatory,
+            location_mandatory=loc_mandatory,
+        ))
+
+        # Extract scores from Odoo result (same as resume_scoring.py)
+        criteria_scores = odoo_score_data.get("criteria_scores", {}) or {}
+
+        def safe_get_score(criteria_dict, key):
+            c = criteria_dict.get(key, {}) or {}
+            v = c.get("score")
+            return float(v) if v is not None else 0.0
+
+        overall_score_val = odoo_score_data.get("overall_score")
+        overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
+        experience_score = safe_get_score(criteria_scores, "experience") * 10
+        education_score = safe_get_score(criteria_scores, "education") * 10
+        skills_score = safe_get_score(criteria_scores, "must_have_skills") * 10
+        cultural_fit_score = safe_get_score(criteria_scores, "nice_to_have_skills") * 10
+
+        # Fallback if AI returned no criteria (should not happen)
+        if not criteria_scores or len(criteria_scores) == 0:
+            criteria_scores = {
+                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "nice_to_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "job_hopping": {"score": 7, "eligible": True, "reasoning": "AI evaluation not available", "is_essential": False},
+            }
+
+        # Store AI match_status in scoring_details for persistence
+        ai_match_status = odoo_score_data.get("match_status", "no_match")
+        ai_match_reasoning = odoo_score_data.get("match_reasoning", "")
+        criteria_scores["_match_status"] = ai_match_status
+        criteria_scores["_match_reasoning"] = ai_match_reasoning
+
+        # Save score to database (synchronous)
+        score_obj = ResumeScoreModel(
+            id=uuid_module.uuid4(),
+            job_description_id=UUID(jd_id),
+            resume_id=UUID(resume_id),
+            scored_by=UUID(user_id),
+            overall_score=overall_score,
+            skills_score=skills_score,
+            experience_score=experience_score,
+            education_score=education_score,
+            cultural_fit_score=cultural_fit_score,
+            scoring_details=criteria_scores,
+            matched_skills=odoo_score_data.get("strengths", []),
+            missing_skills=odoo_score_data.get("gaps", []),
+            strengths=odoo_score_data.get("strengths", []),
+            weaknesses=odoo_score_data.get("gaps", []),
+            recommendation=odoo_score_data.get("evaluation_reasoning", ""),
+            ai_summary=odoo_score_data.get("ai_summary", ""),
+            scoring_model="openai",
         )
+        db.add(score_obj)
+        db.commit()
+        db.refresh(score_obj)
+        score_result = score_obj
 
         if score_result:
             print(f"[CELERY-SCORING] Scored resume {resume_id}: {score_result.overall_score}")

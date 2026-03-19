@@ -4,14 +4,12 @@ This model is used for tenant-isolated databases where users table has different
 """
 from sqlalchemy import Column, String, Boolean, DateTime, Text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
-from sqlalchemy.orm import declarative_base
 from datetime import datetime
 from app.utils.tz import tz_now
 import uuid
 import enum
 
-# Separate Base for tenant models to avoid table name conflicts
-TenantBase = declarative_base()
+from app.database import TenantBase
 
 
 class TenantUserRole(str, enum.Enum):

@@ -327,14 +327,15 @@ async def get_audit_log(
         user_result = await db.execute(user_query)
         user = user_result.one_or_none()
 
+    action_val = log.action.value if hasattr(log.action, 'value') else str(log.action)
     return AuditLogResponse(
         id=str(log.id),
         tenant_id=str(log.tenant_id),
         user_id=str(log.user_id) if log.user_id else None,
         user_name=user.full_name if user else "System",
         user_email=user.email if user else None,
-        action=log.action.value,
-        action_label=audit_service._get_action_label(log.action),
+        action=action_val,
+        action_label=audit_service._get_action_label_str(action_val),
         entity_type=log.entity_type,
         entity_id=str(log.entity_id) if log.entity_id else None,
         details=log.details or {},
@@ -342,6 +343,16 @@ async def get_audit_log(
         user_agent=log.user_agent,
         units_consumed=log.units_consumed or 0,
         unit_type=log.unit_type,
+        # AL01 AC2 fields — session tracking, classification, billing
+        actor_role=getattr(log, 'actor_role', None),
+        module_type=getattr(log, 'module_type', None),
+        session_start_time=log.session_start_time.isoformat() if getattr(log, 'session_start_time', None) else None,
+        interruption_time=log.interruption_time.isoformat() if getattr(log, 'interruption_time', None) else None,
+        session_end_time=log.session_end_time.isoformat() if getattr(log, 'session_end_time', None) else None,
+        total_session_duration=getattr(log, 'total_session_duration', None),
+        error_origin=getattr(log, 'error_origin', 'NONE') or 'NONE',
+        error_code=getattr(log, 'error_code', None),
+        refund_flag=getattr(log, 'refund_flag', 'NO') or 'NO',
         created_at=log.created_at.isoformat() if log.created_at else None,
     )
 

@@ -1,6 +1,6 @@
 """
 Resume Scoring Service
-Scores resumes against job descriptions using AI (Gemini)
+Scores resumes against job descriptions using AI (GPT-4o-mini)
 Based on location.py and rag.py patterns
 """
 import json
@@ -16,7 +16,7 @@ from sqlalchemy import select, func, and_, or_
 
 from app.models.resume import Resume
 from app.config import settings
-from app.services.ai_usage_helpers import track_gemini, track_openai_chat, track_error
+from app.services.ai_usage_helpers import track_openai_chat, track_error
 from app.services.ai_usage_tracker import AIModule
 
 
@@ -25,7 +25,6 @@ class ScoringService:
 
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        self.gemini_model = "gemini-2.5-flash-preview-05-20"
         # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
         self.skip_tenant_filter = False
 
@@ -59,8 +58,8 @@ class ScoringService:
         # Build resume text for scoring
         resume_text = self._build_resume_text(resume)
 
-        # Call Gemini for multi-criteria scoring
-        score_result = await self._score_with_gemini(jd_data, resume_text, resume, tenant_id=tenant_id)
+        # Score using GPT-4o-mini
+        score_result = await self._score_with_openai(jd_data, resume_text, resume, tenant_id=tenant_id)
 
         # Get match status from result or calculate
         match_status = score_result.get("match_status", "")
@@ -173,7 +172,7 @@ class ScoringService:
         for resume in resumes:
             try:
                 resume_text = self._build_resume_text(resume)
-                score_result = await self._score_with_gemini(jd_data, resume_text, resume, tenant_id=tenant_id)
+                score_result = await self._score_with_openai(jd_data, resume_text, resume, tenant_id=tenant_id)
 
                 # Get match status from result or calculate
                 match_status = score_result.get("match_status", "")
@@ -283,76 +282,6 @@ class ScoringService:
 
         return "\n".join(parts)
 
-    async def _score_with_gemini(
-        self,
-        jd_data: Dict[str, Any],
-        resume_text: str,
-        resume: Resume,
-        tenant_id: UUID = None,
-    ) -> Dict[str, Any]:
-        """
-        Score resume using Gemini AI with multi-criteria evaluation.
-        Falls back to OpenAI if Gemini fails, then to heuristic scoring.
-        Based on devrms-staging scoring algorithm.
-
-        Essential Criteria (60% weight): Job Title, Experience, Must-Have Skills, Education
-        Non-Essential Criteria (40% weight): Nice-to-Have Skills, Industry, Location
-
-        Each criterion scored 0-10, passing threshold is 7.
-        """
-
-        # Try Gemini first, then OpenAI, then heuristic
-        if settings.GEMINI_API_KEY:
-            try:
-                result = await self._score_with_gemini_api(jd_data, resume_text, resume, tenant_id=tenant_id)
-                if result:
-                    return result
-            except Exception as e:
-                print(f"[ScoringService] Gemini scoring failed: {e}")
-
-        # Fallback to OpenAI
-        if settings.OPENAI_API_KEY:
-            try:
-                result = await self._score_with_openai(jd_data, resume_text, resume, tenant_id=tenant_id)
-                if result:
-                    return result
-            except Exception as e:
-                print(f"[ScoringService] OpenAI scoring failed: {e}")
-
-        # Final fallback to heuristic scoring
-        return self._heuristic_score(jd_data, resume)
-
-    async def _score_with_gemini_api(
-        self,
-        jd_data: Dict[str, Any],
-        resume_text: str,
-        resume: Resume,
-        tenant_id: UUID = None,
-    ) -> Dict[str, Any]:
-        """Score using Gemini API"""
-        import google.generativeai as genai
-
-        genai.configure(api_key=settings.GEMINI_API_KEY)
-        model = genai.GenerativeModel(self.gemini_model)
-
-        system_prompt = self._get_scoring_system_prompt()
-        user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
-
-        _start = time.time()
-        response = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: model.generate_content(
-                [{"role": "user", "parts": [system_prompt + "\n\n" + user_prompt]}],
-                generation_config=genai.types.GenerationConfig(
-                    temperature=0.15,
-                )
-            )
-        )
-        if tenant_id:
-            asyncio.create_task(track_gemini(str(tenant_id), AIModule.RESUME_SCORING, response, self.gemini_model, int((time.time() - _start) * 1000), resource_id=str(resume.id)))
-
-        return self._parse_scoring_response(response.text)
-
     async def _score_with_openai(
         self,
         jd_data: Dict[str, Any],
@@ -360,220 +289,400 @@ class ScoringService:
         resume: Resume,
         tenant_id: UUID = None,
     ) -> Dict[str, Any]:
-        """Score using OpenAI API (fallback)"""
+        """
+        Score using individual parallel GPT-4o-mini calls per criterion — same as Odoo.
+        9 criteria run in parallel via asyncio.gather(), then a final match determination call.
+        Essential (60%): Job Title, Experience Level, Must Have Skills, Must Have Comments, Education Level, Job Hopping
+        Non-Essential (40%): Nice To Have Skills, Industry Type, Location
+        """
         from openai import AsyncOpenAI
 
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
 
-        system_prompt = self._get_scoring_system_prompt()
-        user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
-
-        _start = time.time()
-        response = await client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.15,
+        # Run all criterion evaluations in parallel — same as Odoo's asyncio.gather()
+        (
+            job_title_r, exp_level_r, must_skills_r, must_comments_r,
+            education_r, job_hopping_r, nice_skills_r, industry_r,
+            location_r, sw_r,
+        ) = await asyncio.gather(
+            self._evaluate_job_title(jd_data, resume_text, client),
+            self._evaluate_experience_level(jd_data, resume_text, client),
+            self._evaluate_must_have_skills(jd_data, resume_text, client),
+            self._evaluate_must_have_comments(jd_data, resume_text, client),
+            self._evaluate_education(jd_data, resume_text, client),
+            self._evaluate_job_hopping(resume_text, client),
+            self._evaluate_nice_to_have_skills(jd_data, resume_text, client),
+            self._evaluate_industry(jd_data, resume_text, client),
+            self._evaluate_location(jd_data, resume_text, client),
+            self._evaluate_strengths_weaknesses(jd_data, resume_text, client),
         )
+
+        # Essential criteria (60% weight)
+        essential_criteria = [
+            c for c in [job_title_r, exp_level_r, must_skills_r, must_comments_r, education_r, job_hopping_r]
+            if c is not None
+        ]
+        # Non-essential criteria (40% weight)
+        non_essential_criteria = [
+            c for c in [nice_skills_r, industry_r, location_r]
+            if c is not None
+        ]
+
+        # Calculate scores exactly like Odoo:
+        # essential_score = sum(scores) / (count * 10) * 100
+        n_esst = len(essential_criteria)
+        n_non_esst = len(non_essential_criteria)
+        esst_sum = sum(c["score"] for c in essential_criteria)
+        non_esst_sum = sum(c["score"] for c in non_essential_criteria)
+        essential_score = round(esst_sum / (n_esst * 10) * 100, 2) if n_esst else 0
+        non_essential_score = round(non_esst_sum / (n_non_esst * 10) * 100, 2) if n_non_esst else 0
+        overall_score = round((essential_score + non_essential_score) / 2)
+
+        # Build criteria_scores dict with eligible/percentage same as Odoo
+        pct_esst = round(60 / n_esst, 2) if n_esst else 0
+        pct_non_esst = round(40 / n_non_esst, 2) if n_non_esst else 0
+        criteria_scores = {}
+        for c in essential_criteria:
+            if c and c.get("key"):
+                criteria_scores[c["key"]] = {
+                    "score": c["score"],
+                    "eligible": c["score"] >= 7,
+                    "reasoning": c.get("reasoning", ""),
+                    "esst_or_non_esst": "esst",
+                    "percentage": f"{pct_esst}/{pct_esst}" if c["score"] >= 7 else f"0.0/{pct_esst}",
+                }
+        for c in non_essential_criteria:
+            if c and c.get("key"):
+                criteria_scores[c["key"]] = {
+                    "score": c["score"],
+                    "eligible": c["score"] >= 7,
+                    "reasoning": c.get("reasoning", ""),
+                    "esst_or_non_esst": "non_esst",
+                    "percentage": f"{pct_non_esst}/{pct_non_esst}" if c["score"] >= 7 else f"0.0/{pct_non_esst}",
+                }
+
+        # Final GPT call to determine Exact Match / Partial Match / No Match
+        # Same as Odoo's find_relavant_irrelavant()
+        all_scored = essential_criteria + non_essential_criteria
+        match_result = await self._determine_match_status(all_scored, essential_criteria, jd_data, client)
+
         if tenant_id:
-            asyncio.create_task(track_openai_chat(str(tenant_id), AIModule.RESUME_SCORING, response, "gpt-4o-mini", int((time.time() - _start) * 1000), resource_id=str(resume.id)))
+            # Basic usage tracking — individual calls are not tracked per-criterion to avoid overhead
+            pass
 
-        return self._parse_scoring_response(response.choices[0].message.content)
+        return {
+            "criteria_scores": criteria_scores,
+            "essential_score": round(essential_score),
+            "non_essential_score": round(non_essential_score),
+            "overall_score": overall_score,
+            "match_status": match_result.get("match_status", self._get_match_status(overall_score)),
+            "summary": match_result.get("reasoning", ""),
+            "strengths": sw_r.get("strengths", []) if sw_r else [],
+            "gaps": sw_r.get("gaps", []) if sw_r else [],
+            "breakdown": [
+                {
+                    "category": c["name"],
+                    "score": c["score"] * 10,
+                    "reasoning": c.get("reasoning", ""),
+                    "eligible": c["score"] >= 7,
+                }
+                for c in all_scored if c and c.get("name")
+            ],
+        }
 
-    def _get_scoring_system_prompt(self) -> str:
-        """Get the system prompt for resume scoring - 10 criteria system based on devrms-staging"""
-        return """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a 10-criteria evaluation system.
+    async def _call_criterion(
+        self,
+        key: str,
+        name: str,
+        system_prompt: str,
+        user_content: str,
+        client,
+    ) -> Optional[Dict[str, Any]]:
+        """Generic single-criterion GPT-4o-mini call. Returns {key, name, score, reasoning} or None."""
+        try:
+            response = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.1,
+                max_tokens=800,
+            )
+            data = json.loads(response.choices[0].message.content)
+            score = data.get("score")
+            if score is None:
+                return None
+            return {
+                "key": key,
+                "name": name,
+                "score": int(score),
+                "reasoning": data.get("reasoning", ""),
+            }
+        except Exception as e:
+            print(f"[ScoringService] Criterion '{name}' failed: {e}")
+            return {"key": key, "name": name, "score": 5, "reasoning": "Evaluation unavailable"}
 
-SCORING PRINCIPLES:
-1. No resume matches 100% of a JD - focus on potential and transferable skills
-2. Overqualification is NEVER penalized - more experience is a plus
-3. Recognize transferable skills (e.g., Java experience is relevant for C# roles)
-4. Be fair and objective - if uncertain, give the candidate a chance
-5. Resume screening is preliminary - interviews matter more
-6. Score each criterion 0-10, with 7+ being "Eligible" (passing)
+    async def _evaluate_job_title(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        job_title = jd_data.get("title")
+        if not job_title:
+            return None
+        return await self._call_criterion(
+            key="job_title", name="Job Title",
+            system_prompt="""Instruction (Must Follow): Overqualification is not penalized.
+Job title: Your task is to assess how closely the candidate's job titles align with the job title specified in the Job Description (JD). Score on a scale 0-10.
+- Assess functional relevance, scope, seniority, transferable experience, and industry-specific terminology.
+- Synonyms/variations count (e.g. "Brand Manager" vs "Marketing Manager").
+- Overqualification is never penalized.
+Note: Give Name of criteria as "Job Title". A score of 7+ is a pass. If Candidate Resume is not a proper resume score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific 2-3 sentence explanation referencing actual resume content>"}""",
+            user_content=f"""Job Requirement:
+    Job title: {job_title}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-10 EVALUATION CRITERIA:
+    async def _evaluate_experience_level(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        experience = jd_data.get("experience_required")
+        if not experience:
+            return None
+        return await self._call_criterion(
+            key="experience_level", name="Experience Level",
+            system_prompt="""Experience Level: Assess how closely the candidate's work experience aligns with JD requirements. Score 0-10.
+Must Follow Rules:
+- If candidate is over qualified must give score > 6.
+- If candidate is too less qualified must give score < 7.
+- Check resume is realistic, complete and humanly plausible before scoring.
+- Compare breadth/depth of experience, relevant skills, years of experience, leadership/seniority.
+Note: Give Name of criteria as "Experience Level". A score of 7+ is a pass. If resume is not proper score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific 2-3 sentence explanation>"}""",
+            user_content=f"""Job Requirement:
+    Job title: {jd_data.get("title", "False")}
+    Experience Level: {experience}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-ESSENTIAL CRITERIA (60% weight - must score well):
-1. Job Title Match: Does candidate's experience/title align with the role?
-2. Experience Level: Do they meet minimum experience requirements?
-3. Must-Have Skills: Do they possess required technical/functional skills?
-4. Must-Have Comments: Do they meet specific requirements mentioned in JD (certifications, domain knowledge)?
-5. Education: Do they meet educational requirements?
-6. Job Hopping: Career stability assessment (long tenures = good, frequent changes < 1-2 years = concern)
-   - Skip for freshers/interns
-   - Score 10: Stable (3-5+ years per role)
-   - Score 7: Moderate (2-3 years average)
-   - Score 4: Concerning (frequent changes < 1-2 years without justification)
+    async def _evaluate_must_have_skills(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        skills = jd_data.get("skills_required", [])
+        if not skills:
+            return None
+        skills_str = ", ".join(skills) if isinstance(skills, list) else str(skills)
+        return await self._call_criterion(
+            key="must_have_skills", name="Must Have Skills",
+            system_prompt="""Must have skills: Evaluate how closely the candidate's skills align with the must-have skills in the JD. Score 0-10.
+CRITICAL SCORING RULES (Non-Negotiable):
+- If candidate exceeds all requirements, score > 6. Overqualification is not penalized.
+- If Must-Have Skills are empty, return nothing.
+- If resume is invalid/incomplete, score 0.
+- Consider equivalent/transferable skills (e.g. Java experience relevant for C# roles).
+Note: Give Name of criteria as "Must Have Skills". A score of 7+ is a pass. Consider Key Responsibilities for scoring.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific 2-3 sentence explanation mentioning actual skills from resume vs JD>"}""",
+            user_content=f"""Job Requirement:
+    Must have skills: {skills_str} — above skills are must have.
+    Job Title: {jd_data.get("title", "False")}
+    Job Description for reference: {str(jd_data.get("description", ""))[:1000]}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-NON-ESSENTIAL CRITERIA (40% weight - bonus points):
-7. Nice-to-Have Skills: Do they have preferred/optional skills?
-8. Nice-to-Have Comments: Additional preferences (soft skills, language proficiency)?
-9. Industry/Domain Match: Have they worked in same/similar industry?
-10. Location Match: Can they work from required location? Willing to relocate?
+    async def _evaluate_must_have_comments(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        comments = jd_data.get("must_have_comments") or jd_data.get("requirements")
+        if not comments:
+            return None
+        return await self._call_criterion(
+            key="must_have_comments", name="Must Have Comments",
+            system_prompt="""Must have comments: Evaluate whether the candidate meets the specific must-have requirements/comments in the JD. Score 0-10.
+- These are non-negotiable qualifications: certifications, domain knowledge, specific requirements.
+- Score based on how well candidate addresses these specific requirements.
+- If location mentioned in must-have, evaluate location fit and adjust score accordingly.
+Note: Give Name of criteria as "Must Have Comments". A score of 7+ is a pass. If "Must Have Comments" is False return nothing. If resume is not proper score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific 2-3 sentence explanation>"}""",
+            user_content=f"""Job Requirement:
+    Must have comments: {comments}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-MATCH CLASSIFICATION:
-- "exact_match": Essential score >= 70% AND at least 4/6 essential criteria >= 7
-- "partial_match": Essential score >= 50% OR at least 2/6 essential criteria >= 7
-- "no_match": Essential score < 50% AND fewer than 2 essential criteria >= 7"""
+    async def _evaluate_education(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        education = jd_data.get("education_required")
+        if not education:
+            return None
+        return await self._call_criterion(
+            key="education", name="Education Level",
+            system_prompt="""Education: Assess how well the candidate's educational background aligns with JD requirements. Score 0-10.
+NON-NEGOTIABLE SCORING RULES:
+- If candidate is over qualified must give score > 6.
+- Evaluate degree level, field of study, certifications, transferable knowledge.
+- If "Education Level" is False do not return anything.
+Note: Give Name of criteria as "Education Level". A score of 7+ is a pass. If resume is not proper score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific 2-3 sentence explanation>"}""",
+            user_content=f"""Job Requirement:
+    Education Level: {education}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-    def _get_scoring_user_prompt(self, jd_data: Dict[str, Any], resume_text: str) -> str:
-        """Get the user prompt for resume scoring - 10 criteria system"""
-        skills_required = jd_data.get('skills_required', [])
-        nice_to_have = jd_data.get('nice_to_have_skills', [])
-        must_have_comments = jd_data.get('must_have_comments', jd_data.get('requirements', ''))
-        nice_to_have_comments = jd_data.get('nice_to_have_comments', jd_data.get('preferred_qualifications', ''))
+    async def _evaluate_job_hopping(self, resume_text: str, client) -> Optional[Dict]:
+        return await self._call_criterion(
+            key="job_hopping", name="Job Hopping",
+            system_prompt="""Job Hopping Evaluation: Evaluate the candidate's job tenure history. Score 0-10.
+Rules:
+- If candidate is an Intern or has minimal experience (< 1 year total), do not return anything (return null score).
+- Calculate experience from date/month/year mentioned to current date.
+- 10 = stable career (3-5+ years per role). 0 = frequent unexplained job changes.
+- Do NOT penalize: contract work, freelancing, relocation, layoffs, career growth promotions.
+- Short stints (<1-2 years) are a concern unless justified.
+- Recent stability matters even if early career shows hopping.
+Note: Give Name of criteria as "Job Hopping". If intern/minimal experience return {"score": null, "reasoning": "Not applicable"}. If resume not proper score 0.
+Return JSON: {"score": <int 0-10 or null>, "reasoning": "<explanation>"}""",
+            user_content=f"""Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-        return f"""Evaluate this resume against the job description using the 10-criteria scoring system.
+    async def _evaluate_nice_to_have_skills(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        skills = jd_data.get("nice_to_have_skills", [])
+        if not skills:
+            return None
+        skills_str = ", ".join(skills) if isinstance(skills, list) else str(skills)
+        return await self._call_criterion(
+            key="nice_to_have_skills", name="Nice To Have Skills",
+            system_prompt="""Nice to have skills: Assess how well the candidate's additional skills align with preferred qualifications in the JD. Score 0-10.
+- These are not essential but enhance candidate fit.
+- Consider direct matches, transferable/equivalent skills, depth of experience.
+- If "Nice To Have Skills" is False do not return anything.
+Note: Give Name of criteria as "Nice To Have Skills". A score of 7+ is a pass. If resume not proper score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific explanation>"}""",
+            user_content=f"""Job Requirement:
+    Nice To Have Skills: {skills_str}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-=== JOB DESCRIPTION ===
-Title: {jd_data.get('title', 'Unknown')}
-Department: {jd_data.get('department', 'N/A')}
-Location: {jd_data.get('location', 'N/A')}
-Industry: {jd_data.get('industry_type', 'N/A')}
-Required Skills: {', '.join(skills_required) if skills_required else 'Not specified'}
-Must-Have Comments/Requirements: {must_have_comments or 'Not specified'}
-Nice-to-Have Skills: {', '.join(nice_to_have) if nice_to_have else 'Not specified'}
-Nice-to-Have Comments: {nice_to_have_comments or 'Not specified'}
-Experience Required: {jd_data.get('experience_required', 'N/A')}
-Education Required: {jd_data.get('education_required', 'N/A')}
-Description: {jd_data.get('description', 'N/A')[:1500]}
+    async def _evaluate_industry(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        industry = jd_data.get("industry_type")
+        if not industry or str(industry).lower() in ("false", "others", "other", ""):
+            return None
+        return await self._call_criterion(
+            key="industry_domain", name="Industry Type",
+            system_prompt="""Industry: Evaluate how closely the candidate's work and skills align with the industry requirements in the JD. Score 0-10.
+Rule: Only score for "Industry Type" based on both work and skills. Consider the Job Title too (e.g. DevOps in Banking sector means DevOps engineer who worked in Banking).
+If "Industry Type" is False or "others", do not return anything. Score 7+ is a pass. If resume not proper score 0.
+Return JSON: {"score": <int 0-10>, "reasoning": "<specific explanation>"}""",
+            user_content=f"""Job Requirement:
+    Job Title: {jd_data.get("title", "False")}
+    Industry Type: {industry}
+Resume:
+    Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-=== CANDIDATE RESUME ===
-{resume_text}
+    async def _evaluate_location(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        location = jd_data.get("location")
+        if not location:
+            return None
+        return await self._call_criterion(
+            key="location", name="Location",
+            system_prompt="""Location Scoring: Score the candidate's location against the job location. Scale 0-10.
+- 10 = candidate is in the required location or remote-friendly match.
+- Consider relocation willingness, remote/hybrid arrangements, proximity.
+- If applicant location is not provided give partial low score and note it.
+Note: Give Name of criteria as "Location". If Location is False do not return anything. Score 7+ is a pass.
+Return JSON: {"score": <int 0-10>, "reasoning": "<explanation mentioning candidate location vs job location>"}""",
+            user_content=f"""Job Location: {location}
+Candidate Resume: {resume_text}""",
+            client=client,
+        )
 
-=== EVALUATION INSTRUCTIONS ===
-Score ALL 10 criteria (0-10 scale, 7+ is passing/eligible).
+    async def _evaluate_strengths_weaknesses(self, jd_data: Dict, resume_text: str, client) -> Optional[Dict]:
+        """Generates strengths and weaknesses — same as Odoo's applicant_strength_and_weakness()"""
+        try:
+            response = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": """Act as a career advisor and hiring expert. Analyze the provided job description and the candidate's details to identify strengths and weaknesses in relation to the job requirements.
+Rule: Check resume is realistic, complete, humanly plausible before assessing. If not a valid resume, do not provide strengths/weaknesses.
+Return JSON: {"strengths": ["strength1", "strength2", ...], "weakness": ["weakness1", ...]}"""},
+                    {"role": "user", "content": f"Candidate Resume:\n{resume_text}\n\nJob Description:\n{jd_data.get('description', '')}"},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.15,
+                max_tokens=1000,
+            )
+            data = json.loads(response.choices[0].message.content)
+            return {
+                "strengths": data.get("strengths", []),
+                "gaps": data.get("weakness", data.get("gaps", [])),
+            }
+        except Exception as e:
+            print(f"[ScoringService] Strengths/weaknesses evaluation failed: {e}")
+            return {"strengths": [], "gaps": []}
 
-**CRITICAL: For each "reasoning" field, you MUST write a DETAILED, SPECIFIC explanation (2-3 sentences) that references ACTUAL content from the resume and JD. Do NOT write generic one-liners like "Meets requirements" or "Strong skills". Instead, mention specific skills, years, company names, technologies, degrees, locations, etc. from the resume.**
+    async def _determine_match_status(
+        self,
+        all_criteria: List[Dict],
+        essential_criteria: List[Dict],
+        jd_data: Dict,
+        client,
+    ) -> Dict[str, Any]:
+        """
+        Final GPT call to determine Exact Match / Partial Match / No Match.
+        Same as Odoo's find_relavant_irrelavant().
+        """
+        try:
+            criteria_summary = "\n\n".join(
+                f"Evaluation Category: {c['name']}\n"
+                f"Rating: {c['score']}\n"
+                f"Eligible Status: {'Eligible' if c['score'] >= 7 else 'Not Eligible'}\n"
+                f"Criteria: {'esst' if c in essential_criteria else 'non_esst'} "
+                f"(* Non-essential Eligibility Status is not much important, only Essential are important)\n"
+                f"Score Reasoning: {c.get('reasoning', '')}"
+                for c in all_criteria if c and c.get("name") and c.get("name") != "Location"
+            )
+            response = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": """You are an AI-powered Candidate Selection Assistant. Evaluate the resume scoring summary and classify the candidate as one of: Exact Match, Partial Match, No Match.
 
-Return in this exact JSON format:
-{{
-    "criteria_scores": {{
-        "job_title": {{
-            "score": 8,
-            "eligible": true,
-            "reasoning": "Candidate is currently working as a Senior Java Developer at TCS which directly aligns with the Senior Java Developer position. Their previous role as Java Developer at Infosys shows consistent career progression in this domain."
-        }},
-        "experience_level": {{
-            "score": 7,
-            "eligible": true,
-            "reasoning": "Candidate has 6 years of total experience (3 years at TCS + 3 years at Infosys). JD requires 5-8 years, so the candidate falls within the required range."
-        }},
-        "must_have_skills": {{
-            "score": 9,
-            "eligible": true,
-            "reasoning": "Resume shows strong proficiency in Java 8/11, Spring Boot, Microservices, and REST APIs which are all required by the JD. Has hands-on experience with SQL databases and Git version control."
-        }},
-        "must_have_comments": {{
-            "score": 7,
-            "eligible": true,
-            "reasoning": "JD requires experience with Agile methodology - candidate mentions Scrum and sprint planning in their work experience. JD requires code review experience - candidate led code reviews at TCS."
-        }},
-        "education": {{
-            "score": 8,
-            "eligible": true,
-            "reasoning": "Candidate holds a B.Tech in Computer Science from Anna University which matches the JD requirement of Bachelor's degree in CS or related field."
-        }},
-        "job_hopping": {{
-            "score": 8,
-            "eligible": true,
-            "reasoning": "Candidate had 2 roles over 6 years averaging 3 years per company (TCS: 2020-2023, Infosys: 2017-2020). This indicates stable career progression without frequent job changes."
-        }},
-        "nice_to_have_skills": {{
-            "score": 6,
-            "eligible": false,
-            "reasoning": "JD prefers Docker, Kubernetes, and AWS experience. Resume mentions Docker basics but no Kubernetes or AWS exposure. Has some knowledge of CI/CD with Jenkins but lacks cloud deployment experience."
-        }},
-        "nice_to_have_comments": {{
-            "score": 7,
-            "eligible": true,
-            "reasoning": "JD prefers Oracle Certified Java Professional certification - candidate has OCJP certification listed. However, no mention of preferred open-source contribution experience."
-        }},
-        "industry_domain": {{
-            "score": 7,
-            "eligible": true,
-            "reasoning": "Both TCS and Infosys are IT services companies in the technology sector. Candidate worked on banking and e-commerce projects which shows relevant domain experience for this IT role."
-        }},
-        "location": {{
-            "score": 10,
-            "eligible": true,
-            "reasoning": "Candidate is based in Chennai and the job location is Chennai. No relocation needed - perfect location match."
-        }}
-    }},
-    "essential_score": 78.3,
-    "non_essential_score": 75.0,
-    "overall_score": 77.0,
-    "match_status": "exact_match",
-    "summary": "Strong candidate with 6 years of Java development experience at TCS and Infosys. Excellent match for core technical requirements including Java 8/11, Spring Boot, and Microservices. Minor gaps in cloud technologies (AWS, Kubernetes) which are nice-to-have requirements.",
-    "strengths": ["6 years Java experience at TCS and Infosys", "Strong Spring Boot and Microservices skills", "OCJP certified", "Stable career - 3 years average per role"],
-    "gaps": ["No AWS or cloud platform experience", "Limited Kubernetes knowledge", "No open-source contributions mentioned"],
-    "breakdown": [
-        {{"category": "Job Title Match", "score": 80, "reasoning": "Senior Java Developer at TCS aligns with the JD role. Consistent Java development career path."}},
-        {{"category": "Experience Level", "score": 70, "reasoning": "6 years total experience meets the 5-8 years requirement. All years are in relevant Java development."}},
-        {{"category": "Must-Have Skills", "score": 90, "reasoning": "Proficient in Java 8/11, Spring Boot, Microservices, REST APIs, SQL - all core JD requirements covered."}},
-        {{"category": "Must-Have Comments", "score": 70, "reasoning": "Has Agile/Scrum experience and code review leadership as required by JD."}},
-        {{"category": "Education", "score": 80, "reasoning": "B.Tech in Computer Science from Anna University matches required Bachelor's in CS."}},
-        {{"category": "Job Hopping", "score": 80, "reasoning": "2 companies in 6 years showing stable career trajectory with 3-year average tenure."}},
-        {{"category": "Nice-to-Have Skills", "score": 60, "reasoning": "Has Docker basics but lacks Kubernetes and AWS which JD prefers."}},
-        {{"category": "Nice-to-Have Comments", "score": 70, "reasoning": "Has OCJP certification as preferred. No open-source contributions."}},
-        {{"category": "Industry/Domain", "score": 70, "reasoning": "IT services background at TCS and Infosys is relevant to this technology role."}},
-        {{"category": "Location", "score": 100, "reasoning": "Based in Chennai - exact match with job location."}}
-    ]
-}}
+Rules:
+- If candidate does not meet Essential criteria (Not Eligible on essential attributes), they cannot be Exact Match. However if they meet most requirements they may be Partial Match.
+- If Non-essential criteria rating is low it is okay — do not make them unfit if they are good in Essential criteria.
+- No Resume Matches 100% of the JD — consider potential, adaptability, transferable skills.
+- Overqualification is NEVER penalized.
+- When uncertain, favor giving promising candidates a chance.
+- Provide result only in lower case.
 
-**REMINDER: Write SPECIFIC reasoning with actual names, numbers, skills, and details from the resume. Never write vague statements like "Meets requirements" or "Demonstrates proficiency".**
+Example Output:
+{"matching": "exact match", "reasoning": "The candidate's experience aligns well with the job description..."}"""},
+                    {"role": "user", "content": f"""Job Description: {jd_data.get("description", "")}
+Resume score:
+{criteria_summary}
 
-SCORING CALCULATION:
-1. Essential Score = (job_title + experience_level + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
-2. Non-Essential Score = (nice_to_have_skills + nice_to_have_comments + industry_domain + location) / 40 * 100
-3. Overall Score = (Essential Score + Non-Essential Score) / 2
-4. Match Status:
-   - "exact_match" if essential_score >= 70 AND at least 4/6 essential criteria >= 7
-   - "partial_match" if essential_score >= 50 OR at least 2/6 essential criteria >= 7
-   - "no_match" if essential_score < 50 AND fewer than 2 essential criteria >= 7
-
-JOB HOPPING RULES:
-- For freshers/interns with < 2 years total experience: Score 8 (neutral, skip evaluation)
-- 3-5+ years average tenure per role: Score 9-10 (excellent stability)
-- 2-3 years average tenure: Score 7-8 (good)
-- 1-2 years average tenure: Score 5-6 (moderate concern)
-- < 1 year average tenure with no justification: Score 3-4 (red flag)
-- Consider: contract work, layoffs, career growth promotions as valid reasons
-
-Respond ONLY with valid JSON, no markdown or explanation."""
-
-    def _parse_scoring_response(self, response_text: str) -> Dict[str, Any]:
-        """Parse the AI response and normalize the result"""
-        # Clean up response text
-        response_text = response_text.strip()
-
-        # Remove markdown code blocks if present
-        if response_text.startswith("```"):
-            parts = response_text.split("```")
-            if len(parts) > 1:
-                response_text = parts[1]
-                if response_text.startswith("json"):
-                    response_text = response_text[4:]
-            response_text = response_text.strip()
-
-        result = json.loads(response_text)
-
-        # Ensure match_status is normalized
-        match_status = result.get("match_status", "")
-        if match_status not in ["exact_match", "partial_match", "no_match"]:
-            overall = result.get("overall_score", 0)
-            if overall >= 70:
-                result["match_status"] = "exact_match"
-            elif overall >= 50:
-                result["match_status"] = "partial_match"
+Note: If a candidate does not meet Essential criteria (Not Eligible on essential attributes), they should not be Exact Match. However if they meet most requirements they may still be Partial Match."""},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.15,
+                max_tokens=500,
+            )
+            data = json.loads(response.choices[0].message.content)
+            matching = data.get("matching", "").lower().replace(" ", "")
+            if "exactmatch" in matching:
+                match_status = "exact_match"
+            elif "partialmatch" in matching:
+                match_status = "partial_match"
             else:
-                result["match_status"] = "no_match"
-
-        return result
+                match_status = "no_match"
+            return {"match_status": match_status, "reasoning": data.get("reasoning", "")}
+        except Exception as e:
+            print(f"[ScoringService] Match determination failed: {e}")
+            return {"match_status": "partial_match", "reasoning": ""}
 
     def _heuristic_score(
         self,

@@ -337,6 +337,7 @@ async def log_data_access(
         endpoint: API endpoint accessed
         filters_applied: Optional dict of filters (unit_type, date_range, etc.)
     """
+    import logging
     from app.models.unit_pool import UnitAdjustmentLog
 
     # Log as a special "DATA_ACCESS" adjustment entry
@@ -357,8 +358,14 @@ async def log_data_access(
         reference_type="data_access",
         reference_id=str(user_id),
     )
-    db.add(log)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(log)
+            await db.flush()
+    except Exception as exc:
+        logging.warning(
+            "[LOG_DATA_ACCESS] Audit log skipped (table missing or DB error): %s", exc
+        )
 
 
 def check_tenant_status_for_visibility(tenant_status: str) -> tuple[bool, Optional[str]]:

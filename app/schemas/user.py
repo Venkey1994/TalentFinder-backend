@@ -85,7 +85,6 @@ class UserCreate(BaseModel):
     can_view_support: bool = True
     # Teams
     can_view_teams: bool = False
-    # Assessments
     can_download_assessment_pdf: bool = False
     must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
@@ -224,7 +223,6 @@ class UserUpdate(BaseModel):
     can_view_support: Optional[bool] = None
     # Teams
     can_view_teams: Optional[bool] = None
-    # Assessments
     can_download_assessment_pdf: Optional[bool] = None
 
     @field_validator('role', mode='before')
@@ -240,6 +238,7 @@ class UserUpdate(BaseModel):
 
 class UserListResponse(BaseModel):
     id: UUID
+    user_display_id: Optional[str] = None  # Human-readable ID e.g. US-01
     email: str
     name: str
     role: str  # Return string to support dynamic roles

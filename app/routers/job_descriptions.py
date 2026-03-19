@@ -492,6 +492,7 @@ async def list_job_descriptions(
 @router.get("/generate-stream")
 async def generate_job_description_stream(
     prompt: str = Query(..., min_length=10, description="Job description generation prompt"),
+    pre_generated_id: Optional[UUID] = Query(None, description="Pre-generated UUID from frontend to link AI usage tracking"),
     current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
 ):
     """
@@ -523,7 +524,8 @@ async def generate_job_description_stream(
 
             # Stream JD description as plain markdown (not JSON)
             # This allows progressive display like ChatGPT
-            async for chunk in openai_service.generate_jd_description_stream_only(prompt, tenant_id=str(current_user.tenant_id)):
+            _jd_id = str(pre_generated_id) if pre_generated_id else None
+            async for chunk in openai_service.generate_jd_description_stream_only(prompt, tenant_id=str(current_user.tenant_id), jd_id=_jd_id):
                 accumulated_markdown += chunk
 
                 # Extract title from first line if we haven't yet
@@ -555,7 +557,7 @@ async def generate_job_description_stream(
             # This runs the full prompt to get extracted_params
             safe_print("[DEBUG] Extracting parameters from generated JD...")
             try:
-                full_result = await openai_service.generate_jd_from_prompt(prompt, tenant_id=str(current_user.tenant_id))
+                full_result = await openai_service.generate_jd_from_prompt(prompt, tenant_id=str(current_user.tenant_id), jd_id=_jd_id)
                 extracted_params = full_result.get("extracted_params", {})
                 safe_print(f"[DEBUG] Parameter extraction complete")
 
@@ -729,7 +731,7 @@ async def generate_job_description(
         safe_print(f"[DEBUG] Request prompt contains special characters...")
     try:
         jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-        result = await jd_service.generate_jd_with_ai(request.prompt, tenant_id=str(current_user.tenant_id))
+        result = await jd_service.generate_jd_with_ai(request.prompt, tenant_id=str(current_user.tenant_id), jd_id=str(request.pre_generated_id) if request.pre_generated_id else None)
         safe_print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
         # Handle unicode safely for Windows console
         try:
@@ -877,6 +879,9 @@ async def reformat_jd_with_parameters(
         "certifications": request.certifications or [],
         "industry_type": request.industry_type,
         "job_level": request.job_level,
+        "salary_min": request.salary_min if request.salary_min is not None else jd.salary_min,
+        "salary_max": request.salary_max if request.salary_max is not None else jd.salary_max,
+        "compensation_type": request.compensation_type if request.compensation_type is not None else jd.compensation_type,
     }
 
     safe_print(f"[DEBUG] Reformatting JD {jd_id} with nice_to_have_comments: {jd_data['nice_to_have_comments']}")
@@ -885,7 +890,7 @@ async def reformat_jd_with_parameters(
     safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
-    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id))
+    new_description = await openai_service.reformat_jd_description(jd_data, tenant_id=str(current_user.tenant_id), jd_id=str(jd_id))
 
     safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
     safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")
@@ -905,6 +910,9 @@ async def reformat_jd_with_parameters(
         certifications=request.certifications,
         industry_type=request.industry_type,
         job_level=request.job_level,
+        salary_min=request.salary_min,
+        salary_max=request.salary_max,
+        compensation_type=request.compensation_type,
     )
 
     updated_jd = await jd_service.update_jd(
@@ -1273,6 +1281,11 @@ async def delete_job_description(
     3. ALLOWED: If no assessments - deletes successfully
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # Fetch JD title before deletion for audit metadata
+    _jd_for_audit = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    _jd_title = _jd_for_audit.title if _jd_for_audit and hasattr(_jd_for_audit, "title") else None
+
     result = await jd_service.delete_jd(jd_id, current_user.tenant_id)
 
     if not result["success"]:
@@ -1306,7 +1319,7 @@ async def delete_job_description(
             action=AuditAction.JD_DELETE,
             entity_type="job_description",
             entity_id=jd_id,
-            details={},
+            details={"jd_id": str(jd_id), "title": _jd_title},
             ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,

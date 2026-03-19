@@ -308,6 +308,7 @@ class TenantUserService:
             'can_export', 'can_api_access',
             # Teams
             'can_view_teams',
+            'can_download_assessment_pdf',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',
@@ -359,7 +360,8 @@ class TenantUserService:
                            u.role as role,
                            u.permissions, u.is_active, u.last_login, u.created_at,
                            {perm_cols_sql},
-                           ur.role_id
+                           ur.role_id,
+                           u.user_display_id
                     FROM users u
                     LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
                     LEFT JOIN roles r ON ur.role_id = r.id
@@ -382,7 +384,8 @@ class TenantUserService:
                 sql = text(f"""
                     SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
                            phone, role, permissions, is_active, last_login, created_at,
-                           {perm_cols_sql_simple.replace(', ', ', ')}
+                           {perm_cols_sql_simple.replace(', ', ', ')},
+                           user_display_id
                     FROM users WHERE id = :id
                 """)
                 result = await self.db.execute(sql, {"id": user_id})
@@ -517,6 +520,13 @@ class TenantUserService:
                 # Already a dict, merge it
                 perms.update(permissions_jsonb)
 
+        # Use named key access for user_display_id (safe across different query shapes)
+        user_display_id = None
+        try:
+            user_display_id = row._mapping.get('user_display_id')
+        except Exception:
+            pass
+
         return {
             "id": row[0],
             "email": row[1],
@@ -529,6 +539,7 @@ class TenantUserService:
             "is_active": row[8],
             "last_login": row[9],
             "created_at": row[10],
+            "user_display_id": user_display_id,
         }
 
     async def list_users(
@@ -587,7 +598,8 @@ class TenantUserService:
                            u.can_view_scoring, u.can_run_scoring, u.can_run_ai_interviews,
                            u.can_view_ai_match, u.can_run_ai_match, u.can_bulk_operations,
                            u.can_export, u.can_api_access,
-                           ur.role_id
+                           ur.role_id,
+                           u.user_display_id
                     FROM users u
                     LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
                     LEFT JOIN roles r ON ur.role_id = r.id
@@ -625,7 +637,8 @@ class TenantUserService:
                            can_view_invoices_granular, can_create_invoices, can_update_invoices,
                            can_delete_invoices, can_view_usage_granular, can_manage_usage,
                            can_view_internal_db, can_create_internal_db, can_update_internal_db,
-                           can_delete_internal_db
+                           can_delete_internal_db,
+                           user_display_id
                     FROM users
                     WHERE {where_clause}
                     ORDER BY created_at DESC
@@ -732,6 +745,7 @@ class TenantUserService:
                 'can_bulk_operations': getattr(data, 'can_bulk_operations', False),
                 'can_export': getattr(data, 'can_export', False),
                 'can_api_access': getattr(data, 'can_api_access', False),
+                'can_download_assessment_pdf': getattr(data, 'can_download_assessment_pdf', False),
             }
 
         # Fallback: Use RBAC role permissions (only role defaults, no extra permissions)
@@ -805,7 +819,7 @@ class TenantUserService:
             'can_api_access': getattr(data, 'can_api_access', False),
         }
 
-    async def create_user(self, data: UserCreate) -> Dict[str, Any]:
+    async def create_user(self, data: UserCreate, tenant_id=None) -> Dict[str, Any]:
         """Create a new user in tenant database"""
         # Get the current schema from search_path
         current_schema = await self._get_current_schema()
@@ -879,12 +893,22 @@ class TenantUserService:
         user_id = uuid4()
         now = tz_now()
 
+        # Generate unified sequential display ID (US-001, US-002, …) — no duplicates per tenant.
+        # Uses entity_display_id_sequences table for atomic, race-safe counter.
+        try:
+            from app.utils.entity_display_id import generate_user_display_id as _gen_uid
+            user_display_id = await _gen_uid(self.db, tenant_id)
+            print(f"[DEBUG] Generated user_display_id: {user_display_id}")
+        except Exception as e:
+            print(f"[DEBUG] Failed to generate user_display_id: {e}")
+            user_display_id = None
+
         # Build SQL based on which columns exist
         if has_password_col and has_password_hash_col:
             # Both columns exist - store HASH in BOTH columns (NEVER store plain text!)
             # This ensures authentication works regardless of which column is read
             sql_str = """
-                INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                INSERT INTO users (id, user_display_id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
                                    can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
@@ -902,7 +926,7 @@ class TenantUserService:
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
                                    must_reset_password)
-                VALUES (:id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                VALUES (:id, :user_display_id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
                         :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
@@ -924,6 +948,7 @@ class TenantUserService:
             """
             params = {
                 "id": user_id,
+                "user_display_id": user_display_id,
                 "email": data.email,
                 "password_hash": password_hashed,  # HASH stored in BOTH columns
                 "full_name": data.name,
@@ -1000,7 +1025,7 @@ class TenantUserService:
             # Only password_hash column - store hash
             pwd_col = 'password_hash' if 'password_hash' in cols else 'hashed_password'
             sql_str = f"""
-                INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                INSERT INTO users (id, user_display_id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
                                    can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
@@ -1018,7 +1043,7 @@ class TenantUserService:
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
                                    must_reset_password)
-                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                VALUES (:id, :user_display_id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
                         :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
@@ -1040,6 +1065,7 @@ class TenantUserService:
             """
             params = {
                 "id": user_id,
+                "user_display_id": user_display_id,
                 "email": data.email,
                 "password_hash": password_hashed,
                 "full_name": data.name,
@@ -1115,7 +1141,7 @@ class TenantUserService:
         else:
             # Only password column - store hash there
             sql_str = """
-                INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                INSERT INTO users (id, user_display_id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
                                    can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
@@ -1133,7 +1159,7 @@ class TenantUserService:
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
                                    must_reset_password)
-                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                VALUES (:id, :user_display_id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
                         :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
@@ -1155,6 +1181,7 @@ class TenantUserService:
             """
             params = {
                 "id": user_id,
+                "user_display_id": user_display_id,
                 "email": data.email,
                 "password_hash": password_hashed,
                 "full_name": data.name,
@@ -1373,6 +1400,7 @@ class TenantUserService:
             'can_export', 'can_api_access',
             # Teams
             'can_view_teams',
+            'can_download_assessment_pdf',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
             'can_view_refund_history', 'can_view_dispute_history',

@@ -486,7 +486,8 @@ class AuthService:
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
                                    can_export, can_api_access,
-                                   can_archive_jd, can_disable_jd
+                                   can_archive_jd, can_disable_jd,
+                                   COALESCE(must_reset_password, false) as must_reset_password
                             FROM users
                             WHERE email = :email
                             LIMIT 1
@@ -518,7 +519,8 @@ class AuthService:
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
                                    can_view_ai_match, can_run_ai_match, can_bulk_operations,
                                    can_export, can_api_access,
-                                   can_archive_jd, can_disable_jd
+                                   can_archive_jd, can_disable_jd,
+                                   COALESCE(must_reset_password, false) as must_reset_password
                             FROM users
                             WHERE email = :email
                             LIMIT 1
@@ -616,6 +618,7 @@ class AuthService:
                     # JD action permissions
                     can_archive_jd = user_row[48]
                     can_disable_jd = user_row[49]
+                    user_must_reset_password = bool(user_row[50])
                 else:
                     # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
@@ -672,6 +675,7 @@ class AuthService:
                     # JD action permissions
                     can_archive_jd = user_row[49]
                     can_disable_jd = user_row[50]
+                    user_must_reset_password = bool(user_row[51])
 
                 # ✅ NEW: Get permission version for cache invalidation
                 permission_version = await self.get_user_permission_version(tenant_db, user_id)
@@ -834,7 +838,7 @@ class AuthService:
                     # Check for pending payment - tenant has paid plan but status is PENDING
                     pending_payment=self._check_pending_payment(tenant),
                     pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
-                    must_reset_password=False,
+                    must_reset_password=user_must_reset_password,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")

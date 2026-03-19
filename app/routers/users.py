@@ -662,6 +662,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
 
     return {
         "id": user.get("id"),
+        "user_display_id": user.get("user_display_id"),
         "tenant_id": tenant_id,
         "email": user.get("email"),
         "name": user.get("full_name") or user.get("email"),
@@ -714,13 +715,13 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             # Settings permissions - from boolean columns
             "can_view_settings": get_bool('can_view_settings'),
             "can_update_settings": get_bool('can_update_settings'),
-            "can_delete_settings": False,  # No delete for settings
+            "can_delete_settings": get_bool('can_delete_settings'),
             # Legacy field for backward compatibility
-            "can_manage_settings": get_bool('can_update_settings'),
+            "can_manage_settings": get_bool('can_manage_settings'),
 
             # Analytics permissions - from boolean columns
             "can_view_analytics_granular": get_bool('can_view_analytics_granular'),
-            "can_export_analytics": False,  # Not in boolean columns yet
+            "can_export_analytics": get_bool('can_export_analytics'),
             # Legacy field for backward compatibility
             "can_view_analytics": get_bool('can_view_analytics_granular'),
 
@@ -735,7 +736,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_create_invoices": get_bool('can_create_invoices'),
             "can_view_invoices_granular": get_bool('can_view_invoices_granular'),
             "can_update_invoices": get_bool('can_update_invoices'),
-            "can_delete_invoices": False,  # Not in boolean columns yet
+            "can_delete_invoices": get_bool('can_delete_invoices'),
             # Legacy field for backward compatibility
             "can_view_invoices": get_bool('can_view_invoices_granular'),
 
@@ -747,11 +748,11 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
 
             # Internal DB permissions - from boolean columns
             "can_view_internal_db": get_bool('can_view_internal_db'),
-            "can_create_internal_db": False,  # Not in boolean columns yet
-            "can_update_internal_db": False,  # Not in boolean columns yet
-            "can_delete_internal_db": False,  # Not in boolean columns yet
+            "can_create_internal_db": get_bool('can_create_internal_db'),
+            "can_update_internal_db": get_bool('can_update_internal_db'),
+            "can_delete_internal_db": get_bool('can_delete_internal_db'),
             # Legacy field for backward compatibility
-            "can_access_internal_db": get_bool('can_view_internal_db'),
+            "can_access_internal_db": get_bool('can_access_internal_db'),
 
             # Feature Flags - from boolean columns
             "can_view_scoring": get_bool('can_view_scoring'),
@@ -1402,7 +1403,7 @@ async def list_users(
     is_active: Optional[bool] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2428,11 +2429,11 @@ async def create_user(
         import secrets, string as _string
         alphabet = _string.ascii_letters + _string.digits + "!@#$%"
         request.password = ''.join(secrets.choice(alphabet) for _ in range(12))
-        # No forced reset — user logs in with temp password and changes via Settings
+        request.must_reset_password = True  # Force recruiter to set their own password on first login
 
     temp_password_plain = request.password  # keep plain copy for invite email before hashing
 
-    user = await user_service.create_user(data=request)
+    user = await user_service.create_user(data=request, tenant_id=current_user.tenant_id)
 
     # --- Invite flow: send welcome email ---
     if invite_flow:
@@ -2482,13 +2483,21 @@ async def create_user(
             _invite_error_origin = "NONE" if _invite_ok else "SYSTEM"
             _invite_error_code = None if _invite_ok else "SYSTEM_PROVIDER_API_ERROR"
 
+            # Build human-readable entity_id: INV-{invited_user_display_id}
+            from app.utils.entity_display_id import build_audit_entity_id as _build_eid
+            _invited_display_id = user.get("user_display_id")
+            _invite_entity_id = await _build_eid(
+                db, current_user.tenant_id, "user_invitation",
+                user_display_id=_invited_display_id,
+            )
+
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_INVITE,
                 entity_type="user_invitation",
-                entity_id=user.get("id"),
+                entity_id=_invite_entity_id,
                 details={
                     "role": request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None,
                     "invite_status": "INVITE_SENT" if _invite_ok else "INVITE_FAILED",
@@ -2499,6 +2508,7 @@ async def create_user(
                 actor_role=current_user.role,
                 module_type="USER_MANAGEMENT",
                 session_start_time=session_start,
+                interruption_time=_invite_end if not _invite_ok else None,  # Set only on system failure
                 session_end_time=_invite_end,
                 total_session_duration=_invite_duration,
                 error_origin=_invite_error_origin,
@@ -2608,19 +2618,27 @@ async def create_user(
             # Rollback to clear failed transaction state
             await db.rollback()
 
-    # Log audit
+    # Log audit (single entry covering both creation and seat consumption)
     try:
         _create_end = tz_now()
+        _role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None
+        _audit_details = {
+            "role": _role_str,
+            "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
+            "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
+        }
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_CREATE,
             entity_type="user",
-            entity_id=user.get("id"),
-            details={"role": request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else None},
+            entity_id=user.get("user_display_id"),
+            details=_audit_details,
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            units_consumed=1,
+            unit_type="max_seats",
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
@@ -2645,35 +2663,18 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
-    # Log to local audit trail (seat consumption)
-    role_str_log = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+    # Re-fetch user from DB to reflect final state after all sync operations.
+    # The `user` variable may be stale if sync_user_permissions_to_columns overwrote
+    # boolean columns after the initial create_user service call.
     try:
-        _seat_end = tz_now()
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.USER_CREATE,
-            entity_type="user",
-            entity_id=user.get("id"),
-            details={
-                "role": role_str_log,
-                "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
-                "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
-            },
-            ip_address=get_client_ip(req),
-            user_agent=req.headers.get("user-agent"),
-            units_consumed=1,
-            unit_type="max_seats",
-            auto_commit=True,
-            actor_role=current_user.role,
-            module_type="USER_MANAGEMENT",
-            session_start_time=session_start,
-            session_end_time=_seat_end,
-            total_session_duration=int((_seat_end - session_start).total_seconds()),
-        )
-    except Exception as e:
-        print(f"[AUDIT] Failed to log user creation: {e}")
+        new_user_id = user.get("id")
+        if new_user_id:
+            fresh_user = await user_service.get_user_by_id(new_user_id)
+            if fresh_user:
+                user = fresh_user
+                print(f"[CREATE USER] ✅ Re-fetched user from DB for accurate response")
+    except Exception as refetch_err:
+        print(f"[CREATE USER] ⚠️ Failed to re-fetch user after sync: {refetch_err}")
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -2911,6 +2912,7 @@ async def update_user(
             new_role=new_role,
             current_user_id=current_user.id,
             request=req,
+            current_user_role=current_user.role,
         )
         if not is_valid:
             raise HTTPException(
@@ -3504,6 +3506,20 @@ async def update_user(
     # RBAC Integration: Update user_permissions table if permission_ids is provided
     if request.permission_ids is not None:
         from sqlalchemy import text
+        from app.utils.tz import tz_now as _tz_now
+
+        # Classifier: permission assignment audits accept ONLY "NONE" (success) or "SYSTEM" (failure).
+        # Any other value indicates a programming error — coerce and warn rather than silently persist bad data.
+        _PERM_AUDIT_VALID_ERROR_ORIGINS = frozenset({"NONE", "SYSTEM"})
+
+        def _perm_audit_error_origin(value: str) -> str:
+            if value not in _PERM_AUDIT_VALID_ERROR_ORIGINS:
+                print(f"[AUDIT] ⚠️ Invalid error_origin '{value}' for permission assignment audit — "
+                      f"must be NONE or SYSTEM. Coercing to SYSTEM.")
+                return "SYSTEM"
+            return value
+
+        _perm_update_start = _tz_now()
         try:
             # Special Rule: If can_run_scoring is enabled, auto-add Resume Upload + Resume Database Access
             permission_ids_to_apply = list(request.permission_ids)
@@ -3599,30 +3615,185 @@ async def update_user(
             print(f"[DEBUG] Updated user_permissions: user_id={user_id}, {len(extended_permission_ids)} permissions assigned")
 
             # ✅ AUTO-SYNC: Sync permissions to boolean columns immediately after permission change
+            _db_cache_synced = False
+            _db_cache_sync_error = None
             try:
                 from app.services.rbac import RBACService
                 await RBACService.sync_user_permissions_to_columns(db, user_id)
                 await db.commit()
+                _db_cache_synced = True
                 print(f"[AUTO-SYNC] ✅ Synced permissions after permission update for user: {user_id}")
             except Exception as sync_err:
+                _db_cache_sync_error = str(sync_err)
                 print(f"[AUTO-SYNC] ⚠️ Failed to sync permissions after permission update: {sync_err}")
                 # Don't fail update if sync fails
                 await db.rollback()
 
             # ✅ Push instant permission update to the user's active WebSocket session(s)
+            _ws_push_sent = False
+            _ws_push_error = None
             try:
                 await ws_manager.send_to_user(str(user_id), {
                     "type": "permissions_updated",
                     "data": {"message": "Your permissions have been updated"}
                 })
+                _ws_push_sent = True
                 print(f"[WebSocket] Pushed permissions_updated to user {user_id}")
             except Exception as ws_err:
+                _ws_push_error = str(ws_err)
                 print(f"[WebSocket] Failed to push permissions_updated to user {user_id}: {ws_err}")
+
+            # Audit: PERMISSION_UPDATE — tenant admin assigned permissions to user-role mapping
+            # Includes all three inheritance recalculation layers for full traceability.
+            try:
+                from app.services.permission_cascading import get_permission_codes_from_ids
+
+                # Layer 1 diff: net change requested by admin (after cascade + mandatory enforcement)
+                _perms_added = sorted(set(final_perm_codes) - set(current_perm_codes))
+                _perms_removed = sorted(set(current_perm_codes) - set(final_perm_codes))
+
+                # Layer 2: dependency auto-added by apply_permission_dependencies
+                _dep_extra_ids = set(extended_permission_ids) - set(final_permission_ids)
+                _dep_auto_added = []
+                if _dep_extra_ids:
+                    _dep_auto_added = sorted(
+                        await get_permission_codes_from_ids(db, list(_dep_extra_ids))
+                    )
+
+                # Layer 3: cascade warnings from validate_and_cascade_permissions
+                _cascade_warnings = warnings if warnings else []
+
+                _perm_audit_entry = await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.PERMISSION_UPDATE,
+                    entity_type="USER_ROLE_ASSIGNMENT",
+                    entity_id=str(user_id),
+                    details={
+                        "action_type": "ASSIGN",
+                        "target_user_id": str(user_id),
+                        "target_role": user_role_code,
+                        # Net diff (direct + inherited)
+                        "permissions_added": _perms_added,
+                        "permissions_removed": _perms_removed,
+                        "total_permissions_after": len(extended_permission_ids),
+                        # Inheritance Layer 1: cascade rules (parent→child, dependency enforcement)
+                        "cascade_warnings": _cascade_warnings,
+                        # Inheritance Layer 2: business rule dependencies auto-resolved
+                        "dependency_auto_added": _dep_auto_added,
+                        # Inheritance Layer 3: mandatory baseline permissions enforced by role
+                        "mandatory_permissions_enforced": sorted(mandatory_perms),
+                        "update_result": "success",
+                        # Billing impact — permission assignment never consumes units
+                        "units_deducted": 0,
+                        # Access cache refresh status
+                        "access_cache_refresh": {
+                            "db_columns_synced": _db_cache_synced,
+                            "db_sync_error": _db_cache_sync_error,
+                            "websocket_push_sent": _ws_push_sent,
+                            "websocket_push_error": _ws_push_error,
+                            "cache_refresh_status": "success" if (_db_cache_synced and _ws_push_sent) else (
+                                "partial" if (_db_cache_synced or _ws_push_sent) else "failed"
+                            ),
+                        },
+                    },
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="RBAC",
+                    units_consumed=0,
+                    error_origin=_perm_audit_error_origin("NONE"),
+                    refund_flag="NO",
+                )
+                # Validate audit entry was actually persisted — log_audit returns None on DB failure
+                if _perm_audit_entry is not None:
+                    print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=permission_update, "
+                          f"id={_perm_audit_entry.id}, +{len(_perms_added)} -{len(_perms_removed)} for user {user_id}")
+                else:
+                    print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — permission_update INSERT failed silently for user {user_id}. "
+                          f"Check [AUDIT-ERROR] logs above for root cause.")
+
+                # Fire DEPENDENCY_CHAIN_RESOLVED if any inheritance recalculation occurred
+                if _cascade_warnings or _dep_auto_added:
+                    try:
+                        _dep_audit_entry = await log_audit(
+                            db=db,
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.id,
+                            action=AuditAction.DEPENDENCY_CHAIN_RESOLVED,
+                            entity_type="USER_ROLE_ASSIGNMENT",
+                            entity_id=str(user_id),
+                            details={
+                                "action_type": "ASSIGN",
+                                "target_user_id": str(user_id),
+                                "target_role": user_role_code,
+                                "cascade_rules_applied": _cascade_warnings,
+                                "dependency_rules_auto_added": _dep_auto_added,
+                                "inheritance_recalculated": True,
+                            },
+                            ip_address=get_client_ip(req),
+                            user_agent=req.headers.get("user-agent"),
+                            auto_commit=True,
+                            actor_role=current_user.role,
+                            module_type="RBAC",
+                            units_consumed=0,
+                            error_origin=_perm_audit_error_origin("NONE"),
+                            refund_flag="NO",
+                        )
+                        if _dep_audit_entry is not None:
+                            print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=dependency_chain_resolved, "
+                                  f"id={_dep_audit_entry.id} for user {user_id}")
+                        else:
+                            print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — dependency_chain_resolved INSERT failed silently for user {user_id}")
+                    except Exception as _dep_audit_e:
+                        print(f"[AUDIT] Failed to log dependency_chain_resolved: {_dep_audit_e}")
+
+            except Exception as _perm_audit_e:
+                print(f"[AUDIT] Failed to log permission_update: {_perm_audit_e}")
 
         except Exception as e:
             print(f"[DEBUG] Failed to update user_permissions: {e}")
             # Rollback to clear failed transaction state
             await db.rollback()
+
+            # Failure audit — write AFTER rollback so the session is clean.
+            # auto_commit=True makes this its own atomic transaction, independent
+            # of the failed permission-update transaction.
+            _perm_fail_time = _tz_now()
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.PERMISSION_UPDATE,
+                    entity_type="USER_ROLE_ASSIGNMENT",
+                    entity_id=str(user_id),
+                    details={
+                        "action_type": "ASSIGN",
+                        "target_user_id": str(user_id),
+                        "update_result": "failed",
+                        "failure_reason": str(e),
+                        # Billing impact — no units consumed even on failure
+                        "units_deducted": 0,
+                    },
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="RBAC",
+                    units_consumed=0,
+                    session_start_time=_perm_update_start,
+                    interruption_time=_perm_fail_time,
+                    session_end_time=_perm_fail_time,
+                    error_origin=_perm_audit_error_origin("SYSTEM"),
+                    error_code="PERMISSION_UPDATE_DB_FAILURE",
+                    refund_flag="NO",
+                )
+                print(f"[AUDIT] ✅ Failure audit created: permission_update error_origin=SYSTEM for user {user_id}")
+            except Exception as _fail_audit_e:
+                print(f"[AUDIT] ⚠️ Failed to write failure audit for permission_update: {_fail_audit_e}")
 
     # Log to local audit trail (tenant database)
     try:
@@ -3658,13 +3829,10 @@ async def update_user(
                 entity_type="user",
                 entity_id=user_id,
                 details={
-                    "target_user_email": user.get("email"),
-                    "target_user_name": user.get("full_name"),
+                    "target_user_id": str(user_id),
                     "old_role": old_role,
                     "new_role": new_role,
                     "changed_by_id": str(current_user.id),
-                    "changed_by_email": current_user.email,
-                    "changed_by_name": current_user.name or current_user.email,
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
@@ -3674,6 +3842,18 @@ async def update_user(
             print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
         except Exception as e:
             print(f"[AUDIT] Failed to log role change: {e}")
+
+    # Re-fetch user from DB to reflect final state after all sync operations.
+    # The `user` variable captured earlier may be stale (sync_user_permissions_to_columns
+    # can overwrite boolean columns after update_user service runs).
+    try:
+        fresh_user = await user_service.get_user_by_id(user_id)
+        if fresh_user:
+            user = fresh_user
+            print(f"[UPDATE USER] ✅ Re-fetched user from DB for accurate response")
+    except Exception as refetch_err:
+        print(f"[UPDATE USER] ⚠️ Failed to re-fetch user after sync: {refetch_err}")
+        # Fall back to pre-sync user data
 
     # Fetch updated permission_ids to include in response (like GET endpoint does)
     print(f"[UPDATE USER] Fetching updated permission_ids for response...")
@@ -3725,6 +3905,7 @@ async def deactivate_user_post(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(
@@ -3749,25 +3930,74 @@ async def deactivate_user_post(
                 detail="User not found",
             )
 
+        # Verify deactivation was applied in DB (is_active = false)
+        from sqlalchemy import text as _text
+        _verify_row = await db.execute(
+            _text("SELECT is_active FROM users WHERE id = :id"),
+            {"id": user_id},
+        )
+        _verify = _verify_row.fetchone()
+        _is_active_in_db = _verify[0] if _verify else None
+        _deactivation_verified = _is_active_in_db is False
+        if _deactivation_verified:
+            print(f"[USER] ✅ DEACTIVE status enforced: user {user_id} is_active={_is_active_in_db} in DB (status=DEACTIVE confirmed)")
+        else:
+            print(f"[USER] ⚠️ DEACTIVE status NOT confirmed in DB for user {user_id}: is_active={_is_active_in_db}")
+
+        # TC2+TC3: Access revocation — invalidate all active sessions so tokens stop working immediately
+        _sessions_revoked = 0
+        _sessions_remaining_active = None
+        try:
+            _revoke_result = await main_db.execute(
+                _text("UPDATE user_sessions SET is_valid = false WHERE user_id = :uid AND is_valid = true"),
+                {"uid": user_id},
+            )
+            _sessions_revoked = _revoke_result.rowcount or 0
+            await main_db.commit()
+            print(f"[USER] ✅ Revoked {_sessions_revoked} active session(s) for deactivated user {user_id}")
+            # TC3: Verify no active sessions remain after revocation
+            _check_result = await main_db.execute(
+                _text("SELECT COUNT(*) FROM user_sessions WHERE user_id = :uid AND is_valid = true"),
+                {"uid": user_id},
+            )
+            _sessions_remaining_active = _check_result.scalar() or 0
+            if _sessions_remaining_active == 0:
+                print(f"[USER] ✅ Session invalidation verified: 0 active sessions remain for user {user_id}")
+            else:
+                print(f"[USER] ⚠️ Session invalidation incomplete: {_sessions_remaining_active} active session(s) still remain for user {user_id}")
+        except Exception as _rev_e:
+            print(f"[USER] ⚠️ Failed to revoke/verify sessions for user {user_id}: {_rev_e}")
+
         # Log audit
         session_end = tz_now()
-        await log_audit(
+        _deactivate_audit = await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
-            entity_type="user",
+            entity_type="USER",
             entity_id=user_id,
             details={
+                "action_type": "DEACTIVATE",
+                "target_user_id": str(user_id),
                 "target_user_role": user_info.get("role") if user_info else None,
-                "old_status": "active",
-                "new_status": "inactive",
+                "old_status": "ACTIVE",
+                "new_status": "DEACTIVE",
+                "deactivation_verified": _deactivation_verified,
+                "is_active_in_db": _is_active_in_db,
+                "session_invalidation": {
+                    "sessions_revoked": _sessions_revoked,
+                    "sessions_remaining_active": _sessions_remaining_active,
+                    "invalidation_verified": _sessions_remaining_active == 0 if _sessions_remaining_active is not None else None,
+                },
+                "units_deducted": 0,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
+            units_consumed=0,
             session_start_time=session_start,
             session_end_time=session_end,
             total_session_duration=int((session_end - session_start).total_seconds()),
@@ -3775,6 +4005,10 @@ async def deactivate_user_post(
             error_code=None,
             refund_flag="NO",
         )
+        if _deactivate_audit is not None:
+            print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=user_deactivate, id={_deactivate_audit.id}")
+        else:
+            print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — user_deactivate INSERT failed silently for user {user_id}")
 
         # Notify Admin API of user deactivation (async, don't block on failure)
         try:
@@ -3797,37 +4031,64 @@ async def deactivate_user_post(
         try:
             session_end = tz_now()
             err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            err_module = (type(e).__module__ or "").lower()
+            err_str = str(e).lower()
+            if (
+                any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational"))
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy"))
+                or any(kw in err_str for kw in ("deadlock", "unique constraint", "foreign key"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
-            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
-                error_code = "SYSTEM_SERVER_ERROR"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+            print(f"[USER] error_code classified as: {error_code} "
+                  f"(exception={type(e).__name__}, module={type(e).__module__})")
 
-            await log_audit(
-                db=db,
+            _deactivate_fail_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_DEACTIVATE,
-                entity_type="user",
+                entity_type="USER",
                 entity_id=user_id,
                 details={
+                    "action_type": "DEACTIVATE",
+                    "target_user_id": str(user_id),
                     "error_classification": error_code,
+                    "error_code_recorded": error_code,
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="USER_MANAGEMENT",
+                units_consumed=0,
                 session_start_time=session_start,
+                interruption_time=session_end,
                 session_end_time=session_end,
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
-                refund_flag="YES",
+                refund_flag="NO",
             )
-        except Exception:
-            pass
+            _deactivate_fail_entry = None
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                ) as fresh_db:
+                    _deactivate_fail_entry = await log_audit(db=fresh_db, **_deactivate_fail_kwargs)
+            except Exception as _fresh_e:
+                print(f"[AUDIT] ⚠️ Fresh session failed for deactivate failure audit: {_fresh_e}")
+                _deactivate_fail_entry = await log_audit(db=db, **_deactivate_fail_kwargs)
+            if _deactivate_fail_entry is not None:
+                print(f"[AUDIT] ✅ Failure audit created: user_deactivate {error_code}, id={_deactivate_fail_entry.id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — user_deactivate failure INSERT failed silently for user {user_id}")
+        except Exception as _audit_fail_e:
+            print(f"[AUDIT] ⚠️ Failed to log deactivate failure audit: {_audit_fail_e}")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -3864,6 +4125,7 @@ async def deactivate_user(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(
@@ -3888,25 +4150,74 @@ async def deactivate_user(
                 detail="User not found",
             )
 
+        # Verify deactivation was applied in DB (is_active = false)
+        from sqlalchemy import text as _text
+        _verify_row = await db.execute(
+            _text("SELECT is_active FROM users WHERE id = :id"),
+            {"id": user_id},
+        )
+        _verify = _verify_row.fetchone()
+        _is_active_in_db = _verify[0] if _verify else None
+        _deactivation_verified = _is_active_in_db is False
+        if _deactivation_verified:
+            print(f"[USER] ✅ DEACTIVE status enforced: user {user_id} is_active={_is_active_in_db} in DB (status=DEACTIVE confirmed)")
+        else:
+            print(f"[USER] ⚠️ DEACTIVE status NOT confirmed in DB for user {user_id}: is_active={_is_active_in_db}")
+
+        # TC2+TC3: Access revocation — invalidate all active sessions so tokens stop working immediately
+        _sessions_revoked = 0
+        _sessions_remaining_active = None
+        try:
+            _revoke_result = await main_db.execute(
+                _text("UPDATE user_sessions SET is_valid = false WHERE user_id = :uid AND is_valid = true"),
+                {"uid": user_id},
+            )
+            _sessions_revoked = _revoke_result.rowcount or 0
+            await main_db.commit()
+            print(f"[USER] ✅ Revoked {_sessions_revoked} active session(s) for deactivated user {user_id}")
+            # TC3: Verify no active sessions remain after revocation
+            _check_result = await main_db.execute(
+                _text("SELECT COUNT(*) FROM user_sessions WHERE user_id = :uid AND is_valid = true"),
+                {"uid": user_id},
+            )
+            _sessions_remaining_active = _check_result.scalar() or 0
+            if _sessions_remaining_active == 0:
+                print(f"[USER] ✅ Session invalidation verified: 0 active sessions remain for user {user_id}")
+            else:
+                print(f"[USER] ⚠️ Session invalidation incomplete: {_sessions_remaining_active} active session(s) still remain for user {user_id}")
+        except Exception as _rev_e:
+            print(f"[USER] ⚠️ Failed to revoke/verify sessions for user {user_id}: {_rev_e}")
+
         # Log audit
         session_end = tz_now()
-        await log_audit(
+        _deactivate_audit = await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
-            entity_type="user",
+            entity_type="USER",
             entity_id=user_id,
             details={
+                "action_type": "DEACTIVATE",
+                "target_user_id": str(user_id),
                 "target_user_role": user_info.get("role") if user_info else None,
-                "old_status": "active",
-                "new_status": "inactive",
+                "old_status": "ACTIVE",
+                "new_status": "DEACTIVE",
+                "deactivation_verified": _deactivation_verified,
+                "is_active_in_db": _is_active_in_db,
+                "session_invalidation": {
+                    "sessions_revoked": _sessions_revoked,
+                    "sessions_remaining_active": _sessions_remaining_active,
+                    "invalidation_verified": _sessions_remaining_active == 0 if _sessions_remaining_active is not None else None,
+                },
+                "units_deducted": 0,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
+            units_consumed=0,
             session_start_time=session_start,
             session_end_time=session_end,
             total_session_duration=int((session_end - session_start).total_seconds()),
@@ -3914,6 +4225,10 @@ async def deactivate_user(
             error_code=None,
             refund_flag="NO",
         )
+        if _deactivate_audit is not None:
+            print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=user_deactivate, id={_deactivate_audit.id}")
+        else:
+            print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — user_deactivate INSERT failed silently for user {user_id}")
 
         # Notify Admin API of user deactivation (async, don't block on failure)
         try:
@@ -3934,37 +4249,64 @@ async def deactivate_user(
         try:
             session_end = tz_now()
             err_name = type(e).__name__.lower()
-            if any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational")):
+            err_module = (type(e).__module__ or "").lower()
+            err_str = str(e).lower()
+            if (
+                any(kw in err_name for kw in ("database", "sql", "asyncpg", "operational"))
+                or any(kw in err_module for kw in ("asyncpg", "sqlalchemy"))
+                or any(kw in err_str for kw in ("deadlock", "unique constraint", "foreign key"))
+            ):
                 error_code = "SYSTEM_DATABASE_FAILURE"
-            elif any(kw in err_name for kw in ("timeout", "connection", "httpx")):
-                error_code = "SYSTEM_SERVER_ERROR"
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+            print(f"[USER] error_code classified as: {error_code} "
+                  f"(exception={type(e).__name__}, module={type(e).__module__})")
 
-            await log_audit(
-                db=db,
+            _deactivate_fail_kwargs = dict(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_DEACTIVATE,
-                entity_type="user",
+                entity_type="USER",
                 entity_id=user_id,
                 details={
+                    "action_type": "DEACTIVATE",
+                    "target_user_id": str(user_id),
                     "error_classification": error_code,
+                    "error_code_recorded": error_code,
+                    "error_message": type(e).__name__,
+                    "units_deducted": 0,
                 },
                 ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
                 auto_commit=True,
                 actor_role=current_user.role,
                 module_type="USER_MANAGEMENT",
+                units_consumed=0,
                 session_start_time=session_start,
+                interruption_time=session_end,
                 session_end_time=session_end,
                 total_session_duration=int((session_end - session_start).total_seconds()),
                 error_origin="SYSTEM",
                 error_code=error_code,
-                refund_flag="YES",
+                refund_flag="NO",
             )
-        except Exception:
-            pass
+            _deactivate_fail_entry = None
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                ) as fresh_db:
+                    _deactivate_fail_entry = await log_audit(db=fresh_db, **_deactivate_fail_kwargs)
+            except Exception as _fresh_e:
+                print(f"[AUDIT] ⚠️ Fresh session failed for deactivate failure audit: {_fresh_e}")
+                _deactivate_fail_entry = await log_audit(db=db, **_deactivate_fail_kwargs)
+            if _deactivate_fail_entry is not None:
+                print(f"[AUDIT] ✅ Failure audit created: user_deactivate {error_code}, id={_deactivate_fail_entry.id}")
+            else:
+                print(f"[AUDIT] ⚠️ AUDIT ENTRY NOT CREATED — user_deactivate failure INSERT failed silently for user {user_id}")
+        except Exception as _audit_fail_e:
+            print(f"[AUDIT] ⚠️ Failed to log deactivate failure audit: {_audit_fail_e}")
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

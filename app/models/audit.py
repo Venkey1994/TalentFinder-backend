@@ -8,7 +8,7 @@ from app.utils.tz import tz_now
 import uuid
 import enum
 
-from app.database import Base
+from app.database import Base, TenantBase
 
 
 class AuditAction(str, enum.Enum):
@@ -309,7 +309,7 @@ class AuditLog(Base):
 
     # Related entities
     entity_type = Column(String(50))
-    entity_id = Column(UUID(as_uuid=True))
+    entity_id = Column(String(100))  # Human-readable display ID (e.g. REC-221, INV-REC-221, BATCH-9001)
 
     # Details
     details = Column(JSONB, default={})
@@ -356,7 +356,7 @@ class DataSubjectType(str, enum.Enum):
     BI_STAFF = "BI_STAFF"
 
 
-class AuditModificationAttempt(Base):
+class AuditModificationAttempt(TenantBase):
     """
     Logs attempts to modify immutable audit records.
     This table is populated by database triggers.
@@ -382,7 +382,7 @@ class AuditModificationAttempt(Base):
     attempted_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
-class AuditCorrection(Base):
+class AuditCorrection(TenantBase):
     """
     Immutable record of corrections to audit records.
 
@@ -433,7 +433,7 @@ class AuditCorrection(Base):
     created_at = Column(DateTime(timezone=True), default=tz_now, nullable=False)
 
 
-class ComplianceMetadata(Base):
+class ComplianceMetadata(TenantBase):
     """
     Compliance metadata for audit records.
 

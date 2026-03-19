@@ -28,6 +28,7 @@ from app.schemas.auth import (
     ResetPasswordResponse,
     TwoFactorRequiredResponse,
     Verify2FALoginRequest,
+    LogoutRequest,
 )
 from app.services.auth import AuthService
 from app.services.password_reset import PasswordResetService
@@ -96,9 +97,13 @@ async def create_user_session(
     location = await get_location_from_ip(ip_address)
     print(f"[SESSION] Location: {location}")
 
-    # Create table if it doesn't exist (inline to avoid transaction issues)
+    # Run all DDL and DML in a single transaction to preserve the search_path.
+    # SQLAlchemy releases the connection back to the pool after each commit(), which
+    # loses the tenant search_path set by get_tenant_session_with_schema(). By keeping
+    # everything in one transaction we stay on the same connection throughout.
+    session_id = uuid.uuid4()
     try:
-        create_table_sql = text("""
+        await tenant_db.execute(text("""
             CREATE TABLE IF NOT EXISTS user_sessions (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id UUID NOT NULL,
@@ -113,56 +118,42 @@ async def create_user_session(
                 expires_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
-        """)
-        await tenant_db.execute(create_table_sql)
-        await tenant_db.commit()
-        print("[SESSION] Table user_sessions ensured")
-    except Exception as table_error:
-        print(f"[SESSION] Table creation note: {table_error}")
-        # Table might already exist, continue
-        try:
-            await tenant_db.rollback()
-        except:
-            pass
+        """))
 
-    # Ensure all expected columns exist (handles tables created before migrations added new columns).
-    # Each column is altered in its own transaction so a failure on one does not roll back the rest.
-    expected_columns = [
-        ("refresh_token", "VARCHAR(512)"),
-        ("is_valid", "BOOLEAN DEFAULT true"),
-        ("device_info", "VARCHAR(255)"),
-        ("ip_address", "VARCHAR(50)"),
-        ("location", "VARCHAR(255)"),
-        ("user_agent", "TEXT"),
-        ("is_current", "BOOLEAN DEFAULT false"),
-        ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
-        ("expires_at", "TIMESTAMP"),
-    ]
-    for col_name, col_def in expected_columns:
-        try:
+        # Ensure all expected columns exist (handles tables created before migrations added new columns).
+        expected_columns = [
+            ("refresh_token", "VARCHAR(512)"),
+            ("is_valid", "BOOLEAN DEFAULT true"),
+            ("device_info", "VARCHAR(255)"),
+            ("ip_address", "VARCHAR(50)"),
+            ("location", "VARCHAR(255)"),
+            ("user_agent", "TEXT"),
+            ("is_current", "BOOLEAN DEFAULT false"),
+            ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+            ("expires_at", "TIMESTAMP"),
+        ]
+        for col_name, col_def in expected_columns:
             await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
-            await tenant_db.commit()
-        except Exception:
-            try:
-                await tenant_db.rollback()
-            except Exception:
-                pass
 
-    # Create session record
-    session_id = uuid.uuid4()
-    insert_sql = text("""
-        INSERT INTO user_sessions (
-            id, user_id, refresh_token, is_valid, device_info,
-            ip_address, location, user_agent, is_current, last_active_at, expires_at, created_at
-        ) VALUES (
-            :id, :user_id, :refresh_token, true, :device_info,
-            :ip_address, :location, :user_agent, true, CURRENT_TIMESTAMP, :expires_at, CURRENT_TIMESTAMP
-        )
-        RETURNING id
-    """)
+        # Ensure refresh_token is nullable — older schemas created it with NOT NULL,
+        # which causes IntegrityError when a session is recorded without a token
+        # (e.g. set-password / account-activation flow).
+        await tenant_db.execute(text(
+            "ALTER TABLE user_sessions ALTER COLUMN refresh_token DROP NOT NULL"
+        ))
 
-    try:
-        result = await tenant_db.execute(insert_sql, {
+        now = tz_now()
+        insert_sql = text("""
+            INSERT INTO user_sessions (
+                id, user_id, refresh_token, is_valid, device_info,
+                ip_address, location, user_agent, is_current, last_active_at, expires_at, created_at
+            ) VALUES (
+                :id, :user_id, :refresh_token, true, :device_info,
+                :ip_address, :location, :user_agent, true, :last_active_at, :expires_at, :created_at
+            )
+            RETURNING id
+        """)
+        await tenant_db.execute(insert_sql, {
             "id": session_id,
             "user_id": uuid.UUID(user_id) if isinstance(user_id, str) else user_id,
             "refresh_token": refresh_token[:100] if refresh_token else None,
@@ -170,7 +161,9 @@ async def create_user_session(
             "ip_address": ip_address,
             "location": location,
             "user_agent": user_agent[:500] if user_agent else None,
-            "expires_at": expires_at or (tz_now() + timedelta(days=30)),
+            "last_active_at": now,
+            "expires_at": expires_at or (now + timedelta(days=30)),
+            "created_at": now,
         })
         await tenant_db.commit()
         print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
@@ -486,7 +479,6 @@ async def login(
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
             ) as tenant_db:
-                login_session_end = tz_now()
                 await log_audit(
                     db=tenant_db,
                     tenant_id=result.user.tenant_id,
@@ -494,15 +486,19 @@ async def login(
                     action=AuditAction.LOGIN,
                     entity_type="user_session",
                     entity_id=result.user.id,
-                    details={},
+                    details={
+                        "login_method": "password",
+                        "email": request.email,
+                        # TC1: Mark invite-flow logins so they're distinguishable in audit trail
+                        "invite_flow": result.must_reset_password,
+                        "is_first_login": result.must_reset_password,
+                    },
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role=result.user.role,
                     module_type="AUTHENTICATION",
                     session_start_time=login_session_start,
-                    session_end_time=login_session_end,
-                    total_session_duration=int((login_session_end - login_session_start).total_seconds()),
                 )
                 print(f"[AUDIT] Successfully logged login for {request.email} to tenant DB")
         else:
@@ -640,6 +636,7 @@ async def login_form(
         )
 
     # Log successful login to tenant database
+    login_session_start = tz_now()
     try:
         from sqlalchemy import text
         tenant_result = await db.execute(
@@ -663,12 +660,12 @@ async def login_form(
                     action=AuditAction.LOGIN,
                     entity_type="user",
                     entity_id=result.user.id,
-                    details={},
+                    details={"login_method": "form", "email": form_data.username},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role=result.user.role,
-                    session_start_time=tz_now(),
+                    session_start_time=login_session_start,
                 )
     except Exception as e:
         print(f"[AUDIT] Failed to log form login: {e}")
@@ -790,6 +787,7 @@ async def verify_2fa_login(
             login_data = json.loads(login_data_json)
 
             # Log successful 2FA verification
+            login_session_start = tz_now()
             try:
                 await log_audit(
                     db=tenant_db,
@@ -803,7 +801,7 @@ async def verify_2fa_login(
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role="user",
-                    session_start_time=tz_now(),
+                    session_start_time=login_session_start,
                 )
             except Exception as e:
                 print(f"[AUDIT] Failed to log 2FA login: {e}")
@@ -855,6 +853,46 @@ async def refresh_token(
     tokens = await auth_service.refresh_tokens(request.refresh_token)
 
     if not tokens:
+        # Token is invalid or expired — try to decode without exp verification
+        # so we can still record the session termination in the audit trail.
+        try:
+            from jose import jwt as _jwt
+            _payload = _jwt.decode(
+                request.refresh_token,
+                settings.JWT_SECRET_KEY,
+                algorithms=[settings.JWT_ALGORITHM],
+                options={"verify_exp": False},
+            )
+            if _payload and _payload.get("type") == "refresh":
+                _user_id = _payload.get("sub")
+                _tenant_id = _payload.get("tenant_id")
+                _db_name = _payload.get("db_name")
+                _schema = _payload.get("schema_name")
+                _db_host = _payload.get("db_host") or settings.DATABASE_HOST
+                _db_port = _payload.get("db_port") or settings.DATABASE_PORT
+                _iso = _payload.get("isolation_type") or "DATABASE"
+                if _db_name and _tenant_id:
+                    _termination_time = tz_now()
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        _db_name, _schema, _db_host, _db_port, _iso
+                    ) as _audit_db:
+                        await log_audit(
+                            db=_audit_db,
+                            tenant_id=_tenant_id,
+                            user_id=_user_id,
+                            action=AuditAction.LOGOUT,
+                            entity_type="user_session",
+                            details={"reason": "token_expired", "auto_terminated": True},
+                            auto_commit=True,
+                            actor_role="system",
+                            module_type="AUTHENTICATION",
+                            session_end_time=_termination_time,
+                            interruption_time=_termination_time,
+                            error_origin="SYSTEM",
+                            error_code="token_expired",
+                        )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",
@@ -868,10 +906,24 @@ async def logout(
     req: Request,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    body: LogoutRequest = None,
 ):
     """
     Logout current user and invalidate tokens.
+    Accepts optional body with logout_type and inactivity metadata for audit logging.
     """
+    # Parse optional body (defaults to manual logout if no body provided)
+    logout_type = "manual"
+    audit_details: dict = {"logout_type": "manual", "sessions_invalidated": "all"}
+    if body:
+        logout_type = body.logout_type or "manual"
+        audit_details["logout_type"] = logout_type
+        if logout_type == "inactivity":
+            if body.inactive_duration_seconds is not None:
+                audit_details["inactive_duration_seconds"] = body.inactive_duration_seconds
+            if body.configured_timeout_minutes is not None:
+                audit_details["configured_timeout_minutes"] = body.configured_timeout_minutes
+
     # Determine isolation type
     isolation_type = current_user.isolation_type
     if not isolation_type:
@@ -887,7 +939,28 @@ async def logout(
                 current_user.database_port,
                 isolation_type
             ) as tenant_db:
-                # Log audit
+                # Fetch session start time before invalidating
+                logout_time = tz_now()
+                session_start = None
+                session_duration = None
+                try:
+                    from sqlalchemy import text as _text
+                    sess_row = await tenant_db.execute(
+                        _text("""
+                            SELECT created_at FROM user_sessions
+                            WHERE user_id = :user_id AND is_valid = true
+                            ORDER BY created_at DESC LIMIT 1
+                        """),
+                        {"user_id": str(current_user.id)}
+                    )
+                    sess = sess_row.fetchone()
+                    if sess and sess.created_at:
+                        session_start = sess.created_at
+                        session_duration = int((logout_time - session_start).total_seconds())
+                except Exception as e:
+                    print(f"[SESSION] Could not fetch session start time for duration: {e}")
+
+                # Log audit with full metadata (includes inactivity details when applicable)
                 await log_audit(
                     db=tenant_db,
                     tenant_id=current_user.tenant_id,
@@ -895,12 +968,14 @@ async def logout(
                     action=AuditAction.LOGOUT,
                     entity_type="user",
                     entity_id=current_user.id,
-                    details={},
+                    details=audit_details,
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role=current_user.role,
-                    session_end_time=tz_now(),
+                    session_start_time=session_start,
+                    session_end_time=logout_time,
+                    total_session_duration=session_duration,
                 )
 
                 # Invalidate ALL sessions for the user on logout
@@ -1030,6 +1105,26 @@ async def get_current_user_info(
     final_role = custom_role_code if custom_role_code else current_user.role
     role_display = custom_role_name if custom_role_name else get_role_display_name(current_user.role)
 
+    # Fetch must_reset_password for this user from the tenant DB
+    user_must_reset_password = False
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            mrp_result = await tenant_db.execute(
+                text("SELECT COALESCE(must_reset_password, false) FROM users WHERE id = CAST(:uid AS uuid)"),
+                {"uid": str(current_user.id)},
+            )
+            mrp_row = mrp_result.fetchone()
+            if mrp_row:
+                user_must_reset_password = bool(mrp_row[0])
+    except Exception as e:
+        print(f"[AUTH] Error fetching must_reset_password: {e}")
+
     # Build full permissions response with ALL granular permissions
     return UserResponse(
         id=current_user.id,
@@ -1154,6 +1249,7 @@ async def get_current_user_info(
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
         tenant_subdomain=tenant_subdomain,
+        must_reset_password=user_must_reset_password,
     )
 
 
@@ -1202,7 +1298,7 @@ async def change_password(
             action=AuditAction.PASSWORD_CHANGE,
             entity_type="user",
             entity_id=current_user.id,
-            details={},
+            details={"changed_by": "self", "requires_relogin": False},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             actor_role=current_user.role,
@@ -1296,9 +1392,20 @@ async def set_password(
 
             await tenant_db.commit()
 
-            # AL05: Log ACTIVATE_LOGIN audit (success)
+            # TC2/TC3/TC4: Log audit entries and create session on successful activation
             try:
                 session_end = tz_now()
+                _duration = int((session_end - session_start).total_seconds())
+                # PII compliance (TC6): no email or personal data stored in audit details.
+                # Identity is captured via user_id / actor_role / tenant_id columns.
+                _details = {
+                    "activation_status": "ACTIVATED",
+                    "role": str(current_user.role),
+                    "user_display_id": getattr(current_user, "user_display_id", None),
+                    "password_setup_method": "invite_flow",
+                }
+
+                # TC2: ACTIVATE_LOGIN — password was set successfully
                 await log_audit(
                     db=tenant_db,
                     tenant_id=current_user.tenant_id,
@@ -1306,21 +1413,50 @@ async def set_password(
                     action=AuditAction.ACTIVATE_LOGIN,
                     entity_type="user_session",
                     entity_id=current_user.id,
-                    details={
-                        "activation_status": "ACTIVATED",
-                    },
+                    details=_details,
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    units_consumed=0,       # TC: units_deducted = 0 (no unit cost for activation)
+                    auto_commit=True,
+                    actor_role=current_user.role,
+                    module_type="AUTHENTICATION",
+                    session_start_time=session_start,
+                    interruption_time=None,  # TC12: NULL on success
+                    session_end_time=session_end,
+                    total_session_duration=_duration,
+                    error_origin="NONE",     # TC: error_origin = NONE on success
+                    error_code=None,
+                    refund_flag="NO",        # TC: refund_flag = NO on success
+                )
+
+                # TC3: USER_ACTIVATE — account fully activated (must_reset_password cleared)
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.USER_ACTIVATE,
+                    entity_type="user",
+                    entity_id=current_user.id,
+                    details=_details,
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                     actor_role=current_user.role,
                     module_type="AUTHENTICATION",
-                    session_start_time=session_start,
-                    session_end_time=session_end,
-                    total_session_duration=int((session_end - session_start).total_seconds()),
-                    error_origin="NONE",
-                    error_code=None,
-                    refund_flag="NO",
                 )
+
+                # TC4: Create a fresh login session record now that the account is activated
+                try:
+                    await create_user_session(
+                        tenant_db=tenant_db,
+                        user_id=str(current_user.id),
+                        refresh_token=None,  # no new token issued at activation; existing token carries over
+                        ip_address=get_client_ip(req),
+                        user_agent=req.headers.get("user-agent"),
+                    )
+                except Exception as _sess_e:
+                    print(f"[AUDIT] Failed to create session on activation: {_sess_e}")
+
             except Exception as _audit_e:
                 print(f"[AUDIT] Failed to log activate_login audit: {_audit_e}")
 
@@ -1329,7 +1465,7 @@ async def set_password(
     except Exception as e:
         print(f"[SET-PASSWORD] Error: {e}")
 
-        # AL05: Log ACTIVATE_LOGIN failure audit
+        # TC5: Log ACTIVATE_LOGIN failure audit — write to tenant DB (not landlord DB)
         try:
             session_end = tz_now()
             err_name = type(e).__name__.lower()
@@ -1338,29 +1474,48 @@ async def set_password(
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.ACTIVATE_LOGIN,
-                entity_type="user_session",
-                entity_id=current_user.id,
-                details={
-                    "activation_status": "FAILED",
-                    "error_classification": error_code,
-                },
-                ip_address=get_client_ip(req),
-                user_agent=req.headers.get("user-agent"),
-                auto_commit=True,
-                actor_role=current_user.role,
-                module_type="AUTHENTICATION",
-                session_start_time=session_start,
-                session_end_time=session_end,
-                total_session_duration=int((session_end - session_start).total_seconds()),
-                error_origin="SYSTEM",
-                error_code=error_code,
-                refund_flag="YES",
-            )
+            from sqlalchemy import text as _text
+            from app.database import AsyncSessionLocal
+            async with AsyncSessionLocal() as _fresh_db:
+                _tcfg = await _fresh_db.execute(
+                    _text("""
+                        SELECT database_name, schema_name, database_host, database_port, isolation_type
+                        FROM tenants WHERE id = :tid
+                    """),
+                    {"tid": str(current_user.tenant_id)},
+                )
+                _trow = _tcfg.fetchone()
+
+            if _trow and _trow[0]:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    _trow[0], _trow[1], _trow[2], _trow[3], _trow[4] or "DATABASE"
+                ) as _fail_tenant_db:
+                    await log_audit(
+                        db=_fail_tenant_db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.ACTIVATE_LOGIN,
+                        entity_type="user_session",
+                        entity_id=current_user.id,
+                        # PII compliance (TC6): no email stored in details
+                        details={
+                            "activation_status": "FAILED",
+                            "error_classification": error_code,
+                        },
+                        ip_address=get_client_ip(req),
+                        user_agent=req.headers.get("user-agent"),
+                        units_consumed=0,         # TC: units_deducted = 0
+                        auto_commit=True,
+                        actor_role=current_user.role,
+                        module_type="AUTHENTICATION",
+                        session_start_time=session_start,
+                        interruption_time=session_end,  # TC12: set to failure timestamp
+                        session_end_time=session_end,
+                        total_session_duration=int((session_end - session_start).total_seconds()),
+                        error_origin="SYSTEM",           # TC: error_origin = SYSTEM on failure
+                        error_code=error_code,           # TC: SYSTEM_UNEXPECTED_EXCEPTION or SYSTEM_DATABASE_FAILURE
+                        refund_flag="YES",               # TC: refund_flag = YES on system error
+                    )
         except Exception:
             pass  # Don't fail the error response if audit logging fails
 
@@ -1516,7 +1671,7 @@ async def verify_reset_otp(
             user_id=user_id,
             action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
             entity_type="user",
-            details={},
+            details={"verification_method": "otp", "email": email},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             actor_role="anonymous",

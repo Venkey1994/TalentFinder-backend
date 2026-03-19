@@ -87,6 +87,7 @@ def process_resume_task(
     schema_name: str = None,
     store_in_internal_db: bool = True,
     pre_consumed: bool = False,
+    actor_role: str = None,
 ):
     """
     Process a single resume file asynchronously.
@@ -145,6 +146,10 @@ def process_resume_task(
         is_doc_or_docx = file_ext in ['.doc', '.docx']
         print(f"[CELERY-RESUME] File: {file_name}, Extension: '{file_ext}', Is DOC/DOCX: {is_doc_or_docx}")
 
+        # Pre-generate resume UUID so it can be linked to AI usage tracking
+        # before the DB record is created (parse happens first for email dedup)
+        pre_generated_resume_id = uuid4()
+
         # Parse resume first to get email for duplicate check
         parsed = None
         candidate_email = None
@@ -153,6 +158,7 @@ def process_resume_task(
         try:
             parser = get_resume_parser()
             parser.tenant_id = tenant_id
+            parser.resource_id = str(pre_generated_resume_id)
             parsed = parser.parse_resume_sync(file_content, file_name)
             candidate_email = parsed.email.lower() if parsed.email else None
         except ValueError as e:
@@ -641,6 +647,7 @@ def process_resume_task(
 
         # Create resume record (only reached for truly new resumes - versions return early above)
         resume = Resume(
+            id=pre_generated_resume_id,
             tenant_id=UUID(tenant_id),
             uploaded_by=UUID(user_id),
             folder_id=UUID(folder_id) if folder_id else None,
@@ -747,6 +754,26 @@ def process_resume_task(
                     resume.embedding = embedding
                     resume.status = "ready"
                     print(f"[CELERY-RESUME] Embedding generated for: {file_name}")
+                    try:
+                        from app.models.audit import AuditAction
+                        log_audit_sync(
+                            db=db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_GENERATED,
+                            entity_type="resume",
+                            entity_id=str(resume_id),
+                            details={
+                                "candidate_name": resume.candidate_name or "Unknown",
+                                "embedding_type": "resume",
+                                "status": "Success",
+                                "model_name": "bge-small-en-v1.5",
+                                "dimension": len(embedding),
+                            },
+                            actor_role=actor_role,
+                        )
+                    except Exception as _log_err:
+                        print(f"[CELERY-AUDIT] Failed to log embedding generation: {_log_err}")
 
             except Exception as e:
                 print(f"[CELERY-RESUME] Embedding error for {file_name}: {e}")
@@ -788,7 +815,7 @@ def process_resume_task(
                 },
                 units_consumed=1,
                 unit_type="RU",
-                actor_role="system",
+                actor_role=actor_role,
             )
         except Exception as e:
             print(f"[CELERY-AUDIT] Failed to log audit for {file_name}: {e}")

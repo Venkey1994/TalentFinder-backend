@@ -202,6 +202,7 @@ class AssessmentInfoResponse(BaseModel):
     can_resume: bool  # ADDED - was missing!
     message: str  # ADDED - was missing!
     session_token: Optional[str] = None  # Return session token for page refresh support
+    proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring settings for resume path
 
 
 class ConsentRequest(BaseModel):
@@ -230,6 +231,7 @@ class StartAssessmentResponse(BaseModel):
     first_question: Optional["QuestionResponse"] = None  # Forward reference
     message: str = "Assessment started successfully"
     session_token: Optional[str] = None  # Unique session token for single-session enforcement
+    proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring feature flags
 
 
 class ExitAssessmentResponse(BaseModel):
@@ -689,15 +691,27 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         strengths = q_eval.get("strengths", [])
                         improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
-                    # Calculate points_earned from score percentage and question points
-                    score_percent = q_eval.get("score", 0) or 0
                     # Fetch question to get its points value
                     q_result = await db.execute(
                         select(AssessmentQuizAns).where(AssessmentQuizAns.id == q_id)
                     )
                     question = q_result.scalar_one_or_none()
-                    q_points = question.points if question else 10
-                    points_earned = (score_percent / 100) * q_points
+                    q_points = float(question.points if question and question.points else 10)
+
+                    # AI may return score as 0-100 (%) or 0-10 (raw). Normalize to 0-100.
+                    raw_score = float(q_eval.get("score", 0) or 0)
+                    if raw_score <= q_points and q_points > 0:
+                        # AI returned raw points (e.g. 10/10), convert to percentage
+                        score_percent = (raw_score / q_points) * 100
+                    else:
+                        score_percent = raw_score  # already 0-100
+
+                    # Use AI's points_earned directly if provided, else derive from score_percent
+                    ai_points_earned = q_eval.get("points_earned")
+                    if ai_points_earned is not None:
+                        points_earned = round(min(float(ai_points_earned), q_points))
+                    else:
+                        points_earned = round((score_percent / 100) * q_points)
 
                     await db.execute(
                         update(AssessmentQuizAns)
@@ -733,7 +747,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = str(attempt.invitation.tenant_id)
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt.id),
@@ -1233,6 +1247,28 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     print(f"[COMPILER-CHECK] ⚠️ coding_enabled=True but NO compilers available for {assessment.coding_languages}")
                     print(f"[COMPILER-CHECK] ⚠️ Coding round will be hidden - only languages with compilers can execute code")
 
+            # Fetch proctoring settings to include in response (needed for resume path)
+            proctoring_info_dict = None
+            try:
+                proctoring_info_result = await db.execute(
+                    select(ProctoringSettings).where(ProctoringSettings.tenant_id == invitation.tenant_id)
+                )
+                proctoring_info_obj = proctoring_info_result.scalar_one_or_none()
+                if proctoring_info_obj:
+                    proctoring_info_dict = {
+                        "proctoring_enabled": proctoring_info_obj.proctoring_enabled,
+                        "webcam_monitoring": proctoring_info_obj.webcam_monitoring,
+                        "screen_recording": proctoring_info_obj.screen_recording,
+                        "tab_switch_detection": proctoring_info_obj.tab_switch_detection,
+                        "copy_paste_blocking": proctoring_info_obj.copy_paste_blocking,
+                        "browser_lockdown": proctoring_info_obj.browser_lockdown,
+                        "ai_cheating_prevention": proctoring_info_obj.ai_cheating_prevention,
+                        "max_tab_switches": proctoring_info_obj.max_tab_switches,
+                        "max_violations_before_flag": proctoring_info_obj.max_violations_before_flag,
+                    }
+            except Exception:
+                pass  # Non-critical — proctoring settings will default in frontend
+
             return AssessmentInfoResponse(
                 assessment_id=str(assessment.id),
                 assessment_title=assessment.title,  # Renamed from 'title'
@@ -1258,6 +1294,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 can_resume=can_resume,  # CRITICAL - was missing!
                 message=message,  # CRITICAL - was missing!
                 session_token=existing_session_token,  # Return for page refresh support
+                proctoring_settings=proctoring_info_dict,
             )
 
     except HTTPException:
@@ -2234,6 +2271,25 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     detail="You have already completed this assessment. This invitation link can only be used once."
                 )
 
+            # Fetch tenant proctoring settings to include in response
+            proctoring_result = await db.execute(
+                select(ProctoringSettings).where(ProctoringSettings.tenant_id == invitation.tenant_id)
+            )
+            proctoring_settings_obj = proctoring_result.scalar_one_or_none()
+            proctoring_settings_dict = None
+            if proctoring_settings_obj:
+                proctoring_settings_dict = {
+                    "proctoring_enabled": proctoring_settings_obj.proctoring_enabled,
+                    "webcam_monitoring": proctoring_settings_obj.webcam_monitoring,
+                    "screen_recording": proctoring_settings_obj.screen_recording,
+                    "tab_switch_detection": proctoring_settings_obj.tab_switch_detection,
+                    "copy_paste_blocking": proctoring_settings_obj.copy_paste_blocking,
+                    "browser_lockdown": proctoring_settings_obj.browser_lockdown,
+                    "ai_cheating_prevention": proctoring_settings_obj.ai_cheating_prevention,
+                    "max_tab_switches": proctoring_settings_obj.max_tab_switches,
+                    "max_violations_before_flag": proctoring_settings_obj.max_violations_before_flag,
+                }
+
             # ==========================================
             # PRE-START: VALIDATE UNIT AVAILABILITY
             # Block if tenant has 0 units, is suspended, or expired.
@@ -2437,6 +2493,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=False,  # Don't commit here, will commit below
                     actor_role="candidate",
+                    session_start_time=attempt.started_at or tz_now(),
                 )
 
                 await db.commit()
@@ -2523,6 +2580,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     first_question=first_question_response,
                     message="Assessment started successfully (questions pre-generated)",
                     session_token=new_session_token,  # Return session token for single-session enforcement
+                    proctoring_settings=proctoring_settings_dict,
                 )
 
             # Check if still generating
@@ -2631,6 +2689,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         first_question=first_question_response,
                         message="Resuming assessment",
                         session_token=attempt.session_token,  # Return existing session token for resume
+                        proctoring_settings=proctoring_settings_dict,
                     )
                 else:
                     # Attempt exists but no questions - reset and regenerate
@@ -2978,6 +3037,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 first_question=first_question_response,
                 message="Assessment started successfully" if first_question_response else "No questions generated",
                 session_token=new_session_token,
+                proctoring_settings=proctoring_settings_dict,
             )
 
     except HTTPException:
@@ -3464,7 +3524,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                 next_overall_question_number = 1
                 for idx, q in enumerate(all_questions):
-                    if q.id == next_question.id:
+                    if str(q.id) == str(next_question.id):
                         next_overall_question_number = idx + 1
                         break
 
@@ -3572,6 +3632,9 @@ async def run_background_scoring(
     print(f"[BACKGROUND_SCORING] Starting background scoring for attempt {attempt_id} (task attempt {task_retry + 1}/{max_task_retries + 1})")
 
     try:
+        # ── PHASE 1: Read all data then release the connection ──────────────
+        # We close the DB session BEFORE running AI scoring (which can take 50+ seconds)
+        # to prevent "connection is closed" errors from idle connection timeouts.
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -3615,48 +3678,55 @@ async def run_background_scoring(
                 print(f"[BACKGROUND_SCORING] Assessment {assessment_id} not found")
                 return
 
-            # Build inputs for scoring agent
+            # Build inputs for scoring agent — capture everything needed before closing session
             scoring_input = build_scoring_input(attempt, quiz_answers)
             assessment_config = build_assessment_config_for_scoring(assessment)
+            attempt_invitation_tenant_id = str(attempt.invitation.tenant_id)
 
-            print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
+        # ── DB session closed — now run AI scoring (no open connection held) ─
+        print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
 
-            # Run scoring agent with retry mechanism
-            # PRIORITY: Accurate evaluation - allow multiple retries and sufficient time
-            MAX_SCORING_RETRIES = 5  # More retries for reliable completion
-            RETRY_DELAY_SECONDS = 10  # More wait time between retries
+        MAX_SCORING_RETRIES = 5
+        RETRY_DELAY_SECONDS = 10
 
-            scoring_result = None
-            last_error = None
+        scoring_result = None
+        last_error = None
 
-            for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
-                try:
-                    print(f"[BACKGROUND_SCORING] Scoring agent attempt {retry_attempt}/{MAX_SCORING_RETRIES}...")
-                    scoring_agent = ScoringAgent()
-                    scoring_result = await scoring_agent.evaluate_assessment(
-                        assessment_config, scoring_input
-                    )
+        for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
+            try:
+                print(f"[BACKGROUND_SCORING] Scoring agent attempt {retry_attempt}/{MAX_SCORING_RETRIES}...")
+                scoring_agent = ScoringAgent()
+                scoring_result = await scoring_agent.evaluate_assessment(
+                    assessment_config, scoring_input
+                )
 
-                    # Validate that we got a valid result
-                    if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
-                        print(f"[BACKGROUND_SCORING] Scoring agent succeeded on attempt {retry_attempt}")
-                        break
-                    else:
-                        raise ValueError(f"Invalid scoring result: {scoring_result}")
+                if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
+                    print(f"[BACKGROUND_SCORING] Scoring agent succeeded on attempt {retry_attempt}")
+                    break
+                else:
+                    raise ValueError(f"Invalid scoring result: {scoring_result}")
 
-                except Exception as scoring_error:
-                    last_error = scoring_error
-                    print(f"[BACKGROUND_SCORING] Attempt {retry_attempt} failed: {scoring_error}")
+            except Exception as scoring_error:
+                last_error = scoring_error
+                print(f"[BACKGROUND_SCORING] Attempt {retry_attempt} failed: {scoring_error}")
 
-                    if retry_attempt < MAX_SCORING_RETRIES:
-                        print(f"[BACKGROUND_SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
-                        await asyncio.sleep(RETRY_DELAY_SECONDS)
-                    else:
-                        print(f"[BACKGROUND_SCORING] All {MAX_SCORING_RETRIES} agent attempts failed. Raising error.")
-                        raise last_error
+                if retry_attempt < MAX_SCORING_RETRIES:
+                    print(f"[BACKGROUND_SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
+                    await asyncio.sleep(RETRY_DELAY_SECONDS)
+                else:
+                    print(f"[BACKGROUND_SCORING] All {MAX_SCORING_RETRIES} agent attempts failed. Raising error.")
+                    raise last_error
 
-            print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
+        print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
+        # ── PHASE 2: Fresh session to write results ──────────────────────────
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            tenant_port,
+            isolation_type,
+        ) as db:
             # Check if result already exists for this attempt
             existing_result = await db.execute(
                 select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
@@ -3811,10 +3881,17 @@ async def run_background_scoring(
                     print(f"[BACKGROUND_SCORING] Warning: Invalid question_id format: {question_id_str}")
                     continue
 
-                # Calculate points_earned from score and question points
-                score_percent = q_eval.get("score", 0) or 0
                 # Find the question to get its points value
                 matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+                q_points = float(matching_q.points if matching_q and matching_q.points else 10)
+
+                # AI may return score as 0-100 (%) or 0-10 (raw points). Normalize to 0-100.
+                raw_score = float(q_eval.get("score", 0) or 0)
+                if raw_score <= q_points and q_points > 0:
+                    # AI returned raw points (e.g. 10 meaning 10/10), convert to percentage
+                    score_percent = (raw_score / q_points) * 100
+                else:
+                    score_percent = raw_score  # already 0-100
 
                 # Check for garbage/non-answers that should get 0 score
                 if matching_q:
@@ -3834,11 +3911,12 @@ async def run_background_scoring(
                         score_percent = 0
                         print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
 
-                if matching_q:
-                    q_points = matching_q.points or 10
-                    points_earned = (score_percent / 100) * q_points
+                # Use AI's points_earned directly if provided and valid, else derive from score_percent
+                ai_points_earned = q_eval.get("points_earned")
+                if ai_points_earned is not None:
+                    points_earned = round(min(float(ai_points_earned), q_points))
                 else:
-                    points_earned = q_eval.get("points_earned", 0)
+                    points_earned = round((score_percent / 100) * q_points)
 
                 await db.execute(
                     update(AssessmentQuizAns)
@@ -3891,7 +3969,7 @@ async def run_background_scoring(
 
                     if result:
                         insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
-                        insights_agent.tenant_id = str(current_user.tenant_id)
+                        insights_agent.tenant_id = attempt_invitation_tenant_id
                         insights = await insights_agent.generate_insights(
                             db=db,
                             attempt_id=str(attempt_id),
@@ -4150,8 +4228,8 @@ async def exit_assessment(
             "status": "abandoned",
             "assessment_id": str(invitation.assessment_id),
             "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-            "candidate_email": invitation.candidate_email,
-            "candidate_name": invitation.candidate_name,
+            "candidate_email": mask_email(invitation.candidate_email or ''),  # GDPR: Masked
+            "candidate_name": mask_candidate_name(invitation.candidate_name or ''),  # GDPR: Masked
             "time_spent_seconds": attempt.time_spent_seconds,
             "current_question": attempt.current_question_index or 0,
             "total_questions": attempt.total_questions or 0,
@@ -4161,6 +4239,10 @@ async def exit_assessment(
             "billing_action": billing_action,
         }
         try:
+            _exit_time = tz_now()
+            _exit_duration = attempt.time_spent_seconds or (
+                int((_exit_time - attempt.started_at).total_seconds()) if attempt.started_at else None
+            )
             await log_audit(
                 db=db_audit,
                 tenant_id=invitation.tenant_id,
@@ -4173,8 +4255,10 @@ async def exit_assessment(
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=True,
                 actor_role="candidate",
-                session_end_time=tz_now(),
-                interruption_time=tz_now(),
+                session_start_time=attempt.started_at,
+                session_end_time=_exit_time,
+                interruption_time=_exit_time,
+                total_session_duration=_exit_duration,
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
@@ -4316,6 +4400,11 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             # GDPR/DPDP Compliance: Mask candidate PII in audit logs
             try:
                 total_units_consumed = float(invitation.units_consumed_amount or 0)
+                _completion_time = attempt.completed_at or tz_now()
+                _session_start = attempt.started_at
+                _session_duration = attempt.time_spent_seconds or (
+                    int((_completion_time - _session_start).total_seconds()) if _session_start else None
+                )
                 await log_audit(
                     db=db,
                     tenant_id=invitation.tenant_id,
@@ -4330,7 +4419,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                         "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "assessment_status": "completed",
-                        "end_time": attempt.completed_at.isoformat() if attempt.completed_at else None,
+                        "end_time": _completion_time.isoformat(),
                         "time_spent_seconds": attempt.time_spent_seconds,
                         "completion_percentage": round(completion_percentage, 2),
                         "questions_answered": answered_questions,
@@ -4343,6 +4432,9 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=True,  # Must commit — no further db.commit() in this block
                     actor_role="candidate",
+                    session_start_time=_session_start,
+                    session_end_time=_completion_time,
+                    total_session_duration=_session_duration,
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
@@ -5217,21 +5309,13 @@ async def execute_code(code_request: CodeExecutionRequest):
             error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
         )
 
-    # Piston API endpoint (public, free, no auth required)
-    piston_url = "https://emkc.org/api/v2/piston/execute"
+    # Piston API v1 endpoint (public, free, no auth required)
+    piston_url = "https://emkc.org/api/v1/piston/execute"
 
     payload = {
         "language": lang_info["language"],
-        "version": lang_info["version"],
-        "files": [
-            {
-                "name": f"main.{_get_file_extension(lang_lower)}",
-                "content": code_request.code
-            }
-        ],
+        "source": code_request.code,
         "stdin": code_request.stdin or "",
-        "run_timeout": 10000,  # 10 seconds max
-        "compile_timeout": 10000
     }
 
     try:
@@ -5246,35 +5330,31 @@ async def execute_code(code_request: CodeExecutionRequest):
 
             result = response.json()
 
-            # Check for compile errors
-            compile_result = result.get("compile", {})
-            if compile_result.get("stderr"):
+            stdout = (result.get("stdout") or "")
+            stderr = (result.get("stderr") or "")
+            ran = result.get("ran", False)
+
+            if not ran:
                 return CodeExecutionResponse(
                     success=False,
-                    compile_error=compile_result.get("stderr"),
-                    exit_code=compile_result.get("code", 1)
+                    compile_error=stderr or "Code could not be executed",
+                    exit_code=1
                 )
 
-            # Get run result
-            run_result = result.get("run", {})
-            stdout = run_result.get("stdout", "")
-            stderr = run_result.get("stderr", "")
-            exit_code = run_result.get("code", 0)
-
-            # If there's stderr, it's an error
+            # If there's stderr, it's a runtime/compile error
             if stderr:
                 return CodeExecutionResponse(
                     success=False,
                     output=stdout if stdout else None,
                     error=stderr,
-                    exit_code=exit_code
+                    exit_code=1
                 )
 
             # Success case
             return CodeExecutionResponse(
                 success=True,
                 output=stdout,
-                exit_code=exit_code
+                exit_code=0
             )
 
     except httpx.TimeoutException:
@@ -5434,7 +5514,7 @@ async def submit_code_solution(
                     error=f"Supported languages: {', '.join(LANGUAGE_VERSIONS.keys())}"
                 )
 
-            piston_url = "https://emkc.org/api/v2/piston/execute"
+            piston_url = "https://emkc.org/api/v1/piston/execute"
 
             async with httpx.AsyncClient(timeout=30.0) as client:
                 for idx, test_case in enumerate(test_cases, 1):
@@ -5445,19 +5525,11 @@ async def submit_code_solution(
                     expected_output = test_case.get("expected_output", "")
                     is_hidden = test_case.get("is_hidden", False)
 
-                    # Prepare Piston API payload
+                    # Prepare Piston API v1 payload
                     payload = {
                         "language": lang_info["language"],
-                        "version": lang_info["version"],
-                        "files": [
-                            {
-                                "name": f"main.{_get_file_extension(lang_lower)}",
-                                "content": submission.code
-                            }
-                        ],
+                        "source": submission.code,
                         "stdin": test_input,
-                        "run_timeout": 10000,
-                        "compile_timeout": 10000
                     }
 
                     try:
@@ -5478,24 +5550,8 @@ async def submit_code_solution(
 
                         result = response.json()
 
-                        # Check for compile errors
-                        compile_result = result.get("compile", {})
-                        if compile_result.get("stderr"):
-                            test_results.append(TestCaseResult(
-                                test_number=idx,
-                                passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
-                                actual_output=None,
-                                error=f"Compilation error: {compile_result.get('stderr')[:200]}",
-                                is_hidden=is_hidden
-                            ))
-                            continue
-
-                        # Get run result
-                        run_result = result.get("run", {})
-                        stdout = (run_result.get("stdout", "") or "").strip()
-                        stderr = run_result.get("stderr", "")
+                        stdout = (result.get("stdout", "") or "").strip()
+                        stderr = (result.get("stderr", "") or "")
 
                         # Check for runtime errors
                         if stderr:

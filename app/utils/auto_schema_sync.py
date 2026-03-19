@@ -8,6 +8,7 @@ from sqlalchemy import Column, String, Integer, Boolean, Text, DateTime, DECIMAL
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy import text
+from sqlalchemy.sql.elements import quoted_name
 import logging
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,8 @@ TYPE_MAPPING = {
     'LargeBinary': 'BYTEA',
     'BYTEA': 'BYTEA',
     'ARRAY': 'ARRAY',
+    'Enum': 'TEXT',
+    'ENUM': 'TEXT',
 }
 
 
@@ -202,7 +205,8 @@ def generate_alter_statement(
     nullable = column_info.get('nullable', True)
     default = column_info.get('default')
 
-    sql = f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS {column_name} {col_type}"
+    quoted_col = f'"{column_name}"' if isinstance(column_name, quoted_name) and column_name.quote else column_name
+    sql = f"ALTER TABLE {full_table} ADD COLUMN IF NOT EXISTS {quoted_col} {col_type}"
 
     if default is not None:
         sql += f" DEFAULT {default}"
@@ -234,7 +238,8 @@ def generate_create_table_sql(
     # Extract columns from model
     if hasattr(model_class, '__table__'):
         for column in model_class.__table__.columns:
-            col_name = column.name
+            raw_name = column.name
+            col_name = f'"{raw_name}"' if isinstance(raw_name, quoted_name) and raw_name.quote else raw_name
             col_type = get_postgres_type(column)
 
             # Build column definition

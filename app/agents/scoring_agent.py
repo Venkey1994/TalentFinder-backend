@@ -358,9 +358,9 @@ You MUST return a valid JSON object with this exact structure:
     {
       "question_id": "uuid",
       "question_type": "behavioral|situational|single_choice|multiple_choice|coding",
-      "score": <number 0-100>,
-      "points_earned": <number>,
-      "points_possible": <number>,
+      "score": <percentage 0-100, e.g. 100 for full marks, 50 for half, 0 for wrong/no answer>,
+      "points_earned": <actual marks earned, e.g. 10 if correct on a 10-point question>,
+      "points_possible": <max marks for this question, e.g. 10>,
       "is_correct": true|false,
       "criteria_scores": {
         "relevance": <number 0-10>,
@@ -924,22 +924,28 @@ Please evaluate the following assessment and provide comprehensive scoring.
 
 **EXAMPLES - How to evaluate answers:**
 
+⚠️ CRITICAL: "score" is ALWAYS a 0-100 PERCENTAGE. "points_earned" is the actual marks out of points_possible.
+- Correct MCQ (10 pts): score=100, points_earned=10, points_possible=10
+- Wrong MCQ (10 pts): score=0, points_earned=0, points_possible=10
+- Average text answer (10 pts): score=55, points_earned=5.5, points_possible=10
+- NEVER return score=10 to mean "10 out of 10" — that must be score=100!
+
 Example 1 - Garbage answer:
 - Question: "Can you describe a challenging project?"
 - Answer: "no idea"
-- Score: 0/10 (ZERO - not 5/10!)
+- score: 0, points_earned: 0, points_possible: 10 (ZERO - not 50!)
 - Feedback: "The candidate provided no meaningful response. A good answer would describe a specific project, the challenges faced, and how they were overcome using the STAR method."
 
 Example 2 - Below average answer (still 0):
 - Question: "Explain your experience with Java"
 - Answer: "I have used Java before"
-- Score: 0/10 (ZERO - too vague, no substance)
+- score: 0, points_earned: 0, points_possible: 10 (ZERO - too vague, no substance)
 - Feedback: "Answer lacks any detail or examples. A good answer would mention specific Java projects, frameworks used (Spring, Hibernate), years of experience, and technical achievements."
 
 Example 3 - Average answer (gets marks):
 - Question: "Explain your experience with Java"
 - Answer: "I have 3 years of experience with Java. I've worked on backend APIs using Spring Boot and used Hibernate for database operations. In my last project, I built a REST API for an e-commerce platform."
-- Score: 5-6/10 (Adequate with some detail)
+- score: 55, points_earned: 5.5, points_possible: 10 (Adequate with some detail)
 - Feedback: {{"summary": "Good overview with specific technologies mentioned", "correct_answer": "A strong answer would include: specific project details, technical challenges solved, impact metrics, architectural decisions made", "strengths": ["Mentioned specific frameworks (Spring Boot, Hibernate)", "Provided context (e-commerce platform)"], "improvements": ["Add quantifiable achievements", "Describe specific challenges and solutions"]}}
 
 Example 4 - MCQ Wrong Answer:
@@ -947,14 +953,14 @@ Example 4 - MCQ Wrong Answer:
 - Options: a) Classes used to create new instances, b) Functions that modify other functions, c) Variables that store multiple values
 - Candidate selected: a
 - Correct answer: b
-- Score: 0/10 (ZERO for wrong MCQ)
+- score: 0, points_earned: 0, points_possible: 10 (ZERO for wrong MCQ)
 - Feedback: {{"summary": "Incorrect - selected 'Classes used to create new instances'", "correct_answer": "The correct answer is (b) Functions that modify other functions. Decorators are functions that take another function as input and extend its behavior without modifying it.", "strengths": [], "improvements": ["Review Python decorator concepts - they are a way to modify functions/classes"]}}
 
 Example 5 - MCQ Correct Answer:
 - Question: "What is the time complexity of binary search?"
 - Candidate selected: b) O(log n)
 - Correct answer: b) O(log n)
-- Score: 10/10 (Full marks)
+- score: 100, points_earned: 10, points_possible: 10 (Full marks — score is ALWAYS 0-100 percentage)
 - Feedback: {{"summary": "Correct!", "correct_answer": "O(log n) - Binary search halves the search space with each comparison", "strengths": ["Correctly identified logarithmic complexity"], "improvements": []}}
 
 **CRITICAL REMINDER:**
@@ -969,14 +975,29 @@ Return ONLY valid JSON matching the output format specified. No markdown, no cod
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
         """Parse the agent response into a dictionary."""
-        try:
-            # Clean up response if wrapped in markdown
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
+        import re
 
-            return json.loads(content.strip())
+        def clean_json(s: str) -> str:
+            s = s.lstrip('\ufeff\u200b')
+            s = re.sub(r',(\s*[}\]])', r'\1', s)
+            return s
+
+        def extract_json(s: str) -> str:
+            if "```json" in s:
+                return s.split("```json")[1].split("```")[0].strip()
+            if "```" in s:
+                parts = s.split("```")
+                if len(parts) >= 3:
+                    return re.sub(r'^\w+\s*\n', '', parts[1]).strip()
+            first = s.find('{')
+            last = s.rfind('}')
+            if first != -1 and last != -1 and last > first:
+                return s[first:last + 1].strip()
+            return s.strip()
+
+        try:
+            extracted = extract_json(content)
+            return json.loads(clean_json(extracted))
         except json.JSONDecodeError as e:
             print(f"[SCORING_AGENT] Failed to parse JSON: {e}")
             print(f"[SCORING_AGENT] Raw content: {content[:500]}...")

@@ -162,10 +162,12 @@ class PermissionsResponse(BaseModel):
 
     # Teams
     can_view_teams: Optional[bool] = False
+    can_download_assessment_pdf: Optional[bool] = False
 
 
 class UserResponse(BaseModel):
     id: UUID
+    user_display_id: Optional[str] = None  # Human-readable ID e.g. US-01
     tenant_id: UUID
     email: str
     name: str
@@ -193,6 +195,7 @@ class UserResponse(BaseModel):
     suspension_notes: Optional[str] = None
     suspended_at: Optional[datetime] = None
     tenant_subdomain: Optional[str] = None
+    must_reset_password: bool = False  # True for invited users who haven't set a password yet
 
     class Config:
         from_attributes = True
@@ -276,6 +279,13 @@ class UserUpdate(BaseModel):
 
 class RefreshTokenRequest(BaseModel):
     refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    """Optional body for logout — used to pass inactivity metadata for audit logging."""
+    logout_type: Optional[str] = "manual"  # "manual" | "inactivity"
+    inactive_duration_seconds: Optional[int] = None
+    configured_timeout_minutes: Optional[int] = None
 
 
 class ChangePasswordRequest(BaseModel):

@@ -759,6 +759,20 @@ async def complete_registration(
                         print(f"[SIGNUP] Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
                         logger.info(f"Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
 
+                        # Extract CP-generated billing fields from the signup response.
+                        # CP now creates a PENDING_PAYMENT invoice + subscription during public-register.
+                        # We must store invoice_number so process-payment can pass it back to CP's
+                        # activate-plan endpoint, allowing CP to mark the correct invoice as PAID.
+                        _cp_data = data.get("data") or {}
+                        cp_invoice_number = data.get("invoice_number") or _cp_data.get("invoice_number")
+                        cp_subscription_id = data.get("subscription_id") or _cp_data.get("subscription_id")
+                        cp_billing_account_id = data.get("billing_account_id") or _cp_data.get("billing_account_id")
+                        if cp_invoice_number:
+                            print(f"[SIGNUP] CP returned invoice_number={cp_invoice_number}, subscription_id={cp_subscription_id}, billing_account_id={cp_billing_account_id}")
+                            logger.info(f"[SIGNUP] Storing CP invoice_number={cp_invoice_number} in company_settings.payment_reference")
+                        else:
+                            print(f"[SIGNUP] CP did not return invoice_number — invoice will be generated at payment time")
+
                         try:
                             # Get plan details from Admin API
                             plan_data = None
@@ -813,12 +827,14 @@ async def complete_registration(
                                                 selected_plan_name = :plan_name,
                                                 selected_plan_price = :price,
                                                 payment_status = 'pending',
+                                                payment_reference = :cp_invoice_number,
                                                 updated_at = :now
                                         """),
                                         {
                                             "plan_id": selected_plan_id,
                                             "plan_name": plan_data.get("plan_name"),
                                             "price": total_amount,
+                                            "cp_invoice_number": cp_invoice_number,
                                             "now": now,
                                         }
                                     )
@@ -859,6 +875,10 @@ async def complete_registration(
                                                     "admin_name": admin_name,
                                                     "company_name": actual_company_name,
                                                     "source": "complete_registration",
+                                                    # CP billing fields (may be None if CP doesn't return them)
+                                                    "cp_invoice_number": cp_invoice_number,
+                                                    "cp_subscription_id": cp_subscription_id,
+                                                    "cp_billing_account_id": cp_billing_account_id,
                                                 },
                                                 auto_commit=True,
                                                 actor_role="system",
@@ -1264,6 +1284,34 @@ async def process_signup_payment(
         database_port = tenant_row[3] or settings.DATABASE_PORT
         isolation_type = tenant_row[4] or "DATABASE"
 
+        # Look up the CP-generated invoice number stored during complete-registration.
+        # CP creates a PENDING_PAYMENT invoice when purchase_intent="paid" is sent to
+        # /signup/public-register. We stored that invoice_number in company_settings.payment_reference.
+        # We MUST pass it back to CP's activate-plan so CP can mark the correct invoice as PAID.
+        cp_invoice_number = None
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=database_name,
+                schema_name=schema_name,
+                database_host=database_host,
+                database_port=database_port,
+                isolation_type=isolation_type,
+            ) as cp_inv_db:
+                cp_inv_result = await cp_inv_db.execute(
+                    text("SELECT payment_reference FROM company_settings WHERE tenant_id = :tenant_id LIMIT 1"),
+                    {"tenant_id": str(tenant_uuid)}
+                )
+                cp_inv_row = cp_inv_result.fetchone()
+                # payment_reference holds the CP invoice_number during pending state (INV-* prefix)
+                if cp_inv_row and cp_inv_row[0] and str(cp_inv_row[0]).startswith("INV-"):
+                    cp_invoice_number = cp_inv_row[0]
+                    print(f"[SIGNUP-PAYMENT] Found CP invoice_number in company_settings: {cp_invoice_number}")
+                    logger.info(f"[SIGNUP-PAYMENT] Will use CP invoice_number={cp_invoice_number} for activate-plan")
+        except Exception as cp_inv_err:
+            logger.warning(f"[SIGNUP-PAYMENT] Could not look up CP invoice number (non-fatal): {cp_inv_err}")
+            print(f"[SIGNUP-PAYMENT] CP invoice lookup failed (non-fatal): {cp_inv_err}")
+
         # Get plan details from Admin API
         plan_data = None
         try:
@@ -1334,7 +1382,14 @@ async def process_signup_payment(
 
         now = tz_now()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
-        invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
+        # Use CP-generated invoice number if available (so CP can mark the correct invoice as PAID).
+        # Fall back to generating a new one only if CP did not return one (trial→paid or older flows).
+        if cp_invoice_number:
+            invoice_number = cp_invoice_number
+            print(f"[SIGNUP-PAYMENT] Using CP invoice_number: {invoice_number}")
+        else:
+            invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
+            print(f"[SIGNUP-PAYMENT] Generated new invoice_number: {invoice_number}")
         base_amount_raw = int(plan_data.get("base_price", 0))
         gst_amount_raw = round(base_amount_raw * 0.18, 2)
         total_amount = round(base_amount_raw + gst_amount_raw, 2)
@@ -1521,6 +1576,15 @@ async def process_signup_payment(
             from app.utils.quota_helpers import sanitize_quota_value
             plan_quotas = plan_data.get("quotas", {})
 
+            # Ensure all tenant schema tables exist (handles partially-provisioned tenants)
+            try:
+                from app.routers.migrations import run_migrations
+                print(f"[SIGNUP-PAYMENT] Ensuring tenant schema tables exist for {database_name}.{schema_name}...")
+                await run_migrations(database_name, schema_name)
+                print(f"[SIGNUP-PAYMENT] Tenant schema tables check complete")
+            except Exception as schema_err:
+                print(f"[SIGNUP-PAYMENT] Schema ensure warning (non-fatal): {schema_err}")
+
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 database_name=database_name,
                 schema_name=schema_name,
@@ -1528,32 +1592,53 @@ async def process_signup_payment(
                 database_port=database_port,
                 isolation_type=isolation_type,
             ) as tenant_db:
+                # Use UPSERT so this works both for fresh tenants (no row yet) and existing ones
                 await tenant_db.execute(
                     text("""
-                        UPDATE company_settings SET
-                            current_plan_id = :plan_id,
-                            current_plan_name = :plan_name,
+                        INSERT INTO company_settings (
+                            tenant_id, current_plan_id, current_plan_name,
+                            subscription_status, status,
+                            plan_start_date, plan_expiry_date,
+                            selected_plan_id, selected_plan_name, selected_plan_price,
+                            payment_status, payment_reference, payment_method, payment_attempted_at,
+                            max_seats, max_jobs, max_resume_uploads, max_resume_searches,
+                            max_assessments, max_ai_interviews, storage_limit_gb,
+                            created_at, updated_at
+                        ) VALUES (
+                            :tenant_id, :plan_id, :plan_name,
+                            'active', 'active',
+                            :plan_start, :plan_end,
+                            :plan_id, :plan_name, :price,
+                            'success', :payment_ref, 'razorpay', :now,
+                            :max_seats, :max_jobs, :max_ru, :max_rs,
+                            :max_as, :max_aiu, :storage_gb,
+                            :now, :now
+                        )
+                        ON CONFLICT (tenant_id) DO UPDATE SET
+                            current_plan_id = EXCLUDED.current_plan_id,
+                            current_plan_name = EXCLUDED.current_plan_name,
                             subscription_status = 'active',
                             status = 'active',
-                            plan_start_date = :plan_start,
-                            plan_expiry_date = :plan_end,
-                            selected_plan_id = :plan_id,
-                            selected_plan_name = :plan_name,
-                            selected_plan_price = :price,
+                            plan_start_date = EXCLUDED.plan_start_date,
+                            plan_expiry_date = EXCLUDED.plan_expiry_date,
+                            selected_plan_id = EXCLUDED.selected_plan_id,
+                            selected_plan_name = EXCLUDED.selected_plan_name,
+                            selected_plan_price = EXCLUDED.selected_plan_price,
                             payment_status = 'success',
-                            payment_reference = :payment_ref,
+                            payment_reference = EXCLUDED.payment_reference,
                             payment_method = 'razorpay',
-                            payment_attempted_at = :now,
-                            max_seats = :max_seats,
-                            max_jobs = :max_jobs,
-                            max_resume_uploads = :max_ru,
-                            max_resume_searches = :max_rs,
-                            max_assessments = :max_as,
-                            max_ai_interviews = :max_aiu,
-                            storage_limit_gb = :storage_gb,
-                            updated_at = :now
+                            payment_attempted_at = EXCLUDED.payment_attempted_at,
+                            max_seats = EXCLUDED.max_seats,
+                            max_jobs = EXCLUDED.max_jobs,
+                            max_resume_uploads = EXCLUDED.max_resume_uploads,
+                            max_resume_searches = EXCLUDED.max_resume_searches,
+                            max_assessments = EXCLUDED.max_assessments,
+                            max_ai_interviews = EXCLUDED.max_ai_interviews,
+                            storage_limit_gb = EXCLUDED.storage_limit_gb,
+                            updated_at = EXCLUDED.updated_at
                     """),
                     {
+                        "tenant_id": str(tenant_uuid),
                         "plan_id": plan_id,
                         "plan_name": plan_data.get("plan_name"),
                         "plan_start": now,
@@ -1571,7 +1656,7 @@ async def process_signup_payment(
                     }
                 )
                 await tenant_db.commit()
-                print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan + quotas (Admin API sync successful)")
+                print(f"[SIGNUP-PAYMENT] Upserted company_settings with paid plan + quotas (Admin API sync successful)")
 
                 # Build provisioned_resources dict for audit (matches subscription upgrade)
                 provisioned_resources = {
@@ -1743,45 +1828,12 @@ async def process_signup_payment(
             logger.info(f"Payment processed successfully for tenant {tenant_id}")
             print(f"[SIGNUP-PAYMENT] Payment processed successfully!")
 
-        # POST billing invoice to external invoices API (matches subscription upgrade)
-        try:
-            async with httpx.AsyncClient(timeout=10.0, verify=False) as inv_client:
-                # Tax is inclusive in the total amount (18% GST)
-                base_amount = round(float(total_amount) / 1.18, 2)
-                tax_amount = round(float(total_amount) - base_amount, 2)
-                invoice_payload = {
-                    "tenant_id": tenant_id,
-                    "reason": "NEW_SUBSCRIPTION",
-                    "amount_inr": base_amount,
-                    "tax_amount_inr": tax_amount,
-                    "discount_amount_inr": 0.0,
-                    "due_date": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
-                    "line_items": [
-                        {
-                            "description": f"Subscription to {plan_data.get('plan_name')} ({billing_interval})",
-                            "quantity": 1,
-                            "unit_price": base_amount,
-                        }
-                    ],
-                    "previous_plan_id": 1,  # From trial/free
-                    "new_plan_id": plan_id,
-                    "payment_invoice_id": invoice_number,
-                    "metadata": {
-                        "billing_interval": billing_interval,
-                        "plan_name": plan_data.get("plan_name"),
-                        "upgrade_source": "signup_payment",
-                    },
-                }
-                inv_response = await inv_client.post(
-                    f"{settings.ADMIN_API_URL}/external/invoices/billing",
-                    json=invoice_payload,
-                )
-                if inv_response.status_code in [200, 201]:
-                    print(f"[SIGNUP-PAYMENT] Successfully created billing invoice for tenant {tenant_id}")
-                else:
-                    print(f"[SIGNUP-PAYMENT] Invoice API returned {inv_response.status_code}: {inv_response.text}")
-        except Exception as inv_err:
-            print(f"[SIGNUP-PAYMENT] Warning: Could not create invoice: {inv_err}")
+        # NOTE: Do NOT call POST /external/invoices/billing here.
+        # CP already created an INV-* invoice with OPEN status during /signup/public-register.
+        # The activate-plan call above finds that invoice by invoice_number and marks it PAID.
+        # Calling /external/invoices/billing here would create a duplicate BILL-* invoice.
+        # /external/invoices/billing is only for plan upgrades/renewals, not initial signup payments.
+        print(f"[SIGNUP-PAYMENT] Skipping external invoice creation — CP activate-plan handles invoice lifecycle")
 
         return {
             "status": "success",
@@ -1823,7 +1875,7 @@ async def process_signup_payment(
 
         raise HTTPException(
             status_code=500,
-            detail=f"Payment processing failed: {str(e)}"
+            detail="Payment processing failed. Our team has been notified. Please try again or contact support."
         )
 
 

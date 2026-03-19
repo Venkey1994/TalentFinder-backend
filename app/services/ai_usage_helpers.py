@@ -204,6 +204,63 @@ async def track_error(
 
 # ── Synchronous helpers (for Celery / sync contexts) ─────────────────────────
 
+# Module-level cache for sync model pricing (Celery workers can't access app.state)
+_sync_model_registry: Optional[dict] = None
+
+
+def _get_sync_model_registry(admin_url: str) -> dict:
+    """Fetch and cache model registry for sync contexts."""
+    global _sync_model_registry
+    if _sync_model_registry is not None:
+        return _sync_model_registry
+    try:
+        import httpx
+        resp = httpx.get(f"{admin_url.rstrip('/')}/external/ai-usage/models", timeout=5.0)
+        if resp.status_code < 300:
+            data = resp.json()
+            models = data if isinstance(data, list) else data.get("models", [])
+            _sync_model_registry = {m["name"]: m for m in models if "name" in m}
+        else:
+            _sync_model_registry = {}
+    except Exception:
+        _sync_model_registry = {}
+    return _sync_model_registry
+
+
+def _compute_cost_sync(rec: AIUsageRecord, admin_url: str) -> None:
+    """Compute cost from model registry for sync records."""
+    if rec.cost > 0 or rec.is_error:
+        return
+    # Try async tracker first (available in FastAPI process)
+    tracker = get_tracker()
+    if tracker:
+        tracker._compute_cost(rec)
+        return
+    # Fallback: fetch registry directly (Celery)
+    registry = _get_sync_model_registry(admin_url)
+    model_info = registry.get(rec.model_name)
+    if not model_info:
+        return
+    input_tokens = rec.input_tokens or 0
+    output_tokens = rec.output_tokens or 0
+    # Per-1K pricing
+    input_cost_1k = model_info.get("input_cost_per_1k") or model_info.get("input_cost_per_1k_tokens")
+    output_cost_1k = model_info.get("output_cost_per_1k") or model_info.get("output_cost_per_1k_tokens")
+    if input_cost_1k is not None and output_cost_1k is not None:
+        rec.cost = round((input_tokens * float(input_cost_1k) / 1000) + (output_tokens * float(output_cost_1k) / 1000), 8)
+        return
+    # Per-token pricing
+    input_cpt = model_info.get("input_cost_per_token")
+    output_cpt = model_info.get("output_cost_per_token")
+    if input_cpt is not None and output_cpt is not None:
+        rec.cost = round((input_tokens * float(input_cpt)) + (output_tokens * float(output_cpt)), 8)
+        return
+    # Flat rate
+    flat_rate = model_info.get("cost_per_1k_tokens")
+    if flat_rate is not None:
+        rec.cost = round((input_tokens + output_tokens) * float(flat_rate) / 1000, 8)
+
+
 def track_openai_chat_sync(
     tenant_id: str,
     module: AIModule,
@@ -236,6 +293,7 @@ def track_openai_chat_sync(
             request_type="chat",
             resource_id=str(resource_id) if resource_id else None,
         )
+        _compute_cost_sync(rec, admin_url)
         from dataclasses import asdict
         httpx.post(
             f"{admin_url.rstrip('/')}/external/ai-usage/record",
