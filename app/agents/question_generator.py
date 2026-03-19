@@ -859,24 +859,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     """Convert Assessment model to agent config format."""
     rounds = []
 
-    if assessment_model.hr_enabled:
-        # Use provided topics OR generate generic HR topics from JD
-        hr_topics = assessment_model.hr_topics
-        if not hr_topics:
-            # Default HR topics when none provided
-            hr_topics = [
-                "Communication Skills",
-                "Team Collaboration",
-                "Problem Solving",
-                "Work Ethics and Culture Fit"
-            ]
-
-        rounds.append({
-            "type": "hr",
-            "enabled": True,
-            "weightage_percent": assessment_model.hr_percentage,
-            "suggested_topics": hr_topics,
-        })
+    # HR is handled via Question Bank — NOT included in AI generation rounds
 
     if assessment_model.technical_enabled:
         # Use provided topics OR use skills from JD
