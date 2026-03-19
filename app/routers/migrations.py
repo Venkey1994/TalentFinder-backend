@@ -2166,6 +2166,21 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    "hr_question_bank": """
+        CREATE TABLE IF NOT EXISTS hr_question_bank (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            question_text TEXT NOT NULL,
+            answer_type VARCHAR(10) NOT NULL DEFAULT 'text',
+            correct_answer VARCHAR(10),
+            is_default BOOLEAN NOT NULL DEFAULT FALSE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            display_order INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -2308,6 +2323,8 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_consent_logs_date ON candidate_consent_logs(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_tenant ON consent_audit_logs(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_date ON consent_audit_logs(created_at)",
+    # HR Question Bank indexes
+    "CREATE INDEX IF NOT EXISTS idx_hr_qb_tenant_id ON hr_question_bank(tenant_id)",
     # Chat indexes
     "CREATE INDEX IF NOT EXISTS idx_chat_channels_tenant ON chat_channels(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_chat_channels_type ON chat_channels(type)",
@@ -2923,7 +2940,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                      "proctoring_events"]
     # Wave 5: Audit enforcement tables (no dependencies)
     WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
-                     "candidate_consent_logs", "consent_audit_logs"]
+                     "candidate_consent_logs", "consent_audit_logs", "hr_question_bank"]
     # Wave 6: AI Interview tables (no dependencies on other waves)
     WAVE_6_TABLES = ["ai_interview_sessions", "ai_interview_invitations", "ai_interview_settings"]
 

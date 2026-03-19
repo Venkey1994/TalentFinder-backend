@@ -73,6 +73,7 @@ from app.routers import (
     plan_changes,
     external_audits,
     ai_usage,
+    hr_question_bank,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -599,6 +600,7 @@ app.include_router(candidate_ai_interview.router,  prefix="/api/v1/candidate",  
 app.include_router(ai_interview_ws.router,         prefix="/api/v1",                        tags=["AI Interview WebSocket"])
 app.include_router(external_audits.router, prefix="/api/v1/external/audits", tags=["External Audits (Control Plane)"])
 app.include_router(ai_usage.router, prefix="/api/v1/ai-usage", tags=["AI Usage Tracking"])
+app.include_router(hr_question_bank.router, prefix="/api/v1/hr-question-bank", tags=["HR Question Bank"])
 
 
 # ---------------------------
