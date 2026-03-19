@@ -871,7 +871,13 @@ Please evaluate the following assessment and provide comprehensive scoring.
    - Some correct, some wrong → Calculate: (correct/total_correct)*100 - (wrong*25), minimum 0
    - All wrong → 0%
 
-3. **Text/Behavioral/HR Questions - BE VERY STRICT:**
+3. **HR Questions - NO MARKS (Informational Only):**
+   - HR questions (both Yes/No and Text) are NOT scored
+   - Score = 0 for all HR questions — they are for recruiter review only
+   - Do NOT include HR questions in pass/fail calculation
+   - Do NOT include HR scores in overall_score
+
+4. **Text/Behavioral Technical Questions - BE VERY STRICT:**
    - **ABSOLUTE ZERO (0 points) for these answers:**
      * Empty, blank, or skipped answers
      * "I don't know", "no idea", "not sure", "idk", "no clue"
@@ -889,7 +895,7 @@ Please evaluate the following assessment and provide comprehensive scoring.
    - **IMPORTANT: Scores 1-4 should NOT be given. Either the answer is good enough (5+) or it's not (0)!**
    - **NEVER give marks by default! Evaluate the ACTUAL content!**
 
-4. **Coding Questions - EVALUATE THE CODE STRICTLY:**
+5. **Coding Questions - EVALUATE THE CODE STRICTLY:**
    - **ZERO (0 points) for:**
      * Empty or no code submission
      * Just boilerplate/template without actual logic
@@ -903,13 +909,13 @@ Please evaluate the following assessment and provide comprehensive scoring.
    - **Outstanding (9-10 points):** Optimal solution with clean code and good style
    - **IMPORTANT: Scores 1-4 should NOT be given. Either the code works (5+) or it doesn't (0)!**
 
-5. **FEEDBACK MUST INCLUDE:**
+6. **FEEDBACK MUST INCLUDE:**
    - What was wrong with the answer (be specific)
    - What the correct answer should have been or included
    - For MCQs: State the correct answer option(s)
    - For text questions: Explain what a good answer would look like
 
-6. **Round Score Calculation** (for display):
+7. **Round Score Calculation** (for display):
    - Each round score = (points_earned / points_possible) * 100
    - Example: If 2 out of 6 MCQs correct (each worth 10): score = 20/60 * 100 = 33.33%
 

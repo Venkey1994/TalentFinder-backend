@@ -181,6 +181,7 @@ class AssessmentInfoResponse(BaseModel):
     has_technical_round: bool  # Changed from technical_enabled
     has_coding_round: bool  # Changed from coding_enabled
     hr_percentage: int
+    hr_topics: Optional[list] = []  # Selected HR questions from Question Bank
     technical_percentage: int
     coding_percentage: int
 
@@ -1279,6 +1280,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 has_technical_round=assessment.technical_enabled,  # Renamed
                 has_coding_round=has_coding_with_compiler,  # Only True if compiler available
                 hr_percentage=assessment.hr_percentage,
+                hr_topics=assessment.hr_topics or [],
                 technical_percentage=assessment.technical_percentage,
                 coding_percentage=assessment.coding_percentage,
                 candidate_name=invitation.candidate_name,
@@ -1717,8 +1719,12 @@ async def _generate_questions_background(
             int(tenant_port) if tenant_port else None,
             isolation_type,
         ) as db:
-            # Store generated questions in database
+            # HR questions are handled separately in Step 4 (HR Questions page)
+            # Only Technical + Coding questions are stored for the timed assessment
+
             total_questions = 0
+
+            # Store AI-generated questions (Technical + Coding) in database
             for round_data in generated_data.get("rounds", []):
                 round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
                 round_order = round_data.get("round_order", 1)
@@ -2521,12 +2527,11 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
                 # Build rounds info
                 rounds = []
-                if invitation.assessment.hr_enabled:
-                    rounds.append({"round_type": "hr", "round_name": "HR Round", "question_count": 0, "weightage": invitation.assessment.hr_percentage, "order": 1})
+                # HR is handled separately (Question Bank) — only include Technical + Coding rounds
                 if invitation.assessment.technical_enabled:
-                    rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 2})
+                    rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 1})
                 if invitation.assessment.coding_enabled:
-                    rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 3})
+                    rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 2})
 
                 first_question_response = None
                 if first_q:
@@ -2627,14 +2632,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         )
                         current_q = first_q_result.scalar_one_or_none()
 
-                    # Build rounds info for response
+                    # Build rounds info for response (HR handled separately via Question Bank)
                     rounds = []
-                    if invitation.assessment.hr_enabled:
-                        rounds.append({"round_type": "hr", "round_name": "HR Round", "question_count": 0, "weightage": invitation.assessment.hr_percentage, "order": 1})
                     if invitation.assessment.technical_enabled:
-                        rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 2})
+                        rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 1})
                     if invitation.assessment.coding_enabled:
-                        rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 3})
+                        rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 2})
 
                     # Build first question response
                     first_question_response = None
@@ -2710,14 +2713,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             print(f"  - Technical topics: {assessment.technical_topics}")
             print(f"  - Coding topics: {assessment.coding_topics}")
 
-            # Build rounds info
+            # Build rounds info (HR handled separately via Question Bank)
             rounds = []
-            if assessment.hr_enabled:
-                rounds.append({"type": "hr", "order": 1, "weightage": assessment.hr_percentage})
             if assessment.technical_enabled:
-                rounds.append({"type": "technical", "order": 2, "weightage": assessment.technical_percentage})
+                rounds.append({"type": "technical", "order": 1, "weightage": assessment.technical_percentage})
             if assessment.coding_enabled:
-                rounds.append({"type": "coding", "order": 3, "weightage": assessment.coding_percentage})
+                rounds.append({"type": "coding", "order": 2, "weightage": assessment.coding_percentage})
 
             # Determine first round
             first_round = rounds[0]["type"] if rounds else "hr"
@@ -3112,17 +3113,29 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
             if elapsed >= total_seconds and not attempt.completed_at:
                 raise HTTPException(status_code=400, detail="Assessment time expired")
 
-            total_questions = attempt.total_questions or 0
+            # Build allowed round types based on enabled sections
+            allowed_rounds = []
+            if invitation.assessment.technical_enabled:
+                allowed_rounds.append("technical")
+            if invitation.assessment.coding_enabled:
+                allowed_rounds.append("coding")
+            # HR is handled separately — never include in timed assessment
+
+            # Count only questions from enabled rounds
+            enabled_questions_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.round_type.in_(allowed_rounds),
+                )
+                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+            )
+            enabled_questions = enabled_questions_result.scalars().all()
+            total_questions = len(enabled_questions)
 
             # If specific question number requested, fetch that question for navigation/review
             if requested_question_number and 1 <= requested_question_number <= total_questions:
-                # Get all questions ordered and find the one at position requested_question_number
-                all_questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
-                )
-                all_questions = all_questions_result.scalars().all()
+                all_questions = enabled_questions
 
                 if requested_question_number <= len(all_questions):
                     question = all_questions[requested_question_number - 1]
@@ -3135,77 +3148,33 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                 else:
                     raise HTTPException(status_code=404, detail="Question not found")
             else:
-                # Get current question (default behavior)
-                question_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(
-                        AssessmentQuizAns.attempt_id == attempt.id,
-                        AssessmentQuizAns.round_type == attempt.current_round,
-                        AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                # Default behavior — use enabled_questions list
+                if len(enabled_questions) == 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Questions not yet generated. Please restart the assessment."
                     )
-                    .limit(1)
-                )
-                question = question_result.scalar_one_or_none()
 
-                if not question:
-                    # No more questions in current round or questions not generated yet
-                    # This can happen when auto-save (draft) advanced the tracking index
-                    # past the last question in the round (e.g., last coding question)
-
-                    # First, try to get the LAST question in the current round
-                    # This handles the case where candidate refreshes after auto-save on the last question
-                    last_in_round_result = await db.execute(
-                        select(AssessmentQuizAns)
-                        .where(
-                            AssessmentQuizAns.attempt_id == attempt.id,
-                            AssessmentQuizAns.round_type == attempt.current_round,
-                        )
-                        .order_by(AssessmentQuizAns.question_order.desc())
-                        .limit(1)
-                    )
-                    question = last_in_round_result.scalar_one_or_none()
-
-                    if not question:
-                        # No questions in current round - check if ANY questions exist
-                        any_question_result = await db.execute(
-                            select(AssessmentQuizAns)
-                            .where(AssessmentQuizAns.attempt_id == attempt.id)
-                            .limit(1)
-                        )
-                        any_question = any_question_result.scalar_one_or_none()
-
-                        if not any_question:
-                            raise HTTPException(
-                                status_code=400,
-                                detail="Questions not yet generated. Please restart the assessment."
-                            )
-                        else:
-                            # Questions exist but current round has none - reset to first question
-                            first_question_result = await db.execute(
-                                select(AssessmentQuizAns)
-                                .where(AssessmentQuizAns.attempt_id == attempt.id)
-                                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
-                                .limit(1)
-                            )
-                            question = first_question_result.scalar_one_or_none()
-                            if not question:
-                                raise HTTPException(status_code=400, detail="No questions available")
-
-                # Get overall question number by counting questions before current one
-                # This ensures the counter doesn't reset between rounds
-                all_questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
-                )
-                all_questions = all_questions_result.scalars().all()
-
-                # Find position of current question in the overall list
+                # Find current position in enabled questions
+                question = None
                 overall_question_number = 1
-                for idx, q in enumerate(all_questions):
-                    if q.id == question.id:
-                        overall_question_number = idx + 1
-                        break
+
+                # Try to find the current question by attempt tracking
+                if attempt.current_round and attempt.current_round in allowed_rounds:
+                    for idx, q in enumerate(enabled_questions):
+                        if q.round_type == attempt.current_round and q.question_order == (attempt.current_question_index or 0) + 1:
+                            question = q
+                            overall_question_number = idx + 1
+                            break
+
+                # Fallback: use first enabled question
+                if not question:
+                    question = enabled_questions[0]
+                    overall_question_number = 1
+                    # Reset tracking to first enabled question
+                    attempt.current_round = question.round_type
+                    attempt.current_question_index = question.question_order - 1
+                    await db.commit()
 
             # Get total questions in current question's round
             count_result = await db.execute(
@@ -3236,18 +3205,9 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
-            # Build all question statuses for progress tracking
-            # Get all questions if not already fetched
-            if not all_questions:
-                all_questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
-                )
-                all_questions = all_questions_result.scalars().all()
-
+            # Build all question statuses for progress tracking (only enabled rounds)
             all_question_statuses = []
-            for idx, q in enumerate(all_questions):
+            for idx, q in enumerate(enabled_questions):
                 has_answer = bool(
                     q.candidate_answer_text or
                     q.candidate_selected_options or
@@ -3424,9 +3384,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             if round_completed:
                 # Check if there's a next round
+                # HR handled separately — only Technical + Coding in timed assessment
                 rounds_order = []
-                if invitation.assessment.hr_enabled:
-                    rounds_order.append("hr")
                 if invitation.assessment.technical_enabled:
                     rounds_order.append("technical")
                 if invitation.assessment.coding_enabled:

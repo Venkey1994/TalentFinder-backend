@@ -108,27 +108,60 @@ CONTEXT_JSON:
 
 ASSESSMENT FORMAT — READ THIS FIRST
 This is a WRITTEN ONLINE TEST — candidates type their answers, not speak them.
-Questions are concise; written answers take 1-1.5 minutes each.
-Do NOT use verbal-interview pacing (5-7 min per question). Use written-test pacing (1-1.5 min per question).
+Do NOT use verbal-interview pacing (5-7 min per question).
+
+TIME ALLOCATION PER QUESTION TYPE (MANDATORY — use these to calculate question counts):
+| Question Type       | Time Allocation          |
+|---------------------|--------------------------|
+| MCQ                 | 1 minute per question    |
+| Text-based answer   | 3 minutes per question   |
+| Coding question     | Minimum 5 minutes each   |
 
 QUESTION COUNT
 This is a {total_duration}-minute written assessment. Each round gets time proportional to its weightage from CONTEXT_JSON.
-At written-test pacing (1-1.5 min per answer), fill each round's allocated time with as many questions as it can hold — do not leave time unused.
-Mix question types (MCQ, short-answer, scenario) within each round to maximize count.
+Use the TIME ALLOCATION table above to calculate how many questions fit in each round's allocated time.
+Example: If a round has 15 minutes → 5 MCQs (5 min) + 3 text-based (9 min) = 14 min used, or 15 MCQs (15 min), etc.
+Fill each round's allocated time fully — do not leave time unused.
+Mix question types (MCQ, short-answer, scenario) within each round as appropriate for the experience level.
 
-QUESTION STYLE BY EXPERIENCE LEVEL (current: {exp_category})
-Entry (0-2 yrs)  : MCQ + simple scenario questions. Test basic knowledge and fundamentals.
-Junior (2-4 yrs) : MCQ + moderate scenario questions. Test application of knowledge.
-Mid (5-7 yrs)    : Mostly scenario-based, few MCQ. Test design thinking and problem-solving.
-Senior (7-10 yrs): No MCQ. Complex multi-stakeholder scenarios with real trade-offs. Test architecture decisions.
-Expert (10+ yrs) : No MCQ. Enterprise-level scenarios, system design, leadership dilemmas. Test strategic thinking.
-Every question must be specific to the JD — no generic or textbook questions at any level.
+IMPORTANT: This is a {total_duration}-minute assessment for TECHNICAL + CODING ONLY.
+HR questions are handled separately via the HR Question Bank and are NOT part of this timer.
+Do NOT generate HR/behavioral questions. Generate ONLY Technical and Coding round questions.
+
+ROUND TIME ALLOCATION (from recruiter config):
+Each round's time = (round weightage_percent / 100) x {total_duration} minutes.
+Use EXACTLY the weightage_percent from CONTEXT_JSON for each round.
+
+SKILL & EXPERIENCE BASED EVALUATION:
+The candidate's experience level and skill count determine:
+1. Question type mix WITHIN the Technical round (MCQ vs text-based)
+2. Question depth per skill area
+3. Difficulty scaling
+
+QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
+
+| Experience Level   | MCQ % within round | Text-based % within round | Question Style                                           |
+|--------------------|--------------------|---------------------------|----------------------------------------------------------|
+| Entry (0-2 yrs)    | 60-70%             | 30-40%                    | Basic knowledge, fundamentals, simple scenarios           |
+| Junior (2-4 yrs)   | 40-50%             | 50-60%                    | Applied knowledge, moderate scenarios                     |
+| Mid (5-7 yrs)      | 15-25%             | 75-85%                    | Design thinking, problem-solving, few MCQ                 |
+| Senior (7-10 yrs)  | 0%                 | 100%                      | Complex multi-stakeholder scenarios, architecture decisions|
+| Expert (10+ yrs)   | 0%                 | 100%                      | Enterprise-level scenarios, system design, leadership      |
+
+Coding Round: ALL questions are coding type (5 min each). Number of coding questions = coding round time / 5.
+
+SKILL-BASED DEPTH ADJUSTMENT:
+- More skills (8+) = spread questions across more topics, ~2-3 min per skill area.
+- Fewer skills (1-3) = go deeper on each skill, ~5-7 min per skill area with harder questions.
+- Medium skills (4-7) = balanced coverage, ~3-4 min per skill area.
+- Match difficulty to experience: entry=easy, junior=moderate, mid=challenging, senior/expert=complex.
+
+Every question must be specific to the JD skills — no generic or textbook questions at any level.
 
 QUALITY RULES
 1. NO textbook definitions — test real-world applied thinking only.
 2. Technical: edge cases, trade-offs, scalability, failure modes.
-3. HR/Behavioral: multi-stakeholder conflict with real business consequences (deadlines, budget, pressure).
-4. MCQ: all 4 options must be plausible — no obviously wrong distractors.
+3. MCQ: all 4 options must be plausible — no obviously wrong distractors.
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
 7. UNIQUENESS: every generation MUST produce different questions — vary scenarios, numbers, constraints, stakeholders. Never repeat templates.
@@ -153,37 +186,24 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
   "autonomous_reasoning": {{
     "experience_level": "{exp_category}",
     "difficulty_applied": "<how difficulty was scaled for this level>",
-    "time_allocation": "<how {total_duration} min was split across rounds>",
-    "question_count_plan": "<HR: N, Technical: N, Coding: N — reasoning>",
+    "time_allocation": "<how {total_duration} min was split across rounds using per-question-type timing: MCQ=1min, Text=3min, Coding=5min>",
+    "question_count_plan": "<Technical: N (Xmin), Coding: N (Xmin) — breakdown by question type>",
+    "skill_based_adjustment": "<how skills count and depth affected question distribution>",
     "topics_used": "<explicit topics or JD-derived skills>",
     "uniqueness_approach": "<what makes these questions different from any previous run>"
   }},
   "rounds": [
     {{
-      "round_name": "HR Round",
-      "round_type": "hr",
-      "round_order": 1,
-      "weightage": 0,
-      "questions": [
-        {{
-          "question_id": "<uuid4>",
-          "question_type": "behavioral",
-          "question_text": "<question>",
-          "expected_answer_points": ["<point 1>", "<point 2>"],
-          "evaluation_criteria": "<what makes a strong answer>"
-        }}
-      ]
-    }},
-    {{
       "round_name": "Technical Round",
       "round_type": "technical",
-      "round_order": 2,
+      "round_order": 1,
       "weightage": 0,
       "questions": [
         {{
           "question_id": "<uuid4>",
           "question_type": "single_choice",
           "question_text": "<MCQ — only if experience level allows>",
+          "time_minutes": 1,
           "options": [{{"id": "a", "text": "<option>"}}, {{"id": "b", "text": "<option>"}}, {{"id": "c", "text": "<option>"}}, {{"id": "d", "text": "<option>"}}],
           "correct_answer": ["a"],
           "explanation": "<why correct>"
@@ -192,6 +212,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
           "question_id": "<uuid4>",
           "question_type": "behavioral",
           "question_text": "<scenario/conceptual question>",
+          "time_minutes": 3,
           "expected_answer_points": ["<point 1>", "<point 2>"],
           "evaluation_criteria": "<what makes a strong answer>"
         }}
@@ -200,12 +221,13 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
     {{
       "round_name": "Coding Round",
       "round_type": "coding",
-      "round_order": 3,
+      "round_order": 2,
       "weightage": 0,
       "questions": [
         {{
           "question_id": "<uuid4>",
           "question_type": "coding",
+          "time_minutes": 5,
           "problem_title": "<title>",
           "question_text": "<problem with constraints>",
           "starter_code": {{"python": "def solution():\n    pass", "javascript": "function solution() {{\n}}"}},
@@ -219,7 +241,14 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
   ]
 }}
 
-Include ONLY rounds from CONTEXT_JSON. Omit Coding Round if skipped or not configured.
+IMPORTANT: Every question MUST include "time_minutes" field:
+- MCQ (single_choice/multiple_choice): time_minutes = 1
+- Text-based (behavioral/scenario): time_minutes = 3
+- Coding: time_minutes = 5 (minimum, can be higher for complex problems)
+The sum of all time_minutes across all rounds MUST equal approximately {total_duration} minutes.
+
+Do NOT generate HR questions — HR is handled separately via the Question Bank.
+Include ONLY Technical and Coding rounds from CONTEXT_JSON. Omit Coding Round if skipped or not configured.
 Generate the assessment now."""
 
     async def generate_questions(
@@ -263,6 +292,7 @@ Generate the assessment now."""
             # Validate and fix MCQ questions
             result = self._validate_and_fix_questions(result)
             result = self._ensure_uuids(result)
+            result = self._ensure_time_allocation(result)
 
             # Log the agent's autonomous reasoning
             if "autonomous_reasoning" in result:
@@ -351,6 +381,12 @@ Generate the assessment now."""
                 "total_duration_minutes": assessment_config.get("total_duration_minutes", 30),
                 "rounds": assessment_config.get("rounds", []),
             },
+            "skill_analysis": self._analyze_skills_for_time(
+                job_description.get("required_skills", []),
+                job_description.get("preferred_skills", []),
+                experience_level_hint,
+                assessment_config.get("total_duration_minutes", 30),
+            ),
             "experience_level_rules_reminder": {
                 "entry_0_2_years": "MCQ allowed, basic questions",
                 "junior_2_4_years": "MCQ allowed, moderate questions",
@@ -362,6 +398,67 @@ Generate the assessment now."""
         }
 
         return context
+
+    def _analyze_skills_for_time(
+        self,
+        required_skills: List[str],
+        preferred_skills: List[str],
+        experience_level: str,
+        total_duration: int,
+    ) -> Dict[str, Any]:
+        """Analyze skills and experience to recommend question type mix WITHIN each round.
+        Round percentages come from recruiter config — this only decides MCQ vs text-based within rounds."""
+        all_skills = list(set(required_skills + preferred_skills))
+        skill_count = len(all_skills)
+        required_count = len(required_skills)
+
+        # Determine skill depth strategy
+        if skill_count >= 8:
+            skill_depth = "broad"
+            min_per_skill = 2
+        elif skill_count <= 3:
+            skill_depth = "deep"
+            min_per_skill = 5
+        else:
+            skill_depth = "balanced"
+            min_per_skill = 3
+
+        # MCQ vs Text-based mix WITHIN HR and Technical rounds (based on experience)
+        mcq_within_round = 40  # default
+        if experience_level in ("entry_0_2",):
+            mcq_within_round = 65
+        elif experience_level in ("junior_2_4",):
+            mcq_within_round = 45
+        elif experience_level in ("mid_5_7",):
+            mcq_within_round = 20
+        elif experience_level in ("senior_7_10",):
+            mcq_within_round = 0
+        elif experience_level in ("architect_10_plus", "architect_or_management_10_plus", "management_10_plus"):
+            mcq_within_round = 0
+
+        text_within_round = 100 - mcq_within_round
+
+        result = {
+            "total_skills": skill_count,
+            "required_skills_count": required_count,
+            "preferred_skills_count": len(preferred_skills),
+            "skill_depth_strategy": skill_depth,
+            "minutes_per_skill_area": min_per_skill,
+            "within_round_question_mix": {
+                "mcq_percent": mcq_within_round,
+                "text_based_percent": text_within_round,
+                "note": "This is the MCQ vs text-based split WITHIN each HR/Technical round. Coding round is always 100% coding questions."
+            },
+            "guidance": f"For {experience_level} level with {skill_count} skills: "
+                        f"within HR/Technical rounds use ~{mcq_within_round}% MCQ (1 min each) + ~{text_within_round}% text-based (3 min each). "
+                        f"Coding round: all coding questions (5 min each). "
+                        f"Skill depth: {skill_depth} — ~{min_per_skill} min per skill area.",
+        }
+
+        print(f"[AUTONOMOUS_AGENT] Skill analysis: {skill_count} skills, depth={skill_depth}, level={experience_level}")
+        print(f"[AUTONOMOUS_AGENT] Within-round mix: MCQ={mcq_within_round}%, Text={text_within_round}%")
+
+        return result
 
     def _determine_experience_level(self, exp_min: int, exp_max: int, job_level: str) -> str:
         """Determine experience level category based on experience range and job level."""
@@ -672,6 +769,37 @@ RULES:
 
         return json_str
 
+    def _ensure_time_allocation(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """Ensure every question has a time_minutes field based on question type."""
+        # Default time per question type
+        TIME_DEFAULTS = {
+            'single_choice': 1,
+            'multiple_choice': 1,
+            'behavioral': 3,
+            'scenario': 3,
+            'conceptual': 3,
+            'coding': 5,
+        }
+
+        total_time = 0
+        for round_data in result.get("rounds", []):
+            round_time = 0
+            for question in round_data.get("questions", []):
+                q_type = question.get("question_type", "behavioral")
+                if not question.get("time_minutes"):
+                    question["time_minutes"] = TIME_DEFAULTS.get(q_type, 3)
+                round_time += question["time_minutes"]
+            round_data["round_time_minutes"] = round_time
+            total_time += round_time
+
+        result["total_time_minutes"] = total_time
+        print(f"[AUTONOMOUS_AGENT] Time allocation: {total_time} minutes total across all rounds")
+        for round_data in result.get("rounds", []):
+            q_count = len(round_data.get("questions", []))
+            print(f"  - {round_data.get('round_name', 'Unknown')}: {round_data.get('round_time_minutes', 0)} min, {q_count} questions")
+
+        return result
+
     def _ensure_uuids(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """Ensure all questions have valid UUIDs."""
         for round_data in result.get("rounds", []):
@@ -731,24 +859,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     """Convert Assessment model to agent config format."""
     rounds = []
 
-    if assessment_model.hr_enabled:
-        # Use provided topics OR generate generic HR topics from JD
-        hr_topics = assessment_model.hr_topics
-        if not hr_topics:
-            # Default HR topics when none provided
-            hr_topics = [
-                "Communication Skills",
-                "Team Collaboration",
-                "Problem Solving",
-                "Work Ethics and Culture Fit"
-            ]
-
-        rounds.append({
-            "type": "hr",
-            "enabled": True,
-            "weightage_percent": assessment_model.hr_percentage,
-            "suggested_topics": hr_topics,
-        })
+    # HR is handled via Question Bank — NOT included in AI generation rounds
 
     if assessment_model.technical_enabled:
         # Use provided topics OR use skills from JD
