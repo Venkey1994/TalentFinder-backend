@@ -260,16 +260,10 @@ async def lifespan(app: FastAPI):
             print(f"[STARTUP] Warning: Could not create upload directory: {e}")
         print("[STARTUP] Step 2 complete")
 
-        # Run Alembic migrations on landlord database first
-        print("[STARTUP] Step 3: Running Alembic migrations...")
-        try:
-            from app.alembic_runner import run_landlord_migrations
-            import asyncio
-            print("[STARTUP] Running Alembic migrations on landlord database...")
-            await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
-            print("[STARTUP] Landlord Alembic migrations complete")
-        except Exception as e:
-            print(f"[STARTUP] Alembic landlord migration warning: {e}")
+        # Data plane does NOT run Alembic against the landlord DB.
+        # The landlord schema is owned by the control plane team.
+        # Tenant schema migrations run in Step 4 below.
+        print("[STARTUP] Step 3: Skipped landlord Alembic (owned by control plane)")
         print("[STARTUP] Step 3 complete")
 
         # Run auto-migrations for all tenants BEFORE serving requests

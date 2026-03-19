@@ -29,6 +29,16 @@ depends_on = None
 def upgrade() -> None:
     conn = op.get_bind()
 
+    # This migration targets the landlord 'tenants' table which does not exist
+    # in per-tenant schemas.  Skip silently when running against a tenant schema.
+    table_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+        "WHERE table_name = 'tenants' AND table_schema = current_schema())"
+    )).scalar()
+    if not table_exists:
+        print("[MIGRATION] 'tenants' table not found in current schema — skipping (tenant schema run)")
+        return
+
     # Step 1: Backfill NULL / empty admin_name rows with the local part
     # of admin_email (everything before the '@').
     result = conn.execute(sa.text(
@@ -63,6 +73,13 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     conn = op.get_bind()
+    table_exists = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+        "WHERE table_name = 'tenants' AND table_schema = current_schema())"
+    )).scalar()
+    if not table_exists:
+        print("[MIGRATION] 'tenants' table not found in current schema — skipping (tenant schema run)")
+        return
     conn.execute(sa.text(
         "ALTER TABLE tenants ALTER COLUMN admin_name DROP NOT NULL"
     ))

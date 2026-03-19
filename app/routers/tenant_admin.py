@@ -620,6 +620,7 @@ async def revoke_tenant_admin_role(
         new_role=new_role,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(

@@ -8,7 +8,7 @@ from datetime import datetime
 from app.utils.tz import tz_now
 import uuid
 
-from app.database import TenantBase as Base
+from app.database import Base
 
 
 class PasswordResetRateLimit(Base):

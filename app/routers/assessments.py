@@ -4256,7 +4256,7 @@ async def start_candidate_assessment(
                 ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
-                actor_role="system",
+                actor_role="candidate",
                 session_start_time=progress.started_at or tz_now(),
             )
     except Exception as e:
@@ -4634,7 +4634,7 @@ async def complete_candidate_assessment(
             units_consumed=1 if units_to_deduct > 0 else 0,
             unit_type="AS",
             auto_commit=True,
-            actor_role="system",
+            actor_role="candidate",
             session_start_time=_session_start,
             session_end_time=_completion_time,
             total_session_duration=_session_duration,

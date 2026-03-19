@@ -25,8 +25,12 @@ class AIInterviewRoundConfig(BaseModel):
     duration_minutes: int = Field(ge=0, le=60)
     topics: List[str] = []
     topic_weights: Optional[dict] = None  # Optional: {topic_name: weight_percentage}
+    topic_comments: Optional[dict] = None  # Optional: {topic_name: comment_string}
     enabled: bool = True
     order: int = 1
+    # Skills from JD and custom-added skills (stored separately for tracking)
+    jd_skills: Optional[List[str]] = None
+    custom_skills: Optional[List[str]] = None
     # Deprecated: kept for backward compat with old "technical" round configs only
     must_have_percentage: Optional[int] = Field(None, ge=0, le=100)
     nice_to_have_percentage: Optional[int] = Field(None, ge=0, le=100)
@@ -62,13 +66,14 @@ class AIInterviewCreate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: str = Field(default="", max_length=255)  # Optional when jd_id is provided
     interview_type: str = Field(default="technical")
-    duration_minutes: int = Field(default=30, ge=10, le=120)
+    duration_minutes: int = Field(default=30, ge=0, le=120)  # 0 = flexible (no time limit)
     total_questions: int = Field(default=15, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: bool = True
     send_email_reminder: bool = True
     enable_ai_analysis: bool = True
     ai_voice_language: str = Field(default="English (US)")
+    available_languages: Optional[List[str]] = Field(default=["English"])
     custom_questions: Optional[List[str]] = None
     special_instructions: Optional[str] = None
     # New fields for JD-linked round-based interviews
@@ -76,6 +81,7 @@ class AIInterviewCreate(BaseModel):
     rounds_config: Optional[List[AIInterviewRoundConfig]] = None
     title: Optional[str] = None  # defaults to "{JD title} - AI Interview"
     save_as_draft: bool = False  # skip strict validation when saving as draft
+    introduction_video_url: Optional[str] = None
 
 
 class AIInterviewInviteRequest(BaseModel):
@@ -93,16 +99,19 @@ class AIInterviewUpdate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: Optional[str] = Field(None, min_length=1, max_length=255)
     interview_type: Optional[str] = None
-    duration_minutes: Optional[int] = Field(None, ge=10, le=120)
+    duration_minutes: Optional[int] = Field(None, ge=0, le=120)  # 0 = flexible
     total_questions: Optional[int] = Field(None, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: Optional[bool] = None
     send_email_reminder: Optional[bool] = None
     enable_ai_analysis: Optional[bool] = None
     ai_voice_language: Optional[str] = None
+    available_languages: Optional[List[str]] = None
     custom_questions: Optional[List[str]] = None
     special_instructions: Optional[str] = None
     status: Optional[str] = None
+    rounds_config: Optional[list] = None
+    introduction_video_url: Optional[str] = None
 
     @field_validator("status")
     @classmethod
@@ -146,6 +155,8 @@ class AIInterviewResponse(BaseModel):
     send_email_reminder: bool = True
     enable_ai_analysis: bool = True
     ai_voice_language: str = "English (US)"
+    available_languages: Optional[list] = ["English"]
+    selected_language: Optional[str] = None
     custom_questions: Optional[list] = None
     special_instructions: Optional[str] = None
     score: Optional[Decimal] = None
@@ -153,6 +164,7 @@ class AIInterviewResponse(BaseModel):
     conversation_transcript: Optional[list] = None
     recording_file_path: Optional[str] = None
     recording_duration_seconds: Optional[int] = None
+    introduction_video_url: Optional[str] = None
     invitation_sent: bool = False
     created_by: UUID
     created_by_name: Optional[str] = None
@@ -298,3 +310,12 @@ class AIInterviewCombinedAuditTrailResponse(BaseModel):
     page_size: int
     total_lifecycle_events: int = 0
     total_candidate_events: int = 0
+
+
+class LanguageSelectionRequest(BaseModel):
+    language: str = Field(..., min_length=1, max_length=50)
+
+
+class AvailableLanguagesResponse(BaseModel):
+    available_languages: List[str]
+    selected_language: Optional[str] = None

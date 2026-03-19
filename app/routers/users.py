@@ -1403,7 +1403,7 @@ async def list_users(
     is_active: Optional[bool] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2912,6 +2912,7 @@ async def update_user(
             new_role=new_role,
             current_user_id=current_user.id,
             request=req,
+            current_user_role=current_user.role,
         )
         if not is_valid:
             raise HTTPException(
@@ -3904,6 +3905,7 @@ async def deactivate_user_post(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(
@@ -4123,6 +4125,7 @@ async def deactivate_user(
         user_id=user_id,
         current_user_id=current_user.id,
         request=req,
+        current_user_role=current_user.role,
     )
     if not is_valid:
         raise HTTPException(

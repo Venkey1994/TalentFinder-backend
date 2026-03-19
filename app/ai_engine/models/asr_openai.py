@@ -1,5 +1,6 @@
 """OpenAI ASR - Cloud-based speech recognition using Whisper API."""
 
+import asyncio
 import os
 import io
 import wave
@@ -86,8 +87,11 @@ class OpenAIASR:
         wav_buffer.seek(0)
         return wav_buffer.read()
 
-    async def _transcribe_audio(self, audio: np.ndarray) -> str:
-        """Transcribe audio array using OpenAI API."""
+    # Max audio length to send to Whisper (60s) — longer clips hang the API
+    MAX_AUDIO_SECONDS = 60
+
+    async def _transcribe_audio(self, audio: np.ndarray, language: str = None) -> str:
+        """Transcribe audio array using OpenAI API. Language can be overridden per-call."""
         if not self.client:
             print("ASR: OpenAI client not initialized")
             return ""
@@ -95,25 +99,47 @@ class OpenAIASR:
         if len(audio) == 0:
             return ""
 
+        # Cap audio length to prevent API hangs on very long recordings
+        max_samples = self.MAX_AUDIO_SECONDS * self.sample_rate
+        if len(audio) > max_samples:
+            duration = len(audio) / self.sample_rate
+            print(f"ASR: Trimming {duration:.1f}s audio to last {self.MAX_AUDIO_SECONDS}s")
+            audio = audio[-max_samples:]
+
         try:
             wav_bytes = self._array_to_wav_bytes(audio)
 
             audio_file = io.BytesIO(wav_bytes)
             audio_file.name = "audio.wav"
 
-            print(f"ASR: Transcribing {len(audio)/self.sample_rate:.2f}s of audio (language: {self.language})...")
-            response = await self.client.audio.transcriptions.create(
-                model=self.model,
-                file=audio_file,
-                language=self.language,
-                response_format="text",
-                prompt="Transcribe in English only. Interview conversation.",
+            effective_language = language or self.language
+            duration = len(audio) / self.sample_rate
+            print(f"ASR: Transcribing {duration:.2f}s of audio (language: {effective_language})...")
+
+            # Dynamic prompt based on language
+            if effective_language == "en":
+                transcription_prompt = "Transcribe in English only. Interview conversation."
+            else:
+                transcription_prompt = "Transcribe the interview conversation accurately. The candidate may mix languages."
+
+            response = await asyncio.wait_for(
+                self.client.audio.transcriptions.create(
+                    model=self.model,
+                    file=audio_file,
+                    language=effective_language,
+                    response_format="text",
+                    prompt=transcription_prompt,
+                ),
+                timeout=30.0,  # 30s timeout — prevents hanging
             )
 
             text = response.strip() if isinstance(response, str) else ""
             print(f"ASR: Transcribed: {text[:100]}...")
             return text
 
+        except asyncio.TimeoutError:
+            print(f"ASR: Timed out after 30s — returning empty")
+            return ""
         except Exception as e:
             print(f"ASR Error: {type(e).__name__}: {e}")
             return ""
@@ -134,8 +160,9 @@ class OpenAIASR:
     async def transcribe_final(
         self,
         audio_bytes: Optional[bytes] = None,
+        language: str = None,
     ) -> AsyncIterator[ASRResult]:
-        """Process final audio chunk and transcribe the full buffer."""
+        """Process final audio chunk and transcribe the full buffer. Language can be overridden per-call."""
         if audio_bytes:
             audio = self._bytes_to_array(audio_bytes)
             self._audio_buffer = np.concatenate([self._audio_buffer, audio])
@@ -148,7 +175,7 @@ class OpenAIASR:
                 buffer_to_transcribe, self.sample_rate
             )
 
-        text = await self._transcribe_audio(buffer_to_transcribe)
+        text = await self._transcribe_audio(buffer_to_transcribe, language=language)
 
         self._audio_buffer = np.array([], dtype=np.float32)
 

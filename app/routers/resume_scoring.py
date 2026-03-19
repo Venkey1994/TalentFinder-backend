@@ -36,7 +36,6 @@ STANDARD_EVALUATION_CRITERIA = [
     {"key": "education", "name": "Education", "is_essential": False},
     {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
     {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
-    {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
     {"key": "industry", "name": "Industry", "is_essential": False},
     {"key": "location", "name": "Location", "is_essential": False},
 ]
@@ -44,7 +43,7 @@ STANDARD_EVALUATION_CRITERIA = [
 CRITERIA_DISPLAY_NAMES = {c["key"]: c["name"] for c in STANDARD_EVALUATION_CRITERIA}
 
 CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
-                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+                  "nice_to_have_skills", "industry", "location", "job_hopping"]
 
 
 def compute_odoo_scores(scoring_details: Dict[str, Any]) -> Dict[str, Any]:
@@ -1310,7 +1309,23 @@ async def bulk_score_resumes(
         from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
         _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
 
+        # Deduct only for resumes that were actually scored (status == "completed").
+        # The DB query inside bulk_score() filters out archived/inactive resumes, so
+        # result["items"] may be a subset of request.resume_ids. Iterating request.resume_ids
+        # instead would cause over-deduction (archived resumes) or miss the TOCTOU window
+        # where the Admin API rejects mid-batch due to quota exhaustion from a concurrent request.
+        actually_scored_ids = {
+            item["resume_id"]
+            for item in result.get("items", [])
+            if item.get("status") == "completed"
+        }
+        print(f"[USAGE-SCORING] Requested={len(request.resume_ids)}, actually_scored={len(actually_scored_ids)}")
+
         for resume_id in request.resume_ids:
+            if str(resume_id) not in actually_scored_ids:
+                print(f"[USAGE-SCORING] Skipping deduction for {resume_id} — not scored (archived/inactive/failed)")
+                continue
+
             # Track locally
             await track_resume_scoring(
                 db=db,
@@ -1333,7 +1348,6 @@ async def bulk_score_resumes(
                         "jd_id": str(request.jd_id),
                     }
                 )
-                print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
                 if ext_result.get("recorded", False):
                     total_units_consumed += 1
 
@@ -1360,8 +1374,12 @@ async def bulk_score_resumes(
                         await main_db.commit()
                     except Exception as log_err:
                         print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
+                else:
+                    print(f"[USAGE-SCORING] WARNING: Admin API did not record deduction for resume {resume_id} "
+                          f"(recorded=False, error={ext_result.get('error')}). Resume was scored but unit not deducted.")
             except Exception as e:
-                print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+                print(f"[USAGE-SCORING] ERROR: Failed to track to Admin API for resume {resume_id}: {e}. "
+                      f"Resume was scored but unit not deducted.")
 
         # AL09: Batch-level audit entry for bulk scoring
         # PII compliance: only IDs and counts are stored — no candidate names, emails, or phone numbers
@@ -1590,7 +1608,7 @@ async def list_all_scored_resumes(
     # Resume Scoring Usage Logging: Audit log for GLOBAL_LIST access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW_GLOBAL_LIST",
@@ -1879,7 +1897,7 @@ async def list_jd_scored_resumes(
     # Resume Scoring Usage Logging: Audit log for LIST access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW_LIST",
@@ -1984,7 +2002,7 @@ async def get_score_detail(
     # Resume Scoring Usage Logging: Audit log for VIEW access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="VIEW",
@@ -2448,7 +2466,7 @@ async def bulk_download_scorecards(
     # Resume Scoring Usage Logging: Audit log for BULK_DOWNLOAD access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="BULK_DOWNLOAD",
@@ -2493,7 +2511,6 @@ async def bulk_download_scorecards(
                     "education": "Education",
                     "must_have_comments": "Must Have Comments",
                     "nice_to_have_skills": "Nice To Have Skills",
-                    "nice_to_have_comments": "Nice To Have Comments",
                     "industry": "Industry",
                     "location": "Location",
                     "job_hopping": "Job Hopping",
@@ -2692,7 +2709,7 @@ async def download_scorecard_pdf(
     # Resume Scoring Usage Logging: Audit log for DOWNLOAD_PDF access
     from app.middleware.unit_validation import log_scoring_log_access
     await log_scoring_log_access(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action="DOWNLOAD_PDF",
@@ -2731,7 +2748,6 @@ async def download_scorecard_pdf(
         "education": "Education",
         "must_have_comments": "Must Have Comments",
         "nice_to_have_skills": "Nice To Have Skills",
-        "nice_to_have_comments": "Nice To Have Comments",
         "industry": "Industry",
         "location": "Location",
         "job_hopping": "Job Hopping",
@@ -2993,18 +3009,25 @@ async def start_bulk_scoring_async(
     await db.flush()
     await db.commit()
 
-    # Now dispatch Celery tasks after commit (data is visible to workers)
-    for item in batch_items:
-        task = score_resume_task.delay(
-            batch_id=str(batch.id),
-            batch_item_id=str(item.id),
-            resume_id=str(item.resume_id),
-            jd_id=str(request.jd_id),
-            tenant_id=str(current_user.tenant_id),
-            user_id=str(current_user.id),
-            database_name=database_name,
-            schema_name=schema_name,
-            actor_role=current_user.role,
+    # Now dispatch Celery tasks after commit (data is visible to workers).
+    # Stagger task dispatch by 1 second each (countdown=i) to prevent concurrent
+    # Celery workers from hitting the control plane's usage tracking endpoint
+    # simultaneously, which causes a non-atomic read-modify-write race condition
+    # that drops unit increments (e.g. 9 scored but only 8 rs_used recorded).
+    for i, item in enumerate(batch_items):
+        task = score_resume_task.apply_async(
+            kwargs=dict(
+                batch_id=str(batch.id),
+                batch_item_id=str(item.id),
+                resume_id=str(item.resume_id),
+                jd_id=str(request.jd_id),
+                tenant_id=str(current_user.tenant_id),
+                user_id=str(current_user.id),
+                database_name=database_name,
+                schema_name=schema_name,
+                actor_role=current_user.role,
+            ),
+            countdown=i,  # 0s, 1s, 2s, ... stagger to avoid concurrent usage tracking
         )
         # Update celery_task_id (optional, for tracking)
         try:

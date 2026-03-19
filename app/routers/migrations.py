@@ -1674,6 +1674,9 @@ MIGRATION_TABLES = {
             failure_reason TEXT,
             overall_score NUMERIC(5,2),
             audit_log_id UUID,
+            control_plane_consumption_id VARCHAR(255),
+            match_result VARCHAR(50),
+            resume_version VARCHAR(100),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
@@ -2679,6 +2682,11 @@ RBAC_SEED_ROLE_PERMISSIONS = [
        SELECT r.id, p.id FROM roles r, permissions p
        WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
+    # Recruiter gets users:read so they can view the user list (e.g. for assignment/team visibility)
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p
+       WHERE r.code = 'recruiter' AND p.module = 'users' AND p.action = 'read'
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # RBAC03: Billing Manager gets billing, invoices, usage, billing_history, refund_history, dispute_history, current_plan read permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
@@ -3392,6 +3400,7 @@ async def create_admin_user(
     password: str,
     name: str,
     schema_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
 ) -> bool:
     """Create admin user in tenant database.
     If schema_name is provided, creates user in that schema.
@@ -3405,6 +3414,7 @@ async def create_admin_user(
             admin_email=email,
             admin_name=name,
             password_hash=password,  # This function receives plain password but copy function expects hash
+            tenant_id=tenant_id,
         )
         return result.status == "created"
     except Exception as e:
@@ -3482,6 +3492,7 @@ async def run_database_migrations(
             request.admin_password,
             request.admin_name or "Admin",
             schema_name,
+            tenant_id=request.tenant_id,
         )
 
         if admin_created:
@@ -3638,6 +3649,7 @@ async def copy_tenant_admin_to_users(
     admin_email: str,
     admin_name: str,
     password_hash: str,
+    tenant_id: Optional[str] = None,
 ) -> TableInfo:
     """
     Copy tenant admin info from landlord database to tenant's users table.
@@ -3667,7 +3679,7 @@ async def copy_tenant_admin_to_users(
             # CRITICAL: Set search_path to ONLY schema (not public)
             # This ensures INSERT goes into tenant's schema, not public
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                 # Create users table if not exists in schema
                 # This is needed because the table may not have been created during provisioning
@@ -3693,6 +3705,34 @@ async def copy_tenant_admin_to_users(
                     )
                 """))
 
+            # Generate US-001 for tenant_admin via the sequence counter so that
+            # the next user created via the API gets US-002, not another US-001.
+            admin_display_id = "US-001"  # safe fallback if sequence unavailable
+            if tenant_id:
+                try:
+                    await conn.execute(text("""
+                        CREATE TABLE IF NOT EXISTS entity_display_id_sequences (
+                            tenant_id UUID        NOT NULL,
+                            prefix    VARCHAR(20) NOT NULL,
+                            last_seq  INTEGER     NOT NULL DEFAULT 1,
+                            PRIMARY KEY (tenant_id, prefix)
+                        )
+                    """))
+                    seq_res = await conn.execute(
+                        text("""
+                            INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                            VALUES (CAST(:tid AS uuid), 'US', 1)
+                            ON CONFLICT (tenant_id, prefix) DO UPDATE
+                                SET last_seq = entity_display_id_sequences.last_seq + 1
+                            RETURNING last_seq
+                        """),
+                        {"tid": str(tenant_id)},
+                    )
+                    seq_row = seq_res.fetchone()
+                    admin_display_id = f"US-{seq_row[0]:03d}"
+                except Exception as _seq_err:
+                    print(f"[MIGRATION] Warning: could not generate display_id for admin: {_seq_err}")
+
             # Insert or update admin user in tenant's users table
             # TenantUser model has: password (not password_hash), full_name, role, permissions as JSONB
             # NO tenant_id in tenant databases (they're already in a tenant schema)
@@ -3716,7 +3756,7 @@ async def copy_tenant_admin_to_users(
                     "full_name": admin_name,
                     "role": "tenant_admin",
                     "permissions": json.dumps(permissions),
-                    "user_display_id": "US-001",
+                    "user_display_id": admin_display_id,
                 }
             )
 
@@ -3958,6 +3998,7 @@ async def apply_migrations_to_database(
                 admin_email=admin_email,
                 admin_name=admin_name,
                 password_hash=admin_password,
+                tenant_id=str(tenant_info["id"]) if tenant_info and tenant_info.get("id") else None,
             )
             table_results.append(admin_result)
             print(f"[MIGRATION] Admin user result: {admin_result.status}")
@@ -4040,6 +4081,7 @@ async def apply_migrations_to_database(
             admin_email=admin_email,
             admin_name=admin_name,
             password_hash=admin_password,
+            tenant_id=str(tenant_info["id"]) if tenant_info and tenant_info.get("id") else None,
         )
         table_results.append(admin_result)
         print(f"[MIGRATION] Copied tenant admin {admin_email} to users table")
@@ -8485,3 +8527,142 @@ async def admin_tenant_health():
         unhealthy=unhealthy,
         tenants=tenant_items,
     )
+
+
+# ---------------------------------------------------------------------------
+# Backfill / repair user_display_id and entity_display_id_sequences
+# ---------------------------------------------------------------------------
+
+@router.post("/admin/fix-user-display-ids")
+async def fix_user_display_ids(db: AsyncSession = Depends(get_db)):
+    """
+    One-shot repair endpoint.
+
+    For every tenant visible to the control-plane DB:
+      1. Assign US-NNN to any user that has user_display_id = NULL, starting
+         AFTER the highest US-NNN already taken by another user in that tenant
+         (prevents collisions with existing IDs).
+      2. Upsert entity_display_id_sequences so the counter reflects the actual
+         max in use — guarantees the next user created via the API gets the
+         correct next number and not a duplicate.
+
+    Safe to run multiple times (idempotent).
+    """
+    from app.database import create_async_engine as _cae
+    from app.config import settings as _s
+
+    summary: list[dict] = []
+
+    # Load all tenants from the control-plane DB
+    result = await db.execute(text("""
+        SELECT id, name, subdomain, database_name, schema_name
+        FROM   tenants
+        WHERE  status NOT IN ('DELETED')
+          AND  database_name IS NOT NULL
+        ORDER  BY created_at ASC
+    """))
+    tenants = result.fetchall()
+
+    for row in tenants:
+        tenant_id   = str(row[0])
+        tenant_name = row[1]
+        subdomain   = row[2]
+        db_name     = row[3]
+        schema_name = row[4] or "public"
+
+        entry = {
+            "tenant": subdomain,
+            "users_fixed": 0,
+            "sequence_synced": False,
+            "error": None,
+        }
+
+        try:
+            tenant_url = (
+                f"postgresql+asyncpg://{_s.DATABASE_USER}:{_s.DATABASE_PASSWORD}"
+                f"@{_s.DATABASE_HOST}:{_s.DATABASE_PORT}/{db_name}"
+            )
+            engine = _cae(tenant_url)
+
+            async with engine.begin() as conn:
+                if schema_name and schema_name.lower() != "public":
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # --- Step 1: assign US-NNN to NULL users ---
+                # COALESCE tenant_id to the known tenant UUID so rows where
+                # tenant_id is NULL (old provisioning) are handled correctly.
+                upd = await conn.execute(text("""
+                    WITH existing_max AS (
+                        SELECT COALESCE(tenant_id, CAST(:tid AS uuid)) AS tid,
+                               COALESCE(
+                                   MAX(CAST(SUBSTRING(user_display_id FROM 4) AS INTEGER)),
+                                   0
+                               ) AS max_seq
+                        FROM   users
+                        WHERE  user_display_id ~ '^US-[0-9]+$'
+                        GROUP  BY COALESCE(tenant_id, CAST(:tid AS uuid))
+                    ),
+                    nulls_ranked AS (
+                        SELECT u.id,
+                               ROW_NUMBER() OVER (
+                                   ORDER BY u.created_at ASC, u.id ASC
+                               ) AS row_num
+                        FROM   users u
+                        WHERE  u.user_display_id IS NULL
+                    )
+                    UPDATE users u
+                    SET    user_display_id = 'US-' || LPAD(
+                               (COALESCE(em.max_seq, 0) + nr.row_num)::text, 3, '0'
+                           )
+                    FROM   nulls_ranked nr
+                    LEFT   JOIN existing_max em ON TRUE
+                    WHERE  u.id = nr.id
+                """), {"tid": tenant_id})
+                entry["users_fixed"] = upd.rowcount
+
+                # --- Step 2: ensure sequences table exists ---
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS entity_display_id_sequences (
+                        tenant_id UUID        NOT NULL,
+                        prefix    VARCHAR(20) NOT NULL,
+                        last_seq  INTEGER     NOT NULL DEFAULT 1,
+                        PRIMARY KEY (tenant_id, prefix)
+                    )
+                """))
+
+                # --- Step 3: sync sequences to actual max ---
+                # Use the known tenant_id for any rows where tenant_id is NULL.
+                sync = await conn.execute(text("""
+                    INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                    SELECT CAST(:tid AS uuid),
+                           'US',
+                           MAX(CAST(SUBSTRING(user_display_id FROM 4) AS INTEGER))
+                    FROM   users
+                    WHERE  user_display_id ~ '^US-[0-9]+$'
+                    HAVING MAX(CAST(SUBSTRING(user_display_id FROM 4) AS INTEGER)) IS NOT NULL
+                    ON CONFLICT (tenant_id, prefix) DO UPDATE
+                        SET last_seq = GREATEST(
+                                entity_display_id_sequences.last_seq,
+                                EXCLUDED.last_seq
+                            )
+                """), {"tid": tenant_id})
+                entry["sequence_synced"] = sync.rowcount > 0
+
+            await engine.dispose()
+
+        except Exception as exc:
+            entry["error"] = str(exc)
+
+        summary.append(entry)
+
+    fixed_tenants  = sum(1 for e in summary if e["users_fixed"] > 0)
+    synced_tenants = sum(1 for e in summary if e["sequence_synced"])
+    errored        = sum(1 for e in summary if e["error"])
+
+    return {
+        "total_tenants":   len(summary),
+        "tenants_with_users_fixed": fixed_tenants,
+        "tenants_with_sequences_synced": synced_tenants,
+        "tenants_errored": errored,
+        "details": summary,
+    }

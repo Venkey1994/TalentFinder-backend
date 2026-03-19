@@ -3,6 +3,7 @@ Resume and Folder Models
 Updated with vector embedding support and parsed fields
 """
 from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL, Float
+from sqlalchemy.sql.elements import quoted_name
 from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -80,7 +81,7 @@ class Resume(Base):
     publications = Column(JSONB, default=[])  # [{title, journal, date, url, description}]
     awards = Column(JSONB, default=[])  # [{name, issuer, date, description}]
     hobbies = Column(JSONB, default=[])  # List of hobbies/interests
-    references = Column(JSONB, default=[])  # [{name, title, company, contact}]
+    references = Column(quoted_name('references', quote=True), JSONB, default=[])  # [{name, title, company, contact}]
     volunteer_experience = Column(JSONB, default=[])  # [{role, organization, duration, description}]
     achievements = Column(JSONB, default=[])  # Standalone achievements section
 

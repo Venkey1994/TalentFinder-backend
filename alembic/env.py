@@ -141,6 +141,15 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        db_name = connection.execute(text("SELECT current_database()")).scalar()
+
+        # Data plane must never run migrations against the landlord DB.
+        # The landlord DB schema is owned exclusively by the control plane.
+        # DP alembic only manages tenant databases (bion_tenant_*, talentflow_shared, talentflow_trail).
+        if db_name and db_name.startswith("talentflow_landlord"):
+            print(f"[ALEMBIC] Landlord DB detected ({db_name}) — data plane migrations skipped. Landlord schema is managed by the control plane.")
+            return
+
         do_run_migrations(connection)
 
     connectable.dispose()

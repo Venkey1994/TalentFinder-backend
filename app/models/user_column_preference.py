@@ -7,7 +7,7 @@ from datetime import datetime
 from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, UniqueConstraint, DateTime
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
-from app.database import TenantBase as Base
+from app.database import Base
 
 
 class UserColumnPreference(Base):

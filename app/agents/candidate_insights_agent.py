@@ -33,6 +33,7 @@ class CandidateInsightsAgent:
         self.client = OpenAI(api_key=openai_api_key)
         self.model = "gpt-4o-mini"
         self.tenant_id = None
+        self.resource_id = None
 
     async def generate_insights(
         self,
@@ -79,6 +80,7 @@ class CandidateInsightsAgent:
             chat_history = self._build_chat_history(quiz_answers)
 
             # Generate insights using OpenAI
+            self.resource_id = str(attempt_id)
             insights = await self._call_openai(chat_history)
 
             # Update the AssessmentResult with insights
@@ -165,7 +167,7 @@ Be concise, professional, and actionable. Ensure the response is valid JSON."""
                 max_tokens=1000
             )
             if self.tenant_id:
-                track_openai_chat_sync(self.tenant_id, AIModule.ASSESSMENTS, response, self.model, int((time.time() - _start) * 1000))
+                track_openai_chat_sync(self.tenant_id, AIModule.ASSESSMENTS, response, self.model, int((time.time() - _start) * 1000), resource_id=self.resource_id)
 
             content = response.choices[0].message.content or "{}"
             raw_output = json.loads(content)

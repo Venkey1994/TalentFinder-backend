@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 20  # Bumped to 20 for company_settings CREATE TABLE in tenant schemas
+SCHEMA_VERSION = 23  # Bumped to 23: add missing unit_consumption_logs columns (control_plane_consumption_id, match_result, resume_version)
 
 
 class TenantDatabaseManager:
@@ -743,6 +743,193 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS tenant_unit_pools (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                total_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+                total_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+                total_adjusted NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_expired NUMERIC(10,2) NOT NULL DEFAULT 0,
+                available_units NUMERIC(10,2) NOT NULL DEFAULT 0,
+                plan_id UUID,
+                billing_cycle_start TIMESTAMP,
+                billing_cycle_end TIMESTAMP,
+                subscription_type VARCHAR(20) DEFAULT 'MONTHLY',
+                allocation_type VARCHAR(20),
+                expiry_date TIMESTAMP,
+                rollover_allowed BOOLEAN DEFAULT FALSE,
+                last_reset_at TIMESTAMP,
+                last_consumption_at TIMESTAMP,
+                last_adjustment_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS unit_consumption_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                units_consumed NUMERIC(10,2) NOT NULL DEFAULT 1.0,
+                status VARCHAR(30) NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                team_id UUID,
+                team_name VARCHAR(255),
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                entity_name VARCHAR(255),
+                job_description_id UUID,
+                candidate_id UUID,
+                balance_before NUMERIC(10,2),
+                balance_after NUMERIC(10,2),
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                request_id VARCHAR(100),
+                failure_reason TEXT,
+                overall_score NUMERIC(5,2),
+                audit_log_id UUID,
+                control_plane_consumption_id VARCHAR(255),
+                match_result VARCHAR(50),
+                resume_version VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS unit_adjustment_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                action_type VARCHAR(20) NOT NULL,
+                units_amount NUMERIC(10,2) NOT NULL,
+                balance_before NUMERIC(10,2) NOT NULL,
+                balance_after NUMERIC(10,2) NOT NULL,
+                actor_type VARCHAR(20) NOT NULL,
+                actor_id UUID,
+                actor_email VARCHAR(255),
+                actor_name VARCHAR(255),
+                reason VARCHAR(100) NOT NULL,
+                notes TEXT,
+                reference_type VARCHAR(50),
+                reference_id VARCHAR(100),
+                ip_address VARCHAR(50),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS manual_refund_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                units_refunded NUMERIC(10,2) NOT NULL,
+                reason TEXT NOT NULL,
+                bi_staff_id UUID NOT NULL,
+                bi_staff_email VARCHAR(255) NOT NULL,
+                bi_staff_name VARCHAR(255),
+                balance_before NUMERIC(10,2) NOT NULL,
+                balance_after NUMERIC(10,2) NOT NULL,
+                acknowledgement_status VARCHAR(30) NOT NULL DEFAULT 'PENDING_ACKNOWLEDGEMENT',
+                acknowledgement_reference VARCHAR(100),
+                acknowledged_at TIMESTAMP,
+                acknowledged_by_user_id UUID,
+                acknowledged_by_email VARCHAR(255),
+                acknowledged_by_name VARCHAR(255),
+                acknowledgement_notes TEXT,
+                adjustment_log_id UUID,
+                is_correction BOOLEAN DEFAULT FALSE,
+                corrects_refund_id UUID,
+                correction_reason TEXT,
+                request_ip VARCHAR(50),
+                request_id VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS unit_pool_summaries (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                summary_date TIMESTAMP NOT NULL,
+                units_consumed INTEGER DEFAULT 0,
+                units_adjusted INTEGER DEFAULT 0,
+                consumption_count INTEGER DEFAULT 0,
+                blocked_attempts INTEGER DEFAULT 0,
+                closing_balance INTEGER DEFAULT 0,
+                top_users JSONB,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS unit_addons (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                requested_units NUMERIC(10,2) NOT NULL,
+                approved_units NUMERIC(10,2),
+                status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+                unit_price NUMERIC(10,2),
+                total_amount NUMERIC(10,2),
+                valid_from TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                valid_until TIMESTAMP NOT NULL,
+                expired_at TIMESTAMP,
+                requested_by UUID NOT NULL,
+                requested_by_email VARCHAR(255),
+                requested_by_name VARCHAR(255),
+                request_reason TEXT,
+                approved_by UUID,
+                approved_by_email VARCHAR(255),
+                approved_by_name VARCHAR(255),
+                approval_notes TEXT,
+                approved_at TIMESTAMP,
+                rejected_at TIMESTAMP,
+                applied_to_pool BOOLEAN DEFAULT FALSE,
+                applied_at TIMESTAMP,
+                adjustment_log_id UUID,
+                payment_reference VARCHAR(100),
+                invoice_id VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS internal_support_tickets (
+                id               UUID         NOT NULL DEFAULT gen_random_uuid(),
+                ticket_number    VARCHAR(20)  NOT NULL,
+                tenant_id        UUID         NOT NULL,
+                created_by_id    UUID         NOT NULL,
+                created_by_name  VARCHAR(255),
+                created_by_email VARCHAR(255),
+                assigned_to_id   UUID,
+                assigned_to_name VARCHAR(255),
+                title            VARCHAR(255) NOT NULL,
+                description      TEXT         NOT NULL,
+                category         VARCHAR(50)  NOT NULL DEFAULT 'general-inquiry',
+                priority         VARCHAR(20)  NOT NULL DEFAULT 'medium',
+                status           VARCHAR(20)  NOT NULL DEFAULT 'open',
+                created_at       TIMESTAMP WITHOUT TIME ZONE,
+                updated_at       TIMESTAMP WITHOUT TIME ZONE,
+                PRIMARY KEY (id),
+                UNIQUE (ticket_number)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS internal_ticket_responses (
+                id         UUID         NOT NULL DEFAULT gen_random_uuid(),
+                ticket_id  UUID         NOT NULL REFERENCES internal_support_tickets(id) ON DELETE CASCADE,
+                user_id    UUID         NOT NULL,
+                user_name  VARCHAR(255),
+                user_role  VARCHAR(50),
+                message    TEXT         NOT NULL,
+                created_at TIMESTAMP WITHOUT TIME ZONE,
+                PRIMARY KEY (id)
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -914,6 +1101,10 @@ class TenantDatabaseManager:
             # users table - view permission columns for granular RBAC
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE",
+            # unit_consumption_logs - columns added after initial schema
+            "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS control_plane_consumption_id VARCHAR(255)",
+            "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS match_result VARCHAR(50)",
+            "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS resume_version VARCHAR(100)",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -977,6 +1168,10 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_job_descriptions_embedding_text_hash ON job_descriptions(embedding_text_hash)",
             "CREATE INDEX IF NOT EXISTS idx_job_descriptions_tenant_id ON job_descriptions(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_job_descriptions_id_tenant ON job_descriptions(id, tenant_id)",
+            # internal_support_tickets indexes
+            "CREATE INDEX IF NOT EXISTS idx_internal_tickets_tenant ON internal_support_tickets(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_internal_tickets_status ON internal_support_tickets(status)",
+            "CREATE INDEX IF NOT EXISTS idx_internal_ticket_responses_ticket ON internal_ticket_responses(ticket_id)",
         ]
 
         try:
@@ -998,8 +1193,9 @@ class TenantDatabaseManager:
                         async with conn.begin_nested():
                             await conn.execute(text(stmt))
                         create_count += 1
-                    except Exception:
-                        pass  # Table may already exist
+                    except Exception as _create_err:
+                        # IF NOT EXISTS means this only fires for real errors, not pre-existing tables
+                        print(f"[AUTO-MIGRATION] Warning: CREATE TABLE failed (non-fatal): {_create_err}")
 
                 # Create index for jd_locations
                 try:
@@ -1419,6 +1615,32 @@ class TenantDatabaseManager:
 
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
+            f"""
+            CREATE SCHEMA IF NOT EXISTS "{schema_name}"
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".users (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID,
+                email VARCHAR(255) NOT NULL,
+                password VARCHAR(255),
+                password_hash VARCHAR(255),
+                full_name VARCHAR(255) NOT NULL DEFAULT '',
+                avatar_url TEXT,
+                phone VARCHAR(50),
+                job_title VARCHAR(255),
+                department VARCHAR(255),
+                role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                permissions JSONB DEFAULT '{{}}',
+                is_active BOOLEAN DEFAULT TRUE,
+                is_verified BOOLEAN DEFAULT FALSE,
+                verification_token VARCHAR(255),
+                last_login TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT "{schema_name}_users_email_unique" UNIQUE (email)
+            )
+            """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessments (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -2039,6 +2261,193 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".tenant_unit_pools (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                total_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+                total_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+                total_adjusted NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+                addon_units_expired NUMERIC(10,2) NOT NULL DEFAULT 0,
+                available_units NUMERIC(10,2) NOT NULL DEFAULT 0,
+                plan_id UUID,
+                billing_cycle_start TIMESTAMP,
+                billing_cycle_end TIMESTAMP,
+                subscription_type VARCHAR(20) DEFAULT 'MONTHLY',
+                allocation_type VARCHAR(20),
+                expiry_date TIMESTAMP,
+                rollover_allowed BOOLEAN DEFAULT FALSE,
+                last_reset_at TIMESTAMP,
+                last_consumption_at TIMESTAMP,
+                last_adjustment_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".unit_consumption_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                units_consumed NUMERIC(10,2) NOT NULL DEFAULT 1.0,
+                status VARCHAR(30) NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                team_id UUID,
+                team_name VARCHAR(255),
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                entity_name VARCHAR(255),
+                job_description_id UUID,
+                candidate_id UUID,
+                balance_before NUMERIC(10,2),
+                balance_after NUMERIC(10,2),
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                request_id VARCHAR(100),
+                failure_reason TEXT,
+                overall_score NUMERIC(5,2),
+                audit_log_id UUID,
+                control_plane_consumption_id VARCHAR(255),
+                match_result VARCHAR(50),
+                resume_version VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".unit_adjustment_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                action_type VARCHAR(20) NOT NULL,
+                units_amount NUMERIC(10,2) NOT NULL,
+                balance_before NUMERIC(10,2) NOT NULL,
+                balance_after NUMERIC(10,2) NOT NULL,
+                actor_type VARCHAR(20) NOT NULL,
+                actor_id UUID,
+                actor_email VARCHAR(255),
+                actor_name VARCHAR(255),
+                reason VARCHAR(100) NOT NULL,
+                notes TEXT,
+                reference_type VARCHAR(50),
+                reference_id VARCHAR(100),
+                ip_address VARCHAR(50),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".manual_refund_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                units_refunded NUMERIC(10,2) NOT NULL,
+                reason TEXT NOT NULL,
+                bi_staff_id UUID NOT NULL,
+                bi_staff_email VARCHAR(255) NOT NULL,
+                bi_staff_name VARCHAR(255),
+                balance_before NUMERIC(10,2) NOT NULL,
+                balance_after NUMERIC(10,2) NOT NULL,
+                acknowledgement_status VARCHAR(30) NOT NULL DEFAULT 'PENDING_ACKNOWLEDGEMENT',
+                acknowledgement_reference VARCHAR(100),
+                acknowledged_at TIMESTAMP,
+                acknowledged_by_user_id UUID,
+                acknowledged_by_email VARCHAR(255),
+                acknowledged_by_name VARCHAR(255),
+                acknowledgement_notes TEXT,
+                adjustment_log_id UUID,
+                is_correction BOOLEAN DEFAULT FALSE,
+                corrects_refund_id UUID,
+                correction_reason TEXT,
+                request_ip VARCHAR(50),
+                request_id VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".unit_pool_summaries (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                summary_date TIMESTAMP NOT NULL,
+                units_consumed INTEGER DEFAULT 0,
+                units_adjusted INTEGER DEFAULT 0,
+                consumption_count INTEGER DEFAULT 0,
+                blocked_attempts INTEGER DEFAULT 0,
+                closing_balance INTEGER DEFAULT 0,
+                top_users JSONB,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".unit_addons (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                unit_type VARCHAR(10) NOT NULL,
+                requested_units NUMERIC(10,2) NOT NULL,
+                approved_units NUMERIC(10,2),
+                status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+                unit_price NUMERIC(10,2),
+                total_amount NUMERIC(10,2),
+                valid_from TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                valid_until TIMESTAMP NOT NULL,
+                expired_at TIMESTAMP,
+                requested_by UUID NOT NULL,
+                requested_by_email VARCHAR(255),
+                requested_by_name VARCHAR(255),
+                request_reason TEXT,
+                approved_by UUID,
+                approved_by_email VARCHAR(255),
+                approved_by_name VARCHAR(255),
+                approval_notes TEXT,
+                approved_at TIMESTAMP,
+                rejected_at TIMESTAMP,
+                applied_to_pool BOOLEAN DEFAULT FALSE,
+                applied_at TIMESTAMP,
+                adjustment_log_id UUID,
+                payment_reference VARCHAR(100),
+                invoice_id VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".internal_support_tickets (
+                id               UUID         NOT NULL DEFAULT gen_random_uuid(),
+                ticket_number    VARCHAR(20)  NOT NULL,
+                tenant_id        UUID         NOT NULL,
+                created_by_id    UUID         NOT NULL,
+                created_by_name  VARCHAR(255),
+                created_by_email VARCHAR(255),
+                assigned_to_id   UUID,
+                assigned_to_name VARCHAR(255),
+                title            VARCHAR(255) NOT NULL,
+                description      TEXT         NOT NULL,
+                category         VARCHAR(50)  NOT NULL DEFAULT 'general-inquiry',
+                priority         VARCHAR(20)  NOT NULL DEFAULT 'medium',
+                status           VARCHAR(20)  NOT NULL DEFAULT 'open',
+                created_at       TIMESTAMP WITHOUT TIME ZONE,
+                updated_at       TIMESTAMP WITHOUT TIME ZONE,
+                PRIMARY KEY (id),
+                UNIQUE (ticket_number)
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".internal_ticket_responses (
+                id         UUID         NOT NULL DEFAULT gen_random_uuid(),
+                ticket_id  UUID         NOT NULL REFERENCES "{schema_name}".internal_support_tickets(id) ON DELETE CASCADE,
+                user_id    UUID         NOT NULL,
+                user_name  VARCHAR(255),
+                user_role  VARCHAR(50),
+                message    TEXT         NOT NULL,
+                created_at TIMESTAMP WITHOUT TIME ZONE,
+                PRIMARY KEY (id)
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -2084,6 +2493,10 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON "{schema_name}".scoring_batch_items(batch_id)',
             f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON "{schema_name}".scoring_batch_items(resume_id)',
             f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON "{schema_name}".scoring_batch_items(status)',
+            # internal_support_tickets indexes
+            f'CREATE INDEX IF NOT EXISTS idx_internal_tickets_tenant ON "{schema_name}".internal_support_tickets(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_internal_tickets_status ON "{schema_name}".internal_support_tickets(status)',
+            f'CREATE INDEX IF NOT EXISTS idx_internal_ticket_responses_ticket ON "{schema_name}".internal_ticket_responses(ticket_id)',
         ]
 
         # ALTER statements to add missing columns to existing tables
@@ -2219,6 +2632,10 @@ class TenantDatabaseManager:
             # users table - view permission columns for granular RBAC
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE',
+            # unit_consumption_logs - columns added after initial schema
+            f'ALTER TABLE "{schema_name}".unit_consumption_logs ADD COLUMN IF NOT EXISTS control_plane_consumption_id VARCHAR(255)',
+            f'ALTER TABLE "{schema_name}".unit_consumption_logs ADD COLUMN IF NOT EXISTS match_result VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".unit_consumption_logs ADD COLUMN IF NOT EXISTS resume_version VARCHAR(100)',
         ]
 
         # Fix column types (e.g. INTEGER → VARCHAR) for existing tenants
@@ -2249,8 +2666,9 @@ class TenantDatabaseManager:
                         await conn.execute(text(_DDL_LOCK_TIMEOUT))
                         await conn.execute(text(stmt))
                     create_success += 1
-                except Exception:
-                    pass  # Table may already exist
+                except Exception as _create_err:
+                    # IF NOT EXISTS means this only fires for real errors, not pre-existing tables
+                    print(f"[AUTO-MIGRATION] Warning: CREATE TABLE failed in schema {schema_name} (non-fatal): {_create_err}")
 
             if create_success > 0:
                 print(f"[AUTO-MIGRATION] Executed {create_success} CREATE TABLE statements for schema {schema_name}")
