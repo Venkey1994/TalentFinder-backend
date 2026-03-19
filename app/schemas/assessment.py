@@ -18,8 +18,8 @@ class AssessmentCreate(BaseModel):
 
     # Section Configuration
     hr_enabled: bool = True
-    hr_percentage: int = Field(default=20, ge=0, le=100)
-    hr_topics: List[str] = []
+    hr_percentage: int = Field(default=0, ge=0, le=100)
+    hr_topics: List[Any] = []  # Can be list of strings or list of question objects {text, type, time}
 
     technical_enabled: bool = True
     technical_percentage: int = Field(default=60, ge=0, le=100)
@@ -44,7 +44,7 @@ class AssessmentUpdate(BaseModel):
 
     hr_enabled: Optional[bool] = None
     hr_percentage: Optional[int] = Field(None, ge=0, le=100)
-    hr_topics: Optional[List[str]] = None
+    hr_topics: Optional[List[Any]] = None  # Can be list of strings or list of question objects
 
     technical_enabled: Optional[bool] = None
     technical_percentage: Optional[int] = Field(None, ge=0, le=100)
@@ -80,7 +80,7 @@ class AssessmentResponse(BaseModel):
 
     hr_enabled: bool
     hr_percentage: int
-    hr_topics: List[str] = []
+    hr_topics: List[Any] = []
 
     technical_enabled: bool
     technical_percentage: int
@@ -741,7 +741,7 @@ class AssessmentVersionHistoryResponse(BaseModel):
     description: Optional[str] = None
     hr_enabled: bool
     hr_percentage: int
-    hr_topics: List[str] = []
+    hr_topics: List[Any] = []
     technical_enabled: bool
     technical_percentage: int
     technical_topics: List[str] = []

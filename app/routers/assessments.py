@@ -1190,10 +1190,8 @@ async def create_assessment(
     - Section percentages must sum to 100%
     - Coding is enabled only if JD requires coding skills
     """
-    # Validate percentages
+    # Validate percentages (Technical + Coding only, HR uses Question Bank)
     total = 0
-    if request.hr_enabled:
-        total += request.hr_percentage
     if request.technical_enabled:
         total += request.technical_percentage
     if request.coding_enabled:
@@ -1202,7 +1200,7 @@ async def create_assessment(
     if total != 100:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Section percentages must sum to 100%",
+            detail=f"Technical + Coding percentages must sum to 100% (currently {total}%)",
         )
 
     print(f"[ASSESSMENT-CREATE] Creating assessment (no unit check/deduction on creation)")

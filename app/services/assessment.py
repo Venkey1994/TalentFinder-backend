@@ -703,10 +703,8 @@ class AssessmentService:
         if not (assessment.hr_enabled or assessment.technical_enabled or assessment.coding_enabled):
             validation_errors.append("At least one assessment section (HR, Technical, or Coding) must be enabled")
 
-        # 4. Validate percentages sum to 100%
+        # 4. Validate percentages sum to 100% (Technical + Coding only, HR uses Question Bank)
         total_percentage = 0
-        if assessment.hr_enabled:
-            total_percentage += assessment.hr_percentage or 0
         if assessment.technical_enabled:
             total_percentage += assessment.technical_percentage or 0
         if assessment.coding_enabled:
@@ -718,9 +716,7 @@ class AssessmentService:
             )
 
         # 5. Validate each enabled section has required configuration
-        if assessment.hr_enabled:
-            if not assessment.hr_percentage or assessment.hr_percentage <= 0:
-                validation_errors.append("HR section is enabled but has no percentage assigned")
+        # HR uses Question Bank (fixed questions, no percentage needed) — skip HR percentage check
 
         if assessment.technical_enabled:
             if not assessment.technical_percentage or assessment.technical_percentage <= 0:
