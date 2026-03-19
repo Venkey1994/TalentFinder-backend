@@ -74,8 +74,13 @@ class InterviewSession:
     # Interview closing state
     closing_initiated: bool = False
     closing_reason: Optional[str] = None
+    post_closing_turns: int = 0          # turns after closing initiated
     max_questions: int = 10
     max_duration_minutes: int = 20
+    is_flexible: bool = False  # flexible mode = no time limit
+
+    # Consecutive skip tracking — accelerate round if candidate can't answer
+    consecutive_skips: int = 0
 
     # Round config (kept for post-interview scoring, agent manages transitions)
     rounds_config: List[Dict] = field(default_factory=list)
@@ -102,6 +107,8 @@ class InterviewSession:
     # Evaluator state (per-turn background evaluator)
     evaluator_results: List[Dict] = field(default_factory=list)
     topics_covered: List[str] = field(default_factory=list)
+    topic_coverage: Dict[str, str] = field(default_factory=dict)  # topic → "not_started"|"partially_covered"|"completed"
+    _topic_mention_count: Dict[str, int] = field(default_factory=dict)  # topic → count of evaluator mentions
     last_context_injection_at_question: int = 0
 
     # Sentiment state (per-turn background sentiment analyzer)
@@ -193,6 +200,10 @@ class InterviewSession:
         if self.closing_initiated:
             return None
 
+        # Flexible mode: no time limits, skip all milestones
+        if self.is_flexible:
+            return None
+
         elapsed = self.get_elapsed_minutes()
         remaining = self.max_duration_minutes - elapsed
 
@@ -220,6 +231,8 @@ class InterviewSession:
 
     def get_remaining_minutes(self) -> int:
         """Get remaining interview time in whole minutes."""
+        if self.is_flexible:
+            return 999  # flexible mode has no time limit
         elapsed = self.get_elapsed_minutes()
         return max(0, int(self.max_duration_minutes - elapsed))
 
@@ -242,7 +255,12 @@ class InterviewSession:
         for i, r in enumerate(enabled_rounds):
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
-            planned_questions = max(1, int(duration / 1.5))
+            pct = r.get("percentage", 0)
+            # Flexible mode (duration=0): derive from percentage weight
+            if duration > 0:
+                planned_questions = max(2, int(duration / 1.5))
+            else:
+                planned_questions = max(2, round(pct / 10))
             display_name = ROUND_DISPLAY_NAMES.get(
                 raw_type, raw_type.replace("_", " ").title()
             )
@@ -283,6 +301,13 @@ class InterviewSession:
                 "actual_questions_asked": 0,
             })
 
+        # Initialize topic coverage tracking for all cluster topics
+        for budget in self.round_budgets:
+            for topic in budget.get("topics", []):
+                if topic not in self.topic_coverage:
+                    self.topic_coverage[topic] = "not_started"
+                    self._topic_mention_count[topic] = 0
+
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
             + ", ".join(
@@ -290,6 +315,8 @@ class InterviewSession:
                 for b in self.round_budgets
             )
         )
+        if self.topic_coverage:
+            print(f"[Rounds] Tracking {len(self.topic_coverage)} cluster topics for coverage")
 
     def on_user_message_received(self) -> Optional[str]:
         """Handle user message for round tracking.
@@ -354,13 +381,27 @@ class InterviewSession:
             elapsed = 0
 
         round_remaining = current["effective_budget_minutes"] - elapsed
+        is_flexible = current["budget_minutes"] == 0  # flexible mode has no time cap
 
-        # Check if round should transition (questions done OR time exhausted)
-        if self.round_question_count >= current["planned_questions"] or round_remaining <= 0:
+        # Check if round should transition:
+        # - questions done OR time exhausted
+        # - OR 3+ consecutive skips (candidate clearly can't answer this round)
+        # Flexible mode: only transition on question count / skips, never on time
+        should_advance = (
+            self.round_question_count >= current["planned_questions"]
+            or (not is_flexible and round_remaining <= 0)
+            or (self.consecutive_skips >= 3 and self.round_question_count >= 1)
+        )
+        if should_advance:
+            if self.consecutive_skips >= 3:
+                print(
+                    f"[Rounds] Early advance: {self.consecutive_skips} consecutive skips "
+                    f"in {current['display_name']}"
+                )
             return self._transition_to_next_round()
 
-        # Check 2-minute warning
-        if round_remaining <= 2 and not self._warned_round_2min:
+        # Check 2-minute warning (skip for flexible mode — no time cap)
+        if not is_flexible and round_remaining <= 2 and not self._warned_round_2min:
             self._warned_round_2min = True
             print(
                 f"[Rounds] 2-min warning for {current['display_name']} "
@@ -425,6 +466,7 @@ class InterviewSession:
         self.current_round_index = next_budget["round_index"]
         self.round_start_time = datetime.utcnow()
         self.round_question_count = 0
+        self.consecutive_skips = 0  # reset skips for new round
         self._warned_round_2min = False
 
         print(
@@ -442,6 +484,7 @@ class InterviewSession:
             jd_skills=next_budget.get("jd_skills") or [],
             custom_skills=next_budget.get("custom_skills") or [],
             bonus_minutes=round(bonus_per_round, 1) if bonus_per_round > 0 else 0,
+            topic_coverage=self.topic_coverage if self.topic_coverage else None,
         )
 
     # ── Evaluator helpers ──
@@ -452,6 +495,22 @@ class InterviewSession:
         topic = result.get("topic", "")
         if topic and topic not in self.topics_covered:
             self.topics_covered.append(topic)
+
+        # Update cluster topic coverage status
+        if topic and self.topic_coverage:
+            # Find best matching cluster topic (fuzzy: evaluator topic may differ slightly)
+            matched = None
+            topic_lower = topic.lower()
+            for cluster_topic in self.topic_coverage:
+                if cluster_topic.lower() in topic_lower or topic_lower in cluster_topic.lower():
+                    matched = cluster_topic
+                    break
+            if matched:
+                self._topic_mention_count[matched] = self._topic_mention_count.get(matched, 0) + 1
+                if self._topic_mention_count[matched] >= 2:
+                    self.topic_coverage[matched] = "completed"
+                else:
+                    self.topic_coverage[matched] = "partially_covered"
 
     def should_inject_evaluator_context(self) -> bool:
         """True every 3 questions since last injection."""
@@ -466,6 +525,7 @@ class InterviewSession:
         return build_evaluator_summary_context(
             self.evaluator_results,
             self.question_count,
+            self.topic_coverage,
         )
 
     # ── Sentiment helpers ──
@@ -575,10 +635,11 @@ class InterviewSession:
         if self.question_count >= self.max_questions:
             return f"max_questions: {self.max_questions}"
 
-        # Hard time limit
-        elapsed = self.get_elapsed_minutes()
-        if elapsed >= self.max_duration_minutes:
-            return f"time_limit: {elapsed:.1f} minutes"
+        # Hard time limit (skip for flexible mode — no time restriction)
+        if not self.is_flexible:
+            elapsed = self.get_elapsed_minutes()
+            if elapsed >= self.max_duration_minutes:
+                return f"time_limit: {elapsed:.1f} minutes"
 
         return None
 
@@ -587,13 +648,16 @@ class InterviewSession:
         return bool(self.rounds_config)
 
     def get_enabled_rounds(self) -> List[Dict]:
-        """Get list of enabled rounds sorted by order."""
+        """Get list of enabled rounds sorted by order (HR first per MOM)."""
         if not self.rounds_config:
             return []
-        return sorted(
-            [r for r in self.rounds_config if r.get("enabled", True)],
-            key=lambda r: r.get("order", 0),
-        )
+        _ORDER_MAP = {"hr": 1, "must_have_skills": 2, "nice_to_have_skills": 3}
+        enabled = [r for r in self.rounds_config if r.get("enabled", True)]
+        for r in enabled:
+            canonical = _ORDER_MAP.get(r.get("type"))
+            if canonical is not None:
+                r["order"] = canonical
+        return sorted(enabled, key=lambda r: r.get("order", 0))
 
     def initiate_closing(self, reason: str) -> None:
         """Mark interview as closing."""
@@ -615,6 +679,7 @@ class ConnectionManager:
         session_id: str,
         max_questions: int = 10,
         max_duration_minutes: int = 20,
+        is_flexible: bool = False,
         interview_id: str = None,
         tenant_id: str = None,
         db_name: str = None,
@@ -639,6 +704,7 @@ class ConnectionManager:
                 session_id=session_id,
                 max_questions=max_questions,
                 max_duration_minutes=max_duration_minutes,
+                is_flexible=is_flexible,
                 interview_id=interview_id,
                 tenant_id=tenant_id,
                 db_name=db_name,

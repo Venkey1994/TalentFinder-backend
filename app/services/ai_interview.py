@@ -211,6 +211,8 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
             # Proctoring columns
+            # Introduction video column
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS introduction_video_url VARCHAR(500)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
@@ -478,8 +480,10 @@ class AIInterviewService:
             send_email_reminder=data.get("send_email_reminder", True),
             enable_ai_analysis=data.get("enable_ai_analysis", True),
             ai_voice_language=data.get("ai_voice_language", "English (US)"),
+            available_languages=data.get("available_languages", ["English"]),
             custom_questions=data.get("custom_questions"),
             special_instructions=data.get("special_instructions"),
+            introduction_video_url=data.get("introduction_video_url"),
             interview_token=token,
             interview_link=f"/ai-interview/{token}",
             status=AIInterviewStatus.DRAFT,
@@ -633,7 +637,13 @@ class AIInterviewService:
             logger.warning(f"[SYSTEM-CHECK] Interview not found: {interview_id}")
             return None
 
-        if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+        # Allow system-check if interview is in SYSTEM_CHECK or already past it
+        # (frontend may retry after a previous successful check)
+        allowed_states = (
+            AIInterviewStatus.SYSTEM_CHECK,
+            AIInterviewStatus.IN_PROGRESS,
+        )
+        if interview.status not in allowed_states:
             logger.warning(f"[SYSTEM-CHECK] Interview {interview_id} in wrong state: {interview.status.value}")
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
@@ -1146,8 +1156,10 @@ class AIInterviewService:
             send_email_reminder=config.send_email_reminder,
             enable_ai_analysis=config.enable_ai_analysis,
             ai_voice_language=config.ai_voice_language,
+            available_languages=config.available_languages,
             custom_questions=config.custom_questions,
             special_instructions=config.special_instructions,
+            introduction_video_url=config.introduction_video_url,
             interview_token=token,
             interview_link=f"/ai-interview/{token}",
             status=AIInterviewStatus.INVITED,
@@ -1245,6 +1257,7 @@ class AIInterviewService:
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
                 "education_requirements": getattr(jd, 'education_requirements', None) or {},
+                "description": jd.description or "",
                 "coding_required": getattr(jd, 'coding_required', False) or False,
                 "created_at": jd.created_at.isoformat() if jd.created_at else None,
                 "published_at": jd.published_at.isoformat() if getattr(jd, 'published_at', None) else None,
@@ -1400,6 +1413,7 @@ class AIInterviewService:
             send_email_reminder=config.send_email_reminder,
             enable_ai_analysis=config.enable_ai_analysis,
             ai_voice_language=config.ai_voice_language,
+            available_languages=config.available_languages,
             custom_questions=config.custom_questions,
             special_instructions=config.special_instructions,
             interview_token=token,

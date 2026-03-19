@@ -3,16 +3,19 @@ Database Connection and Session Management
 """
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
-from sqlalchemy.pool import NullPool
 from app.config import settings
 
 # Create async engine
-# Disable asyncpg prepared statement cache to prevent InvalidCachedStatementError
-# after schema changes (this error occurs when cached plans become stale)
+# prepared_statement_cache_size=0 prevents InvalidCachedStatementError after schema changes
+# (stale cached plans after migrations). NullPool is intentionally NOT used — it would
+# create a new connection per request and exhaust PostgreSQL's max_connections under load.
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.SQL_ECHO,
-    poolclass=NullPool,
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=30,
+    pool_recycle=1800,
     connect_args={
         "prepared_statement_cache_size": 0,
         # Auto-terminate sessions idle in transaction for >60 seconds
