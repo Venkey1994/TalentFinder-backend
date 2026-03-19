@@ -18,6 +18,7 @@ from app.services.ai_interview import AIInterviewService
 from app.ai_engine.prompts import build_agent_prompt
 from app.ai_engine.connection_manager import ConnectionManager
 from app.ai_engine.message_handler import MessageHandler
+from app.ai_engine.languages import get_whisper_code
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -161,14 +162,29 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             interview_id = str(interview.id)
             tenant_id = str(interview.tenant_id)
             position = interview.position or "General"
-            duration_minutes = interview.duration_minutes or 30
+            # 0 means flexible mode (no time restriction)
+            is_flexible = (interview.duration_minutes or 0) == 0
+            # For flexible mode, use a generous safety net; for fixed, use configured duration
+            duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
+            # Enforce MOM round order: HR=1 (first), MTH=2, NTH=3
+            _ORDER_MAP = {"hr": 1, "must_have_skills": 2, "nice_to_have_skills": 3}
+            for r in rounds_config:
+                canonical = _ORDER_MAP.get(r.get("type"))
+                if canonical is not None:
+                    r["order"] = canonical
             experience_level = getattr(interview, 'jd_experience_level', '') or ""
             jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
             jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
             jd_id = getattr(interview, 'jd_id', None)
+
+            # Language selection
+            selected_language = getattr(interview, 'selected_language', None) or "English"
+            available_languages = getattr(interview, 'available_languages', None) or ["English"]
+            whisper_language = get_whisper_code(selected_language) or "en"
+            logger.info(f"[AI-WS] Interview language: {selected_language} (whisper: {whisper_language}), allowed: {available_languages}")
 
             # Step 4: Load full JD data and candidate resume data
             jd_data = await _load_jd_data(db, jd_id)
@@ -217,6 +233,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         jd_data=jd_data,
         candidate_data={},
         interview_config=interview_config,
+        interview_language=selected_language,
     )
 
     # Step 8: Create session with interview context
@@ -234,6 +251,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         session_id=session_id,
         max_questions=min(total_questions, settings.AI_MAX_QUESTIONS),
         max_duration_minutes=min(duration_minutes, settings.AI_MAX_DURATION_MINUTES),
+        is_flexible=is_flexible,
         interview_id=interview_id,
         tenant_id=tenant_id,
         db_name=db_name,
@@ -253,6 +271,13 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Initialize per-round time budgets for backend round tracking
     session.initialize_round_budgets()
 
+    # Ensure max_questions covers ALL planned round questions so no round is skipped
+    if session.round_budgets:
+        total_planned = sum(b["planned_questions"] for b in session.round_budgets)
+        if session.max_questions < total_planned:
+            print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
+            session.max_questions = total_planned
+
     # Step 9: Create message handler
     handler = MessageHandler(
         websocket=websocket,
@@ -263,6 +288,9 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         system_prompt=system_prompt,
         min_sentence_length=settings.AI_MIN_SENTENCE_LENGTH,
         min_tts_length=settings.AI_MIN_TTS_LENGTH,
+        session_language=selected_language,
+        whisper_language=whisper_language,
+        allowed_languages=available_languages,
     )
 
     try:
@@ -280,16 +308,36 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Step 11: Send agent-generated greeting (via LLM + TTS)
         await handler.send_greeting()
 
-        # Step 12: Hard cutoff background task
-        async def enforce_hard_cutoff():
-            """Hard 30-min (or configured) cutoff — ensures interview ends."""
-            await asyncio.sleep(session.max_duration_minutes * 60)
-            if not session.closing_initiated:
-                print(f"[AI-WS] Hard cutoff reached: {session.max_duration_minutes} min")
-                session.initiate_closing("hard_time_limit")
-                await handler.handle_end_interview()
+        # Step 12: Hard cutoff background task (skip for flexible mode — no time limit)
+        BUFFER_MINUTES = 5  # MOM: 5-minute buffer when allocated time expires
+        cutoff_task = None
 
-        cutoff_task = asyncio.create_task(enforce_hard_cutoff())
+        if not is_flexible:
+            async def enforce_hard_cutoff():
+                """Hard cutoff — gives a 5-min buffer per MOM spec, then ends interview."""
+                await asyncio.sleep(session.max_duration_minutes * 60)
+                if not session.closing_initiated:
+                    print(f"[AI-WS] Time limit reached: {session.max_duration_minutes} min — starting {BUFFER_MINUTES}-min buffer")
+                    # Notify frontend so the timer can show buffer countdown
+                    await handler.send_json({
+                        "type": "buffer_started",
+                        "buffer_minutes": BUFFER_MINUTES,
+                        "message": f"Time is up. {BUFFER_MINUTES}-minute buffer started.",
+                    })
+                    # Inject system message so Linda wraps up
+                    session.add_system_message(
+                        f"[SYSTEM] The allocated interview time has ended. "
+                        f"You have a {BUFFER_MINUTES}-minute buffer to finish the current question and close. "
+                        "Complete the current topic, then end the interview warmly. Do not start new topics."
+                    )
+                    # Wait the buffer
+                    await asyncio.sleep(BUFFER_MINUTES * 60)
+                    if not session.closing_initiated:
+                        print(f"[AI-WS] Buffer expired — hard ending interview")
+                        session.initiate_closing("hard_time_limit")
+                        await handler.handle_end_interview()
+
+            cutoff_task = asyncio.create_task(enforce_hard_cutoff())
 
         # Step 13: Enter receive-and-process loop
         while True:
@@ -374,15 +422,21 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         import traceback
         traceback.print_exc()
     finally:
-        cutoff_task.cancel()
-        try:
-            await cutoff_task
-        except asyncio.CancelledError:
-            pass
+        if cutoff_task:
+            cutoff_task.cancel()
+            try:
+                await cutoff_task
+            except asyncio.CancelledError:
+                pass
         # Save data on disconnect (tab close, network drop, etc.)
         try:
             await handler.save_on_disconnect()
         except Exception as save_err:
             logger.error(f"[AI-WS] Error saving on disconnect: {save_err}")
+        # Close WebSocket cleanly with 1000 so frontend doesn't auto-reconnect
+        try:
+            await websocket.close(code=1000, reason="Interview ended")
+        except Exception:
+            pass  # Already closed by client
         await manager.remove_session(session_id)
         print(f"[AI-WS] Session cleaned up: {session_id}")

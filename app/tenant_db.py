@@ -1616,6 +1616,32 @@ class TenantDatabaseManager:
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
             f"""
+            CREATE SCHEMA IF NOT EXISTS "{schema_name}"
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".users (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID,
+                email VARCHAR(255) NOT NULL,
+                password VARCHAR(255),
+                password_hash VARCHAR(255),
+                full_name VARCHAR(255) NOT NULL DEFAULT '',
+                avatar_url TEXT,
+                phone VARCHAR(50),
+                job_title VARCHAR(255),
+                department VARCHAR(255),
+                role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                permissions JSONB DEFAULT '{{}}',
+                is_active BOOLEAN DEFAULT TRUE,
+                is_verified BOOLEAN DEFAULT FALSE,
+                verification_token VARCHAR(255),
+                last_login TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT "{schema_name}_users_email_unique" UNIQUE (email)
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessments (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
                 tenant_id UUID,
