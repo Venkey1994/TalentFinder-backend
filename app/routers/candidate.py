@@ -181,6 +181,7 @@ class AssessmentInfoResponse(BaseModel):
     has_technical_round: bool  # Changed from technical_enabled
     has_coding_round: bool  # Changed from coding_enabled
     hr_percentage: int
+    hr_topics: Optional[list] = []  # Selected HR questions from Question Bank
     technical_percentage: int
     coding_percentage: int
 
@@ -1279,6 +1280,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 has_technical_round=assessment.technical_enabled,  # Renamed
                 has_coding_round=has_coding_with_compiler,  # Only True if compiler available
                 hr_percentage=assessment.hr_percentage,
+                hr_topics=assessment.hr_topics or [],
                 technical_percentage=assessment.technical_percentage,
                 coding_percentage=assessment.coding_percentage,
                 candidate_name=invitation.candidate_name,
@@ -1717,49 +1719,10 @@ async def _generate_questions_background(
             int(tenant_port) if tenant_port else None,
             isolation_type,
         ) as db:
-            # ── Insert HR Question Bank questions (only recruiter-selected ones) ──
-            # Check if assessment has selected HR questions stored in hr_topics
-            # Frontend sends selected questions as hr_selected_questions which gets stored in hr_topics
-            hr_selected = assessment.hr_topics if assessment.hr_topics else []
-
-            # If hr_topics contains selected question objects (from frontend), use them
-            # Otherwise fall back to default 10 questions
-            if hr_selected and isinstance(hr_selected, list) and len(hr_selected) > 0 and isinstance(hr_selected[0], dict) and 'text' in hr_selected[0]:
-                hr_question_bank = [{"text": q["text"], "type": q.get("type", "text")} for q in hr_selected]
-                print(f"[BACKGROUND] Using {len(hr_question_bank)} recruiter-selected HR questions")
-            else:
-                hr_question_bank = [
-                    {"text": "Tell me about yourself", "type": "text"},
-                    {"text": "Describe your industry experience relevant to this role", "type": "text"},
-                    {"text": "Why should we hire you?", "type": "text"},
-                    {"text": "What is your expected salary?", "type": "text"},
-                    {"text": "Are you willing to relocate?", "type": "yes_no"},
-                    {"text": "Are you available for onsite work?", "type": "yes_no"},
-                    {"text": "Can you work under pressure?", "type": "yes_no"},
-                    {"text": "Are you comfortable working in a team?", "type": "yes_no"},
-                    {"text": "Are you open to learning new technologies?", "type": "yes_no"},
-                    {"text": "Can you join immediately or within notice period?", "type": "yes_no"},
-                ]
-                print(f"[BACKGROUND] Using default {len(hr_question_bank)} HR questions (no selection stored)")
+            # HR questions are handled separately in Step 4 (HR Questions page)
+            # Only Technical + Coding questions are stored for the timed assessment
 
             total_questions = 0
-            for idx, hr_q in enumerate(hr_question_bank):
-                hr_quiz = AssessmentQuizAns(
-                    id=uuid_module.uuid4(),
-                    assessment_id=uuid_module.UUID(assessment_id),
-                    attempt_id=uuid_module.UUID(attempt_id),
-                    round_type="hr",
-                    round_order=0,  # HR comes first (before technical/coding)
-                    question_order=idx + 1,
-                    question_type="behavioral",
-                    difficulty="easy",
-                    points=0,  # HR is informational, not scored
-                    question_text=hr_q["text"],
-                )
-                db.add(hr_quiz)
-                total_questions += 1
-
-            print(f"[BACKGROUND] Added {len(hr_question_bank)} HR Question Bank questions")
 
             # Store AI-generated questions (Technical + Coding) in database
             for round_data in generated_data.get("rounds", []):

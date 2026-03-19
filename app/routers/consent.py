@@ -14,11 +14,12 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.dependencies import get_tenant_db
 from app.dependencies import get_current_user, get_client_ip, CurrentUser
 from app.services.consent import ConsentService, ConsentError, ConsentNotGivenError
 
 
-router = APIRouter(prefix="/consent", tags=["Candidate Consent"])
+router = APIRouter(tags=["Candidate Consent"])
 
 
 # =============================================================================
@@ -61,7 +62,7 @@ async def log_consent(
     request_body: ConsentRequest,
     request: Request,
     tenant_id: str = Query(..., description="Tenant ID"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Candidate Consent Logging: Log a consent action (accept or decline).
@@ -133,7 +134,7 @@ async def log_consent(
 async def check_consent(
     request_body: ConsentCheckRequest,
     tenant_id: str = Query(..., description="Tenant ID"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Check if candidate has given consent for a feature.
@@ -163,7 +164,7 @@ async def verify_consent_for_invitation(
     invitation_id: str,
     feature_name: str = Query(..., description="ASSESSMENT or AI_INTERVIEW"),
     tenant_id: str = Query(..., description="Tenant ID"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Verify consent for a specific invitation.
@@ -223,7 +224,7 @@ async def get_consent_logs(
     end_date: Optional[str] = Query(None, description="Filter to date (YYYY-MM-DD)"),
     limit: int = Query(50, ge=1, le=100, description="Max records"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -242,8 +243,8 @@ async def get_consent_logs(
     if not tenant_id:
         raise HTTPException(status_code=400, detail="Tenant ID required")
 
-    # Role check
-    if current_user.role not in ["Tenant Admin", "Billing Manager"]:
+    # Role check - allow tenant admins and billing managers
+    if not current_user.is_tenant_admin and current_user.role not in ["Tenant Admin", "Billing Manager", "tenant_admin", "admin"]:
         raise HTTPException(
             status_code=403,
             detail="Only Tenant Admin or Billing Manager can access consent logs"
@@ -316,7 +317,7 @@ async def get_consent_audit_trail(
     end_date: Optional[str] = Query(None, description="Filter to date"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -372,7 +373,7 @@ async def get_consent_audit_trail(
 async def get_consent_log_detail(
     consent_log_id: str,
     request: Request,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
