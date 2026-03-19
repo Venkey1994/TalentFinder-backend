@@ -65,7 +65,7 @@ async def log_signup_audit(
             ip_address=ip_address,
             user_agent=user_agent,
             auto_commit=True,
-            actor_role="system",
+            actor_role="tenant_admin",
         )
     except Exception as audit_err:
         logger.error(f"[SIGNUP-AUDIT] Failed to log audit: {audit_err}")
@@ -881,7 +881,7 @@ async def complete_registration(
                                                     "cp_billing_account_id": cp_billing_account_id,
                                                 },
                                                 auto_commit=True,
-                                                actor_role="system",
+                                                actor_role="tenant_admin",
                                             )
                                             logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
 
@@ -968,7 +968,7 @@ async def complete_registration(
                                     "source": "complete_registration",
                                 },
                                 auto_commit=True,
-                                actor_role="system",
+                                actor_role="tenant_admin",
                             )
                             logger.info(f"[SIGNUP] Logged tenant_signup audit for trial")
                         except Exception as audit_err:

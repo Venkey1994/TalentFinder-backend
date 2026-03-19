@@ -2641,7 +2641,17 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 
 -- Security Settings (Frontend-expected codes)
 ('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
-('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE)
+('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE),
+
+-- Teams (CRUD)
+('teams:view', 'View Teams', 'View teams the user is a member of', 'teams', 'view', TRUE),
+('teams:create', 'Create Teams', 'Create new teams', 'teams', 'create', TRUE),
+('teams:read', 'Read Teams', 'List and view all teams', 'teams', 'read', TRUE),
+('teams:update', 'Update Teams', 'Edit team details and member assignments', 'teams', 'update', TRUE),
+('teams:delete', 'Delete Teams', 'Delete teams', 'teams', 'delete', TRUE),
+
+-- Team Usage
+('team_usage:read', 'View Team Usage', 'View team usage statistics and reports', 'team_usage', 'read', TRUE)
 
 ON CONFLICT (code) DO NOTHING
 """
