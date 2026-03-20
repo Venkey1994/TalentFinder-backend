@@ -344,13 +344,13 @@ async def log_blocked_access_audit(
                 VALUES (:id, :tenant_id, :user_id, :action, :category, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
             """),
             {
-                "id": uuid_module.uuid4(),
-                "tenant_id": tenant_id,
-                "user_id": user_id,
+                "id": str(uuid_module.uuid4()),
+                "tenant_id": str(tenant_id) if tenant_id else None,
+                "user_id": str(user_id) if user_id else None,
                 "action": audit_action,
                 "category": "security",
                 "entity_type": "tenant",
-                "entity_id": tenant_id,
+                "entity_id": str(tenant_id) if tenant_id else None,
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
