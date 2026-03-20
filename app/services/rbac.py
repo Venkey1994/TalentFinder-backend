@@ -171,7 +171,14 @@ class RBACService:
             is_default=False,
         )
         db.add(role)
-        await db.flush()
+        try:
+            await db.flush()
+        except Exception as flush_err:
+            await db.rollback()
+            err_str = str(flush_err).lower()
+            if "unique" in err_str or "duplicate" in err_str:
+                raise ValueError(f"Role with code '{role_data.code}' already exists")
+            raise
 
         # Assign permissions
         if role_data.permission_ids:
@@ -197,7 +204,16 @@ class RBACService:
             "updated_at": role.updated_at,
         }
 
-        await db.commit()
+        try:
+            await db.commit()
+        except Exception as commit_err:
+            await db.rollback()
+            err_str = str(commit_err).lower()
+            if "unique" in err_str or "duplicate" in err_str:
+                raise ValueError(f"Role with code '{role_data.code}' already exists")
+            if "foreign key" in err_str or "violates" in err_str:
+                raise ValueError("One or more selected permissions are invalid")
+            raise
 
         # Create audit log using existing audit system
         if tenant_id:
@@ -861,12 +877,21 @@ class RBACService:
             "usage:manage": "can_manage_usage",
 
             # AI Features - Action-specific columns
+            "scoring:read": "can_view_scoring",
             "scoring:score": "can_run_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
+            "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
 
             # Teams
             "teams:view": "can_view_teams",
+            "teams:read": "can_view_teams",
+            "teams:create": "can_create_teams",
+            "teams:update": "can_update_teams",
+            "teams:delete": "can_delete_teams",
+
+            # Team Usage
+            "team_usage:read": "can_view_team_usage",
 
             # Note: support:read is a mandatory baseline permission but doesn't need
             # a boolean column - Support is accessible to all users by default

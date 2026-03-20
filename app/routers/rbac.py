@@ -136,6 +136,7 @@ async def create_role(
     session_start = tz_now()
 
     try:
+        print(f"[ROLE-DEBUG] Starting create_role for code={role_data.code!r}")
         role_dict = await RBACService.create_role(
             db,
             role_data,
@@ -147,24 +148,34 @@ async def create_role(
             actor_role=current_user.role,
             session_start_time=session_start,
         )
+        print(f"[ROLE-DEBUG] create_role returned role_dict id={role_dict.get('id')}")
 
-        return RoleResponse(
-            id=role_dict["id"],
-            tenant_id=None,
-            code=role_dict["code"],
-            name=role_dict["name"],
-            description=role_dict["description"],
-            is_system=role_dict["is_system"],
-            is_default=role_dict["is_default"],
-            priority=role_dict["priority"],
-            parent_role_id=role_dict["parent_role_id"],
-            created_by=current_user.id,  # Custom role created by this owner
-            permissions=[],
-            user_count=0,
-            created_at=role_dict["created_at"],
-            updated_at=role_dict["updated_at"],
-        )
+        try:
+            response = RoleResponse(
+                id=role_dict["id"],
+                tenant_id=None,
+                code=role_dict["code"],
+                name=role_dict["name"],
+                description=role_dict["description"],
+                is_system=role_dict["is_system"],
+                is_default=role_dict["is_default"],
+                priority=role_dict["priority"],
+                parent_role_id=role_dict["parent_role_id"],
+                created_by=current_user.id,
+                permissions=[],
+                user_count=0,
+                created_at=role_dict["created_at"],
+                updated_at=role_dict["updated_at"],
+            )
+        except Exception as resp_err:
+            import traceback
+            print(f"[CREATE ROLE RESPONSE ERROR] role_dict={role_dict}, err={type(resp_err).__name__}: {resp_err}")
+            traceback.print_exc()
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to serialize role response")
+        print(f"[ROLE-DEBUG] Returning 201 for code={role_data.code!r}")
+        return response
     except ValueError as e:
+        print(f"[ROLE-DEBUG ValueError] type={type(e).__name__}, msg={str(e)[:200]}")
         # TENANT classification: business rule violation (duplicate role code)
         try:
             from app.services.audit import log_audit
@@ -203,6 +214,9 @@ async def create_role(
     except HTTPException:
         raise
     except Exception as e:
+        import traceback
+        print(f"[CREATE ROLE ERROR] {type(e).__name__}: {e}")
+        traceback.print_exc()
         # AL03: Log system failure audit
         try:
             from app.services.audit import log_audit

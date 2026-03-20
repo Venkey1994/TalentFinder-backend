@@ -9,7 +9,7 @@ from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
-from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message
+from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message, build_skill_coverage_injection
 from app.services.ai_usage_helpers import (
     track_interview_asr, track_interview_tts, track_interview_llm,
 )
@@ -56,6 +56,9 @@ class MessageHandler:
         self.session_language = session_language
         self.whisper_language = whisper_language
         self.allowed_languages = allowed_languages or ["English"]
+
+        # Called right after audio_end is sent — used by WS router to start question timer
+        self.on_speaking_done = None
 
         # Pipeline queues
         self.audio_queue: asyncio.Queue = asyncio.Queue()
@@ -142,8 +145,9 @@ class MessageHandler:
             return True  # No alphabetic chars (just numbers/symbols)
 
         if foreign_chars == 0:
-            # All ASCII — allowed if any Latin-script language is configured
-            return has_latin_language
+            # All ASCII (Latin, technical terms, code snippets) — always allowed.
+            # Non-Latin languages like Tamil legitimately use ASCII for technical code-mix.
+            return True
 
         # Has non-Latin chars: at least 60% should match allowed scripts
         # (some noise is OK from ASR artifacts or mixed punctuation)
@@ -193,6 +197,101 @@ class MessageHandler:
 
         except Exception as e:
             logger.warning(f"[DB] Failed to save transcript: {e}")
+
+    async def _run_background_evaluator(
+        self,
+        question: str,
+        answer: str,
+        question_number: int,
+    ) -> None:
+        """Fire-and-forget per-turn evaluator for timed mode skill coverage.
+
+        Calls evaluate_turn(), updates skill_coverage_map, injects skill
+        coverage context into conversation, and sends WS update to frontend.
+        """
+        if not question.strip() or not answer.strip() or answer.strip() == "[skip]":
+            return
+        try:
+            result = await self.llm.evaluate_turn(
+                question=question,
+                response=answer,
+                position=self.session.position,
+                experience_level=self.session.experience_level,
+            )
+            if not result:
+                return
+
+            result["question_number"] = question_number
+            self.session.add_evaluator_result(result)
+
+            # Update skill coverage from evaluator topic + score
+            # score 4-5 = thorough ("covered"), score 3 = adequate ("medium"), <3 = not good enough
+            topic = result.get("topic", "")
+            score = result.get("score", 0)
+            if topic and score >= 2:
+                if score >= 4:
+                    level = "covered"
+                elif score >= 3:
+                    level = "medium"
+                else:
+                    level = "low"
+                self.session.mark_skill_covered(topic, level=level)
+
+            # Send coverage update to frontend
+            coverage = self.session.get_skill_coverage_for_ws()
+            if coverage:
+                await self.send_json({"type": "skill_coverage_update", **coverage})
+
+            # Inject skill coverage context into Linda's conversation for skill rounds
+            uncovered = self.session.get_uncovered_skills_for_current_round()
+            if uncovered and self.session.current_round_index >= 0 and self.session.round_budgets:
+                current = self.session.round_budgets[self.session.current_round_index]
+                round_type = current.get("type", "")
+                if round_type in ("must_have_skills", "nice_to_have_skills"):
+                    covered = self.session.get_covered_skills_for_current_round()
+                    q_remaining = max(0, current.get("planned_questions", 0) - self.session.round_question_count)
+                    all_round_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+                    nice_to_have = [s for s in all_round_skills if self.session.skill_priority_map.get(s) == "nice_to_have"]
+                    coverage_msg = build_skill_coverage_injection(
+                        round_name=current.get("display_name", round_type),
+                        covered_skills=covered,
+                        uncovered_skills=uncovered,
+                        questions_remaining=q_remaining,
+                        nice_to_have_skills=nice_to_have,
+                        medium_covered_skills=coverage.get("medium_covered", []),
+                    )
+                    self.session.add_system_message(coverage_msg)
+                    print(f"[Coverage] Injected: {len(covered)} covered, {len(uncovered)} uncovered")
+
+        except Exception as e:
+            logger.warning(f"[Eval] Background evaluator error: {e}")
+
+    async def _run_background_sentiment(
+        self,
+        question: str,
+        answer: str,
+        question_number: int,
+    ) -> None:
+        """Fire-and-forget per-turn sentiment analyzer (AIU47).
+
+        Calls analyze_sentiment(), stores result in session sentiment_results.
+        Runs concurrently with _run_background_evaluator — does not block pipeline.
+        """
+        if not question.strip() or not answer.strip() or answer.strip() == "[skip]":
+            return
+        try:
+            previous = self.session.get_latest_sentiment()
+            result = await self.llm.analyze_sentiment(
+                question=question,
+                response=answer,
+                turn_number=question_number,
+                previous_sentiment=previous,
+            )
+            if result:
+                self.session.add_sentiment_result(result)
+                print(f"[Sentiment] Q{question_number}: emotion={result.get('dominant_emotion','?')} confidence={result.get('confidence','?')}")
+        except Exception as e:
+            logger.warning(f"[Sentiment] Background sentiment error: {e}")
 
     # ─────────────────────────────────────────────────────────────
     # WEBSOCKET HELPERS
@@ -265,6 +364,10 @@ class MessageHandler:
         await self.send_json({"type": "audio_end"})
         self.session.is_ai_speaking = False
         await self.send_json({"type": "speaking_ended"})
+
+        # Notify WS router that Linda finished speaking — starts question timer
+        if self.on_speaking_done and not self.session.closing_initiated:
+            asyncio.create_task(self.on_speaking_done())
 
     # ─────────────────────────────────────────────────────────────
     # GREETING
@@ -482,6 +585,8 @@ class MessageHandler:
     async def _process_llm(self) -> None:
         """Wait for transcript → stream LLM → collect FULL response → put in llm_queue."""
         final_transcript = ""
+        # Save Linda's last question BEFORE this response updates it
+        _prev_question_for_eval = self.session.current_question
 
         while True:
             if self.session.is_cancelled():
@@ -499,9 +604,14 @@ class MessageHandler:
                 break
 
         if not final_transcript.strip():
-            print("[LLM] No transcript, skipping")
+            print("[LLM] No transcript — prompting candidate to repeat")
+            retry_msg = "Sorry, I couldn't hear you clearly. Could you please repeat your answer?"
+            await self.llm_queue.put(retry_msg)
             await self.llm_queue.put(None)
             return
+
+        # Capture raw ASR output before correction (AIU71: stored alongside enhanced)
+        raw_transcript = final_transcript
 
         # Enhance transcript — context-aware LLM ASR correction.
         # Passes full conversation context so the enhancer understands WHAT
@@ -579,7 +689,7 @@ class MessageHandler:
 
         if _is_skip and _t_lower != "[skip]":
             # Record the candidate's message for transcript but inject skip signal
-            self.session.add_user_message(final_transcript)
+            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
             self.session.add_system_message(
                 "[SYSTEM] Candidate indicated they don't know or cannot answer. "
                 "Acknowledge briefly and move to the next question immediately. "
@@ -588,7 +698,20 @@ class MessageHandler:
             print(f"[LLM] Skip intent detected (consecutive: {self.session.consecutive_skips}): '{final_transcript[:60]}'")
         elif _t_lower != "[skip]":
             # Add user message to history
-            self.session.add_user_message(final_transcript)
+            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+
+        # Timed mode: fire background evaluator and sentiment analyzer
+        if self.session.timed_mode and not _is_skip and _prev_question_for_eval.strip():
+            asyncio.create_task(self._run_background_evaluator(
+                question=_prev_question_for_eval,
+                answer=final_transcript,
+                question_number=self.session.question_count + 1,
+            ))
+            asyncio.create_task(self._run_background_sentiment(
+                question=_prev_question_for_eval,
+                answer=final_transcript,
+                question_number=self.session.question_count + 1,
+            ))
 
         # Check round start (first user response triggers HR round)
         round_start_msg = self.session.on_user_message_received()
@@ -898,6 +1021,16 @@ class MessageHandler:
                     for rb in session.round_budgets
                 ]
 
+            # Compute proctoring risk level (AIU82)
+            _high_sev = session.high_severity_count
+            _total_viol = len(session.proctoring_alerts)
+            if _high_sev >= 6 or _total_viol >= 10:
+                _risk_level = "High"
+            elif _high_sev >= 3 or _total_viol >= 5:
+                _risk_level = "Medium"
+            else:
+                _risk_level = "Low"
+
             ai_evaluation = {
                 "evaluations": evaluations,
                 "round_scores": round_scores if round_scores else None,
@@ -908,6 +1041,14 @@ class MessageHandler:
                 "total_questions": session.question_count,
                 "duration_minutes": round(session.get_elapsed_minutes(), 1),
                 "closing_reason": session.closing_reason,
+                "skill_coverage_map": session.skill_coverage_map or None,
+                "skill_priority_map": session.skill_priority_map or None,
+                "proctoring_summary": {
+                    "risk_level": _risk_level,
+                    "high_severity_count": _high_sev,
+                    "total_violations": _total_viol,
+                    "auto_terminated": session.closing_reason == "proctor_auto_terminate",
+                },
             }
 
             from app.tenant_db import TenantDatabaseManager
@@ -1039,6 +1180,47 @@ class MessageHandler:
                 avg_raw = sum(overall_scores) / len(overall_scores)
                 avg_score = round((avg_raw / 5.0) * 100, 1)
 
+            # Build round_scores from accumulated evaluator_results (AIU38)
+            partial_round_scores = []
+            enabled_rounds = session.get_enabled_rounds() if session.has_rounds() else []
+            if enabled_rounds and evaluations:
+                total_evals = len(evaluations)
+                eval_idx = 0
+                for round_cfg in enabled_rounds:
+                    pct = round_cfg.get("percentage", 0)
+                    round_eval_count = max(1, round(total_evals * pct / 100))
+                    round_evals = evaluations[eval_idx:eval_idx + round_eval_count]
+                    eval_idx += round_eval_count
+                    round_scores_list = [
+                        e["evaluation"].get("overall", 0) for e in round_evals
+                        if isinstance(e.get("evaluation", {}).get("overall"), (int, float))
+                    ]
+                    round_avg = (sum(round_scores_list) / len(round_scores_list)) if round_scores_list else 0
+                    partial_round_scores.append({
+                        "type": round_cfg.get("type", "unknown"),
+                        "percentage": pct,
+                        "score": round(round_avg, 2),
+                        "questions_asked": len(round_evals),
+                        "evaluations": round_evals,
+                    })
+
+            # Build round_tracking from round_budgets (AIU38)
+            partial_round_tracking = None
+            if session.round_budgets:
+                partial_round_tracking = [
+                    {
+                        "type": rb["type"],
+                        "display_name": rb["display_name"],
+                        "budget_minutes": rb["budget_minutes"],
+                        "effective_budget_minutes": round(rb["effective_budget_minutes"], 1),
+                        "actual_duration_minutes": round(rb["actual_duration_minutes"], 1),
+                        "planned_questions": rb["planned_questions"],
+                        "actual_questions_asked": rb["actual_questions_asked"],
+                        "completed": rb["completed"],
+                    }
+                    for rb in session.round_budgets
+                ]
+
             ai_evaluation = {
                 "evaluations": evaluations,
                 "partial": True,
@@ -1047,6 +1229,9 @@ class MessageHandler:
                 "sentiment_timeline": session.get_sentiment_timeline() or None,
                 "total_questions": session.question_count,
                 "duration_minutes": round(session.get_elapsed_minutes(), 1),
+                "skill_coverage_map": session.skill_coverage_map or None,
+                "round_scores": partial_round_scores if partial_round_scores else None,
+                "round_tracking": partial_round_tracking,
             }
 
             async with TenantDatabaseManager.get_tenant_session_with_schema(

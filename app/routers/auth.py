@@ -1021,13 +1021,14 @@ async def get_current_user_info(
     suspension_notes = None
     suspended_at = None
     tenant_subdomain = None
+    tenant_admin_email = None
 
     try:
         # Use a fresh session to avoid sharing connection state with get_current_user's session
         async with AsyncSessionLocal() as fresh_db:
             result = await fresh_db.execute(
                 text("""
-                    SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
+                    SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name, admin_email
                     FROM tenants WHERE id = :tenant_id
                 """),
                 {"tenant_id": current_user.tenant_id}
@@ -1042,6 +1043,7 @@ async def get_current_user_info(
             suspended_at = row[4]
             tenant_subdomain = row[5]
             tenant_name = row[6]
+            tenant_admin_email = row[7]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1235,6 +1237,10 @@ async def get_current_user_info(
             can_manage_security_settings=getattr(current_user, 'can_manage_security_settings', False),
             # Teams
             can_view_teams=getattr(current_user, 'can_view_teams', False),
+            can_create_teams=getattr(current_user, 'can_create_teams', False),
+            can_update_teams=getattr(current_user, 'can_update_teams', False),
+            can_delete_teams=getattr(current_user, 'can_delete_teams', False),
+            can_view_team_usage=getattr(current_user, 'can_view_team_usage', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
         created_at=tz_now(),  # Placeholder
@@ -1249,6 +1255,7 @@ async def get_current_user_info(
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
         tenant_subdomain=tenant_subdomain,
+        tenant_admin_email=tenant_admin_email,
         must_reset_password=user_must_reset_password,
     )
 

@@ -180,6 +180,13 @@ class CurrentUser:
     can_manage_api_management: bool = False
     can_manage_branding: bool = False
     can_manage_security_settings: bool = False
+    # Granular permissions - Teams
+    can_view_teams: bool = False
+    can_create_teams: bool = False
+    can_update_teams: bool = False
+    can_delete_teams: bool = False
+    # Granular permissions - Team Usage
+    can_view_team_usage: bool = False
     # User display ID (human-readable, e.g. US-01)
     user_display_id: Optional[str] = None
     # Tenant database info
@@ -337,13 +344,13 @@ async def log_blocked_access_audit(
                 VALUES (:id, :tenant_id, :user_id, :action, :category, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
             """),
             {
-                "id": uuid_module.uuid4(),
-                "tenant_id": tenant_id,
-                "user_id": user_id,
+                "id": str(uuid_module.uuid4()),
+                "tenant_id": str(tenant_id) if tenant_id else None,
+                "user_id": str(user_id) if user_id else None,
                 "action": audit_action,
                 "category": "security",
                 "entity_type": "tenant",
-                "entity_id": tenant_id,
+                "entity_id": str(tenant_id) if tenant_id else None,
                 "details": json.dumps(details),
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -831,6 +838,12 @@ async def get_current_user(
             can_manage_api_management=True,
             can_manage_branding=True,
             can_manage_security_settings=True,
+            # Granular permissions - Teams
+            can_view_teams=True,
+            can_create_teams=True,
+            can_update_teams=True,
+            can_delete_teams=True,
+            can_view_team_usage=True,
             user_display_id=None,
             database_name=db_name,
             database_host=db_host,
@@ -1044,6 +1057,12 @@ async def get_current_user(
             can_manage_api_management=get_permission('can_manage_api_management'),
             can_manage_branding=get_permission('can_manage_branding'),
             can_manage_security_settings=get_permission('can_manage_security_settings'),
+            # Granular permissions - Teams
+            can_view_teams=get_permission('can_view_teams'),
+            can_create_teams=get_permission('can_create_teams'),
+            can_update_teams=get_permission('can_update_teams'),
+            can_delete_teams=get_permission('can_delete_teams'),
+            can_view_team_usage=get_permission('can_view_team_usage'),
             user_display_id=getattr(tenant_user, 'user_display_id', None),
             database_name=db_name,
             database_host=db_host,

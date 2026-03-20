@@ -119,6 +119,15 @@ class TenantUser(TenantBase):
     can_view_usage_granular = Column(Boolean, default=False)
     can_manage_usage = Column(Boolean, default=False)
 
+    # Granular permissions - Teams
+    can_view_teams = Column(Boolean, default=False)
+    can_create_teams = Column(Boolean, default=False)
+    can_update_teams = Column(Boolean, default=False)
+    can_delete_teams = Column(Boolean, default=False)
+
+    # Granular permissions - Team Usage
+    can_view_team_usage = Column(Boolean, default=False)
+
     # RBAC06: Feature flags permissions
     can_view_scoring = Column(Boolean, default=False)  # View resume scoring page/results
     can_run_scoring = Column(Boolean, default=False)   # Run scoring operations

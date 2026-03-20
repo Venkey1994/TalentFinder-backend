@@ -227,8 +227,18 @@ class PermissionCodes:
     ROLES_UPDATE = "roles:update"
     ROLES_DELETE = "roles:delete"
 
-    # Teams
+    # Teams (CRUD)
+    TEAMS_CREATE = "teams:create"
+    TEAMS_READ = "teams:read"
+    TEAMS_UPDATE = "teams:update"
+    TEAMS_DELETE = "teams:delete"
     TEAMS_VIEW = "teams:view"
+
+    # Team Usage
+    TEAM_USAGE_READ = "team_usage:read"
+
+    # Analytics
+    ANALYTICS_EXPORT = "analytics:export"
 
 
 # Module definitions for frontend grouping
@@ -258,4 +268,5 @@ PERMISSION_MODULES = {
     "users": "Users",
     "roles": "Roles",
     "teams": "Teams",
+    "team_usage": "Team Usage",
 }
