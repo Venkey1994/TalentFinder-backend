@@ -162,6 +162,10 @@ class PermissionsResponse(BaseModel):
 
     # Teams
     can_view_teams: Optional[bool] = False
+    can_create_teams: Optional[bool] = False
+    can_update_teams: Optional[bool] = False
+    can_delete_teams: Optional[bool] = False
+    can_view_team_usage: Optional[bool] = False
     can_download_assessment_pdf: Optional[bool] = False
 
 
@@ -195,6 +199,7 @@ class UserResponse(BaseModel):
     suspension_notes: Optional[str] = None
     suspended_at: Optional[datetime] = None
     tenant_subdomain: Optional[str] = None
+    tenant_admin_email: Optional[str] = None  # Tenant admin email — shown to non-admin users when subscription expires
     must_reset_password: bool = False  # True for invited users who haven't set a password yet
 
     class Config:
