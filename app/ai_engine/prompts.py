@@ -1257,3 +1257,90 @@ def build_interviewer_system_prompt(
         "special_instructions": special_instructions or "",
     }
     return build_agent_prompt(jd_data, candidate_data, interview_config)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TIMED MODE MESSAGES — per-question 2-min timer & real-time skill coverage
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_skill_coverage_injection(
+    round_name: str,
+    covered_skills: List[str],
+    uncovered_skills: List[str],
+    questions_remaining: int = 0,
+    nice_to_have_skills: List[str] = None,
+    medium_covered_skills: List[str] = None,
+) -> str:
+    """Real-time skill coverage injection — tells Linda which skills to prioritize next.
+
+    Injected into conversation after each evaluator result in timed mode.
+    Labels must-have skills as critical and nice-to-have as skippable.
+    Medium-covered skills (score 3) are treated as done — Linda should move on.
+    """
+    nice_to_have_skills = nice_to_have_skills or []
+    medium_covered_skills = medium_covered_skills or []
+    parts = [f"[SYSTEM] TIMED MODE — SKILL COVERAGE: {round_name}:"]
+
+    if uncovered_skills:
+        # Split uncovered into must_have vs nice_to_have
+        must_uncovered = [s for s in uncovered_skills if s not in nice_to_have_skills]
+        nice_uncovered = [s for s in uncovered_skills if s in nice_to_have_skills]
+        if must_uncovered:
+            parts.append(f"MUST COVER (critical): {', '.join(must_uncovered)}.")
+        if nice_uncovered:
+            parts.append(f"Nice-to-have (skip if time limited): {', '.join(nice_uncovered)}.")
+
+    all_done = list(covered_skills) + medium_covered_skills
+    if all_done:
+        parts.append(f"Already assessed (do NOT revisit): {', '.join(all_done)}.")
+
+    if medium_covered_skills:
+        parts.append(f"Partially covered (acceptable — move on): {', '.join(medium_covered_skills)}.")
+
+    if questions_remaining > 0:
+        parts.append(f"~{questions_remaining} question slot(s) remaining.")
+
+    if uncovered_skills:
+        next_skill = uncovered_skills[0]
+        priority = "nice_to_have" if next_skill in nice_to_have_skills else "must_have"
+        if priority == "must_have":
+            parts.append(f"Your NEXT question must target: {next_skill}.")
+        else:
+            parts.append(f"Your next question should target: {next_skill} (skippable if time is short).")
+
+    return " ".join(parts)
+
+
+def build_question_auto_skip_message(next_skill: str = "", is_medium_priority: bool = False) -> str:
+    """Injected when candidate's 2-min timer expires — auto-skip signal.
+
+    For medium-priority (nice-to-have) skills, Linda is permitted to skip
+    to the next skill or move to the next cluster entirely.
+    """
+    if is_medium_priority:
+        msg = (
+            "[SYSTEM] TIMED MODE: The 2-minute answer window has expired. "
+            "This was a NICE-TO-HAVE skill — you may skip it entirely and move to "
+            "the next uncovered skill, OR transition to the next cluster/round if "
+            "all remaining skills in this round are nice-to-have."
+        )
+    else:
+        msg = (
+            "[SYSTEM] TIMED MODE: The 2-minute answer window has expired. "
+            "Acknowledge briefly and move immediately to the next question. "
+            "Do not dwell on the unanswered topic."
+        )
+    if next_skill:
+        msg += f" Your next question must target: {next_skill}."
+    return msg
+
+
+def build_round_buffer_message(round_name: str, buffer_minutes: int = 5) -> str:
+    """Injected when a round ends with leftover time (< 2 min) — triggers buffer."""
+    return (
+        f"[SYSTEM] ROUND BUFFER: {round_name} planned questions are complete. "
+        f"You have ~{buffer_minutes} minutes of buffer time. "
+        f"Use it to: probe deeper on skills where the candidate gave shallow answers, "
+        f"or cover any remaining uncovered custom skills. "
+        f"Do not start entirely new topic areas. Wrap up naturally."
+    )

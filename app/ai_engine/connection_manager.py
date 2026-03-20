@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any
 from collections import deque
@@ -119,6 +120,25 @@ class InterviewSession:
     proctoring_alerts: List[Dict] = field(default_factory=list)
     high_severity_count: int = 0
     MAX_HIGH_SEVERITY_VIOLATIONS: int = 5
+
+    # ── Timed mode — 2 min per question ──
+    timed_mode: bool = False  # True for fixed-duration (non-flexible) interviews
+    question_duration_seconds: int = 120  # 2 min per question
+
+    # Wall-clock monotonic timestamp when current question timer started.
+    # None = timer is not running.
+    question_start_time: Optional[float] = None
+
+    # ── Skill coverage — tracks per-skill coverage across all rounds ──
+    # Maps: skill_name → "not_started" | "medium" | "covered"
+    # "medium" = score 3 (average answer — good enough to move on)
+    # "covered" = score 4-5 (strong/thorough answer)
+    # Populated from round budgets; updated by background evaluator.
+    skill_coverage_map: Dict[str, str] = field(default_factory=dict)
+
+    # Maps: skill_name → "must_have" | "nice_to_have"
+    # Derived from which round type the skill belongs to.
+    skill_priority_map: Dict[str, str] = field(default_factory=dict)
 
     # Silence tracking
     last_audio_end_time: Optional[float] = None
@@ -257,10 +277,17 @@ class InterviewSession:
             duration = r.get("duration_minutes", 0)
             pct = r.get("percentage", 0)
             # Flexible mode (duration=0): derive from percentage weight
-            if duration > 0:
+            # Timed mode: 2 min per question — derive count from exact time budget
+            if self.timed_mode and duration > 0:
+                q_duration_min = self.question_duration_seconds / 60.0
+                planned_questions = max(1, int(duration / q_duration_min))
+                leftover_seconds = int((duration * 60) % self.question_duration_seconds)
+            elif duration > 0:
                 planned_questions = max(2, int(duration / 1.5))
+                leftover_seconds = 0
             else:
                 planned_questions = max(2, round(pct / 10))
+                leftover_seconds = 0
             display_name = ROUND_DISPLAY_NAMES.get(
                 raw_type, raw_type.replace("_", " ").title()
             )
@@ -292,6 +319,7 @@ class InterviewSession:
                 "budget_minutes": duration,
                 "effective_budget_minutes": float(duration),
                 "planned_questions": planned_questions,
+                "leftover_seconds": leftover_seconds,
                 "percentage": r.get("percentage", 0),
                 "jd_skills": jd_skills,
                 "custom_skills": custom_skills,
@@ -307,6 +335,19 @@ class InterviewSession:
                 if topic not in self.topic_coverage:
                     self.topic_coverage[topic] = "not_started"
                     self._topic_mention_count[topic] = 0
+
+        # Initialize skill coverage for all skills across all rounds
+        for budget in self.round_budgets:
+            round_type = budget.get("type", "")
+            priority = "nice_to_have" if round_type == "nice_to_have_skills" else "must_have"
+            for skill in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
+                if skill not in self.skill_coverage_map:
+                    self.skill_coverage_map[skill] = "not_started"
+                self.skill_priority_map[skill] = priority
+        if self.skill_coverage_map:
+            must = sum(1 for p in self.skill_priority_map.values() if p == "must_have")
+            nice = sum(1 for p in self.skill_priority_map.values() if p == "nice_to_have")
+            print(f"[Rounds] Tracking {len(self.skill_coverage_map)} skills ({must} must-have, {nice} nice-to-have)")
 
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
@@ -610,6 +651,120 @@ class InterviewSession:
         """Clear silence flags for next question."""
         self.last_audio_end_time = None
         self.silence_nudge_sent = False
+
+    # ── Question timer methods (Timed Mode) ──
+
+    def start_question_timer(self) -> None:
+        """Start the 2-min per-question timer (called after Linda finishes speaking)."""
+        self.question_start_time = time.monotonic()
+
+    def stop_question_timer(self) -> None:
+        """Cancel the timer when candidate submits answer."""
+        self.question_start_time = None
+
+    def get_question_remaining_seconds(self) -> int:
+        """Remaining seconds for current question timer."""
+        if not self.timed_mode or self.question_start_time is None:
+            return self.question_duration_seconds
+        elapsed = time.monotonic() - self.question_start_time
+        return max(0, int(self.question_duration_seconds - elapsed))
+
+    def is_question_time_expired(self) -> bool:
+        """True when candidate's 2-min answer window has elapsed."""
+        if not self.timed_mode or self.question_start_time is None:
+            return False
+        return (time.monotonic() - self.question_start_time) >= self.question_duration_seconds
+
+    # ── Skill coverage methods (Timed Mode) ──
+
+    def mark_skill_covered(self, topic: str, level: str = "covered") -> None:
+        """Mark a skill as covered using fuzzy match on evaluator topic string.
+
+        level = 'medium' (score 3 — acceptable) or 'covered' (score 4-5 — thorough).
+        Coverage only upgrades: not_started → medium → covered. Never downgrades.
+        """
+        if not topic or not self.skill_coverage_map:
+            return
+        topic_lower = topic.lower()
+        for skill in self.skill_coverage_map:
+            if skill.lower() in topic_lower or topic_lower in skill.lower():
+                current = self.skill_coverage_map[skill]
+                if level == "covered" and current != "covered":
+                    self.skill_coverage_map[skill] = "covered"
+                    print(f"[Coverage] Marked covered: {skill} (from topic: {topic})")
+                elif level == "medium" and current == "not_started":
+                    self.skill_coverage_map[skill] = "medium"
+                    print(f"[Coverage] Marked medium: {skill} (from topic: {topic})")
+
+    def get_uncovered_skills_for_current_round(self) -> List[str]:
+        """Skills not yet covered in the current round."""
+        if self.current_round_index < 0 or not self.round_budgets:
+            return []
+        if self.current_round_index >= len(self.round_budgets):
+            return []
+        current = self.round_budgets[self.current_round_index]
+        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
+
+    def get_covered_skills_for_current_round(self) -> List[str]:
+        """Skills already covered in the current round."""
+        if self.current_round_index < 0 or not self.round_budgets:
+            return []
+        if self.current_round_index >= len(self.round_budgets):
+            return []
+        current = self.round_budgets[self.current_round_index]
+        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")]
+
+    def get_skill_coverage_for_ws(self) -> dict:
+        """Get skill coverage formatted for WebSocket message to frontend.
+
+        Works before rounds start (current_round_index == -1) by previewing
+        the first skill-type round so the frontend panel appears immediately.
+        """
+        if not self.round_budgets:
+            return {}
+
+        # Use current round if started, else preview the first skill round
+        if self.current_round_index >= 0 and self.current_round_index < len(self.round_budgets):
+            current = self.round_budgets[self.current_round_index]
+        else:
+            # Pre-start: find first skill round to preview
+            skill_rounds = [
+                b for b in self.round_budgets
+                if b.get("type") in ("must_have_skills", "nice_to_have_skills")
+            ]
+            if not skill_rounds:
+                return {}
+            current = skill_rounds[0]
+
+        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "covered"]
+        medium_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "medium"]
+        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
+        nice_to_have_skills = [s for s in all_skills if self.skill_priority_map.get(s) == "nice_to_have"]
+
+        return {
+            "round": current.get("type", ""),
+            "round_name": current.get("display_name", ""),
+            "covered": covered,
+            "medium_covered": medium_covered,
+            "uncovered": uncovered,
+            "nice_to_have_skills": nice_to_have_skills,
+            "total_questions": current.get("planned_questions", 0),
+            "questions_asked": self.round_question_count,
+            "leftover_seconds": current.get("leftover_seconds", 0),
+        }
+
+    def get_current_uncovered_skill_priority(self) -> str:
+        """Return priority of first uncovered skill in current round.
+
+        Returns 'must_have' or 'nice_to_have'. Defaults to 'must_have' if unknown.
+        """
+        uncovered = self.get_uncovered_skills_for_current_round()
+        if not uncovered:
+            return "must_have"
+        return self.skill_priority_map.get(uncovered[0], "must_have")
 
     def check_closing_conditions(self, user_message: str) -> Optional[str]:
         """Check if interview should close. Returns reason or None.

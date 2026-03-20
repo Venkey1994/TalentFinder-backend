@@ -9,7 +9,7 @@ from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
-from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message
+from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message, build_skill_coverage_injection
 from app.services.ai_usage_helpers import (
     track_interview_asr, track_interview_tts, track_interview_llm,
 )
@@ -56,6 +56,9 @@ class MessageHandler:
         self.session_language = session_language
         self.whisper_language = whisper_language
         self.allowed_languages = allowed_languages or ["English"]
+
+        # Called right after audio_end is sent — used by WS router to start question timer
+        self.on_speaking_done = None
 
         # Pipeline queues
         self.audio_queue: asyncio.Queue = asyncio.Queue()
@@ -194,6 +197,69 @@ class MessageHandler:
         except Exception as e:
             logger.warning(f"[DB] Failed to save transcript: {e}")
 
+    async def _run_background_evaluator(
+        self,
+        question: str,
+        answer: str,
+        question_number: int,
+    ) -> None:
+        """Fire-and-forget per-turn evaluator for timed mode skill coverage.
+
+        Calls evaluate_turn(), updates skill_coverage_map, injects skill
+        coverage context into conversation, and sends WS update to frontend.
+        """
+        if not question.strip() or not answer.strip() or answer.strip() == "[skip]":
+            return
+        try:
+            result = await self.llm.evaluate_turn(
+                question=question,
+                response=answer,
+                position=self.session.position,
+                experience_level=self.session.experience_level,
+            )
+            if not result:
+                return
+
+            result["question_number"] = question_number
+            self.session.add_evaluator_result(result)
+
+            # Update skill coverage from evaluator topic + score
+            # score 4-5 = thorough ("covered"), score 3 = adequate ("medium"), <3 = not good enough
+            topic = result.get("topic", "")
+            score = result.get("score", 0)
+            if topic and score >= 3:
+                level = "covered" if score >= 4 else "medium"
+                self.session.mark_skill_covered(topic, level=level)
+
+            # Send coverage update to frontend
+            coverage = self.session.get_skill_coverage_for_ws()
+            if coverage:
+                await self.send_json({"type": "skill_coverage_update", **coverage})
+
+            # Inject skill coverage context into Linda's conversation for skill rounds
+            uncovered = self.session.get_uncovered_skills_for_current_round()
+            if uncovered and self.session.current_round_index >= 0 and self.session.round_budgets:
+                current = self.session.round_budgets[self.session.current_round_index]
+                round_type = current.get("type", "")
+                if round_type in ("must_have_skills", "nice_to_have_skills"):
+                    covered = self.session.get_covered_skills_for_current_round()
+                    q_remaining = max(0, current.get("planned_questions", 0) - self.session.round_question_count)
+                    all_round_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+                    nice_to_have = [s for s in all_round_skills if self.session.skill_priority_map.get(s) == "nice_to_have"]
+                    coverage_msg = build_skill_coverage_injection(
+                        round_name=current.get("display_name", round_type),
+                        covered_skills=covered,
+                        uncovered_skills=uncovered,
+                        questions_remaining=q_remaining,
+                        nice_to_have_skills=nice_to_have,
+                        medium_covered_skills=coverage.get("medium_covered", []),
+                    )
+                    self.session.add_system_message(coverage_msg)
+                    print(f"[Coverage] Injected: {len(covered)} covered, {len(uncovered)} uncovered")
+
+        except Exception as e:
+            logger.warning(f"[Eval] Background evaluator error: {e}")
+
     # ─────────────────────────────────────────────────────────────
     # WEBSOCKET HELPERS
     # ─────────────────────────────────────────────────────────────
@@ -265,6 +331,10 @@ class MessageHandler:
         await self.send_json({"type": "audio_end"})
         self.session.is_ai_speaking = False
         await self.send_json({"type": "speaking_ended"})
+
+        # Notify WS router that Linda finished speaking — starts question timer
+        if self.on_speaking_done and not self.session.closing_initiated:
+            asyncio.create_task(self.on_speaking_done())
 
     # ─────────────────────────────────────────────────────────────
     # GREETING
@@ -482,6 +552,8 @@ class MessageHandler:
     async def _process_llm(self) -> None:
         """Wait for transcript → stream LLM → collect FULL response → put in llm_queue."""
         final_transcript = ""
+        # Save Linda's last question BEFORE this response updates it
+        _prev_question_for_eval = self.session.current_question
 
         while True:
             if self.session.is_cancelled():
@@ -589,6 +661,14 @@ class MessageHandler:
         elif _t_lower != "[skip]":
             # Add user message to history
             self.session.add_user_message(final_transcript)
+
+        # Timed mode: fire background evaluator for skill coverage tracking
+        if self.session.timed_mode and not _is_skip and _prev_question_for_eval.strip():
+            asyncio.create_task(self._run_background_evaluator(
+                question=_prev_question_for_eval,
+                answer=final_transcript,
+                question_number=self.session.question_count + 1,
+            ))
 
         # Check round start (first user response triggers HR round)
         round_start_msg = self.session.on_user_message_received()
