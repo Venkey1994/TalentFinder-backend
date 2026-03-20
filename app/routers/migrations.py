@@ -173,6 +173,12 @@ MIGRATION_TABLES = {
 
             -- Teams
             can_view_teams BOOLEAN DEFAULT FALSE,
+            can_create_teams BOOLEAN DEFAULT FALSE,
+            can_update_teams BOOLEAN DEFAULT FALSE,
+            can_delete_teams BOOLEAN DEFAULT FALSE,
+
+            -- Team Usage
+            can_view_team_usage BOOLEAN DEFAULT FALSE,
 
             -- Granular View Permissions — Billing & Settings sidebar visibility
             can_view_current_plan BOOLEAN DEFAULT FALSE,
@@ -2641,7 +2647,17 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 
 -- Security Settings (Frontend-expected codes)
 ('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
-('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE)
+('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE),
+
+-- Teams (CRUD)
+('teams:view', 'View Teams', 'View teams the user is a member of', 'teams', 'view', TRUE),
+('teams:create', 'Create Teams', 'Create new teams', 'teams', 'create', TRUE),
+('teams:read', 'Read Teams', 'List and view all teams', 'teams', 'read', TRUE),
+('teams:update', 'Update Teams', 'Edit team details and member assignments', 'teams', 'update', TRUE),
+('teams:delete', 'Delete Teams', 'Delete teams', 'teams', 'delete', TRUE),
+
+-- Team Usage
+('team_usage:read', 'View Team Usage', 'View team usage statistics and reports', 'team_usage', 'read', TRUE)
 
 ON CONFLICT (code) DO NOTHING
 """
@@ -2686,6 +2702,11 @@ RBAC_SEED_ROLE_PERMISSIONS = [
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
        WHERE r.code = 'recruiter' AND p.module = 'users' AND p.action = 'read'
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
+    # Recruiter gets teams create/read/update (not delete, not team_usage)
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p
+       WHERE r.code = 'recruiter' AND p.module = 'teams' AND p.action IN ('create', 'read', 'update', 'view')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # RBAC03: Billing Manager gets billing, invoices, usage, billing_history, refund_history, dispute_history, current_plan read permissions
     """INSERT INTO role_permissions (role_id, permission_id)
@@ -3670,6 +3691,11 @@ async def copy_tenant_admin_to_users(
             'can_view_analytics': True,
             'can_manage_settings': True,
             'can_manage_users': True,
+            'can_view_teams': True,
+            'can_create_teams': True,
+            'can_update_teams': True,
+            'can_delete_teams': True,
+            'can_view_team_usage': True,
         }
 
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
@@ -6683,6 +6709,11 @@ async def fix_all_missing_admin_users(
             'can_view_analytics': True,
             'can_manage_settings': True,
             'can_manage_users': True,
+            'can_view_teams': True,
+            'can_create_teams': True,
+            'can_update_teams': True,
+            'can_delete_teams': True,
+            'can_view_team_usage': True,
         }
 
         for tenant in tenants:
@@ -6818,6 +6849,11 @@ async def fix_missing_admin_user(
             'can_view_analytics': True,
             'can_manage_settings': True,
             'can_manage_users': True,
+            'can_view_teams': True,
+            'can_create_teams': True,
+            'can_update_teams': True,
+            'can_delete_teams': True,
+            'can_view_team_usage': True,
         }
 
         # Connect to tenant database

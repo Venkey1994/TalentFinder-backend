@@ -861,12 +861,21 @@ class RBACService:
             "usage:manage": "can_manage_usage",
 
             # AI Features - Action-specific columns
+            "scoring:read": "can_view_scoring",
             "scoring:score": "can_run_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
+            "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
 
             # Teams
             "teams:view": "can_view_teams",
+            "teams:read": "can_view_teams",
+            "teams:create": "can_create_teams",
+            "teams:update": "can_update_teams",
+            "teams:delete": "can_delete_teams",
+
+            # Team Usage
+            "team_usage:read": "can_view_team_usage",
 
             # Note: support:read is a mandatory baseline permission but doesn't need
             # a boolean column - Support is accessible to all users by default

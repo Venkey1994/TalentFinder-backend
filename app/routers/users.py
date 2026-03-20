@@ -793,6 +793,10 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
 
             # Teams
             "can_view_teams": get_bool('can_view_teams'),
+            "can_create_teams": get_bool('can_create_teams'),
+            "can_update_teams": get_bool('can_update_teams'),
+            "can_delete_teams": get_bool('can_delete_teams'),
+            "can_view_team_usage": get_bool('can_view_team_usage'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),

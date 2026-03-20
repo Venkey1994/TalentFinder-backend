@@ -231,15 +231,29 @@ Exclude skills should be excluded or avoided in the job description.
 - **CRITICAL: Do NOT mention salary, compensation, remuneration, or pay in this section. Do NOT use phrases like "competitive salary", "attractive compensation", "excellent pay" or any salary-related benefits unless the user explicitly provided a salary amount in their prompt.**
 """
 
+        # Pre-detect salary in user prompt to explicitly instruct the AI
+        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
+        if not _sal_match:
+            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+        _sal_inst = ""
+        if _sal_match:
+            _sal_inst = f"""
+**MANDATORY SALARY INCLUSION:** The user mentioned salary "{_sal_match.group(0).strip()}" in their prompt.
+You MUST include a "## Compensation" section with this salary value in the description. DO NOT SKIP THIS.
+You MUST also set salary_min and salary_max in extracted_params to the numeric value.
+"""
+
         user_prompt = f"""Job Title:
 {prompt}
-
+{_sal_inst}
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
+   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum", set salary_min: 300000, salary_max: 300000
+   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum", set salary_min: 500000, salary_max: 500000
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -518,18 +532,26 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
             # === SALARY SANITIZATION (matches extract_jd_params guard) ===
             # Prevent AI from hallucinating salary values when none were mentioned
-            raw_salary = extracted_params.get('salary', '')
-            raw_salary_str = str(raw_salary).strip() if raw_salary else ''
-            has_salary_numbers = bool(re.search(r'\d', raw_salary_str)) if raw_salary_str else False
+            # Check the original user prompt for salary-related numbers, not the AI's extracted fields
+            salary_keywords = r'(?:salary|sal|lpa|lakhs?|lakh|per\s*annum|compensation|ctc|package)'
+            prompt_has_salary = bool(re.search(r'\d', prompt)) and bool(re.search(salary_keywords, prompt, re.IGNORECASE))
+            # Also trust AI if it extracted valid salary_min/salary_max with numbers in the prompt
+            ai_has_salary = extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None
 
-            if not has_salary_numbers:
-                if extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None:
-                    safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary numbers in prompt (raw: '{raw_salary_str}'), clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
+            if not prompt_has_salary and ai_has_salary:
+                safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary keywords in user prompt, clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
                 extracted_params['salary_min'] = None
                 extracted_params['salary_max'] = None
                 extracted_params['salary'] = None
+            elif ai_has_salary:
+                # If both min and max are the same, clear max — user must enter it
+                if extracted_params.get('salary_min') is not None and extracted_params.get('salary_max') is not None and extracted_params['salary_min'] == extracted_params['salary_max']:
+                    safe_print(f"[TalentFlow] JD Gen salary: min==max ({extracted_params['salary_min']}), clearing max for user to fill")
+                    extracted_params['salary_max'] = None
+                else:
+                    safe_print(f"[TalentFlow] JD Gen salary extracted: min={extracted_params.get('salary_min')}, max={extracted_params.get('salary_max')}")
             else:
-                safe_print(f"[TalentFlow] JD Gen salary extracted: raw='{raw_salary_str}', min={extracted_params.get('salary_min')}, max={extracted_params.get('salary_max')}")
+                safe_print(f"[TalentFlow] JD Gen: No salary in prompt or extraction")
 
             result['extracted_params'] = extracted_params
             safe_print(f"[TalentFlow] JD Generation complete - industry_type: {extracted_params.get('industry_type')}")
@@ -685,15 +707,29 @@ Exclude skills should be excluded or avoided in the job description.
 - **CRITICAL: Do NOT mention salary, compensation, remuneration, or pay in this section. Do NOT use phrases like "competitive salary", "attractive compensation", "excellent pay" or any salary-related benefits unless the user explicitly provided a salary amount in their prompt.**
 """
 
+        # Pre-detect salary in user prompt to explicitly instruct the AI
+        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
+        if not _sal_match:
+            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+        _sal_inst = ""
+        if _sal_match:
+            _sal_inst = f"""
+**MANDATORY SALARY INCLUSION:** The user mentioned salary "{_sal_match.group(0).strip()}" in their prompt.
+You MUST include a "## Compensation" section with this salary value in the description. DO NOT SKIP THIS.
+You MUST also set salary_min and salary_max in extracted_params to the numeric value.
+"""
+
         user_prompt = f"""Job Title:
 {prompt}
-
+{_sal_inst}
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
+   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum", set salary_min: 300000, salary_max: 300000
+   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum", set salary_min: 500000, salary_max: 500000
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -1069,14 +1105,27 @@ Write a compelling paragraph about growth opportunities and company culture.
                 - Do NOT use symbols like '--' or '***' (triple asterisk)
                 """
 
-        user_prompt = f"""Job Title: {prompt}
+        # Pre-detect salary in user prompt to explicitly instruct the AI
+        salary_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
+        if not salary_match:
+            salary_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+        salary_instruction = ""
+        if salary_match:
+            salary_instruction = f"""
+**MANDATORY SALARY INCLUSION:** The user has mentioned salary "{salary_match.group(0).strip()}" in their prompt.
+You MUST include a "## Compensation" section with this salary value. DO NOT SKIP THIS.
+"""
 
+        user_prompt = f"""Job Title: {prompt}
+{salary_instruction}
 IMPORTANT INSTRUCTIONS:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
+   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum"
+   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum"
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -1628,23 +1677,26 @@ In Industry if no matching industry means you should return "others", and strict
                 safe_print(f"[TalentFlow] No industry_type extracted, leaving empty")
 
             # === SALARY SANITIZATION ===
-            # Ensure salary values are None when the raw salary text doesn't contain actual numbers
-            # This prevents the AI from hallucinating salary values when none are mentioned in the JD
-            raw_salary = result.get('salary', '')
-            raw_salary_str = str(raw_salary).strip() if raw_salary else ''
+            # Ensure salary values are None when the JD text doesn't mention salary
+            # This prevents the AI from hallucinating salary values when none are mentioned
+            salary_keywords = r'(?:salary|sal|lpa|lakhs?|lakh|per\s*annum|compensation|ctc|package)'
+            jd_has_salary = bool(re.search(r'\d', jd_text)) and bool(re.search(salary_keywords, jd_text, re.IGNORECASE))
+            ai_has_salary = result.get('salary_min') is not None or result.get('salary_max') is not None
 
-            # Check if the raw salary text contains any actual numbers
-            has_salary_numbers = bool(re.search(r'\d', raw_salary_str)) if raw_salary_str else False
-
-            if not has_salary_numbers:
-                # No numbers in salary text - clear all salary fields
-                if result.get('salary_min') is not None or result.get('salary_max') is not None:
-                    safe_print(f"[TalentFlow] SALARY SANITIZATION: No salary numbers in JD text (raw: '{raw_salary_str}'), clearing salary_min={result.get('salary_min')} and salary_max={result.get('salary_max')}")
+            if not jd_has_salary and ai_has_salary:
+                safe_print(f"[TalentFlow] SALARY SANITIZATION: No salary keywords in JD text, clearing salary_min={result.get('salary_min')} and salary_max={result.get('salary_max')}")
                 result['salary_min'] = None
                 result['salary_max'] = None
                 result['salary'] = None
+            elif ai_has_salary:
+                # If both min and max are the same, clear max — user must enter it
+                if result.get('salary_min') is not None and result.get('salary_max') is not None and result['salary_min'] == result['salary_max']:
+                    safe_print(f"[TalentFlow] Salary: min==max ({result['salary_min']}), clearing max for user to fill")
+                    result['salary_max'] = None
+                else:
+                    safe_print(f"[TalentFlow] Salary extracted: min={result.get('salary_min')}, max={result.get('salary_max')}")
             else:
-                safe_print(f"[TalentFlow] Salary extracted: raw='{raw_salary_str}', min={result.get('salary_min')}, max={result.get('salary_max')}")
+                safe_print(f"[TalentFlow] No salary in JD text or extraction")
 
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
