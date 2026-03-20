@@ -144,13 +144,20 @@ class InterviewSession:
     last_audio_end_time: Optional[float] = None
     silence_nudge_sent: bool = False
 
-    def add_user_message(self, content: str) -> None:
-        """Add a user message to conversation history."""
-        self.conversation_history.append({
+    def add_user_message(self, content: str, raw_content: str = None) -> None:
+        """Add a user message to conversation history.
+
+        raw_content: original ASR text before transcript enhancement (AIU71).
+        Only stored when it differs from content.
+        """
+        entry = {
             "role": "user",
             "content": content,
             "timestamp": tz_now().isoformat(),
-        })
+        }
+        if raw_content and raw_content != content:
+            entry["raw_content"] = raw_content
+        self.conversation_history.append(entry)
 
     def add_assistant_message(self, content: str) -> None:
         """Add an assistant message to conversation history.
@@ -268,10 +275,6 @@ class InterviewSession:
         if not enabled_rounds:
             return
 
-        jd_data_fallback = {
-            "must_have_skills": self.jd_skills or [],
-        }
-
         for i, r in enumerate(enabled_rounds):
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
@@ -379,7 +382,7 @@ class InterviewSession:
 
         # Start first round
         self.current_round_index = 0
-        self.round_start_time = datetime.utcnow()
+        self.round_start_time = tz_now()
         self.round_question_count = 0
         self._warned_round_2min = False
 
@@ -417,7 +420,7 @@ class InterviewSession:
 
         # Calculate elapsed time in this round
         if self.round_start_time:
-            elapsed = (datetime.utcnow() - self.round_start_time).total_seconds() / 60.0
+            elapsed = (tz_now() - self.round_start_time).total_seconds() / 60.0
         else:
             elapsed = 0
 
@@ -464,7 +467,7 @@ class InterviewSession:
 
         # Record actual duration and questions
         if self.round_start_time:
-            actual_duration = (datetime.utcnow() - self.round_start_time).total_seconds() / 60.0
+            actual_duration = (tz_now() - self.round_start_time).total_seconds() / 60.0
         else:
             actual_duration = 0
 
@@ -505,7 +508,7 @@ class InterviewSession:
         # Move to next round
         next_budget = remaining_rounds[0]
         self.current_round_index = next_budget["round_index"]
-        self.round_start_time = datetime.utcnow()
+        self.round_start_time = tz_now()
         self.round_question_count = 0
         self.consecutive_skips = 0  # reset skips for new round
         self._warned_round_2min = False
@@ -680,21 +683,19 @@ class InterviewSession:
     def mark_skill_covered(self, topic: str, level: str = "covered") -> None:
         """Mark a skill as covered using fuzzy match on evaluator topic string.
 
-        level = 'medium' (score 3 — acceptable) or 'covered' (score 4-5 — thorough).
-        Coverage only upgrades: not_started → medium → covered. Never downgrades.
+        level = 'low' (score 2), 'medium' (score 3), or 'covered' (score 4-5).
+        Coverage only upgrades: not_started → low → medium → covered. Never downgrades.
         """
+        _ORDER = {"not_started": 0, "low": 1, "medium": 2, "covered": 3}
         if not topic or not self.skill_coverage_map:
             return
         topic_lower = topic.lower()
         for skill in self.skill_coverage_map:
             if skill.lower() in topic_lower or topic_lower in skill.lower():
                 current = self.skill_coverage_map[skill]
-                if level == "covered" and current != "covered":
-                    self.skill_coverage_map[skill] = "covered"
-                    print(f"[Coverage] Marked covered: {skill} (from topic: {topic})")
-                elif level == "medium" and current == "not_started":
-                    self.skill_coverage_map[skill] = "medium"
-                    print(f"[Coverage] Marked medium: {skill} (from topic: {topic})")
+                if _ORDER.get(level, 0) > _ORDER.get(current, 0):
+                    self.skill_coverage_map[skill] = level
+                    print(f"[Coverage] Marked {level}: {skill} (from topic: {topic})")
 
     def get_uncovered_skills_for_current_round(self) -> List[str]:
         """Skills not yet covered in the current round."""
@@ -714,7 +715,7 @@ class InterviewSession:
             return []
         current = self.round_budgets[self.current_round_index]
         all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
-        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")]
+        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("low", "medium", "covered")]
 
     def get_skill_coverage_for_ws(self) -> dict:
         """Get skill coverage formatted for WebSocket message to frontend.
@@ -741,6 +742,7 @@ class InterviewSession:
         all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
         covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "covered"]
         medium_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "medium"]
+        low_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "low"]
         uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
         nice_to_have_skills = [s for s in all_skills if self.skill_priority_map.get(s) == "nice_to_have"]
 
@@ -749,6 +751,7 @@ class InterviewSession:
             "round_name": current.get("display_name", ""),
             "covered": covered,
             "medium_covered": medium_covered,
+            "low_covered": low_covered,
             "uncovered": uncovered,
             "nice_to_have_skills": nice_to_have_skills,
             "total_questions": current.get("planned_questions", 0),
@@ -806,7 +809,7 @@ class InterviewSession:
         """Get list of enabled rounds sorted by order (HR first per MOM)."""
         if not self.rounds_config:
             return []
-        _ORDER_MAP = {"hr": 1, "must_have_skills": 2, "nice_to_have_skills": 3}
+        _ORDER_MAP = {"must_have_skills": 1, "nice_to_have_skills": 2, "hr": 3}
         enabled = [r for r in self.rounds_config if r.get("enabled", True)]
         for r in enabled:
             canonical = _ORDER_MAP.get(r.get("type"))

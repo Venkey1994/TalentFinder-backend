@@ -59,6 +59,7 @@ class AIInterviewSession(Base):
     jd_must_have_skills = Column(JSONB, nullable=True)
     jd_nice_to_have_skills = Column(JSONB, nullable=True)
     jd_version = Column(Integer, nullable=True)  # JD version at time of config creation
+    jd_description = Column(Text, nullable=True)  # Snapshotted at creation — immune to live JD edits
 
     # Multi-round configuration (JSONB list of round definitions)
     rounds_config = Column(JSONB, nullable=True)
