@@ -162,16 +162,18 @@ class CandidateIdentityVerifyRequest(BaseModel):
 async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
     """Build CandidateInterviewInfo from an interview model instance.
     If db is provided and interview has jd_id, fetches full JD data."""
-    # Try to get JD description from special_instructions or rounds_config
-    jd_description = None
-    if interview.special_instructions:
+    # Use snapshotted jd_description first (AIU03) — avoids live JD edits affecting candidate view
+    jd_description = getattr(interview, 'jd_description', None)
+
+    # Fallback: try special_instructions JSON blob (legacy storage)
+    if not jd_description and interview.special_instructions:
         try:
             si = json.loads(interview.special_instructions)
             jd_description = si.get("jd_description")
         except (json.JSONDecodeError, TypeError):
             pass
 
-    # Fetch full JD data if linked
+    # Fetch remaining JD fields (department, location, etc.) from live JD if linked
     jd_data = {}
     jd_id = getattr(interview, 'jd_id', None)
     if jd_id and db:
@@ -183,7 +185,7 @@ async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
             jd = result.scalar_one_or_none()
             if jd:
                 if not jd_description and jd.description:
-                    jd_description = jd.description
+                    jd_description = jd.description  # last-resort live fallback
                 jd_data = {
                     "jd_department": jd.department,
                     "jd_location": jd.location,
@@ -242,6 +244,28 @@ async def get_interview_info(token: str, request: Request):
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
 
+        # AIU19: auto-expire past-scheduled interviews (scheduled_at is in the past)
+        _auto_expire_statuses = ("invited", "scheduled", "draft")
+        _status_val = str(interview.status.value) if hasattr(interview.status, 'value') else str(interview.status)
+        if (
+            _status_val in _auto_expire_statuses
+            and interview.scheduled_at is not None
+            and interview.scheduled_at < tz_now().replace(tzinfo=None)
+        ):
+            try:
+                await db.execute(
+                    text(
+                        "UPDATE ai_interview_sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = :id AND status IN ('invited', 'scheduled', 'draft')"
+                    ),
+                    {"id": str(interview.id)},
+                )
+                await db.commit()
+                logger.info(f"[INTERVIEW] Auto-expired past-scheduled interview {interview.id}")
+            except Exception:
+                pass
+            raise HTTPException(status_code=410, detail="This interview link has expired.")
+
         return await _build_candidate_info(interview, db)
 
 
@@ -279,6 +303,15 @@ async def record_consent(token: str, data: CandidateConsentRequest, request: Req
     # Capture client IP
     client_ip = request.client.host if request.client else None
 
+    # Validate all 5 consent fields must be True before proceeding (AIU20)
+    consent_dict = data.model_dump()
+    declined = [k for k, v in consent_dict.items() if not v]
+    if declined:
+        raise HTTPException(
+            status_code=400,
+            detail=f"All consent fields must be accepted to proceed. Not accepted: {', '.join(declined)}",
+        )
+
     async with TenantDatabaseManager.get_tenant_session_with_schema(
         db_name, schema_name, db_host, db_port,
         "SCHEMA" if schema_name else "DATABASE",
@@ -299,6 +332,23 @@ async def record_consent(token: str, data: CandidateConsentRequest, request: Req
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+        # Audit log: consent accepted (AIU83)
+        try:
+            await log_audit(
+                db=db, tenant_id=interview.tenant_id, user_id=None,
+                action=AuditAction.AI_INTERVIEW_UPDATE,
+                entity_type="ai_interview_session", entity_id=result.id,
+                details={
+                    "event": "consent_accepted",
+                    "consent_ip": client_ip,
+                    "consent_fields": data.model_dump(),
+                },
+                auto_commit=True,
+                actor_role="candidate",
+            )
+        except Exception:
+            pass
 
         return await _build_candidate_info(result, db)
 
@@ -488,6 +538,39 @@ async def select_language(token: str, data: dict):
         }
 
 
+@router.post("/ai-interview/{token}/practice-complete")
+async def record_practice_complete(token: str):
+    """Record that the candidate completed the sample practice step (AIU26)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        try:
+            await log_audit(
+                db=db, tenant_id=interview.tenant_id, user_id=None,
+                action=AuditAction.AI_INTERVIEW_UPDATE,
+                entity_type="ai_interview_session", entity_id=interview.id,
+                details={"event": "practice_completed", "timestamp": tz_now().isoformat()},
+                auto_commit=True,
+                actor_role="candidate",
+            )
+        except Exception:
+            pass
+
+    return {"success": True, "message": "Practice session recorded"}
+
+
 @router.post("/ai-interview/{token}/upload-recording")
 async def upload_recording(token: str, file: UploadFile = File(...)):
     """Upload interview recording video (public)."""
@@ -505,6 +588,10 @@ async def upload_recording(token: str, file: UploadFile = File(...)):
         interview = await service.get_by_token(UUID(token))
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
+
+        # AIU49: reject upload if recording is disabled for this interview
+        if not getattr(interview, 'recording_enabled', True):
+            raise HTTPException(status_code=403, detail="Recording is disabled for this interview")
 
         # Save file to uploads directory
         from app.config import settings
@@ -642,9 +729,9 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             if event_type in ("tab_switch", "window_blur"):
                 tab_switch_count += 1
                 logger.info(f"[PROCTOR-EVENT] Tab switch count: {tab_switch_count} | Candidate: {candidate_name}")
-            elif event_type in ("copy_attempt", "paste_attempt"):
+            elif event_type == "paste_attempt":
                 copy_paste_count += 1
-                logger.info(f"[PROCTOR-EVENT] Copy/paste count: {copy_paste_count} | Candidate: {candidate_name}")
+                logger.info(f"[PROCTOR-EVENT] Paste count: {copy_paste_count} | Candidate: {candidate_name}")
 
             current_violations = list(current_violations) + [violation]
 
@@ -744,6 +831,41 @@ async def verify_identity(
                 f.write(content)
 
             photo_path = f"{interview.tenant_id}/identity/{file_id}{ext}"
+
+            # Face detection via OpenAI Vision — reject if no human face found (AIU21)
+            if settings.OPENAI_API_KEY:
+                try:
+                    import base64
+                    from openai import AsyncOpenAI
+                    _vision_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+                    img_b64 = base64.b64encode(content).decode("utf-8")
+                    img_media = f"data:image/jpeg;base64,{img_b64}"
+                    vision_resp = await _vision_client.chat.completions.create(
+                        model="gpt-4o-mini",
+                        max_tokens=10,
+                        messages=[{
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": img_media, "detail": "low"}},
+                                {"type": "text", "text": "Does this image contain a human face? Answer only YES or NO."},
+                            ],
+                        }],
+                    )
+                    answer = (vision_resp.choices[0].message.content or "").strip().upper()
+                    if not answer.startswith("YES"):
+                        # Remove saved photo before rejecting
+                        try:
+                            os.remove(full_path)
+                        except OSError:
+                            pass
+                        raise HTTPException(
+                            status_code=400,
+                            detail="No human face detected in the uploaded photo. Please upload a clear photo of your face.",
+                        )
+                except HTTPException:
+                    raise
+                except Exception as vision_err:
+                    logger.warning(f"[IDENTITY] Face detection failed (non-blocking): {vision_err}")
 
         # Update DB
         update_fields = {

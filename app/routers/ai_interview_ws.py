@@ -169,8 +169,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
-            # Enforce MOM round order: HR=1 (first), MTH=2, NTH=3
-            _ORDER_MAP = {"hr": 1, "must_have_skills": 2, "nice_to_have_skills": 3}
+            # Round order: MTH=1 (first), NTH=2, HR=3 (last — behavioral wrap-up)
+            _ORDER_MAP = {"must_have_skills": 1, "nice_to_have_skills": 2, "hr": 3}
             for r in rounds_config:
                 canonical = _ORDER_MAP.get(r.get("type"))
                 if canonical is not None:
@@ -305,6 +305,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         await handler.send_json({
             "type": "connected",
             "session_id": session_id,
+            "total_questions": session.max_questions,
+            "duration_minutes": session.max_duration_minutes,
             "audio_config": pipeline.get_audio_config(),
             "vad_config": {
                 "silence_threshold": settings.AI_SILENCE_THRESHOLD,
@@ -361,7 +363,24 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             })
 
             async def _auto_skip():
-                await asyncio.sleep(QUESTION_DURATION_SECONDS)
+                # Phase 1: silence nudge at midpoint (45s)
+                NUDGE_SECONDS = 45
+                await asyncio.sleep(NUDGE_SECONDS)
+                if session.closing_initiated:
+                    return
+                print(f"[Timed] Silence nudge at {NUDGE_SECONDS}s — session {session_id}")
+                session.add_system_message(
+                    "[SYSTEM] The candidate has been silent for 45 seconds. "
+                    "Gently encourage them to share their thoughts or let them know they can move on."
+                )
+                await handler.send_json({
+                    "type": "question_timer_nudge",
+                    "seconds_elapsed": NUDGE_SECONDS,
+                    "seconds_remaining": QUESTION_DURATION_SECONDS - NUDGE_SECONDS,
+                })
+
+                # Phase 2: auto-skip at full duration
+                await asyncio.sleep(QUESTION_DURATION_SECONDS - NUDGE_SECONDS)
                 if session.closing_initiated:
                     return
                 print(f"[Timed] Question timer expired — session {session_id}")

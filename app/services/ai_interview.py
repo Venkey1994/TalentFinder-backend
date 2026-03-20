@@ -208,6 +208,7 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_description TEXT"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
             # Proctoring columns
@@ -376,12 +377,18 @@ class AIInterviewService:
             scheduled_at = scheduled_at.replace(tzinfo=None)
 
         # JD link + rounds config handling
+        # Validate available_languages — reject empty list (AIU25)
+        _langs = data.get("available_languages")
+        if _langs is not None and len(_langs) == 0:
+            raise ValueError("available_languages cannot be empty. Specify at least one language.")
+
         jd_id = data.get("jd_id")
         jd_title = None
         jd_experience_level = None
         jd_must_have_skills = None
         jd_nice_to_have_skills = None
         jd_version = None
+        jd_description_snapshot = None
         rounds_config = data.get("rounds_config")
         position = data.get("position", "")
         duration_minutes = data.get("duration_minutes", 30)
@@ -408,6 +415,7 @@ class AIInterviewService:
             jd_must_have_skills = jd.must_have_skills
             jd_nice_to_have_skills = jd.nice_to_have_skills
             jd_version = getattr(jd, 'current_version', 1) or 1
+            jd_description_snapshot = jd.description  # AIU03: snapshot so live JD edits don't affect candidate view
 
             # Default position from JD title if not provided
             if not position:
@@ -468,6 +476,7 @@ class AIInterviewService:
             jd_experience_level=jd_experience_level,
             jd_must_have_skills=jd_must_have_skills,
             jd_nice_to_have_skills=jd_nice_to_have_skills,
+            jd_description=jd_description_snapshot,
             rounds_config=rounds_config,
             candidate_name=data.get("candidate_name") or "",
             candidate_email=data.get("candidate_email") or "",
