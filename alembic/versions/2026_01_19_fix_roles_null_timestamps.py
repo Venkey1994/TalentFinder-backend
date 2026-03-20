@@ -10,6 +10,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from alembic.migration_helpers import run_per_schema, iter_tenant_schemas, is_landlord
+
 
 # revision identifiers, used by Alembic.
 revision: str = 'fix_roles_timestamps'
@@ -18,82 +20,35 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _process(conn, s):
+    conn.execute(sa.text(f'UPDATE "{s}".roles SET created_at = NOW() WHERE created_at IS NULL'))
+    conn.execute(sa.text(f'UPDATE "{s}".roles SET updated_at = NOW() WHERE updated_at IS NULL'))
+    conn.execute(sa.text(f'UPDATE "{s}".permissions SET created_at = NOW() WHERE created_at IS NULL'))
+    conn.execute(sa.text(f'UPDATE "{s}".permissions SET updated_at = NOW() WHERE updated_at IS NULL'))
+    conn.execute(sa.text(f'ALTER TABLE "{s}".roles ALTER COLUMN created_at SET DEFAULT NOW()'))
+    conn.execute(sa.text(f'ALTER TABLE "{s}".roles ALTER COLUMN updated_at SET DEFAULT NOW()'))
+    conn.execute(sa.text(f'ALTER TABLE "{s}".permissions ALTER COLUMN created_at SET DEFAULT NOW()'))
+    conn.execute(sa.text(f'ALTER TABLE "{s}".permissions ALTER COLUMN updated_at SET DEFAULT NOW()'))
+    print(f"[MIGRATION] ✅ fix_roles_timestamps applied in {s}")
+
+
 def upgrade() -> None:
     conn = op.get_bind()
-
-    # Check if roles table exists; if not, nothing to fix
-    if not conn.execute(sa.text(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')"
-    )).scalar():
-        return
-
-    # Update NULL timestamps in roles table to current timestamp
-    op.execute("""
-        UPDATE roles
-        SET created_at = NOW()
-        WHERE created_at IS NULL
-    """)
-
-    op.execute("""
-        UPDATE roles
-        SET updated_at = NOW()
-        WHERE updated_at IS NULL
-    """)
-
-    # Update NULL timestamps in permissions table
-    op.execute("""
-        UPDATE permissions
-        SET created_at = NOW()
-        WHERE created_at IS NULL
-    """)
-
-    op.execute("""
-        UPDATE permissions
-        SET updated_at = NOW()
-        WHERE updated_at IS NULL
-    """)
-
-    # Add server-side defaults to roles table
-    op.alter_column('roles', 'created_at',
-                    server_default=sa.text('NOW()'),
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    op.alter_column('roles', 'updated_at',
-                    server_default=sa.text('NOW()'),
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    # Add server-side defaults to permissions table
-    op.alter_column('permissions', 'created_at',
-                    server_default=sa.text('NOW()'),
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    op.alter_column('permissions', 'updated_at',
-                    server_default=sa.text('NOW()'),
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
+    run_per_schema(conn, _process, anchor_table="roles")
 
 
 def downgrade() -> None:
-    # Remove server-side defaults
-    op.alter_column('roles', 'created_at',
-                    server_default=None,
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    op.alter_column('roles', 'updated_at',
-                    server_default=None,
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    op.alter_column('permissions', 'created_at',
-                    server_default=None,
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
-
-    op.alter_column('permissions', 'updated_at',
-                    server_default=None,
-                    existing_type=sa.DateTime(),
-                    existing_nullable=True)
+    conn = op.get_bind()
+    if is_landlord(conn):
+        return
+    for schema in iter_tenant_schemas(conn, "roles"):
+        sp = conn.begin_nested()
+        try:
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".roles ALTER COLUMN created_at DROP DEFAULT'))
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".roles ALTER COLUMN updated_at DROP DEFAULT'))
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions ALTER COLUMN created_at DROP DEFAULT'))
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions ALTER COLUMN updated_at DROP DEFAULT'))
+            sp.commit()
+        except Exception as e:
+            sp.rollback()
+            print(f"[MIGRATION] ⚠️  downgrade error in {schema}: {e}")

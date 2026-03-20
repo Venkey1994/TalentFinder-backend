@@ -7,7 +7,8 @@ Create Date: 2026-01-28 12:00:00.000000
 """
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
+
+from alembic.migration_helpers import run_per_schema, iter_tenant_schemas, is_landlord
 
 # revision identifiers, used by Alembic.
 revision = 'add_created_by_roles'
@@ -16,28 +17,31 @@ branch_labels = None
 depends_on = None
 
 
+def _process(conn, schema):
+    conn.execute(sa.text(f'ALTER TABLE "{schema}".roles ADD COLUMN IF NOT EXISTS created_by UUID'))
+    has_idx = conn.execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = :s AND indexname = 'ix_roles_created_by')"
+    ), {"s": schema}).scalar()
+    if not has_idx:
+        conn.execute(sa.text(f'CREATE INDEX ix_roles_created_by ON "{schema}".roles (created_by)'))
+    print(f"[MIGRATION] ✅ add_created_by_roles applied in {schema}")
+
+
 def upgrade() -> None:
-    """
-    Add created_by column to roles table to track which owner created the role.
-    Seeded roles will have created_by=NULL (visible to all owners)
-    Custom roles will have created_by=owner_id (visible only to that owner)
-    """
     conn = op.get_bind()
-    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'roles')")).scalar():
-        return
-
-    # Add created_by column to roles table
-    op.execute("ALTER TABLE roles ADD COLUMN IF NOT EXISTS created_by UUID")
-
-    # Add index for faster queries
-    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'ix_roles_created_by')")).scalar():
-        op.create_index(op.f('ix_roles_created_by'), 'roles', ['created_by'], unique=False)
+    run_per_schema(conn, _process, anchor_table="roles")
 
 
 def downgrade() -> None:
-    """Remove created_by column from roles table"""
-    # Drop the index first
-    op.drop_index(op.f('ix_roles_created_by'), table_name='roles')
-
-    # Drop the created_by column
-    op.drop_column('roles', 'created_by')
+    conn = op.get_bind()
+    if is_landlord(conn):
+        return
+    for schema in iter_tenant_schemas(conn, "roles"):
+        sp = conn.begin_nested()
+        try:
+            conn.execute(sa.text(f'DROP INDEX IF EXISTS "{schema}".ix_roles_created_by'))
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".roles DROP COLUMN IF EXISTS created_by'))
+            sp.commit()
+        except Exception as e:
+            sp.rollback()
+            print(f"[MIGRATION] ⚠️  downgrade error in {schema}: {e}")

@@ -12,6 +12,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from alembic.migration_helpers import run_per_schema, table_exists, iter_tenant_schemas, is_landlord
+
 
 # revision identifiers, used by Alembic.
 revision: str = 'b26d72d1b065'
@@ -20,65 +22,60 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _process(conn, schema: str) -> None:
+    if not table_exists(conn, schema, "permissions"):
+        return
+    conn.execute(sa.text(f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = '{schema}' AND table_name = 'permissions'
+                  AND column_name = 'module'
+            ) THEN
+                ALTER TABLE "{schema}".permissions ADD COLUMN module VARCHAR(50);
+            END IF;
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = '{schema}' AND table_name = 'permissions'
+                  AND column_name = 'action'
+            ) THEN
+                ALTER TABLE "{schema}".permissions ADD COLUMN action VARCHAR(50);
+            END IF;
+        END $$;
+    """))
+    conn.execute(sa.text(f"""
+        UPDATE "{schema}".permissions SET
+            module = CASE WHEN code LIKE '%:%' THEN split_part(code, ':', 1) ELSE 'general' END,
+            action = CASE WHEN code LIKE '%:%' THEN split_part(code, ':', 2) ELSE code END
+        WHERE module IS NULL OR action IS NULL
+    """))
+    conn.execute(sa.text(f"""
+        DO $$
+        BEGIN
+            ALTER TABLE "{schema}".permissions ALTER COLUMN module SET NOT NULL;
+            ALTER TABLE "{schema}".permissions ALTER COLUMN action SET NOT NULL;
+        EXCEPTION WHEN others THEN NULL;
+        END $$;
+    """))
+    print(f"[MIGRATION] ✅ b26d72d1b065 applied in {schema}")
+
+
 def upgrade() -> None:
     conn = op.get_bind()
-
-    # Check if permissions table exists; if not, nothing to do
-    if not conn.execute(sa.text(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'permissions')"
-    )).scalar():
-        return
-
-    # Add module and action columns to permissions table if they don't exist
-    op.execute("""
-        DO $$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'permissions' AND column_name = 'module'
-            ) THEN
-                ALTER TABLE permissions ADD COLUMN module VARCHAR(50);
-            END IF;
-
-            IF NOT EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'permissions' AND column_name = 'action'
-            ) THEN
-                ALTER TABLE permissions ADD COLUMN action VARCHAR(50);
-            END IF;
-        END $$;
-    """)
-
-    # Set default values for existing rows based on code
-    # For codes with ':' separator, split them
-    # For codes without ':', use 'general' as module and code as action
-    op.execute("""
-        UPDATE permissions SET
-            module = CASE
-                WHEN code LIKE '%:%' THEN split_part(code, ':', 1)
-                ELSE 'general'
-            END,
-            action = CASE
-                WHEN code LIKE '%:%' THEN split_part(code, ':', 2)
-                ELSE code
-            END
-        WHERE module IS NULL OR action IS NULL
-    """)
-
-    # Now make the columns NOT NULL
-    op.execute("""
-        DO $$
-        BEGIN
-            ALTER TABLE permissions ALTER COLUMN module SET NOT NULL;
-            ALTER TABLE permissions ALTER COLUMN action SET NOT NULL;
-        EXCEPTION WHEN others THEN
-            -- Already NOT NULL
-            NULL;
-        END $$;
-    """)
+    run_per_schema(conn, _process, anchor_table="permissions")
 
 
 def downgrade() -> None:
-    # Remove the columns
-    op.drop_column('permissions', 'action')
-    op.drop_column('permissions', 'module')
+    conn = op.get_bind()
+    if is_landlord(conn):
+        return
+    for schema in iter_tenant_schemas(conn, "permissions"):
+        sp = conn.begin_nested()
+        try:
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions DROP COLUMN IF EXISTS action'))
+            conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions DROP COLUMN IF EXISTS module'))
+            sp.commit()
+        except Exception as e:
+            sp.rollback()
+            print(f"[MIGRATION] ⚠️  downgrade error in {schema}: {e}")

@@ -296,6 +296,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[STARTUP] Warning: bounced_at migration failed: {e}")
 
+        # Always ensure hr_question_bank table exists for all tenants (idempotent).
+        try:
+            from app.startup.ensure_hr_question_bank import ensure_hr_question_bank_all_tenants
+            await ensure_hr_question_bank_all_tenants()
+        except Exception as e:
+            print(f"[STARTUP] Warning: ensure_hr_question_bank failed: {e}")
+
         # Step 4.6: Validate all active tenant schemas (non-blocking)
         if not settings.SKIP_TENANT_MIGRATIONS:
             print("[STARTUP] Step 4.6: Validating tenant schemas...")

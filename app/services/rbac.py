@@ -505,7 +505,7 @@ class RBACService:
     @staticmethod
     async def _sync_permissions_for_role_users(db: AsyncSession, role_id: int) -> int:
         """
-        Sync permissions to boolean columns for ALL users with this role.
+        Rebuild user_permissions rows and sync boolean columns for ALL users with this role.
         Called automatically when role permissions are updated.
 
         Args:
@@ -528,11 +528,60 @@ class RBACService:
 
         print(f"[AUTO-SYNC] Syncing {len(user_ids)} users after role update...")
 
-        # Sync each user (with error handling)
+        # Get all active user_roles for each user (may have multiple roles)
         count = 0
         for user_id in user_ids:
             try:
+                # Collect permission IDs across ALL roles assigned to this user
+                all_user_roles_result = await db.execute(
+                    select(UserRole.role_id)
+                    .where(and_(UserRole.user_id == user_id, UserRole.is_active == True))
+                )
+                all_role_ids = [r[0] for r in all_user_roles_result.fetchall()]
+
+                new_permission_ids: set = set()
+                for rid in all_role_ids:
+                    role_perms_result = await db.execute(
+                        select(RolePermission.permission_id)
+                        .where(RolePermission.role_id == rid)
+                    )
+                    for row in role_perms_result.fetchall():
+                        new_permission_ids.add(row[0])
+
+                    # Traverse parent role chain
+                    role_obj = await RBACService.get_role_by_id(db, rid)
+                    parent_id = role_obj.parent_role_id if role_obj else None
+                    while parent_id:
+                        parent = await RBACService.get_role_by_id(db, parent_id)
+                        if not parent:
+                            break
+                        for rp in parent.role_permissions:
+                            new_permission_ids.add(rp.permission_id)
+                        parent_id = parent.parent_role_id
+
+                # Rebuild user_permissions rows
+                await db.execute(
+                    text("DELETE FROM user_permissions WHERE user_id = :user_id"),
+                    {"user_id": user_id}
+                )
+                for perm_id in new_permission_ids:
+                    await db.execute(
+                        text("""
+                            INSERT INTO user_permissions (user_id, permission_id)
+                            VALUES (:user_id, :perm_id)
+                            ON CONFLICT DO NOTHING
+                        """),
+                        {"user_id": user_id, "perm_id": perm_id}
+                    )
+                await db.commit()
+
+                # Now sync boolean columns from the freshly rebuilt user_permissions
                 await RBACService.sync_user_permissions_to_columns(db, user_id)
+
+                # Push WebSocket event so the user's browser refreshes permissions immediately
+                from app.services.websocket_manager import ws_manager
+                await ws_manager.broadcast_permissions_updated(str(user_id))
+
                 count += 1
             except Exception as e:
                 print(f"[AUTO-SYNC] Failed user {user_id}: {e}")
@@ -679,24 +728,59 @@ class RBACService:
             new_user_roles.append(user_role)
             new_role_names.append(role.name)
 
+        await db.flush()
+
+        # ✅ AUTO-SYNC: Clear and rebuild user_permissions from new role(s), then sync boolean columns
+        from sqlalchemy import text
+
+        # Step 1: Always clear existing user_permissions (even if no new roles assigned)
+        await db.execute(
+            text("DELETE FROM user_permissions WHERE user_id = :user_id"),
+            {"user_id": user_id}
+        )
+
+        # Step 2: Rebuild user_permissions rows from the new role defaults
+        if new_user_roles:
+            # Gather all permission IDs from the newly assigned roles
+            new_permission_ids = set()
+            for user_role in new_user_roles:
+                role = await RBACService.get_role_by_id(db, user_role.role_id)
+                if role:
+                    for rp in role.role_permissions:
+                        new_permission_ids.add(rp.permission_id)
+                    # Include inherited permissions from parent roles
+                    parent_role_id = role.parent_role_id
+                    while parent_role_id:
+                        parent_result = await db.execute(
+                            select(Role)
+                            .where(Role.id == parent_role_id)
+                            .options(selectinload(Role.role_permissions))
+                        )
+                        parent = parent_result.scalar_one_or_none()
+                        if parent:
+                            for rp in parent.role_permissions:
+                                new_permission_ids.add(rp.permission_id)
+                            parent_role_id = parent.parent_role_id
+                        else:
+                            break
+
+            # Insert new user_permissions rows from role defaults
+            for perm_id in new_permission_ids:
+                await db.execute(
+                    text("""
+                        INSERT INTO user_permissions (user_id, permission_id)
+                        VALUES (:user_id, :perm_id)
+                        ON CONFLICT DO NOTHING
+                    """),
+                    {"user_id": user_id, "perm_id": perm_id}
+                )
+            print(f"[ROLE CHANGE] Rebuilt {len(new_permission_ids)} user_permissions rows for user {user_id}")
+
+        # Commit role assignments + rebuilt user_permissions together atomically
         await db.commit()
 
-        # ✅ AUTO-SYNC: Update users.role column immediately
-        from sqlalchemy import text
-        if new_user_roles and len(new_user_roles) > 0:
-            primary_role_code = new_user_roles[0].role.code if new_user_roles[0].role else role_ids[0]
-            # Get the role to ensure we have the code
-            if isinstance(primary_role_code, int):
-                role = await RBACService.get_role_by_id(db, primary_role_code)
-                if role:
-                    primary_role_code = role.code
-
-            await db.execute(
-                text("UPDATE users SET role = :role WHERE id = :user_id"),
-                {"role": primary_role_code, "user_id": user_id}
-            )
-            await db.commit()
-            print(f"[AUTO-SYNC] ✅ Updated role tag to '{primary_role_code}' for user {user_id}")
+        # Step 3: Sync boolean columns on users table (reads the just-committed user_permissions)
+        await RBACService.sync_user_permissions_to_columns(db, user_id)
 
         # Create audit log using existing audit system
         if tenant_id:
@@ -814,24 +898,37 @@ class RBACService:
             "jd:delete": "can_delete_jd",
             "jd:archive": "can_archive_jd",
             "jd:disable": "can_disable_jd",
+            "jd:export": "can_export",
+            "jd:duplicate": "can_create_jd",
 
             # Resumes - GRANULAR columns only (all resumes in system)
             "resumes:create": "can_create_resumes",
             "resumes:read": "can_view_resumes_granular",  # ✅ Granular, not legacy
             "resumes:update": "can_update_resumes",
             "resumes:delete": "can_delete_resumes",
+            "resumes:export": "can_export",
+            "resumes:download": "can_export",
+            "resumes:score": "can_run_scoring",
+            "resumes:bulk_upload": "can_upload_resumes",
 
             # My Resumes - User's own uploaded resumes (personal)
-            # Note: Only map unique permissions to avoid duplicate column assignments
             "my_resumes:read": "can_view_resumes",  # View own resumes (legacy column)
             "my_resumes:upload": "can_upload_resumes",  # Upload own resumes
-            # my_resumes:update and my_resumes:delete not mapped (would conflict with resumes:*)
+            "my_resumes:delete": "can_delete_resumes",  # Delete own resumes
+            "my_resumes:archive": "can_bulk_operations",  # Archive own resumes
+            "my_resumes:create": "can_create_resumes",
+            "my_resumes:update": "can_update_resumes",
+            "my_resumes:apply_assessment": "can_bulk_operations",
 
             # Internal Database - Granular CRUD
             "internal_db:create": "can_create_internal_db",
             "internal_db:read": "can_view_internal_db",
             "internal_db:update": "can_update_internal_db",
             "internal_db:delete": "can_delete_internal_db",
+            "internal_db:export": "can_export",
+            "internal_db:archive": "can_bulk_operations",
+            "internal_db:upload": "can_create_internal_db",
+            "internal_db:apply_assessment": "can_bulk_operations",
 
             # Assessments - Granular CRUD
             "assessments:create": "can_create_assessments",
@@ -839,6 +936,10 @@ class RBACService:
             "assessments:update": "can_update_assessments",
             "assessments:delete": "can_delete_assessments",
             "assessments:download_pdf": "can_download_assessment_pdf",
+            "assessments:archive": "can_bulk_operations",
+            "assessments:export": "can_export",
+            "assessments:invite": "can_create_assessments",
+            "assessments:review": "can_view_assessments",
 
             # Analytics - GRANULAR column only
             "analytics:read": "can_view_analytics_granular",  # ✅ Granular, not legacy
@@ -848,6 +949,34 @@ class RBACService:
             "settings:read": "can_view_settings",
             "settings:update": "can_update_settings",
             "settings:delete": "can_delete_settings",
+            "settings:general": "can_view_general_settings",
+            "settings:api_management": "can_view_api_management",
+            "settings:branding": "can_view_branding",
+            "settings:permissions_roles": "can_view_permissions_roles",
+            "settings:integrations": "can_manage_settings",
+
+            # General Settings
+            "general_settings:read": "can_view_general_settings",
+            "general_settings:update": "can_manage_settings",
+
+            # API Management
+            "api_management:read": "can_view_api_management",
+            "api_management:update": "can_manage_api_management",
+
+            # API Access
+            "api:access": "can_api_access",
+
+            # Branding
+            "branding:read": "can_view_branding",
+            "branding:update": "can_manage_branding",
+
+            # Security Settings
+            "security_settings:read": "can_view_security_settings",
+            "security_settings:update": "can_manage_security_settings",
+
+            # Permissions & Roles
+            "permissions_roles:read": "can_view_permissions_roles",
+            "permissions_roles:update": "can_manage_permissions_roles",
 
             # Users - Granular CRUD
             "users:create": "can_create_users",
@@ -865,6 +994,19 @@ class RBACService:
             "billing:read": "can_view_billing_granular",  # ✅ Granular, not legacy
             "billing:update": "can_update_billing",
             "billing:manage": "can_manage_billing",
+            "billing:upgrade": "can_upgrade_plan",
+
+            # Billing History
+            "billing_history:view": "can_view_billing_history",
+            "billing_history:read": "can_view_billing_history",
+
+            # Refund History
+            "refund_history:view": "can_view_refund_history",
+            "refund_history:read": "can_view_refund_history",
+
+            # Dispute History
+            "dispute_history:view": "can_view_dispute_history",
+            "dispute_history:read": "can_view_dispute_history",
 
             # Invoices - GRANULAR column only
             "invoices:create": "can_create_invoices",
@@ -872,16 +1014,44 @@ class RBACService:
             "invoices:update": "can_update_invoices",
             "invoices:delete": "can_delete_invoices",
 
+            # Payment Methods
+            "payment_methods:read": "can_view_payment_methods",
+            "payment_methods:create": "can_add_payment_method",
+            "payment_methods:update": "can_edit_payment_method",
+            "payment_methods:delete": "can_delete_payment_method",
+
+            # Current Plan
+            "current_plan:read": "can_view_current_plan",
+            "current_plan:upgrade": "can_upgrade_plan",
+
             # Usage - GRANULAR column only
             "usage:read": "can_view_usage_granular",  # ✅ Granular, not legacy
             "usage:manage": "can_manage_usage",
+            "usage:export": "can_export_usage",
+            "usage:upgrade": "can_upgrade_plan",
 
             # AI Features - Action-specific columns
             "scoring:read": "can_view_scoring",
             "scoring:score": "can_run_scoring",
+            "scoring:export": "can_export",
+            "scoring:download": "can_export",
+            "scoring:delete": "can_run_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
             "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
+            "ai_match:export": "can_export",
+            "ai_match:apply": "can_run_ai_match",
+            "ai_match:delete": "can_run_ai_match",
+            "ai_talent_match:export": "can_export",
+            "ai_talent_match:apply": "can_run_ai_match",
+            "ai_talent_match:delete": "can_run_ai_match",
+            "ai_talent_match:create": "can_run_ai_match",
+
+            # Resume Scoring
+            "resume_scoring:export": "can_export",
+            "resume_scoring:download": "can_export",
+            "resume_scoring:delete": "can_run_scoring",
+            "resume_scoring:create": "can_run_scoring",
 
             # Teams
             "teams:view": "can_view_teams",
@@ -893,8 +1063,8 @@ class RBACService:
             # Team Usage
             "team_usage:read": "can_view_team_usage",
 
-            # Note: support:read is a mandatory baseline permission but doesn't need
-            # a boolean column - Support is accessible to all users by default
+            # Support
+            "support:read": "can_view_support",
         }
 
         # Get existing columns in users table to avoid SQL errors for missing columns
@@ -932,9 +1102,15 @@ class RBACService:
         multi_code_checks = [
             # can_upload_resumes: enabled by resumes:create OR resumes:upload (RBAC codes
             # used in the UI) in addition to the legacy my_resumes:upload code.
-            ({"resumes:create", "resumes:upload", "my_resumes:upload"}, "can_upload_resumes"),
+            ({"resumes:create", "resumes:upload", "my_resumes:upload", "resumes:bulk_upload"}, "can_upload_resumes"),
             # can_view_resumes: enabled by resumes:read (granular) in addition to my_resumes:read
             ({"resumes:read", "my_resumes:read"}, "can_view_resumes"),
+            # can_delete_resumes: enabled by resumes:delete OR my_resumes:delete
+            ({"resumes:delete", "my_resumes:delete"}, "can_delete_resumes"),
+            # can_update_resumes: enabled by resumes:update OR my_resumes:update
+            ({"resumes:update", "my_resumes:update"}, "can_update_resumes"),
+            # can_create_resumes: enabled by resumes:create OR my_resumes:create OR my_resumes:upload OR resumes:bulk_upload
+            ({"resumes:create", "my_resumes:create", "my_resumes:upload", "resumes:bulk_upload"}, "can_create_resumes"),
         ]
         for codes, column_name in multi_code_checks:
             if column_name in existing_db_columns and any(code in permissions for code in codes):

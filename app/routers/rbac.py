@@ -136,7 +136,6 @@ async def create_role(
     session_start = tz_now()
 
     try:
-        print(f"[ROLE-DEBUG] Starting create_role for code={role_data.code!r}")
         role_dict = await RBACService.create_role(
             db,
             role_data,
@@ -148,8 +147,6 @@ async def create_role(
             actor_role=current_user.role,
             session_start_time=session_start,
         )
-        print(f"[ROLE-DEBUG] create_role returned role_dict id={role_dict.get('id')}")
-
         try:
             response = RoleResponse(
                 id=role_dict["id"],
@@ -172,10 +169,8 @@ async def create_role(
             print(f"[CREATE ROLE RESPONSE ERROR] role_dict={role_dict}, err={type(resp_err).__name__}: {resp_err}")
             traceback.print_exc()
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to serialize role response")
-        print(f"[ROLE-DEBUG] Returning 201 for code={role_data.code!r}")
         return response
     except ValueError as e:
-        print(f"[ROLE-DEBUG ValueError] type={type(e).__name__}, msg={str(e)[:200]}")
         # TENANT classification: business rule violation (duplicate role code)
         try:
             from app.services.audit import log_audit

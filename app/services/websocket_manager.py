@@ -111,6 +111,10 @@ class ConnectionManager:
         }
         await self.send_to_user(user_id, message)
 
+    async def broadcast_permissions_updated(self, user_id: str):
+        """Tell a user's browser to immediately re-fetch permissions (no logout needed)."""
+        await self.send_to_user(user_id, {"type": "permissions_updated"})
+
     def get_connected_users(self) -> List[str]:
         """Get list of all connected user IDs."""
         return list(self._connections.keys())

@@ -18,6 +18,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy import text
 
+from alembic.migration_helpers import run_per_schema, iter_tenant_schemas, is_landlord, table_exists
+
 
 # revision identifiers, used by Alembic.
 revision: str = 'add_assessment_perms'
@@ -26,23 +28,12 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def upgrade() -> None:
-    """Add missing assessment permissions"""
-
-    conn = op.get_bind()
-
-    # Check if permissions table exists
-    if not conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'permissions')"
-    )).scalar():
-        print("[MIGRATION] Permissions table does not exist yet, skipping")
+def _process_schema(conn, s):
+    if not table_exists(conn, s, "permissions"):
         return
 
-    print("[MIGRATION] Adding missing assessment permissions...")
-
-    # Add the new assessment permissions
-    conn.execute(text("""
-        INSERT INTO permissions (code, name, description, module, action, is_system) VALUES
+    conn.execute(text(f"""
+        INSERT INTO "{s}".permissions (code, name, description, module, action, is_system) VALUES
         ('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
         ('assessments:invite', 'Invite to Assessments', 'Send assessment invitations to candidates', 'assessments', 'invite', TRUE),
         ('assessments:review', 'Review Assessments', 'Review assessment results and candidate submissions', 'assessments', 'review', TRUE),
@@ -54,41 +45,44 @@ def upgrade() -> None:
             action = EXCLUDED.action,
             is_system = EXCLUDED.is_system
     """))
-    print("[MIGRATION] Added 4 new assessment permissions")
 
-    # Assign to Admin and Recruiter roles
-    conn.execute(text("""
-        INSERT INTO role_permissions (role_id, permission_id)
-        SELECT r.id, p.id FROM roles r, permissions p
+    conn.execute(text(f"""
+        INSERT INTO "{s}".role_permissions (role_id, permission_id)
+        SELECT r.id, p.id FROM "{s}".roles r, "{s}".permissions p
         WHERE LOWER(r.code) IN ('admin', 'superadmin', 'recruiter')
         AND p.code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
-    print("[MIGRATION] Assigned new permissions to Admin and Recruiter roles")
+    print(f"[MIGRATION] ✅ Assessment permissions seeded in {s}")
 
+
+def upgrade() -> None:
+    conn = op.get_bind()
+    print("[MIGRATION] Adding missing assessment permissions...")
+    run_per_schema(conn, _process_schema, anchor_table="permissions")
     print("[MIGRATION] Assessment permissions migration complete!")
 
 
 def downgrade() -> None:
-    """Remove the new assessment permissions"""
-
     conn = op.get_bind()
-
-    print("[MIGRATION] Removing assessment permissions...")
-
-    # Delete role permissions first
-    conn.execute(text("""
-        DELETE FROM role_permissions
-        WHERE permission_id IN (
-            SELECT id FROM permissions
-            WHERE code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
-        )
-    """))
-
-    # Delete the permissions
-    conn.execute(text("""
-        DELETE FROM permissions
-        WHERE code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
-    """))
-
+    if is_landlord(conn):
+        return
+    for schema in iter_tenant_schemas(conn, "permissions"):
+        sp = conn.begin_nested()
+        try:
+            conn.execute(text(f"""
+                DELETE FROM "{schema}".role_permissions
+                WHERE permission_id IN (
+                    SELECT id FROM "{schema}".permissions
+                    WHERE code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
+                )
+            """))
+            conn.execute(text(f"""
+                DELETE FROM "{schema}".permissions
+                WHERE code IN ('assessments:archive', 'assessments:invite', 'assessments:review', 'assessments:export')
+            """))
+            sp.commit()
+        except Exception as e:
+            sp.rollback()
+            print(f"[MIGRATION] ⚠️  downgrade error in {schema}: {e}")
     print("[MIGRATION] Removed assessment permissions")

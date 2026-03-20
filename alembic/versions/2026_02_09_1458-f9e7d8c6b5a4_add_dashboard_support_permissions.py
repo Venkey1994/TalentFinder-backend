@@ -18,6 +18,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy import text
 
+from alembic.migration_helpers import iter_tenant_schemas, is_landlord
+
 
 # revision identifiers, used by Alembic.
 revision = 'f9e7d8c6b5a4'
@@ -26,61 +28,46 @@ branch_labels = None
 depends_on = None
 
 
+def _process(conn, s):
+    for col_name in ('can_view_dashboard', 'can_view_support'):
+        col_exists = conn.execute(text(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = :s AND table_name = 'users' AND column_name = :c)"
+        ), {"s": s, "c": col_name}).scalar()
+        if not col_exists:
+            conn.execute(text(
+                f'ALTER TABLE "{s}".users ADD COLUMN {col_name} BOOLEAN NOT NULL DEFAULT true'
+            ))
+            print(f"[MIGRATION] Added column: {col_name} in {s}")
+    conn.execute(text(
+        f'UPDATE "{s}".users SET can_view_dashboard = true, can_view_support = true '
+        f'WHERE can_view_dashboard IS NULL OR can_view_support IS NULL'
+    ))
+    print(f"[MIGRATION] ✅ f9e7d8c6b5a4 applied in {s}")
+
+
 def upgrade() -> None:
     """Add can_view_dashboard and can_view_support columns"""
-    connection = op.get_bind()
-
-    # Check if users table exists
-    if not connection.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users')"
-    )).scalar():
+    conn = op.get_bind()
+    if is_landlord(conn):
         return
-
-    # Columns to add with their default values
-    columns_to_add = [
-        ('can_view_dashboard', 'Dashboard access - default TRUE for all users'),
-        ('can_view_support', 'Support access - default TRUE for all users'),
-    ]
-
-    # Add each column if it doesn't exist
-    for col_name, description in columns_to_add:
-        # Check if column exists
-        column_exists = connection.execute(text(f"""
-            SELECT EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_name = 'users' AND column_name = '{col_name}'
-            )
-        """)).scalar()
-
-        if not column_exists:
-            # Add column with default TRUE
-            op.add_column('users', sa.Column(
-                col_name,
-                sa.Boolean(),
-                server_default='true',  # Default TRUE - everyone gets these permissions
-                nullable=False
-            ))
-            print(f"[MIGRATION] Added column: {col_name} (default: TRUE)")
-        else:
-            print(f"[MIGRATION] Column already exists: {col_name}")
-
-    # Update existing users to have these permissions enabled
-    connection.execute(text("""
-        UPDATE users
-        SET can_view_dashboard = true, can_view_support = true
-        WHERE can_view_dashboard IS NULL OR can_view_support IS NULL
-    """))
-
-    print("[MIGRATION] Dashboard and Support permissions added to all users")
-    print("[MIGRATION] All users now have 4 minimum default permissions:")
-    print("[MIGRATION]   1. can_view_jd")
-    print("[MIGRATION]   2. can_view_resumes")
-    print("[MIGRATION]   3. can_view_dashboard")
-    print("[MIGRATION]   4. can_view_support")
+    from alembic.migration_helpers import run_per_schema
+    run_per_schema(conn, _process, anchor_table="users")
+    print("[MIGRATION] All users now have can_view_dashboard and can_view_support")
 
 
 def downgrade() -> None:
     """Remove can_view_dashboard and can_view_support columns"""
-    op.drop_column('users', 'can_view_support')
-    op.drop_column('users', 'can_view_dashboard')
+    conn = op.get_bind()
+    if is_landlord(conn):
+        return
+    for schema in iter_tenant_schemas(conn, "users"):
+        sp = conn.begin_nested()
+        try:
+            conn.execute(text(f'ALTER TABLE "{schema}".users DROP COLUMN IF EXISTS can_view_support'))
+            conn.execute(text(f'ALTER TABLE "{schema}".users DROP COLUMN IF EXISTS can_view_dashboard'))
+            sp.commit()
+        except Exception as e:
+            sp.rollback()
+            print(f"[MIGRATION] ⚠️  downgrade error in {schema}: {e}")
     print("[MIGRATION] Removed dashboard and support permission columns")

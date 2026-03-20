@@ -618,6 +618,9 @@ RULES:
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
         """Parse the agent response into a dictionary with robust error handling."""
+        if not content.strip():
+            raise ValueError("Agent returned empty response - possible API content filter or token limit issue")
+
         original_content = content
 
         try:

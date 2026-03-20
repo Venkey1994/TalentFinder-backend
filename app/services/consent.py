@@ -471,10 +471,10 @@ class ConsentService:
             details=details or {},
         )
         self.db.add(audit_log)
+        audit_log_id = audit_log.id  # captured before commit (client-side UUID)
         await self.db.commit()
-        await self.db.refresh(audit_log)
 
-        return audit_log.id
+        return audit_log_id
 
     # =========================================================================
     # HELPER METHODS

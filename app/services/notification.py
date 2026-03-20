@@ -263,7 +263,7 @@ class NotificationService:
         if expiry_in_future and days_until_expiry is not None and days_until_expiry <= 3:
             # Use distinct titles so deduplication doesn't block day-0 when 3-day was already sent
             if days_until_expiry == 0:
-                title = "Trial Expiring Today"
+                title = "Trial Expiring Today" if request.is_trial else "Plan Expiring Today"
                 time_msg = "today"
                 notif_type = "error"
                 message = f"Your {plan_label} expires today! Renew now to continue using TalentFlow without interruption."

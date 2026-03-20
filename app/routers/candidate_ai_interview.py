@@ -5,6 +5,8 @@ Public endpoints for candidates taking AI interviews.
 Authentication is token-based (interview_token UUID), not JWT.
 Follows the same cross-tenant lookup pattern as candidate.py.
 """
+import asyncio
+import io
 import time
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile, File
@@ -661,6 +663,66 @@ async def serve_candidate_intro_video(token: str):
         return FileResponse(full_path, media_type=media_type)
 
 
+_LANGUAGE_TO_CODE: dict[str, str] = {
+    "English": "en", "Tamil": "ta", "Hindi": "hi", "Telugu": "te",
+    "Kannada": "kn", "Malayalam": "ml", "Bengali": "bn", "Marathi": "mr",
+    "Gujarati": "gu", "Punjabi": "pa", "Arabic": "ar", "French": "fr",
+    "German": "de", "Spanish": "es", "Portuguese": "pt", "Japanese": "ja",
+    "Korean": "ko", "Chinese": "zh", "Mandarin": "zh",
+}
+
+
+@router.post("/ai-interview/{token}/transcribe-practice")
+async def transcribe_practice_audio(token: str, audio: UploadFile = File(...)):
+    """Transcribe practice answer audio using Whisper (public, token-validated)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        selected_language = getattr(interview, "selected_language", None) or "English"
+        language_code = _LANGUAGE_TO_CODE.get(selected_language, "en")
+
+    try:
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        audio_content = await audio.read()
+        audio_file = io.BytesIO(audio_content)
+        audio_file.name = audio.filename or "practice.webm"
+
+        asr_model = os.getenv("OPENAI_ASR_MODEL", "whisper-1")
+        response = await asyncio.wait_for(
+            client.audio.transcriptions.create(
+                model=asr_model,
+                file=audio_file,
+                language=language_code,
+                response_format="text",
+                prompt="Practice interview answer transcription.",
+            ),
+            timeout=30.0,
+        )
+        transcript = response.strip() if isinstance(response, str) else ""
+        logger.info(f"[PRACTICE-TRANSCRIBE] token={token[:8]}… transcript_len={len(transcript)}")
+        return {"transcript": transcript}
+
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=408, detail="Transcription timed out. Please try again.")
+    except Exception as e:
+        logger.error(f"[PRACTICE-TRANSCRIBE] Error for token {token}: {e}")
+        raise HTTPException(status_code=500, detail="Transcription failed. Please try again.")
+
+
 @router.post("/ai-interview/{token}/proctor-event")
 async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest):
     """Log a proctoring event during an AI interview (public)."""
@@ -885,8 +947,10 @@ async def verify_identity(
         await db.execute(text(sql), update_fields)
         await db.commit()
 
-        # Refresh interview
-        interview = await service.get_by_token(UUID(token))
+        # Refresh interview (fall back to original if re-fetch fails post-commit)
+        refreshed = await service.get_by_token(UUID(token))
+        if refreshed is not None:
+            interview = refreshed
 
         logger.info(f"[IDENTITY] Verified identity for interview {interview.id}: {name}")
 
