@@ -58,6 +58,7 @@ from app.models.ai_interview import (
     AIInterviewType,
 )
 from app.models.chat import ChatChannel, ChatChannelMember, ChatMessage, ChatMessageReaction
+from app.models.hr_question_bank import HRQuestionBank
 
 __all__ = [
     # Tenant
@@ -147,4 +148,6 @@ __all__ = [
     "AIInterviewSettings",
     "AIInterviewStatus",
     "AIInterviewType",
+    # HR Question Bank
+    "HRQuestionBank",
 ]
