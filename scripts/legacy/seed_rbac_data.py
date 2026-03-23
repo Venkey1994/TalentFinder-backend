@@ -128,10 +128,73 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
                 ('branding:update', 'Update Branding', 'Modify branding and customization', 'branding', 'update', TRUE),
                 -- Support
-                ('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE)
+                ('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE),
+                -- Teams (CRUD + reports)
+                ('teams:view', 'View Teams', 'View teams list and details', 'teams', 'view', TRUE),
+                ('teams:create', 'Create Teams', 'Create new teams', 'teams', 'create', TRUE),
+                ('teams:read', 'Read Teams', 'List and view all teams', 'teams', 'read', TRUE),
+                ('teams:update', 'Update Teams', 'Edit team details and member assignments', 'teams', 'update', TRUE),
+                ('teams:delete', 'Delete Teams', 'Delete teams', 'teams', 'delete', TRUE),
+                ('teams:view_reports', 'View Team Reports', 'View usage and performance reports for teams', 'teams', 'view_reports', TRUE),
+                ('teams:export', 'Export Teams', 'Export team data', 'teams', 'export', TRUE),
+                -- Team Usage
+                ('team_usage:read', 'View Team Usage', 'View team usage statistics and reports', 'team_usage', 'read', TRUE),
+                -- Analytics (additional)
+                ('analytics:export', 'Export Analytics', 'Export analytics data and reports', 'analytics', 'export', TRUE),
+                ('analytics:custom_reports', 'Custom Reports', 'Access and create custom analytics reports', 'analytics', 'custom_reports', TRUE),
+                -- Job Description (additional)
+                ('jd:invite', 'Invite to Job', 'Invite candidates to a job description', 'jd', 'invite', TRUE),
+                ('jd:add_applicants', 'Add Applicants', 'Add applicants to a job description', 'jd', 'add_applicants', TRUE),
+                -- Resume Scoring (additional)
+                ('scoring:invite', 'Invite for Scoring', 'Invite candidates for resume scoring', 'scoring', 'invite', TRUE),
+                -- AI Talent Match (additional)
+                ('ai_match:score', 'Score Resumes (AI Match)', 'Run resume scoring from AI Talent Match', 'ai_match', 'score', TRUE),
+                -- My Resumes (additional actions)
+                ('my_resumes:read', 'View My Resumes', 'View personal resume list and details', 'my_resumes', 'read', TRUE),
+                ('my_resumes:delete', 'Delete My Resumes', 'Delete resumes from personal database', 'my_resumes', 'delete', TRUE),
+                ('my_resumes:archive', 'Archive My Resumes', 'Archive resumes in personal database', 'my_resumes', 'archive', TRUE),
+                ('my_resumes:apply_job', 'Apply Resume to Job', 'Apply a resume to a job posting', 'my_resumes', 'apply_job', TRUE),
+                ('my_resumes:assessment', 'Send Resume for Assessment', 'Send a resume for assessment', 'my_resumes', 'assessment', TRUE),
+                ('my_resumes:ai_match', 'Run AI Match on Resume', 'Run AI Talent Match on a resume', 'my_resumes', 'ai_match', TRUE),
+                ('my_resumes:share', 'Share Resume', 'Share a resume externally', 'my_resumes', 'share', TRUE),
+                -- Internal Database (additional actions)
+                ('internal_db:archive', 'Archive Internal Resume', 'Archive an internal DB resume', 'internal_db', 'archive', TRUE),
+                ('internal_db:delete', 'Delete Internal Resume', 'Delete an internal DB resume', 'internal_db', 'delete', TRUE),
+                ('internal_db:apply_job', 'Apply Internal Resume to Job', 'Apply an internal DB resume to a job posting', 'internal_db', 'apply_job', TRUE),
+                ('internal_db:assessment', 'Send Internal Resume for Assessment', 'Send an internal DB resume for assessment', 'internal_db', 'assessment', TRUE),
+                ('internal_db:ai_match', 'Run AI Match on Internal Resume', 'Run AI Talent Match on an internal DB resume', 'internal_db', 'ai_match', TRUE),
+                ('internal_db:share', 'Share Internal Resume', 'Share an internal DB resume externally', 'internal_db', 'share', TRUE),
+                -- Assessment (additional actions)
+                ('assessments:share', 'Share Assessment', 'Share an assessment link with candidates', 'assessments', 'share', TRUE),
+                ('assessments:download_report', 'Download Assessment Report', 'Download an individual assessment report', 'assessments', 'download_report', TRUE),
+                ('assessments:batch_download', 'Batch Download Reports', 'Batch download multiple assessment reports', 'assessments', 'batch_download', TRUE),
+                ('assessments:add_question', 'Add Assessment Question', 'Add a question to an assessment', 'assessments', 'add_question', TRUE),
+                ('assessments:edit_question', 'Edit Assessment Question', 'Edit a question in an assessment', 'assessments', 'edit_question', TRUE),
+                ('assessments:delete_question', 'Delete Assessment Question', 'Delete a question from an assessment', 'assessments', 'delete_question', TRUE),
+                -- AI Interview
+                ('ai_interview:read', 'View AI Interviews', 'View AI interview list and details', 'ai_interview', 'read', TRUE),
+                ('ai_interview:create', 'Create AI Interview', 'Create a new AI interview', 'ai_interview', 'create', TRUE),
+                ('ai_interview:update', 'Edit AI Interview', 'Edit an existing AI interview', 'ai_interview', 'update', TRUE),
+                ('ai_interview:share', 'Share AI Interview', 'Share an AI interview link with candidates', 'ai_interview', 'share', TRUE),
+                -- Subscription / Billing (additional)
+                ('billing:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'billing', 'upgrade', TRUE),
+                ('usage:upgrade', 'Upgrade Usage', 'Upgrade usage limits', 'usage', 'upgrade', TRUE),
+                ('usage:export', 'Export Usage', 'Export usage data', 'usage', 'export', TRUE),
+                ('payment_methods:read', 'View Payment Methods', 'View saved payment methods', 'payment_methods', 'read', TRUE),
+                ('payment_methods:create', 'Add Payment Method', 'Add a new payment method', 'payment_methods', 'create', TRUE),
+                ('payment_methods:update', 'Edit Payment Method', 'Edit a saved payment method', 'payment_methods', 'update', TRUE),
+                ('payment_methods:delete', 'Delete Payment Method', 'Delete a saved payment method', 'payment_methods', 'delete', TRUE),
+                ('billing_history:read', 'View Billing History', 'View billing transaction history', 'billing_history', 'read', TRUE),
+                ('refund_history:read', 'View Refund History', 'View refund transaction history', 'refund_history', 'read', TRUE),
+                ('dispute_history:read', 'View Dispute History', 'View payment dispute history', 'dispute_history', 'read', TRUE),
+                -- Settings (additional)
+                ('permissions_roles:read', 'View Permissions & Roles', 'View permissions and roles configuration', 'permissions_roles', 'read', TRUE),
+                ('api_management:read', 'View API Settings', 'View API management settings', 'api_management', 'read', TRUE),
+                ('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
+                ('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE)
                 ON CONFLICT (code) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Seeded 60 permissions (32 new permissions added)")
+            print(f"  [RBAC-SEED] ✓ Seeded permissions")
 
             # Seed Default Roles
             await conn.execute(text("""
@@ -178,7 +241,13 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
             await conn.execute(text("""
                 INSERT INTO role_permissions (role_id, permission_id)
                 SELECT r.id, p.id FROM roles r, permissions p
-                WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+                WHERE r.code = 'recruiter' AND p.module IN (
+                    'jd', 'resumes', 'assessments', 'analytics', 'internal_db',
+                    'scoring', 'ai_match', 'my_resumes', 'ai_interview', 'teams'
+                ) AND p.code NOT IN (
+                    'assessments:delete_question',
+                    'teams:delete', 'teams:view_reports', 'teams:export'
+                )
                 ON CONFLICT (role_id, permission_id) DO NOTHING
             """))
 
