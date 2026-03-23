@@ -17,3 +17,5 @@ Thumbs.db
 start_celery.sh
 
 /uploads/*
+
+/logs/*
