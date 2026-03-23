@@ -172,13 +172,38 @@ TECHNICAL TOPICS
 
 CODING ROUND
 Include coding only if JD requires hands-on development. If skipped, redistribute time to other rounds.
-Standard library only per language:
-  Python: json, re, collections, itertools, functools, math, random, datetime, heapq, bisect, typing
-  JS/Node18: console, Math, JSON, Array, Map, Set, Promise (NO npm)
-  Java: java.lang.*, java.util.*, java.io.*, java.math.*
-  C++: iostream, vector, map, set, algorithm, queue, stack
-  Go: fmt, strings, strconv, math, sort
-  C#: System, System.Collections.Generic, System.Linq
+
+**CRITICAL: Standard library ONLY. NO third-party packages/libraries allowed.**
+Generate questions that can be solved using ONLY these standard libraries:
+
+  Python: json, re, collections, itertools, functools, math, random, datetime, heapq, bisect, typing, string, os, sys
+    - NEVER use: numpy, pandas, requests, flask, django, scipy, or ANY pip package
+
+  JavaScript/Node18: console, Math, JSON, Array, Map, Set, Promise, Object, String, Number, Date, RegExp
+    - NEVER use: lodash, axios, express, or ANY npm package
+
+  Java: java.lang.*, java.util.*, java.io.*, java.math.*, java.text.*
+    - NEVER use: Spring, Guava, Apache Commons, or ANY Maven dependency
+
+  C++: iostream, vector, map, set, unordered_map, unordered_set, algorithm, queue, stack, string, sstream, cmath, climits, numeric
+    - NEVER use: Boost or ANY external library
+
+  Go: fmt, strings, strconv, math, sort, errors, io, os, bufio, regexp
+    - NEVER use: ANY go get dependency
+
+  C#: System, System.Collections.Generic, System.Linq, System.Text, System.IO
+    - NEVER use: Newtonsoft.Json, EntityFramework, or ANY NuGet package
+
+  PHP: built-in functions only (array_*, str_*, preg_*, json_*, date, sort, etc.)
+    - NEVER use: ANY composer package
+
+  SQL: Standard SQL only (SELECT, INSERT, UPDATE, DELETE, JOIN, GROUP BY, HAVING, subqueries, window functions)
+    - NEVER use: database-specific extensions
+
+**Starter code MUST include proper input reading (stdin) and output printing (stdout).**
+**Test cases MUST have concrete input/output values that can be verified by exact string match.**
+**Each coding question MUST have at least 2 test cases: 1 visible + 1 hidden.**
+**Test case points: visible = 10 points each, hidden = 15 points each.**
 
 OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
 
@@ -230,10 +255,19 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
           "time_minutes": 5,
           "problem_title": "<title>",
           "question_text": "<problem with constraints>",
-          "starter_code": {{"python": "def solution():\n    pass", "javascript": "function solution() {{\n}}"}},
+          "starter_code": {{
+            "python": "# Read input from stdin\\nimport sys\\ninput_data = input()\\n\\n# Your solution here\\n\\n# Print output to stdout\\nprint(result)",
+            "javascript": "// Read input from stdin\\nconst input = require('fs').readFileSync('/dev/stdin', 'utf8').trim();\\n\\n// Your solution here\\n\\n// Print output to stdout\\nconsole.log(result);",
+            "java": "import java.util.*;\\nimport java.io.*;\\n\\npublic class Solution {{\\n    public static void main(String[] args) {{\\n        Scanner sc = new Scanner(System.in);\\n        // Read input\\n        // Your solution here\\n        // Print output\\n    }}\\n}}",
+            "cpp": "#include <iostream>\\n#include <vector>\\n#include <string>\\nusing namespace std;\\n\\nint main() {{\\n    // Read input\\n    // Your solution here\\n    // Print output\\n    return 0;\\n}}",
+            "csharp": "using System;\\nusing System.Linq;\\nusing System.Collections.Generic;\\n\\nclass Solution {{\\n    static void Main() {{\\n        // Read input\\n        // Your solution here\\n        // Print output\\n    }}\\n}}",
+            "go": "package main\\n\\nimport (\\n    \\"fmt\\"\\n)\\n\\nfunc main() {{\\n    // Read input\\n    // Your solution here\\n    // Print output\\n}}",
+            "php": "<?php\\n// Read input from stdin\\n$input = trim(fgets(STDIN));\\n\\n// Your solution here\\n\\n// Print output\\necho $result;\\n?>",
+            "sql": "-- Write your SQL query below\\nSELECT * FROM table_name;"
+          }},
           "test_cases": [
-            {{"input": "<input>", "expected_output": "<output>", "is_hidden": false}},
-            {{"input": "<input>", "expected_output": "<output>", "is_hidden": true}}
+            {{"input": "<stdin input>", "expected_output": "<exact stdout output>", "is_hidden": false, "points": 10}},
+            {{"input": "<stdin input>", "expected_output": "<exact stdout output>", "is_hidden": true, "points": 15}}
           ]
         }}
       ]
@@ -968,14 +1002,43 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
                     "Code Optimization"
                 ]
 
+        # Standard library constraints per language
+        stdlib_map = {
+            "python": "json, re, collections, itertools, functools, math, random, datetime, heapq, bisect, typing, string, sys",
+            "python3": "json, re, collections, itertools, functools, math, random, datetime, heapq, bisect, typing, string, sys",
+            "javascript": "console, Math, JSON, Array, Map, Set, Promise, Object, String, Number, Date, RegExp (NO npm)",
+            "js": "console, Math, JSON, Array, Map, Set, Promise, Object, String, Number, Date, RegExp (NO npm)",
+            "java": "java.lang.*, java.util.*, java.io.*, java.math.*, java.text.*",
+            "cpp": "iostream, vector, map, set, unordered_map, unordered_set, algorithm, queue, stack, string, sstream, cmath",
+            "c++": "iostream, vector, map, set, unordered_map, unordered_set, algorithm, queue, stack, string, sstream, cmath",
+            "c": "stdio.h, stdlib.h, string.h, math.h, ctype.h, limits.h",
+            "csharp": "System, System.Collections.Generic, System.Linq, System.Text, System.IO",
+            "cs": "System, System.Collections.Generic, System.Linq, System.Text, System.IO",
+            "go": "fmt, strings, strconv, math, sort, errors, io, os, bufio, regexp",
+            "rust": "std::io, std::collections, std::fmt, std::cmp, std::str",
+            "ruby": "built-in methods only (no gems)",
+            "php": "built-in functions only (no composer packages)",
+            "kotlin": "kotlin.*, java.util.*, java.io.*",
+            "swift": "Foundation only",
+            "sql": "Standard SQL only (SELECT, JOIN, GROUP BY, HAVING, subqueries, window functions)",
+            "typescript": "console, Math, JSON, Array, Map, Set, Promise (NO npm)",
+            "ts": "console, Math, JSON, Array, Map, Set, Promise (NO npm)",
+        }
+
+        allowed_libs = {}
+        for lang in set(languages_with_compilers):
+            allowed_libs[lang] = stdlib_map.get(lang.lower(), "standard library only")
+
         rounds.append({
             "type": "coding",
             "enabled": True,
             "weightage_percent": assessment_model.coding_percentage,
             "suggested_topics": coding_topics,
             "suggested_languages": list(set(languages_with_compilers)),
+            "allowed_libraries": allowed_libs,
+            "constraint": "Standard library ONLY. NO third-party packages. Questions must be solvable with stdin/stdout.",
         })
-        print(f"[COMPILER-CHECK] ✅ Coding round added with {assessment_model.coding_percentage}% weight")
+        print(f"[COMPILER-CHECK] Coding round added: {assessment_model.coding_percentage}% weight, languages: {languages_with_compilers}")
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,
