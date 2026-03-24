@@ -698,14 +698,38 @@ async def transcribe_practice_audio(token: str, audio: UploadFile = File(...)):
 
         client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
         audio_content = await audio.read()
-        audio_file = io.BytesIO(audio_content)
-        audio_file.name = audio.filename or "practice.webm"
+
+        if not audio_content:
+            raise HTTPException(status_code=400, detail="No audio received. Please record at least 1 second of audio.")
+
+        # Determine filename and MIME type.
+        # Browsers send content_type like "audio/webm;codecs=opus" — strip the codec
+        # suffix so OpenAI receives a clean type it recognises.
+        raw_content_type = (audio.content_type or "audio/webm").split(";")[0].strip().lower()
+
+        # Map to an extension Whisper accepts (mp3, mp4, mpeg, mpga, m4a, wav, webm, ogg)
+        _ext_map = {
+            "audio/webm": "webm",
+            "audio/ogg": "ogg",
+            "audio/mpeg": "mp3",
+            "audio/mp4": "mp4",
+            "audio/wav": "wav",
+            "audio/wave": "wav",
+            "audio/x-wav": "wav",
+            "audio/m4a": "m4a",
+        }
+        ext = _ext_map.get(raw_content_type, "webm")
+        filename = f"practice.{ext}"
+
+        # Pass as a (filename, bytes, content_type) tuple so the OpenAI SDK sends the
+        # correct Content-Type header instead of defaulting to application/octet-stream.
+        file_tuple = (filename, audio_content, raw_content_type)
 
         asr_model = os.getenv("OPENAI_ASR_MODEL", "whisper-1")
         response = await asyncio.wait_for(
             client.audio.transcriptions.create(
                 model=asr_model,
-                file=audio_file,
+                file=file_tuple,
                 language=language_code,
                 response_format="text",
                 prompt="Practice interview answer transcription.",
@@ -713,13 +737,15 @@ async def transcribe_practice_audio(token: str, audio: UploadFile = File(...)):
             timeout=30.0,
         )
         transcript = response.strip() if isinstance(response, str) else ""
-        logger.info(f"[PRACTICE-TRANSCRIBE] token={token[:8]}… transcript_len={len(transcript)}")
+        logger.info(f"[PRACTICE-TRANSCRIBE] token={token[:8]}… lang={language_code} size={len(audio_content)}B transcript_len={len(transcript)}")
         return {"transcript": transcript}
 
+    except HTTPException:
+        raise
     except asyncio.TimeoutError:
         raise HTTPException(status_code=408, detail="Transcription timed out. Please try again.")
     except Exception as e:
-        logger.error(f"[PRACTICE-TRANSCRIBE] Error for token {token}: {e}")
+        logger.error(f"[PRACTICE-TRANSCRIBE] Error for token {token}: {type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail="Transcription failed. Please try again.")
 
 
