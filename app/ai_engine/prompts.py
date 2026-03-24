@@ -23,6 +23,8 @@ def build_agent_prompt(
     candidate_data: Dict[str, Any],
     interview_config: Dict[str, Any],
     interview_language: str = None,
+    timed_mode: bool = False,
+    per_question_seconds: int = 120,
 ) -> str:
     """
     Build the complete autonomous agent prompt.
@@ -58,6 +60,29 @@ def build_agent_prompt(
     special_section = ""
     if special:
         special_section = _format_special_instructions(special)
+
+    # ── Timed mode overrides ──
+    timed_mode_section = ""
+    if timed_mode:
+        mins = per_question_seconds // 60
+        secs = per_question_seconds % 60
+        time_str = f"{mins} minute{'s' if mins != 1 else ''}" if secs == 0 else f"{mins}m {secs}s"
+        timed_mode_section = f"""
+═══════════════════════════════════════
+6. TIMED MODE — STRICT OVERRIDES
+═══════════════════════════════════════
+
+This is a TIMED interview. Each question has a strict {time_str} response window. The system automatically moves to the next question when time expires.
+
+The following OVERRIDE the general protocol above:
+
+- Clarification requests ("Can you repeat that?" / "What do you mean?"): Do NOT repeat the question. Say "Let's keep moving — " and ask the next question immediately.
+- Short or incomplete answers: Accept and proceed. Do NOT ask follow-up questions.
+- No follow-up questions of any kind. Every question slot counts. Keep pace.
+- When the system auto-advances (timer expired): Acknowledge with one short phrase ("Got it, moving on.") then ask the next question promptly.
+- If a candidate asks for more time: Empathize briefly ("I understand.") and continue to the next question.
+
+"""
 
     # ── Language instruction ──
     language_section = ""
@@ -274,7 +299,7 @@ This is a real-time voice conversation. Everything you say is converted to speec
 - Never use technical jargon about the interview process itself. Just have a conversation.
 
 ═══════════════════════════════════════
-
+{timed_mode_section}
 You are ready. Begin by introducing yourself."""
 
 
@@ -320,6 +345,8 @@ def _format_special_instructions(raw: str) -> str:
         mth_clusters = data.get("mth_clusters", [])
         nth_clusters = data.get("nth_clusters", [])
         all_clusters = mth_clusters + nth_clusters
+        skill_weights: Dict[str, str] = data.get("skill_weights", {})  # {"Python": "high", ...}
+        _WLABEL = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
 
         if all_clusters:
             _PRIO_LABEL = {5: "CRITICAL", 4: "HIGH", 3: "MEDIUM", 2: "LOW", 1: "OPTIONAL"}
@@ -332,13 +359,37 @@ def _format_special_instructions(raw: str) -> str:
                 else:
                     prio_label = _PRIO_LABEL.get(prio_val, "MEDIUM")
                 reason = cluster.get("reason", "")
-                skills = cluster.get("skills", [])
+                skills = cluster.get("skills", [])[:8]
                 line = f"  • {name} [{prio_label} priority]"
                 if skills:
-                    line += f" — Skills: {', '.join(skills[:8])}"
+                    if skill_weights:
+                        annotated = [
+                            f"{s} ({_WLABEL.get(skill_weights.get(s, 'medium'), 'MEDIUM')})"
+                            for s in skills
+                        ]
+                        line += f" — Skills: {', '.join(annotated)}"
+                    else:
+                        line += f" — Skills: {', '.join(skills)}"
                 parts.append(line)
                 if reason:
                     parts.append(f"    Assessment focus: {reason}")
+                # Depth guidance based on skill weights within this cluster
+                if skill_weights and skills:
+                    high_skills = [s for s in skills if skill_weights.get(s) == "high"]
+                    low_skills  = [s for s in skills if skill_weights.get(s) == "low"]
+                    guidance_parts = []
+                    if high_skills:
+                        guidance_parts.append(
+                            f"{', '.join(high_skills)} {'is' if len(high_skills) == 1 else 'are'} HIGH importance"
+                            f" — ask in-depth, scenario-based questions and probe for depth"
+                        )
+                    if low_skills:
+                        guidance_parts.append(
+                            f"{', '.join(low_skills)} {'is' if len(low_skills) == 1 else 'are'} LOW importance"
+                            f" — one brief question is sufficient"
+                        )
+                    if guidance_parts:
+                        parts.append(f"    Skill depth: {'; '.join(guidance_parts)}.")
 
         if not parts:
             return ""
