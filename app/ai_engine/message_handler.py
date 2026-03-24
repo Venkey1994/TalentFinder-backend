@@ -4,12 +4,12 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Dict
 from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
-from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message, build_skill_coverage_injection
+from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message, build_skill_coverage_injection, build_cross_cluster_follow_up_message
 from app.services.ai_usage_helpers import (
     track_interview_asr, track_interview_tts, track_interview_llm,
 )
@@ -224,7 +224,7 @@ class MessageHandler:
             result["question_number"] = question_number
             self.session.add_evaluator_result(result)
 
-            # Update skill coverage from evaluator topic + score
+            # ── Step A: Update primary skill coverage from evaluator ──────────
             # score 4-5 = thorough ("covered"), score 3 = adequate ("medium"), <3 = not good enough
             topic = result.get("topic", "")
             score = result.get("score", 0)
@@ -236,6 +236,54 @@ class MessageHandler:
                 else:
                     level = "low"
                 self.session.mark_skill_covered(topic, level=level)
+
+            # ── Step A (multi-skill): scan answer text for any tracked skills ──
+            # Req 9 — bump coverage for every skill mentioned, not just the primary topic
+            mentioned_skills = self.session.detect_mentioned_skills(answer)
+            for skill_name, current_level in mentioned_skills:
+                if skill_name == topic:
+                    continue  # already handled above with evaluator score
+                # Only upgrade coverage, never downgrade
+                upgrade_map = {
+                    "not_started": "low",
+                    "low": "medium",
+                }
+                if current_level in upgrade_map:
+                    self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
+                    print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
+
+            # ── Step B: Detect cross-cluster skills (Req 10) ─────────────────
+            # Skills mentioned that belong to a DIFFERENT round than the current one
+            cross_cluster_candidates = []
+            if mentioned_skills and self.session.current_round_index >= 0 and self.session.round_budgets:
+                current_round = self.session.round_budgets[self.session.current_round_index]
+                current_round_skills = set(
+                    (current_round.get("jd_skills") or []) + (current_round.get("custom_skills") or [])
+                )
+                for skill_name, _level in mentioned_skills:
+                    if skill_name not in current_round_skills:
+                        # It's from a different cluster — check if it still needs coverage
+                        latest_level = self.session.skill_coverage_map.get(skill_name, "not_started")
+                        if latest_level in ("not_started", "low", "medium"):
+                            cross_cluster_candidates.append((skill_name, latest_level))
+
+            # ── Step C: Optional conditional follow-up hint (Req 11) ─────────
+            # Inject a soft [SYSTEM] suggestion if Linda hasn't already done a
+            # follow-up this question, and there are cross-cluster skills worth exploring.
+            if (
+                cross_cluster_candidates
+                and not self.session.follow_up_triggered_this_question
+                and not self.session.closing_initiated
+            ):
+                # Pick the skill with lowest coverage (not_started > low > medium)
+                priority_order = {"not_started": 0, "low": 1, "medium": 2}
+                cross_cluster_candidates.sort(key=lambda x: priority_order.get(x[1], 3))
+                best_skill, best_level = cross_cluster_candidates[0]
+
+                hint_msg = build_cross_cluster_follow_up_message(best_skill, best_level)
+                self.session.add_system_message(hint_msg)
+                self.session.follow_up_triggered_this_question = True
+                print(f"[Coverage] Cross-cluster follow-up hint injected for: {best_skill} (level={best_level})")
 
             # Send coverage update to frontend
             coverage = self.session.get_skill_coverage_for_ws()
@@ -326,6 +374,9 @@ class MessageHandler:
             return
 
         self.session.is_ai_speaking = True
+        # Record when Linda starts speaking so _start_question_timer can deduct
+        # her speech duration from the 2-min candidate window.
+        self.session.record_linda_speaking_start()
 
         # Lip sync is now driven by real-time amplitude analysis in the browser
         # (Web Audio AnalyserNode → viseme per animation frame). No timeline needed.
@@ -455,18 +506,79 @@ class MessageHandler:
 
         Injects a [SYSTEM] message telling Linda to move on, then runs the LLM+TTS
         pipeline so she transitions naturally to the next question.
+
+        source: "auto" | "timer_expired" | "silence" | "user"
         """
         print(f"[Skip] Question skipped — source: {source}")
+
+        # Mark first uncovered skill as low coverage (Req 14c)
+        _skip_type = "timeout" if source == "timer_expired" else ("low_coverage" if source == "silence" else "skipped")
+        skipped_skill = self.session.mark_uncovered_skill_as_skipped()
+
+        # Record in question history
+        _cur_rtype = ""
+        if self.session.current_round_index >= 0 and self.session.round_budgets:
+            _cur_rtype = self.session.round_budgets[self.session.current_round_index].get("type", "")
+        self.session.add_question_history_entry(
+            question=self.session.current_question,
+            answer="",
+            response_type=_skip_type,
+            skip_source=source,
+            score=None,
+            topic=skipped_skill,
+            round_type=_cur_rtype,
+        )
+
+        # Reset follow-up state — next question is a fresh main question
+        self.session.reset_exchange_count()
+
+        # Check round milestones NOW — before running LLM — so the round transition
+        # system message is part of Linda's context when she generates the next question.
+        # This is critical in timed mode where the main user-answer path may be bypassed
+        # (timer_expired fires before a real end_turn) and check_round_milestones would
+        # otherwise never be called for this question slot.
+        round_msg = self.session.check_round_milestones()
+        if round_msg:
+            self.session.add_system_message(round_msg)
+            print(f"[Skip] Round milestone injected: {round_msg[:80]}...")
+
+        # Check if all questions are exhausted — auto-cut in timed mode
+        closing_reason = self.session.check_closing_conditions("[skip]")
+        if closing_reason and not self.session.closing_initiated:
+            self.session.initiate_closing(closing_reason)
+            await self.send_json({
+                "type": "interview_closing",
+                "reason": closing_reason,
+                "question_count": self.session.question_count,
+                "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
+            })
+            print(f"[Skip] Auto-closing interview: {closing_reason}")
+
         self.session.reset_cancel()
         self.transcript_queue = asyncio.Queue()
         self.llm_queue = asyncio.Queue()
 
-        # Inject system instruction to move on
-        self.session.add_system_message(
-            "[SYSTEM] The candidate has indicated they don't know or cannot answer this question. "
-            "Per interview protocol, acknowledge briefly and move on to the next question immediately. "
-            "Do not repeat or rephrase the same question."
-        )
+        # If interview is closing, ask Linda to wrap up instead of asking next question
+        if self.session.closing_initiated:
+            skip_msg = (
+                "[SYSTEM] All questions have been asked and the interview time is up. "
+                "Thank the candidate warmly for their time, give a very brief closing remark "
+                "(1–2 sentences maximum), and say goodbye. Do NOT ask any more questions."
+            )
+        elif self.session.timed_mode:
+            skip_msg = (
+                "[SYSTEM] Question skipped (source: {src}). "
+                "Acknowledge in ONE brief phrase only ('No problem, let's keep moving.' or similar) "
+                "then immediately ask the next question. "
+                "Do NOT repeat, rephrase, or add encouragement on the skipped topic."
+            ).format(src=source)
+        else:
+            skip_msg = (
+                "[SYSTEM] The candidate has indicated they don't know or cannot answer this question. "
+                "Acknowledge briefly and move on to the next question immediately. "
+                "Do not repeat or rephrase the same question."
+            )
+        self.session.add_system_message(skip_msg)
 
         # Use a neutral placeholder transcript so _process_llm picks it up
         skip_text = "[skip]"
@@ -674,6 +786,7 @@ class MessageHandler:
             "not sure", "i'm not sure", "im not sure",
             "no idea", "i have no idea",
             "i can't answer", "i cannot answer",
+            "i haven't worked", "never worked",
             "skip", "pass", "next question", "move on",
         )
         _t_lower = final_transcript.lower().strip()
@@ -692,8 +805,28 @@ class MessageHandler:
             self.session.add_user_message(final_transcript, raw_content=raw_transcript)
             self.session.add_system_message(
                 "[SYSTEM] Candidate indicated they don't know or cannot answer. "
-                "Acknowledge briefly and move to the next question immediately. "
-                "Do NOT repeat or rephrase the previous question."
+                "Per timed mode protocol, acknowledge in ONE brief phrase only "
+                "('No problem, let's keep moving.' or similar) then immediately "
+                "ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
+            )
+            # Mark the first uncovered skill in this round as low coverage (Req 14c)
+            skipped_skill = self.session.mark_uncovered_skill_as_skipped()
+            if skipped_skill:
+                print(f"[Coverage] Skipped skill marked low: {skipped_skill}")
+            # Reset follow-up state — next question is a fresh main question
+            self.session.reset_exchange_count()
+            # Record in question history
+            _current_round_type = ""
+            if self.session.current_round_index >= 0 and self.session.round_budgets:
+                _current_round_type = self.session.round_budgets[self.session.current_round_index].get("type", "")
+            self.session.add_question_history_entry(
+                question=_prev_question_for_eval,
+                answer=final_transcript,
+                response_type="skipped",
+                skip_source="user",
+                score=None,
+                topic=skipped_skill,
+                round_type=_current_round_type,
             )
             print(f"[LLM] Skip intent detected (consecutive: {self.session.consecutive_skips}): '{final_transcript[:60]}'")
         elif _t_lower != "[skip]":
@@ -712,6 +845,21 @@ class MessageHandler:
                 answer=final_transcript,
                 question_number=self.session.question_count + 1,
             ))
+
+        # Record answered questions in history (skips are already recorded above)
+        if not _is_skip and _prev_question_for_eval.strip():
+            _cur_rtype = ""
+            if self.session.current_round_index >= 0 and self.session.round_budgets:
+                _cur_rtype = self.session.round_budgets[self.session.current_round_index].get("type", "")
+            self.session.add_question_history_entry(
+                question=_prev_question_for_eval,
+                answer=final_transcript,
+                response_type="answered",
+                skip_source=None,
+                score=None,        # score filled in later by background evaluator
+                topic=None,        # topic filled in later by background evaluator
+                round_type=_cur_rtype,
+            )
 
         # Check round start (first user response triggers HR round)
         round_start_msg = self.session.on_user_message_received()
@@ -815,6 +963,14 @@ class MessageHandler:
                 "reason": self.session.closing_reason,
                 "question_count": self.session.question_count,
                 "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
+            })
+            # Show completion message on the frontend (Req 16)
+            await self.send_json({
+                "type": "interview_completion_message",
+                "message": (
+                    "Thank you for completing the interview. "
+                    "Your responses have been recorded successfully."
+                ),
             })
             await self._save_interview_results()
             # Signal frontend to close WebSocket
@@ -1031,6 +1187,106 @@ class MessageHandler:
             else:
                 _risk_level = "Low"
 
+            # ── Build cluster_evaluations from evaluator_results (Req 17) ──
+            # Aggregates per-topic scores from all background evaluator turns.
+            cluster_evaluations: Dict[str, Any] = {}
+            for er in (session.evaluator_results or []):
+                topic = er.get("topic", "").strip()
+                score = er.get("score")
+                if not topic or not isinstance(score, (int, float)):
+                    continue
+                if topic not in cluster_evaluations:
+                    cluster_evaluations[topic] = {"questions_asked": 0, "total_score": 0.0, "scores": []}
+                cluster_evaluations[topic]["questions_asked"] += 1
+                cluster_evaluations[topic]["total_score"] += score
+                cluster_evaluations[topic]["scores"].append(score)
+            # Compute averages and map coverage level
+            for topic, data in cluster_evaluations.items():
+                n = data["questions_asked"]
+                avg = round(data["total_score"] / n, 2) if n else 0
+                data["avg_score"] = avg
+                data["coverage"] = (
+                    "strong" if avg >= 4 else
+                    "adequate" if avg >= 3 else
+                    "weak" if avg >= 2 else "not_covered"
+                )
+                del data["total_score"], data["scores"]  # remove working fields
+            # Also include skills that were skipped (low coverage from map)
+            for skill, cov_level in (session.skill_coverage_map or {}).items():
+                if skill not in cluster_evaluations and cov_level in ("low", "not_started"):
+                    cluster_evaluations[skill] = {
+                        "questions_asked": 0,
+                        "avg_score": 0,
+                        "coverage": "not_covered",
+                    }
+
+            # ── Build cluster_insights from round_budgets + cluster_evaluations ──
+            # Use round_budgets (not rounds_config) — budgets have resolved jd_skills
+            # including fallback to session.jd_skills / session.jd_nice_to_have_skills
+            # when the round config didn't explicitly list skills.
+            def _band_from_score(s: float) -> str:
+                if s >= 80: return "Strong"
+                if s >= 60: return "Proficient"
+                if s >= 40: return "Developing"
+                return "Weak"
+
+            cluster_insights: list = []
+            for round_cfg in (session.round_budgets or []):
+                round_type = round_cfg.get("type", "")
+                if round_type == "must_have_skills":
+                    category = "mth"
+                elif round_type == "nice_to_have_skills":
+                    category = "nth"
+                else:
+                    category = "hr"
+                all_skills = list(dict.fromkeys(
+                    (round_cfg.get("jd_skills") or []) + (round_cfg.get("custom_skills") or [])
+                ))
+                skill_scores = []
+                for skill in all_skills:
+                    topic_data = cluster_evaluations.get(skill, {})
+                    avg_raw = topic_data.get("avg_score", 0)  # 1-5 scale
+                    covered = topic_data.get("coverage", "not_covered") != "not_covered"
+                    if covered and avg_raw > 0:
+                        score_100 = round(max(0.0, min(100.0, (avg_raw - 1) / 4 * 100)), 1)
+                        skill_scores.append({
+                            "skill": skill,
+                            "score": score_100,
+                            "band": _band_from_score(score_100),
+                        })
+                    else:
+                        skill_scores.append({"skill": skill, "score": None, "band": "Not Covered"})
+                covered_scores = [s["score"] for s in skill_scores if s["score"] is not None]
+                band_score = round(sum(covered_scores) / len(covered_scores), 1) if covered_scores else 0.0
+                cluster_insights.append({
+                    "cluster_name": round_cfg.get("display_name") or round_type.replace("_", " ").title(),
+                    "category": category,
+                    "band": _band_from_score(band_score) if band_score > 0 else "Weak",
+                    "band_score": band_score,
+                    "skill_scores": skill_scores,
+                })
+            # Weighted capability score: MTH=70%, NTH=20%, HR=10%
+            _weights = {"mth": 0.70, "nth": 0.20, "hr": 0.10}
+            _wsum = 0.0
+            _wtot = 0.0
+            for ci in cluster_insights:
+                bs = ci["band_score"]
+                if bs > 0:
+                    w = _weights.get(ci["category"], 0)
+                    _wsum += bs * w
+                    _wtot += w
+            capability_score = round(_wsum / _wtot, 1) if _wtot > 0 else 0.0
+
+            # ── Back-fill question history with scores from evaluator (Req 17) ──
+            for qh in session.question_history:
+                if qh.get("response_type") == "answered" and qh.get("score") is None:
+                    q_num = qh.get("question_number", 0)
+                    for er in (session.evaluator_results or []):
+                        if er.get("question_number") == q_num:
+                            qh["score"] = er.get("score")
+                            qh["topic"] = er.get("topic", qh.get("topic", ""))
+                            break
+
             ai_evaluation = {
                 "evaluations": evaluations,
                 "round_scores": round_scores if round_scores else None,
@@ -1043,6 +1299,10 @@ class MessageHandler:
                 "closing_reason": session.closing_reason,
                 "skill_coverage_map": session.skill_coverage_map or None,
                 "skill_priority_map": session.skill_priority_map or None,
+                "cluster_evaluations": cluster_evaluations if cluster_evaluations else None,
+                "cluster_insights": cluster_insights if cluster_insights else None,
+                "capability_score": capability_score if capability_score > 0 else None,
+                "question_history": session.question_history if session.question_history else None,
                 "proctoring_summary": {
                     "risk_level": _risk_level,
                     "high_severity_count": _high_sev,

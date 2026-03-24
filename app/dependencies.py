@@ -1853,8 +1853,16 @@ def require_rbac_permission(permission_code: str) -> Callable:
                         tenant_db, current_user.id
                     )
 
-                    # If user has RBAC roles but doesn't have permission, deny
+                    # If user has RBAC roles but doesn't have the specific permission,
+                    # still check legacy boolean columns before denying.
+                    # This handles cases where RBAC assignment is incomplete but the
+                    # user's boolean columns (set via the permission apply loop) allow access.
                     if user_roles:
+                        permission_list = _map_rbac_to_legacy_permission(permission_code)
+                        if permission_list:
+                            for perm in permission_list:
+                                if getattr(current_user, perm, False):
+                                    return current_user  # Legacy boolean allows access
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail=f"Permission denied: {permission_code}",

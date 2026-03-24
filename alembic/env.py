@@ -19,12 +19,25 @@ Usage:
     TENANT_DATABASE=talentflow_trail_stg TENANT_SCHEMA=tenant_xxx alembic upgrade head
 """
 import os
+import sys
+import importlib.util
 from logging.config import fileConfig
 
 from sqlalchemy import pool, text, create_engine
 from sqlalchemy.engine import Connection
 
 from alembic import context
+
+# Make local alembic/migration_helpers.py importable as 'alembic.migration_helpers'.
+# Migration files use `from alembic.migration_helpers import ...` but Python resolves
+# 'alembic' to the installed package, which doesn't contain migration_helpers.
+# We inject it into sys.modules here, before any migration files are loaded.
+_helpers_path = os.path.join(os.path.dirname(__file__), "migration_helpers.py")
+if os.path.exists(_helpers_path) and "alembic.migration_helpers" not in sys.modules:
+    _spec = importlib.util.spec_from_file_location("alembic.migration_helpers", _helpers_path)
+    _module = importlib.util.module_from_spec(_spec)
+    sys.modules["alembic.migration_helpers"] = _module
+    _spec.loader.exec_module(_module)
 
 # Import app configuration and models
 from app.config import settings

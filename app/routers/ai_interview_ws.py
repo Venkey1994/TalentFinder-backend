@@ -168,16 +168,52 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
+            # Parse per_question_seconds from special_instructions JSON (default 120s / 2 min)
+            _si_cfg: dict = {}
+            try:
+                import json as _json_si
+                _si_cfg = _json_si.loads(special_instructions) if special_instructions else {}
+            except Exception:
+                pass
+            _per_question_seconds: int = int(_si_cfg.get("per_question_seconds", 120))
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             # Round order: MTH=1 (first), NTH=2, HR=3 (last — behavioral wrap-up)
             _ORDER_MAP = {"must_have_skills": 1, "nice_to_have_skills": 2, "hr": 3}
+            # Skill-weight-based time reallocation (in-memory only, does not write to DB)
+            # Only runs when recruiter explicitly set skill weights (high/medium/low).
+            # high=3pts, medium=2pts, low=1pt — MTH/NTH minutes redistributed proportionally.
+            _sw_map: dict = _si_cfg.get("skill_weights", {})
+            if not is_flexible and _sw_map:
+                _WVAL = {"high": 3, "medium": 2, "low": 1}
+                _mth_skills = {s for c in _si_cfg.get("mth_clusters", []) for s in c.get("skills", [])}
+                _nth_skills = {s for c in _si_cfg.get("nth_clusters", []) for s in c.get("skills", [])}
+                _mth_score = sum(_WVAL.get(_sw_map.get(s, "medium"), 2) for s in _mth_skills)
+                _nth_score = sum(_WVAL.get(_sw_map.get(s, "medium"), 2) for s in _nth_skills)
+                if _mth_score + _nth_score > 0:
+                    _mth_r = next((r for r in rounds_config if r.get("type") == "must_have_skills"), None)
+                    _nth_r = next((r for r in rounds_config if r.get("type") == "nice_to_have_skills"), None)
+                    if _mth_r and _nth_r:
+                        _avail = (_mth_r.get("duration_minutes") or 0) + (_nth_r.get("duration_minutes") or 0)
+                        if _avail > 0:
+                            _new_mth = max(5, round(_avail * _mth_score / (_mth_score + _nth_score)))
+                            _new_nth = _avail - _new_mth
+                            _mth_r["duration_minutes"] = _new_mth
+                            _nth_r["duration_minutes"] = _new_nth
+                            print(f"[AI-WS] Skill-weight adjusted times: MTH={_new_mth}min, NTH={_new_nth}min "
+                                  f"(scores MTH={_mth_score}, NTH={_nth_score})")
+            experience_level = getattr(interview, 'jd_experience_level', '') or ""
+            jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
+            jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
+            # Inject JD skills into each round directly from the DB snapshot.
+            # This is the canonical source — no fallback logic anywhere else.
             for r in rounds_config:
                 canonical = _ORDER_MAP.get(r.get("type"))
                 if canonical is not None:
                     r["order"] = canonical
-            experience_level = getattr(interview, 'jd_experience_level', '') or ""
-            jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
-            jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
+                if r.get("type") == "must_have_skills" and not r.get("jd_skills"):
+                    r["jd_skills"] = jd_skills
+                elif r.get("type") == "nice_to_have_skills" and not r.get("jd_skills"):
+                    r["jd_skills"] = jd_nice_to_have_skills
             jd_id = getattr(interview, 'jd_id', None)
 
             # Language selection
@@ -220,10 +256,17 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         key=lambda r: r.get("order", 0),
     ) if rounds_config else []
 
+    _QUESTION_SLOT_SECONDS = 120  # 2 min per question in timed mode
+    _is_timed = not is_flexible
+    _timed_max_q = max(1, int(duration_minutes * 60 / _QUESTION_SLOT_SECONDS)) if _is_timed else None
+
     interview_config = {
         "rounds": enabled_rounds,
         "total_duration_minutes": duration_minutes,
         "special_instructions": special_instructions,
+        "is_timed": _is_timed,
+        "max_questions": _timed_max_q,          # total Qs = floor(duration / 2min)
+        "question_slot_seconds": _QUESTION_SLOT_SECONDS,
     }
 
     # Note: candidate_data is NOT passed to the agent prompt — the agent
@@ -234,6 +277,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_data={},
         interview_config=interview_config,
         interview_language=selected_language,
+        timed_mode=not is_flexible,
+        per_question_seconds=_per_question_seconds,
     )
 
     # Step 8: Create session with interview context
@@ -271,17 +316,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Initialize per-round time budgets for backend round tracking
     session.initialize_round_budgets()
 
-    # Timed mode: fixed-duration interviews use 2-min per question
+    # Timed mode: fixed-duration interviews use configurable per-question timer
     session.timed_mode = not is_flexible
     if session.timed_mode:
-        print(f"[AI-WS] Timed mode enabled: {session.question_duration_seconds}s per question")
-
-    # Ensure max_questions covers ALL planned round questions so no round is skipped
-    if session.round_budgets:
-        total_planned = sum(b["planned_questions"] for b in session.round_budgets)
-        if session.max_questions < total_planned:
-            print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
-            session.max_questions = total_planned
+        session.question_duration_seconds = _per_question_seconds
+        # Enforce strict question cap: floor(total_duration / per-question slot).
+        # 30 min / 2 min = 15 questions exactly — ignore whatever total_questions was configured.
+        timed_max = max(1, int(duration_minutes * 60 / session.question_duration_seconds))
+        session.max_questions = min(timed_max, settings.AI_MAX_QUESTIONS)
+        print(f"[AI-WS] Timed mode: {session.max_questions} questions max ({duration_minutes}min ÷ {session.question_duration_seconds}s/q)")
+    else:
+        # Flexible mode: ensure max_questions covers all planned round questions
+        if session.round_budgets:
+            total_planned = sum(b["planned_questions"] for b in session.round_budgets)
+            if session.max_questions < total_planned:
+                print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
+                session.max_questions = total_planned
 
     # Step 9: Create message handler
     handler = MessageHandler(
@@ -316,7 +366,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
         # Step 12: Hard cutoff + per-question timer tasks
         BUFFER_MINUTES = 5  # MOM: 5-minute buffer when allocated time expires
-        QUESTION_DURATION_SECONDS = 120  # Timed mode: 2 min per question
+        QUESTION_DURATION_SECONDS = session.question_duration_seconds  # Recruiter-configured per-question limit
         cutoff_task = None
         question_timer_task = None
 
@@ -347,6 +397,23 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Question timer helpers (timed mode only)
         async def _start_question_timer():
             nonlocal question_timer_task
+            if not session.timed_mode or session.closing_initiated:
+                session.increment_exchange_count()
+                return
+
+            # Increment exchange count each time Linda finishes speaking.
+            session.increment_exchange_count()
+
+            # ── Follow-up / ack speak: keep the original 2-min timer running ──
+            # When Linda acknowledges an answer or asks a follow-up (exchange > 1),
+            # we do NOT restart the timer. The original 2-minute wall-clock window
+            # continues running uninterrupted so every question consumes exactly
+            # 2 minutes of global interview time regardless of when the candidate answers.
+            if session.question_exchange_count > 1:
+                print(f"[Timed] Linda speak #{session.question_exchange_count} within window — timer continues, session {session_id}")
+                return
+
+            # ── Main question (first speak): start fresh 2-min window ──
             if question_timer_task and not question_timer_task.done():
                 question_timer_task.cancel()
                 try:
@@ -354,36 +421,77 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 except asyncio.CancelledError:
                     pass
             question_timer_task = None
-            if not session.timed_mode or session.closing_initiated:
-                return
+
+            session.start_main_question()   # resets exchange count, candidate_responded, timestamps
             session.start_question_timer()
+
+            # Linda's speech counts against the 2-min slot — compute how much she already used.
+            # The candidate's answer window = 2 min − Linda's speaking time (min 30s floor).
+            linda_spoke = session.get_linda_speech_seconds()
+            candidate_window = max(30, QUESTION_DURATION_SECONDS - linda_spoke)
+            print(f"[Timed] Question timer: Linda spoke {linda_spoke}s, candidate window {candidate_window}s")
+
             await handler.send_json({
                 "type": "question_timer_started",
-                "seconds": QUESTION_DURATION_SECONDS,
+                "seconds": candidate_window,
+                "total_seconds": QUESTION_DURATION_SECONDS,
+                "linda_spoke_seconds": linda_spoke,
+                "is_follow_up": False,
+                "question_number": session.question_count,
+                "total_questions": session.max_questions,
             })
 
             async def _auto_skip():
-                # Phase 1: silence nudge at midpoint (45s)
-                NUDGE_SECONDS = 45
-                await asyncio.sleep(NUDGE_SECONDS)
-                if session.closing_initiated:
-                    return
-                print(f"[Timed] Silence nudge at {NUDGE_SECONDS}s — session {session_id}")
-                session.add_system_message(
-                    "[SYSTEM] The candidate has been silent for 45 seconds. "
-                    "Gently encourage them to share their thoughts or let them know they can move on."
-                )
-                await handler.send_json({
-                    "type": "question_timer_nudge",
-                    "seconds_elapsed": NUDGE_SECONDS,
-                    "seconds_remaining": QUESTION_DURATION_SECONDS - NUDGE_SECONDS,
-                })
+                # All timings are from NOW (Linda just finished speaking).
+                # Silence nudges are scaled so they fire proportionally within
+                # the remaining candidate window.
+                NUDGE_SILENCE_SECONDS = 25   # Phase 0: "Are you there?" TTS (only if silent)
+                NUDGE_SYSTEM_SECONDS = 45    # Phase 1: system message nudge (only if silent)
 
-                # Phase 2: auto-skip at full duration
-                await asyncio.sleep(QUESTION_DURATION_SECONDS - NUDGE_SECONDS)
+                # Phase 0 — fire only if there's still time before the phase 0 mark
+                phase0_delay = max(0, NUDGE_SILENCE_SECONDS - linda_spoke)
+                if phase0_delay > 0:
+                    await asyncio.sleep(phase0_delay)
+                    if session.closing_initiated:
+                        return
+                    if not session.question_candidate_responded:
+                        print(f"[Timed] Silence at {linda_spoke + phase0_delay:.0f}s total — session {session_id}")
+                        await handler.send_json({
+                            "type": "silence_detected",
+                            "seconds_elapsed": linda_spoke + phase0_delay,
+                        })
+                        await handler._speak(
+                            "Are you still there? Take your time — share whatever comes to mind, "
+                            "or say 'skip' to move on to the next question."
+                        )
                 if session.closing_initiated:
                     return
-                print(f"[Timed] Question timer expired — session {session_id}")
+
+                # Phase 1 — fire only if there's still time before the phase 1 mark
+                phase1_delay = max(0, NUDGE_SYSTEM_SECONDS - linda_spoke - phase0_delay)
+                if phase1_delay > 0:
+                    await asyncio.sleep(phase1_delay)
+                    if session.closing_initiated:
+                        return
+                    if not session.question_candidate_responded:
+                        total_elapsed = linda_spoke + phase0_delay + phase1_delay
+                        print(f"[Timed] System nudge at {total_elapsed:.0f}s total — session {session_id}")
+                        session.add_system_message(
+                            "[SYSTEM] The candidate has not responded. "
+                            "Gently encourage them to share their thoughts or let them know they can move on."
+                        )
+                        await handler.send_json({
+                            "type": "question_timer_nudge",
+                            "seconds_elapsed": total_elapsed,
+                            "seconds_remaining": candidate_window - phase0_delay - phase1_delay,
+                        })
+
+                # Phase 2 — ALWAYS fires when candidate window expires
+                phase2_delay = max(5, candidate_window - phase0_delay - phase1_delay)
+                await asyncio.sleep(phase2_delay)
+                if session.closing_initiated:
+                    return
+                print(f"[Timed] 2-min slot expired (linda={linda_spoke}s + candidate={candidate_window}s) — session {session_id}")
                 await handler.send_json({
                     "type": "question_timer_expired",
                     "seconds": QUESTION_DURATION_SECONDS,
@@ -392,8 +500,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 next_skill = uncovered[0] if uncovered else ""
                 is_medium = session.get_current_uncovered_skill_priority() == "nice_to_have"
                 session.add_system_message(build_question_auto_skip_message(next_skill, is_medium_priority=is_medium))
+                session.reset_exchange_count()
                 await handler.handle_skip_question(source="timer_expired")
-                # Timer auto-restarts via on_speaking_done callback after audio_end
 
             question_timer_task = asyncio.create_task(_auto_skip())
 
@@ -407,6 +515,17 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     pass
             question_timer_task = None
             session.stop_question_timer()
+
+        async def _restart_question_timer_on_speech():
+            """Called when candidate's first actual speech is detected.
+            Resets the timer to full duration so candidate gets the full window
+            from the moment they start speaking (not from when Linda finished)."""
+            if not session.timed_mode or session.closing_initiated:
+                return
+            # Only reset if timer is currently running (Linda has already finished)
+            if question_timer_task and not question_timer_task.done():
+                print(f"[Timed] Speech detected — resetting question timer to {QUESTION_DURATION_SECONDS}s")
+                await _start_question_timer()
 
         # Wire the on_speaking_done callback now that all closures are defined
         handler.on_speaking_done = _start_question_timer
@@ -447,23 +566,24 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 msg_type = data.get("type", "")
 
                 if msg_type == "end_turn":
-                    await _stop_question_timer()
+                    # Mark candidate as having responded — suppresses silence nudges.
+                    # Do NOT stop the 2-min timer: the full window always runs out so
+                    # every question slot costs exactly 2 minutes of global time.
+                    session.question_candidate_responded = True
                     await handler.handle_end_turn()
                     await handler.run_pipeline()
                     if session.closing_initiated:
                         await asyncio.sleep(2)
                         break
-                    # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "text_input":
                     text = data.get("text", "").strip()
                     if text:
-                        await _stop_question_timer()
+                        session.question_candidate_responded = True
                         await handler.run_text_pipeline(text)
                         if session.closing_initiated:
                             await asyncio.sleep(2)
                             break
-                        # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "end_interview":
                     await _stop_question_timer()
@@ -474,8 +594,13 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
                 elif msg_type == "skip_question":
                     await _stop_question_timer()
+                    session.reset_exchange_count()  # reset follow-up state for next question
                     await handler.handle_skip_question(source=data.get("source", "auto"))
                     # Timer auto-starts via on_speaking_done callback after audio_end
+
+                elif msg_type == "speech_started":
+                    # Candidate's first actual speech detected — reset timer to full duration
+                    await _restart_question_timer_on_speech()
 
                 elif msg_type == "proctor_alert":
                     await handler.handle_proctor_alert(data)

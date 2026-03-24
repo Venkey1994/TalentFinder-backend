@@ -899,7 +899,7 @@ class RBACService:
             "jd:archive": "can_archive_jd",
             "jd:disable": "can_disable_jd",
             "jd:export": "can_export",
-            "jd:duplicate": "can_create_jd",
+            "jd:duplicate": "can_manage_jd",
 
             # Resumes - GRANULAR columns only (all resumes in system)
             "resumes:create": "can_create_resumes",
@@ -1035,22 +1035,22 @@ class RBACService:
             "scoring:score": "can_run_scoring",
             "scoring:export": "can_export",
             "scoring:download": "can_export",
-            "scoring:delete": "can_run_scoring",
+            "scoring:delete": "can_view_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
             "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
             "ai_match:export": "can_export",
             "ai_match:apply": "can_run_ai_match",
-            "ai_match:delete": "can_run_ai_match",
+            "ai_match:delete": "can_view_ai_match",
             "ai_talent_match:export": "can_export",
             "ai_talent_match:apply": "can_run_ai_match",
-            "ai_talent_match:delete": "can_run_ai_match",
+            "ai_talent_match:delete": "can_view_ai_match",
             "ai_talent_match:create": "can_run_ai_match",
 
             # Resume Scoring
             "resume_scoring:export": "can_export",
             "resume_scoring:download": "can_export",
-            "resume_scoring:delete": "can_run_scoring",
+            "resume_scoring:delete": "can_view_scoring",
             "resume_scoring:create": "can_run_scoring",
 
             # Teams

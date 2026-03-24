@@ -648,8 +648,48 @@ async def get_quota_status(
                                 local_trial_end = cs_row[5]
 
                                 # Admin API is single source of truth for ALL data including dates and quotas
-                                # Do NOT override any data locally - sync TO Admin API instead
-                                print(f"[USAGE] Using Admin API as single source of truth for all data")
+                                # EXCEPTION: expired plans — enrich with previous-plan data (plan name + original credits)
+                                api_plan_name = api_data.get("plan_name", "") or ""
+                                is_generic_name = not api_plan_name or api_plan_name.lower() in ["no plan", "none", "unknown", ""]
+                                current_status = api_data.get("subscription_status", "").lower()
+                                is_expired_status = current_status in ["expired", "inactive", "suspended"]
+
+                                if is_expired_status:
+                                    # Fetch previous-plan to get expired plan name and original quota limits
+                                    try:
+                                        prev_plan_url = f"{ADMIN_API_URL}/subscriptions/{tenant_id}/previous-plan"
+                                        async with httpx.AsyncClient(timeout=5.0, verify=False) as prev_client:
+                                            prev_resp = await prev_client.get(prev_plan_url)
+                                            if prev_resp.status_code == 200:
+                                                prev_data = prev_resp.json().get("data", {})
+                                                expired_plan = prev_data.get("expired_plan") or {}
+                                                if expired_plan:
+                                                    # Override plan_name with actual expired plan name
+                                                    if expired_plan.get("plan_name"):
+                                                        api_data["plan_name"] = expired_plan["plan_name"]
+                                                        print(f"[USAGE] Expired plan name from previous-plan: {expired_plan['plan_name']}")
+                                                    # Restore original quota limits from expired plan credits
+                                                    credits = expired_plan.get("credits", {})
+                                                    if credits and api_data.get("quotas"):
+                                                        for quota_key, limit_val in credits.items():
+                                                            if quota_key in api_data["quotas"] and isinstance(api_data["quotas"][quota_key], dict):
+                                                                sub = api_data["quotas"][quota_key].get("subscription")
+                                                                if sub is None:
+                                                                    api_data["quotas"][quota_key]["subscription"] = {"limit": limit_val, "used": 0}
+                                                                else:
+                                                                    sub["limit"] = limit_val
+                                                        print(f"[USAGE] Restored quota limits from expired plan credits: {credits}")
+                                    except Exception as prev_err:
+                                        print(f"[USAGE] Could not fetch previous-plan: {prev_err}")
+
+                                    # Fallback chain if previous-plan call failed or returned no data
+                                    if is_generic_name and (api_data.get("plan_name", "") or "").lower() in ["no plan", "none", "unknown", ""]:
+                                        if local_plan_name:
+                                            api_data["plan_name"] = local_plan_name
+                                        elif api_data.get("is_trial"):
+                                            api_data["plan_name"] = "Free Trial"
+                                else:
+                                    print(f"[USAGE] Using Admin API as single source of truth for all data")
 
                             # CAPACITY-BASED OVERRIDES: RU and max_seats use actual DB counts
                             # Admin API tracks RU/seats as consumption counters that reset on plan change,
