@@ -275,18 +275,7 @@ async def list_teams(
 ):
     """
     List all teams in the tenant.
-    Teams are only available if enabled in the tenant's plan.
     """
-    service = TenantAdminService(db, main_db)
-    teams_enabled, max_teams, max_team_size = await service.is_teams_enabled(current_user.tenant_id)
-
-    if not teams_enabled:
-        return {
-            "teams_enabled": False,
-            "message": "Team management is not available in your current plan. Upgrade to Professional or higher.",
-            "teams": [],
-        }
-
     # Get teams from database
     from sqlalchemy import text
     try:
@@ -320,10 +309,10 @@ async def list_teams(
 
     return {
         "teams_enabled": True,
-        "max_teams": max_teams if max_teams != -1 else "Unlimited",
-        "max_team_size": max_team_size if max_team_size != -1 else "Unlimited",
+        "max_teams": "Unlimited",
+        "max_team_size": "Unlimited",
         "current_count": current_count,
-        "can_create_more": max_teams == -1 or current_count < max_teams,
+        "can_create_more": True,
         "teams": teams,
     }
 
@@ -338,38 +327,7 @@ async def create_team(
 ):
     """
     Create a new team (RBAC02).
-    Only available if team creation is enabled in the tenant's plan.
     """
-    service = TenantAdminService(db, main_db)
-
-    # Validate team creation is allowed
-    is_valid, error_message = await service.validate_team_creation(current_user.tenant_id)
-    if not is_valid:
-        # Log blocked action
-        try:
-            await log_audit(
-                db=main_db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.TEAM_CREATION_BLOCKED_PLAN,
-                entity_type="team",
-                entity_id=None,
-                details={"team_name": team_data.name, "reason": error_message},
-                ip_address=get_client_ip(req),
-                user_agent=req.headers.get("user-agent"),
-                actor_role=current_user.role,
-            )
-        except Exception:
-            pass
-
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "TEAM_CREATION_BLOCKED",
-                "message": error_message,
-            }
-        )
-
     # Create team
     from sqlalchemy import text
     import uuid

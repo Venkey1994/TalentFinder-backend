@@ -18,12 +18,13 @@ logger = logging.getLogger(__name__)
 
 # Plan feature definitions by name (case-insensitive matching)
 # Used when plan_id is from external system (Admin API) and not in known ID range
+# NOTE: teams_enabled is always True — feature gating is handled by quota-status API only
 PLAN_FEATURES_BY_NAME = {
     "free": {
         "plan_name": "Free Trial",
-        "teams_enabled": False,
-        "max_teams": 0,
-        "max_team_size": 0,
+        "teams_enabled": True,
+        "max_teams": -1,
+        "max_team_size": -1,
         "features": ["jd", "resumes", "assessments"],
         "can_manage_users": True,
         "can_view_billing": True,
@@ -31,9 +32,9 @@ PLAN_FEATURES_BY_NAME = {
     },
     "trial": {
         "plan_name": "Free Trial",
-        "teams_enabled": False,
-        "max_teams": 0,
-        "max_team_size": 0,
+        "teams_enabled": True,
+        "max_teams": -1,
+        "max_team_size": -1,
         "features": ["jd", "resumes", "assessments"],
         "can_manage_users": True,
         "can_view_billing": True,
@@ -41,9 +42,9 @@ PLAN_FEATURES_BY_NAME = {
     },
     "starter": {
         "plan_name": "Starter",
-        "teams_enabled": False,
-        "max_teams": 0,
-        "max_team_size": 0,
+        "teams_enabled": True,
+        "max_teams": -1,
+        "max_team_size": -1,
         "features": ["jd", "resumes", "assessments", "analytics"],
         "can_manage_users": True,
         "can_view_billing": True,
@@ -52,8 +53,8 @@ PLAN_FEATURES_BY_NAME = {
     "professional": {
         "plan_name": "Professional",
         "teams_enabled": True,
-        "max_teams": 5,
-        "max_team_size": 10,
+        "max_teams": -1,
+        "max_team_size": -1,
         "features": ["jd", "resumes", "assessments", "analytics", "internal_db", "ai_interview"],
         "can_manage_users": True,
         "can_view_billing": True,
@@ -62,8 +63,8 @@ PLAN_FEATURES_BY_NAME = {
     "enterprise": {
         "plan_name": "Enterprise",
         "teams_enabled": True,
-        "max_teams": -1,  # Unlimited
-        "max_team_size": -1,  # Unlimited
+        "max_teams": -1,
+        "max_team_size": -1,
         "features": ["jd", "resumes", "assessments", "analytics", "internal_db", "ai_interview", "api_access"],
         "can_manage_users": True,
         "can_view_billing": True,
@@ -81,12 +82,12 @@ PLAN_FEATURES_BY_NAME = {
     },
 }
 
-# Default features for unknown plans (fallback - assumes basic paid plan WITHOUT teams)
+# Default features for unknown plans (fallback)
 DEFAULT_PAID_PLAN = {
     "plan_name": "Paid Plan",
-    "teams_enabled": False,  # Default to no teams for unknown plans
-    "max_teams": 0,
-    "max_team_size": 0,
+    "teams_enabled": True,
+    "max_teams": -1,
+    "max_team_size": -1,
     "features": ["jd", "resumes", "assessments", "analytics"],
     "can_manage_users": True,
     "can_view_billing": True,

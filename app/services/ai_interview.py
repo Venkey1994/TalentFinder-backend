@@ -455,8 +455,18 @@ class AIInterviewService:
                 duration_minutes = configured_duration
             else:
                 duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
-            # Proportional question count based on percentage (min 2 per round)
-            total_questions = sum(max(2, round(r.get("percentage", 0) / 10)) for r in enabled_rounds)
+            # 1 question per 2 minutes of interview time → 30 min = 15 questions max
+            total_questions = max(5, duration_minutes // 2)
+            # Distribute questions across rounds by percentage weightage
+            total_pct = sum(r.get("percentage", 0) for r in enabled_rounds) or 100
+            allocated = 0
+            for i, r in enumerate(enabled_rounds):
+                if i < len(enabled_rounds) - 1:
+                    q = max(1, round(total_questions * r.get("percentage", 0) / total_pct))
+                    r["questions"] = q
+                    allocated += q
+                else:
+                    r["questions"] = max(1, total_questions - allocated)
 
         # Ensure position is not empty
         if not position:

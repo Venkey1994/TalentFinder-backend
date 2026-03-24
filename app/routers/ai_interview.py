@@ -465,8 +465,10 @@ async def create_interview(
 MAX_VIDEO_SIZE_MB = 100
 ALLOWED_VIDEO_TYPES = {
     "video/mp4", "video/webm", "video/quicktime", "video/x-msvideo",
-    "video/x-matroska", "video/ogg",
+    "video/x-matroska", "video/ogg", "video/mpeg", "video/avi",
+    "video/x-flv", "video/3gpp", "video/3gpp2",
 }
+ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".ogg", ".mpeg", ".mpg", ".3gp", ".flv"}
 
 
 @router.post("/upload-intro-video")
@@ -478,12 +480,16 @@ async def upload_intro_video(
     Returns the relative file path to store in introduction_video_url."""
     from app.config import settings
 
-    # Validate content type
+    # Validate content type — fall back to extension check when browser omits MIME type
     content_type = file.content_type or ""
-    if content_type not in ALLOWED_VIDEO_TYPES:
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    is_valid_type = content_type in ALLOWED_VIDEO_TYPES
+    is_valid_ext = ext in ALLOWED_VIDEO_EXTENSIONS
+    # Allow upload if either MIME type or extension is recognised; block only if both are unknown
+    if not is_valid_type and not is_valid_ext and content_type not in ("application/octet-stream", ""):
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported video format: {content_type}. Allowed: mp4, webm, mov, avi, mkv, ogg",
+            detail=f"Unsupported video format: {content_type or ext or 'unknown'}. Allowed: mp4, webm, mov, avi, mkv, ogg",
         )
 
     content = await file.read()
@@ -502,7 +508,9 @@ async def upload_intro_video(
     os.makedirs(upload_dir, exist_ok=True)
 
     file_id = str(uuid4())
-    ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
+    # ext already computed above; default to .mp4 if still empty
+    if not ext:
+        ext = ".mp4"
     file_name = f"{file_id}{ext}"
     file_path = os.path.join(upload_dir, file_name)
 
