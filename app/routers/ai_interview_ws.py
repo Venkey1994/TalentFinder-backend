@@ -201,13 +201,19 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                             _nth_r["duration_minutes"] = _new_nth
                             print(f"[AI-WS] Skill-weight adjusted times: MTH={_new_mth}min, NTH={_new_nth}min "
                                   f"(scores MTH={_mth_score}, NTH={_nth_score})")
+            experience_level = getattr(interview, 'jd_experience_level', '') or ""
+            jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
+            jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
+            # Inject JD skills into each round directly from the DB snapshot.
+            # This is the canonical source — no fallback logic anywhere else.
             for r in rounds_config:
                 canonical = _ORDER_MAP.get(r.get("type"))
                 if canonical is not None:
                     r["order"] = canonical
-            experience_level = getattr(interview, 'jd_experience_level', '') or ""
-            jd_skills = getattr(interview, 'jd_must_have_skills', None) or []
-            jd_nice_to_have_skills = getattr(interview, 'jd_nice_to_have_skills', None) or []
+                if r.get("type") == "must_have_skills" and not r.get("jd_skills"):
+                    r["jd_skills"] = jd_skills
+                elif r.get("type") == "nice_to_have_skills" and not r.get("jd_skills"):
+                    r["jd_skills"] = jd_nice_to_have_skills
             jd_id = getattr(interview, 'jd_id', None)
 
             # Language selection
@@ -408,54 +414,71 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             session.start_main_question()   # resets exchange count, candidate_responded, timestamps
             session.start_question_timer()
 
+            # Linda's speech counts against the 2-min slot — compute how much she already used.
+            # The candidate's answer window = 2 min − Linda's speaking time (min 30s floor).
+            linda_spoke = session.get_linda_speech_seconds()
+            candidate_window = max(30, QUESTION_DURATION_SECONDS - linda_spoke)
+            print(f"[Timed] Question timer: Linda spoke {linda_spoke}s, candidate window {candidate_window}s")
+
             await handler.send_json({
                 "type": "question_timer_started",
-                "seconds": QUESTION_DURATION_SECONDS,
+                "seconds": candidate_window,
+                "total_seconds": QUESTION_DURATION_SECONDS,
+                "linda_spoke_seconds": linda_spoke,
                 "is_follow_up": False,
             })
 
             async def _auto_skip():
+                # All timings are from NOW (Linda just finished speaking).
+                # Silence nudges are scaled so they fire proportionally within
+                # the remaining candidate window.
                 NUDGE_SILENCE_SECONDS = 25   # Phase 0: "Are you there?" TTS (only if silent)
                 NUDGE_SYSTEM_SECONDS = 45    # Phase 1: system message nudge (only if silent)
 
-                # Phase 0 — fire at 25s, but ONLY if candidate hasn't answered yet
-                await asyncio.sleep(NUDGE_SILENCE_SECONDS)
-                if session.closing_initiated:
-                    return
-                if not session.question_candidate_responded:
-                    print(f"[Timed] Silence at {NUDGE_SILENCE_SECONDS}s — session {session_id}")
-                    await handler.send_json({
-                        "type": "silence_detected",
-                        "seconds_elapsed": NUDGE_SILENCE_SECONDS,
-                    })
-                    await handler._speak(
-                        "Are you still there? Take your time — share whatever comes to mind, "
-                        "or say 'skip' to move on to the next question."
-                    )
+                # Phase 0 — fire only if there's still time before the phase 0 mark
+                phase0_delay = max(0, NUDGE_SILENCE_SECONDS - linda_spoke)
+                if phase0_delay > 0:
+                    await asyncio.sleep(phase0_delay)
+                    if session.closing_initiated:
+                        return
+                    if not session.question_candidate_responded:
+                        print(f"[Timed] Silence at {linda_spoke + phase0_delay:.0f}s total — session {session_id}")
+                        await handler.send_json({
+                            "type": "silence_detected",
+                            "seconds_elapsed": linda_spoke + phase0_delay,
+                        })
+                        await handler._speak(
+                            "Are you still there? Take your time — share whatever comes to mind, "
+                            "or say 'skip' to move on to the next question."
+                        )
                 if session.closing_initiated:
                     return
 
-                # Phase 1 — fire at 45s, but ONLY if candidate still hasn't answered
-                await asyncio.sleep(NUDGE_SYSTEM_SECONDS - NUDGE_SILENCE_SECONDS)
-                if session.closing_initiated:
-                    return
-                if not session.question_candidate_responded:
-                    print(f"[Timed] System nudge at {NUDGE_SYSTEM_SECONDS}s — session {session_id}")
-                    session.add_system_message(
-                        "[SYSTEM] The candidate has not responded for 45 seconds. "
-                        "Gently encourage them to share their thoughts or let them know they can move on."
-                    )
-                    await handler.send_json({
-                        "type": "question_timer_nudge",
-                        "seconds_elapsed": NUDGE_SYSTEM_SECONDS,
-                        "seconds_remaining": QUESTION_DURATION_SECONDS - NUDGE_SYSTEM_SECONDS,
-                    })
+                # Phase 1 — fire only if there's still time before the phase 1 mark
+                phase1_delay = max(0, NUDGE_SYSTEM_SECONDS - linda_spoke - phase0_delay)
+                if phase1_delay > 0:
+                    await asyncio.sleep(phase1_delay)
+                    if session.closing_initiated:
+                        return
+                    if not session.question_candidate_responded:
+                        total_elapsed = linda_spoke + phase0_delay + phase1_delay
+                        print(f"[Timed] System nudge at {total_elapsed:.0f}s total — session {session_id}")
+                        session.add_system_message(
+                            "[SYSTEM] The candidate has not responded. "
+                            "Gently encourage them to share their thoughts or let them know they can move on."
+                        )
+                        await handler.send_json({
+                            "type": "question_timer_nudge",
+                            "seconds_elapsed": total_elapsed,
+                            "seconds_remaining": candidate_window - phase0_delay - phase1_delay,
+                        })
 
-                # Phase 2 — ALWAYS fires at 2 minutes, regardless of whether candidate answered
-                await asyncio.sleep(QUESTION_DURATION_SECONDS - NUDGE_SYSTEM_SECONDS)
+                # Phase 2 — ALWAYS fires when candidate window expires
+                phase2_delay = max(5, candidate_window - phase0_delay - phase1_delay)
+                await asyncio.sleep(phase2_delay)
                 if session.closing_initiated:
                     return
-                print(f"[Timed] 2-min window expired — forcing next question, session {session_id}")
+                print(f"[Timed] 2-min slot expired (linda={linda_spoke}s + candidate={candidate_window}s) — session {session_id}")
                 await handler.send_json({
                     "type": "question_timer_expired",
                     "seconds": QUESTION_DURATION_SECONDS,

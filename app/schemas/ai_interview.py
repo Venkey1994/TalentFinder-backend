@@ -163,6 +163,7 @@ class AIInterviewResponse(BaseModel):
     ai_evaluation: Optional[dict] = None
     conversation_transcript: Optional[list] = None
     recording_file_path: Optional[str] = None
+    recording_url: Optional[str] = None
     recording_duration_seconds: Optional[int] = None
     introduction_video_url: Optional[str] = None
     invitation_sent: bool = False

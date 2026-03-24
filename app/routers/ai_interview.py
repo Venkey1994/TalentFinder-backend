@@ -57,10 +57,12 @@ async def _resolve_user_names(db: AsyncSession, user_ids: list) -> dict:
 
 
 def _enrich_config(config, user_names: dict) -> dict:
-    """Convert an ORM config to a dict with created_by_name injected."""
+    """Convert an ORM config to a dict with created_by_name and recording_url injected."""
     data = AIInterviewResponse.model_validate(config).model_dump()
     cby = config.created_by
     data["created_by_name"] = user_names.get(str(cby)) if cby else None
+    if config.recording_file_path:
+        data["recording_url"] = f"/api/v1/ai-interview/{config.id}/recording"
     return data
 
 
