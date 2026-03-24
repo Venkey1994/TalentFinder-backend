@@ -374,6 +374,9 @@ class MessageHandler:
             return
 
         self.session.is_ai_speaking = True
+        # Record when Linda starts speaking so _start_question_timer can deduct
+        # her speech duration from the 2-min candidate window.
+        self.session.record_linda_speaking_start()
 
         # Lip sync is now driven by real-time amplitude analysis in the browser
         # (Web Audio AnalyserNode → viseme per animation frame). No timeline needed.
@@ -1189,6 +1192,63 @@ class MessageHandler:
                         "coverage": "not_covered",
                     }
 
+            # ── Build cluster_insights from round_budgets + cluster_evaluations ──
+            # Use round_budgets (not rounds_config) — budgets have resolved jd_skills
+            # including fallback to session.jd_skills / session.jd_nice_to_have_skills
+            # when the round config didn't explicitly list skills.
+            def _band_from_score(s: float) -> str:
+                if s >= 80: return "Strong"
+                if s >= 60: return "Proficient"
+                if s >= 40: return "Developing"
+                return "Weak"
+
+            cluster_insights: list = []
+            for round_cfg in (session.round_budgets or []):
+                round_type = round_cfg.get("type", "")
+                if round_type == "must_have_skills":
+                    category = "mth"
+                elif round_type == "nice_to_have_skills":
+                    category = "nth"
+                else:
+                    category = "hr"
+                all_skills = list(dict.fromkeys(
+                    (round_cfg.get("jd_skills") or []) + (round_cfg.get("custom_skills") or [])
+                ))
+                skill_scores = []
+                for skill in all_skills:
+                    topic_data = cluster_evaluations.get(skill, {})
+                    avg_raw = topic_data.get("avg_score", 0)  # 1-5 scale
+                    covered = topic_data.get("coverage", "not_covered") != "not_covered"
+                    if covered and avg_raw > 0:
+                        score_100 = round(max(0.0, min(100.0, (avg_raw - 1) / 4 * 100)), 1)
+                        skill_scores.append({
+                            "skill": skill,
+                            "score": score_100,
+                            "band": _band_from_score(score_100),
+                        })
+                    else:
+                        skill_scores.append({"skill": skill, "score": None, "band": "Not Covered"})
+                covered_scores = [s["score"] for s in skill_scores if s["score"] is not None]
+                band_score = round(sum(covered_scores) / len(covered_scores), 1) if covered_scores else 0.0
+                cluster_insights.append({
+                    "cluster_name": round_cfg.get("display_name") or round_type.replace("_", " ").title(),
+                    "category": category,
+                    "band": _band_from_score(band_score) if band_score > 0 else "Weak",
+                    "band_score": band_score,
+                    "skill_scores": skill_scores,
+                })
+            # Weighted capability score: MTH=70%, NTH=20%, HR=10%
+            _weights = {"mth": 0.70, "nth": 0.20, "hr": 0.10}
+            _wsum = 0.0
+            _wtot = 0.0
+            for ci in cluster_insights:
+                bs = ci["band_score"]
+                if bs > 0:
+                    w = _weights.get(ci["category"], 0)
+                    _wsum += bs * w
+                    _wtot += w
+            capability_score = round(_wsum / _wtot, 1) if _wtot > 0 else 0.0
+
             # ── Back-fill question history with scores from evaluator (Req 17) ──
             for qh in session.question_history:
                 if qh.get("response_type") == "answered" and qh.get("score") is None:
@@ -1212,6 +1272,8 @@ class MessageHandler:
                 "skill_coverage_map": session.skill_coverage_map or None,
                 "skill_priority_map": session.skill_priority_map or None,
                 "cluster_evaluations": cluster_evaluations if cluster_evaluations else None,
+                "cluster_insights": cluster_insights if cluster_insights else None,
+                "capability_score": capability_score if capability_score > 0 else None,
                 "question_history": session.question_history if session.question_history else None,
                 "proctoring_summary": {
                     "risk_level": _risk_level,

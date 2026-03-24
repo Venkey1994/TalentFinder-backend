@@ -154,6 +154,11 @@ class InterviewSession:
     # Used to calculate remaining follow-up time budget.
     question_main_start_time: Optional[float] = None
 
+    # Monotonic timestamp when Linda started speaking the CURRENT question.
+    # Set in _speak() → used by _start_question_timer to deduct Linda's speech
+    # duration from the 2-min candidate window so total slot = exactly 2 min.
+    linda_speaking_start_time: Optional[float] = None
+
     # ── Conditional follow-up gate (Req 11) ──
     # True once a cross-cluster follow-up has been triggered for the current
     # main question.  Resets when start_main_question() / reset_exchange_count()
@@ -326,12 +331,8 @@ class InterviewSession:
             jd_skills = r.get("jd_skills") or []
             custom_skills = r.get("custom_skills") or []
 
-            # Fallback: use session-level JD skills for skill rounds
-            if not jd_skills and not custom_skills:
-                if raw_type == "must_have_skills":
-                    jd_skills = self.jd_skills or []
-                elif raw_type == "nice_to_have_skills":
-                    jd_skills = []  # would need nice-to-have from session
+            # jd_skills are injected into rounds_config by the WS router before
+            # the session is created — no fallback here, use exactly what's in the config.
 
             # HR round topics
             topics = r.get("topics") or []
@@ -731,10 +732,10 @@ class InterviewSession:
     def start_main_question(self) -> None:
         """Mark the start of a new main question.
 
-        Resets follow-up counters so the follow-up time budget is fresh.
-        Called when Linda first speaks on a new question (not a follow-up).
+        Sets exchange_count = 1 (Linda just spoke the main question = exchange 1).
+        Next Linda speak (ack/follow-up) will increment to 2, preventing timer restart.
         """
-        self.question_exchange_count = 0
+        self.question_exchange_count = 1  # main question = exchange 1 already counted
         self.question_main_start_time = time.monotonic()
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
@@ -811,6 +812,16 @@ class InterviewSession:
 
     # ── Question timer methods (Timed Mode) ──
 
+    def record_linda_speaking_start(self) -> None:
+        """Record when Linda starts speaking so speech time counts against the 2-min slot."""
+        self.linda_speaking_start_time = time.monotonic()
+
+    def get_linda_speech_seconds(self) -> int:
+        """Seconds Linda spent speaking the current question (0 if not tracked)."""
+        if self.linda_speaking_start_time is None:
+            return 0
+        return max(0, int(time.monotonic() - self.linda_speaking_start_time))
+
     def start_question_timer(self) -> None:
         """Start the 2-min per-question timer (called after Linda finishes speaking)."""
         self.question_start_time = time.monotonic()
@@ -834,6 +845,36 @@ class InterviewSession:
 
     # ── Skill coverage methods (Timed Mode) ──
 
+    @staticmethod
+    def _skills_topic_match(skill: str, topic: str) -> bool:
+        """True if skill and topic refer to the same domain.
+
+        Uses tiered matching:
+        1. Exact substring (fast path — handles short/specific names)
+        2. Significant keyword overlap — catches cases where evaluator uses a
+           shorter label like "Cloud Platforms Experience" for the full JD skill
+           "Familiarity with cloud platforms such as AWS, Azure, or Google Cloud".
+        """
+        s, t = skill.lower().strip(), topic.lower().strip()
+        if not s or not t:
+            return False
+        # Tier 1: substring in either direction
+        if s in t or t in s:
+            return True
+        # Tier 2: keyword overlap (stop-words excluded, min 3 chars)
+        _STOP = {
+            "a", "an", "the", "and", "or", "in", "of", "to", "for", "with",
+            "is", "are", "as", "such", "like", "by", "at", "on", "be", "it",
+            "its", "if", "from", "that", "this", "can", "do", "not", "have",
+        }
+        s_words = {w for w in s.split() if len(w) >= 3 and w not in _STOP}
+        t_words = {w for w in t.split() if len(w) >= 3 and w not in _STOP}
+        if not s_words or not t_words:
+            return False
+        overlap = s_words & t_words
+        # Match if ≥2 keywords overlap, OR topic words ≥50% covered by skill words
+        return len(overlap) >= 2 or (len(overlap) / len(t_words)) >= 0.5
+
     def mark_skill_covered(self, topic: str, level: str = "covered") -> None:
         """Mark a skill as covered using fuzzy match on evaluator topic string.
 
@@ -843,9 +884,8 @@ class InterviewSession:
         _ORDER = {"not_started": 0, "low": 1, "medium": 2, "covered": 3}
         if not topic or not self.skill_coverage_map:
             return
-        topic_lower = topic.lower()
         for skill in self.skill_coverage_map:
-            if skill.lower() in topic_lower or topic_lower in skill.lower():
+            if self._skills_topic_match(skill, topic):
                 current = self.skill_coverage_map[skill]
                 if _ORDER.get(level, 0) > _ORDER.get(current, 0):
                     self.skill_coverage_map[skill] = level

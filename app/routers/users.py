@@ -2998,6 +2998,8 @@ async def update_user(
         request.can_view_jd = False
         request.can_update_jd = False
         request.can_delete_jd = False
+        request.can_archive_jd = False
+        request.can_disable_jd = False
         request.can_create_resumes = False
         request.can_update_resumes = False
         request.can_delete_resumes = False
@@ -3081,6 +3083,14 @@ async def update_user(
             elif perm_code == 'jd:delete':
                 request.can_delete_jd = True
                 request.can_manage_jd = True  # Also set legacy permission
+            elif perm_code == 'jd:archive':
+                request.can_archive_jd = True
+                request.can_manage_jd = True
+            elif perm_code == 'jd:disable':
+                request.can_disable_jd = True
+                request.can_manage_jd = True
+            elif perm_code in ('jd:export', 'jd:invite', 'jd:add_applicants'):
+                request.can_manage_jd = True  # no dedicated column — grant legacy access
 
             # ========== Resumes ==========
             elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
