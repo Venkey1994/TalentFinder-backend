@@ -404,6 +404,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Increment exchange count each time Linda finishes speaking.
             session.increment_exchange_count()
 
+            # ── Greeting phase: question_count == 0 means no question asked yet ──
+            # The greeting is the first assistant message and does NOT count as Q1.
+            # Reset exchange_count to 0 so the NEXT Linda speak (Q1) starts fresh.
+            if session.question_count == 0:
+                session.question_exchange_count = 0
+                print(f"[Timed] Greeting finished — not starting question timer (question_count=0)")
+                return
+
             # ── Follow-up / ack speak: keep the original 2-min timer running ──
             # When Linda acknowledges an answer or asks a follow-up (exchange > 1),
             # we do NOT restart the timer. The original 2-minute wall-clock window
