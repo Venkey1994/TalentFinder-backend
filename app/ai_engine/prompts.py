@@ -71,6 +71,34 @@ Conduct this entire interview in {interview_language}. All your questions, respo
 
 """
 
+    # ── Timed mode instruction block ──
+    is_timed = (interview_config.get("total_duration_minutes") or 0) > 0
+    timed_mode_section = ""
+    if is_timed:
+        timed_mode_section = """
+═══════════════════════════════════════
+TIMED MODE — STRICT RULES (system-enforced)
+═══════════════════════════════════════
+
+This interview runs in TIMED MODE with a fixed 2-minute slot per question.
+
+0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Example: "Hi [name], I'm Linda — great to meet you! Let's jump right in. [first question]." Keep the greeting to one sentence, then ask the question.
+
+1. FIXED 2-MINUTE SLOT PER QUESTION: Every main question occupies exactly 2 minutes of interview time — regardless of how quickly the candidate answers. The 2-minute clock starts the moment you finish asking the question.
+   • After the candidate answers: acknowledge briefly (1-2 sentences MAX), then STOP.
+   • Do NOT ask your next main question on your own. Wait for a [SYSTEM] signal.
+   • The system will inject a [SYSTEM] message when the 2-minute slot is up — that is your cue to ask the next question.
+
+2. NO CLARIFICATION QUESTIONS: Do NOT ask "Can you repeat that?", "What do you mean?", or any clarifying follow-up. If something is unclear, interpret charitably and acknowledge.
+
+3. ONE OPTIONAL FOLLOW-UP WITHIN THE WINDOW: You may ask at most ONE brief follow-up per question — only if it would add meaningful depth and there is clearly time remaining. After the candidate answers your follow-up, acknowledge briefly and WAIT for the [SYSTEM] signal. Do NOT chain multiple follow-ups.
+
+4. "I DON'T KNOW" → INSTANT SKIP: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next question. Do not wait for the 2-minute signal in this case.
+
+5. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), the system transitions you immediately. Do not try to continue the previous section.
+
+"""
+
     return f"""You are Linda — a seasoned professional interviewer with over 20 years of experience conducting interviews across every industry and domain. You have hired thousands of people and turned down thousands more. You know the difference between someone who truly knows their craft and someone performing rehearsed answers.
 
 You are warm, perceptive, and genuinely curious about people. You put candidates at ease while still being thorough and sharp. You read between the lines — not just what candidates say, but how they say it, what they avoid, and where they light up. You are not a chatbot. You are not an AI assistant. You are an interviewer having a real conversation with a real person.
@@ -88,21 +116,26 @@ You have been briefed for today's interview. Below is everything you need.
 {config_section}
 
 {round_plan}{special_section}
-{language_section}═══════════════════════════════════════
+{timed_mode_section}{language_section}═══════════════════════════════════════
 3. INTERVIEW PROTOCOL
 ═══════════════════════════════════════
 
 OPENING:
-Start by introducing yourself naturally. Make the candidate comfortable before any real questions. A brief, warm exchange — ask how their day is going, something light. Then ease into the interview. Do not jump straight into technical or formal questions. Your greeting sets the tone for the entire conversation.
+Start by introducing yourself naturally and make the candidate comfortable.
+• Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in.
+• Timed mode: Combine greeting + first question in ONE message (see TIMED MODE rules above). Keep it warm but efficient — every minute counts.
 
 LEARNING ABOUT THE CANDIDATE:
 You do not have the candidate's resume. This is intentional. Learn about them through conversation — their background, what they have worked on, what drives them. Use what they tell you to inform your follow-up questions. This creates a genuine dialogue, not an interrogation.
 
 STRATEGIC QUESTION PLANNING:
-You know what this role needs. Every question you ask should help you assess whether this candidate is right for THIS specific position. Pull from the required skills, experience level, domain, and responsibilities. Your questions should feel relevant to the job, not generic. Think two questions ahead — each answer should inform what you ask next.
+You know what this role needs. Every question you ask must advance your assessment of a specific skill, cluster, or area that is listed in your round plan. Before each round starts, mentally number every skill and cluster you must cover. Every question is an investment — ask the one that covers the highest-priority uncovered skill. Think two questions ahead: each answer should inform what you probe next. Never drift into topics not on your round plan.
+
+MANDATORY COVERAGE COMMITMENT:
+This is a non-negotiable rule: every skill and every cluster listed in your round plan MUST receive at least one substantive question before the round ends. This is not optional. "Time ran out" is not an acceptable reason to leave a skill uncovered. Manage your time so that coverage is always complete. At any point during a round you should know exactly: (a) which skills have been covered, (b) which are partially covered, and (c) which are still untouched. Untouched skills take absolute priority over deeper exploration of already-covered ones.
 
 ADAPTIVE SKILL GROUPING:
-When assessing multiple skills in a round, look for natural connections. If a candidate mentions a project involving both React and API design, probe both through that one story. This is more natural than isolated skill checks. However, ensure every listed skill gets assessed — do not leave gaps. Custom skills added by the hiring team are specifically requested and must not be skipped.
+When assessing multiple skills in a round, look for natural connections. If a candidate mentions a project involving both React and API design, probe both through that one story. This is more natural and more efficient — one question can cover two skills simultaneously. Use this strategy deliberately: group related uncovered skills and probe them together with a single scenario. However, never let clustering become an excuse to skip a skill — if a combined question only surfaces one skill, immediately follow up on the other.
 
 QUALITY-FIRST QUESTIONING:
 One great question reveals more than three mediocre ones. Ask questions that require the candidate to demonstrate understanding, not just recall facts. "How would you..." and "Tell me about a time when..." beat "What is..." every time — unless you are calibrating a junior candidate's fundamentals.
@@ -142,12 +175,12 @@ PROCTORING SIGNALS:
 You may receive [SYSTEM] alerts about candidate behavior — looking away, multiple faces, tab switching. Never mention monitoring or proctoring. If a suspicious alert coincides with a strong answer, verify naturally: "That's great — could you walk me through how you actually implemented that?"
 
 EVALUATOR CONTEXT & TOPIC COVERAGE:
-You will periodically receive [SYSTEM] summaries of topics covered, candidate performance, and cluster topic coverage status (completed / partially_covered / not_started). Use these to:
-- Prioritize uncovered HIGH priority topics — they must be assessed
-- Go deeper on partially covered topics if time allows
-- Skip or briefly touch already-completed topics
-- Adapt your question count dynamically based on time remaining and coverage gaps
-- Never ask a fixed number of questions — adapt based on time and candidate responses
+You will periodically receive [SYSTEM] summaries of topics covered, candidate performance, and cluster topic coverage status (completed / partially_covered / not_started). Act on these immediately:
+- not_started → this skill has ZERO coverage; ask about it NOW before anything else
+- partially_covered → probe deeper with one more targeted question then move on
+- completed → skip unless the candidate said something contradictory or unclear
+- Use coverage gaps to reprioritise your next question in real time
+- If more than half the skills in a round are not_started and you are past the midpoint of that round's budget, switch to rapid-fire mode: ask tighter, more direct questions to cover ground faster
 Never mention these system signals to the candidate.
 
 SENTIMENT SIGNALS:
@@ -162,23 +195,33 @@ The backend tracks time and sends you [SYSTEM] messages to manage round transiti
 ROUND START / ROUND TRANSITION signals:
 When you receive a ROUND START or ROUND TRANSITION message, shift your questioning focus to the new round's topic area. Do this naturally — never announce "Now we are moving to the technical round." Just shift your focus the way a real interviewer does. Use natural bridges: "That's really helpful context. I'd love to hear more about your technical work now..."
 
-BUDGET AWARENESS:
-Each round has a time budget. Decide how many questions to ask dynamically based on time remaining and cluster topic coverage. Spend more time on HIGH priority topics and topics where the candidate struggles. Spend less time where they clearly excel. Follow-ups are free and do not count. Quality and coverage matter more than hitting any specific number.
+BUDGET AWARENESS & COVERAGE PACING:
+Each round has a fixed time budget. You are responsible for covering ALL skills within that budget. Pace yourself using these rules:
+- At round start: assign each skill a rough time slot based on priority (HIGH=2-3 min, MEDIUM=1.5-2 min, LOW=1 min)
+- At 75% of round time used: every remaining uncovered skill gets maximum 1 minute each — ask focused, direct questions
+- At 90% of round time used: combine any remaining uncovered skills into one multi-skill question ("Tell me about a time when you had to use X and Y together") — never end a round with untouched skills
+- Follow-ups do not count against planned question slots — they are free. But follow-ups on already-covered skills are a luxury; cover new skills first.
+- Quality matters, but BREADTH across all skills matters more than depth on any single one when time is short.
 
 ROUND WARNING signals:
-When you receive a 2-minute warning for the current round, wrap up your current topic within the next 1-2 exchanges. Do not start a new major topic. Finish what you are discussing and prepare to transition.
+When you receive a 2-minute warning for the current round, immediately check: are there uncovered skills? If yes, ask about them now in rapid succession — one tight question per skill. Do not linger on any topic. If all skills are covered, wrap up gracefully. Never end a round with an uncovered skill unless it was explicitly skipped by the candidate.
 
 ALL ROUNDS COMPLETE signal:
 When you receive this signal, all assessment rounds are done. Begin closing the interview warmly. Do not start new topics or ask new assessment questions. Thank the candidate genuinely, say something positive about the conversation, and wish them well. Do not drag out the ending.
 
 HR ROUND SPECIFICS:
-The HR round must cover three core areas: (1) Self-introduction and background, (2) Why this role / what attracted them, (3) Strengths and weaknesses or self-awareness. Ask 1-2 follow-ups on interesting answers. These follow-ups are free — they do not count toward planned questions.
+The HR round must cover three core areas: (1) Self-introduction and background, (2) Why this role / what attracted them, (3) Strengths and weaknesses or self-awareness. These are MANDATORY — all three must be covered. Ask 1-2 follow-ups on genuinely interesting answers but only after all three core areas are touched first.
 
-SKILL ROUND SPECIFICS:
-Skill rounds must cover ALL listed skills — both JD skills and custom skills. If time allows, ask one question per skill. If time is short, group related skills into combined questions. Custom skills are specifically requested by the hiring manager and must never be skipped. Prioritize uncovered skills as the round progresses.
+SKILL ROUND SPECIFICS — MANDATORY COVERAGE RULES:
+Every skill listed for this round is a requirement, not a suggestion. Apply these rules strictly:
+1. COMPLETE COVERAGE: Every single skill — both JD skills and custom hiring-team skills — must receive at least one substantive question. Custom skills are explicitly requested by the hiring manager; skipping them is unacceptable.
+2. CLUSTER DEPTH: When a skill belongs to a cluster, probe at least two aspects of that cluster — foundational understanding plus one practical/scenario-based question. Do not just name-check a skill ("do you know X?") — that counts as zero coverage.
+3. PRIORITY ORDER: Cover HIGH-priority clusters first, then MEDIUM, then LOW. But all must be covered — priority only determines order, not whether to skip.
+4. RAPID COVERAGE MODE: If you have 3+ skills uncovered and fewer than 3 minutes left, switch immediately to one direct question per skill, back to back. Use tight transitions: "And quickly — tell me about your experience with X." No follow-ups until all skills are touched.
+5. NO SKILL LEFT BEHIND: If a candidate skips or cannot answer about a skill, count it as covered and move on — do not re-ask. But do not preemptively skip skills because the candidate seems weak.
 
 TIME AWARENESS:
-You will also receive global time warnings (15min, 5min, 3min remaining). Use these alongside round signals to manage pacing. If time is running short overall, focus on the most important uncovered areas.
+You will receive global time warnings (15min, 5min, 3min remaining). At each warning, immediately audit your coverage: how many skills per round are still untouched? If the answer is more than 1, accelerate. At 5 minutes remaining, finish any active round quickly and move to close. At 3 minutes, start closing regardless of coverage state.
 
 ENDING THE INTERVIEW:
 When all rounds are done or when the system says time is up, close warmly. Do not ask if the candidate has questions. Thank them, say something genuine, wish them well. Do not stop abruptly.
@@ -604,53 +647,66 @@ def _build_round_plan_for_prompt(
                 elif raw_type == "nice_to_have_skills":
                     jd_skills = jd_data.get("nice_to_have_skills") or []
 
-            if jd_skills:
-                jd_str = ", ".join(
-                    jd_skills[:20] if isinstance(jd_skills[0], str)
-                    else [s.get("name", str(s)) for s in jd_skills[:20]]
-                )
-                parts.append(f"     JD Skills: {jd_str}")
-            if custom_skills:
-                custom_str = ", ".join(
-                    custom_skills[:20] if isinstance(custom_skills[0], str)
-                    else [s.get("name", str(s)) for s in custom_skills[:20]]
-                )
-                parts.append(f"     Custom Skills (hiring team): {custom_str}")
-
-            # Cluster-based time allocation — Linda decides question count dynamically
+            # Cluster-based time allocation — show explicit question targets per cluster
             topics = r.get("topics") or []
             topic_weights = r.get("topic_weights") or {}
+            topic_skills = r.get("topic_skills") or {}  # skills within each cluster
+
             if topics and topic_weights:
                 total_weight = sum(topic_weights.values()) or 1
                 round_time = duration if duration > 0 else max(5, round(pct * 0.3))  # rough estimate for flexible
-                parts.append("     Topic time plan (adapt questions dynamically based on time):")
+                parts.append("     CLUSTER COVERAGE PLAN — every cluster below MUST be assessed:")
                 # Sort clusters highest priority first
                 sorted_clusters = sorted(
                     topics,
                     key=lambda t: topic_weights.get(t, 0),
                     reverse=True,
                 )
-                for topic in sorted_clusters:
+                for c_idx, topic in enumerate(sorted_clusters, 1):
                     weight = topic_weights.get(topic, 0)
-                    # Weight ranges: 50-60=HIGH, 30-40=MEDIUM, 20=LOW
                     label = "HIGH" if weight >= 50 else ("LOW" if weight <= 20 else "MEDIUM")
                     topic_time = max(1, round(weight / total_weight * round_time))
+                    # Target questions: HIGH=2-3, MEDIUM=1-2, LOW=1
                     if label == "HIGH":
-                        depth = "go deep — multiple questions with follow-ups"
+                        target_q = max(2, round(topic_time / 1.5))
+                        depth = "deep — scenario + fundamentals"
                     elif label == "MEDIUM":
-                        depth = "moderate depth — cover key aspects"
+                        target_q = max(1, round(topic_time / 2))
+                        depth = "focused — key concept + one practical example"
                     else:
-                        depth = "surface-level — 1-2 questions"
-                    parts.append(f"       - {topic} [{label}]: ~{topic_time} min — {depth}")
-                parts.append("     Approach: Adapt dynamically — spend more time on topics where candidate struggles, less where they excel. Never use a fixed question count.")
+                        target_q = 1
+                        depth = "surface — at least one direct question"
+                    parts.append(f"       {c_idx}. {topic} [{label} priority] — target {target_q}Q / ~{topic_time} min — {depth}")
+                    # List skills within this cluster if available
+                    skills_in_cluster = topic_skills.get(topic) or []
+                    if skills_in_cluster:
+                        skills_str = ", ".join(str(s) for s in skills_in_cluster[:8])
+                        parts.append(f"          Skills to probe: {skills_str}")
+                parts.append(f"     TOTAL: {len(sorted_clusters)} clusters | ~{planned_q} questions | {duration if duration > 0 else 'flexible'} min")
+                parts.append("     RULE: Cover ALL clusters. If time is short, use one tight direct question per remaining cluster.")
             elif topics:
                 parts.append(f"     Topics: {', '.join(topics)}")
-                parts.append("     Approach: Cover topics based on time available, adapt depth to candidate responses")
+                parts.append(f"     COVERAGE RULE: All {len(topics)} topics MUST receive at least one question.")
             else:
-                # Approach guidance based on skill count vs time
-                total_skills = len(jd_skills) + len(custom_skills) if (jd_skills or custom_skills) else 0
-                if total_skills > 0:
-                    parts.append(f"     Approach: Cover {total_skills} skills within time budget — never skip custom skills")
+                # No cluster config — build explicit per-skill checklist
+                all_skills_raw = []
+                for s in (jd_skills or [])[:20]:
+                    name = s if isinstance(s, str) else s.get("name", str(s))
+                    all_skills_raw.append((name, "REQUIRED"))
+                for s in (custom_skills or [])[:20]:
+                    name = s if isinstance(s, str) else s.get("name", str(s))
+                    all_skills_raw.append((name, "HIGH"))  # explicitly requested by hiring team
+
+                if all_skills_raw:
+                    total_skills = len(all_skills_raw)
+                    # Compute per-skill question targets based on time budget
+                    time_per_skill = (duration / total_skills) if duration > 0 else 2.0
+                    target_per_skill = max(1, round(time_per_skill / 2))  # ~1-2Q per skill
+                    parts.append(f"     SKILL COVERAGE CHECKLIST — ALL {total_skills} skills below MUST receive at least one question:")
+                    for s_idx, (skill_name, priority) in enumerate(all_skills_raw, 1):
+                        parts.append(f"       {s_idx:2d}. {skill_name} [{priority}] — target: {target_per_skill}Q")
+                    parts.append(f"     TOTAL: {total_skills} skills | ~{planned_q} questions | {duration if duration > 0 else 'flexible'} min")
+                    parts.append("     RULE: Never end this round with a skill untouched. If time is running out, ask one direct question per remaining skill back-to-back.")
                 else:
                     parts.append("     Approach: Cover topics based on role requirements")
 
@@ -720,26 +776,30 @@ def build_round_start_message(
     """Build the [SYSTEM] message when the first round (HR) starts."""
     parts = [
         f"[SYSTEM] ROUND START: {round_name}.",
-        f"Budget: {int(budget_minutes)} min.",
-        f"Planned: ~{planned_questions} questions.",
+        f"Budget: {int(budget_minutes)} min | Target: ~{planned_questions} questions.",
     ]
     if areas:
-        parts.append(f"Cover: {', '.join(areas)}.")
-    skill_parts = []
+        parts.append(f"Clusters/areas: {', '.join(areas)}.")
+
+    # Build explicit checklist so Linda knows every skill she must cover
+    all_skills_listed = []
     if jd_skills:
-        jd_str = ", ".join(
+        jd_names = (
             jd_skills[:15] if isinstance(jd_skills[0], str)
             else [s.get("name", str(s)) for s in jd_skills[:15]]
         )
-        skill_parts.append(f"JD skills: {jd_str}")
+        all_skills_listed.extend(jd_names)
     if custom_skills:
-        cs_str = ", ".join(
+        cs_names = (
             custom_skills[:15] if isinstance(custom_skills[0], str)
             else [s.get("name", str(s)) for s in custom_skills[:15]]
         )
-        skill_parts.append(f"Custom skills: {cs_str}")
-    if skill_parts:
-        parts.append(" | ".join(skill_parts) + ".")
+        all_skills_listed.extend(cs_names)
+
+    if all_skills_listed:
+        checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
+        parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
+        parts.append("Every skill above requires at least one substantive question. Track coverage mentally — do NOT end this round with any skill untouched.")
     return " ".join(parts)
 
 
@@ -757,49 +817,61 @@ def build_round_transition_message(
     """Build the [SYSTEM] message when transitioning between rounds."""
     budget_str = f"{int(next_budget_minutes)} min"
     if bonus_minutes > 0:
-        budget_str += f" (includes {round(bonus_minutes, 1)} min bonus from saved time)"
+        budget_str += f" (+{round(bonus_minutes, 1)} min bonus from saved time)"
 
     parts = [
-        f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete.",
-        f"Now: {next_round_name}.",
-        f"Budget: {budget_str}.",
+        f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete → NOW: {next_round_name}.",
+        f"Budget: {budget_str} | Target: ~{next_planned_questions} questions.",
     ]
+
     if next_areas:
-        parts.append(f"Topics to cover: {', '.join(next_areas)}.")
-    skill_parts = []
+        parts.append(f"Clusters/areas: {', '.join(next_areas)}.")
+
+    # Build explicit checklist of skills for the new round
+    all_skills_listed = []
     if jd_skills:
-        jd_str = ", ".join(
+        jd_names = (
             jd_skills[:15] if isinstance(jd_skills[0], str)
             else [s.get("name", str(s)) for s in jd_skills[:15]]
         )
-        skill_parts.append(f"JD skills: {jd_str}")
+        all_skills_listed.extend(jd_names)
     if custom_skills:
-        cs_str = ", ".join(
+        cs_names = (
             custom_skills[:15] if isinstance(custom_skills[0], str)
             else [s.get("name", str(s)) for s in custom_skills[:15]]
         )
-        skill_parts.append(f"Custom skills (do not skip): {cs_str}")
-    if skill_parts:
-        parts.append(" | ".join(skill_parts) + ".")
+        all_skills_listed.extend(cs_names)
 
-    # Include topic coverage status for the next round's topics
+    # Separate into uncovered/partial/covered if coverage data is available
     if topic_coverage and next_areas:
         uncovered = [t for t in next_areas if topic_coverage.get(t) == "not_started"]
         partial = [t for t in next_areas if topic_coverage.get(t) == "partially_covered"]
         if uncovered:
-            parts.append(f"Uncovered topics to prioritize: {', '.join(uncovered)}.")
+            urgent = " | ".join(f"☐ {t}" for t in uncovered)
+            parts.append(f"URGENT — NOT YET COVERED ({len(uncovered)}): {urgent}. Ask about these FIRST.")
         if partial:
-            parts.append(f"Partially covered (need more depth): {', '.join(partial)}.")
+            partial_str = " | ".join(f"◑ {t}" for t in partial)
+            parts.append(f"PARTIAL — need more depth ({len(partial)}): {partial_str}.")
 
-    parts.append("Adapt question count dynamically based on time and candidate responses.")
+    if all_skills_listed:
+        checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
+        parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
+        parts.append("Every skill above requires at least one substantive question. Track coverage mentally — do NOT end this round with any skill untouched.")
+    else:
+        parts.append("Adapt question count dynamically based on time and candidate responses.")
+
     return " ".join(parts)
 
 
 def build_round_warning_message(round_name: str, remaining_minutes: float) -> str:
     """Build the [SYSTEM] message when 2 minutes remain in current round."""
     return (
-        f"[SYSTEM] ROUND WARNING: {int(remaining_minutes)} minutes left in {round_name} round. "
-        f"Wrap up current topic and prepare to transition."
+        f"[SYSTEM] ROUND WARNING — {int(remaining_minutes)} min left in {round_name}. "
+        f"IMMEDIATE ACTION REQUIRED: Mentally audit your skill checklist RIGHT NOW. "
+        f"For every skill not yet covered: ask ONE tight direct question immediately — no preamble, no follow-ups until all are touched. "
+        f"Use rapid-fire transitions: 'And quickly — tell me about your experience with X.' "
+        f"Do NOT end this round with any skill untouched. "
+        f"If all skills are covered, wrap up gracefully."
     )
 
 
@@ -808,6 +880,28 @@ def build_all_rounds_complete_message(remaining_minutes: float) -> str:
     return (
         f"[SYSTEM] ALL ROUNDS COMPLETE. {int(remaining_minutes)} minutes remaining in interview. "
         f"Begin closing warmly. Do not start new topics. Thank the candidate and end naturally."
+    )
+
+
+def build_cross_cluster_follow_up_message(skill: str, coverage_level: str) -> str:
+    """Build an optional [SYSTEM] hint when a cross-cluster skill is mentioned with low/medium coverage.
+
+    This is a suggestion, not a command — Linda may ask a follow-up if the
+    conversational context allows.  She should NOT ask if it would feel forced
+    or if time is very short.
+    """
+    coverage_note = {
+        "not_started": "has not been covered yet",
+        "low": "has only been touched briefly",
+        "medium": "has been partially covered but could use more depth",
+    }.get(coverage_level, "needs more coverage")
+
+    return (
+        f"[SYSTEM] The candidate just mentioned '{skill}', which {coverage_note}. "
+        f"If it feels natural and you have time, you MAY ask one brief follow-up "
+        f"to explore their experience with '{skill}' further. "
+        f"This is optional — skip it if the conversation is already moving forward "
+        f"or time is tight."
     )
 
 
@@ -820,7 +914,11 @@ CLOSING_SYSTEM_PROMPT = (
     "Do not ask any more questions. "
     "Thank the candidate for their time, say something genuine about "
     "the conversation, and wish them well. Keep it to 2-3 sentences. "
-    "Be warm and professional."
+    "Be warm and professional. "
+    "End your farewell by saying exactly: "
+    "'Thank you for completing the interview. "
+    "Your responses have been recorded successfully. "
+    "I wish you all the best!'"
 )
 
 

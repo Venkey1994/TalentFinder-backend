@@ -100,12 +100,56 @@ MANDATORY:
         exp_category = context['job_description'].get('experience_level_category', 'mid')
         context_json_str = json.dumps(context, indent=2)
 
+        # ── Build an explicit per-round skill-coverage plan to inject into the prompt ──
+        coverage_plan_lines = []
+        rounds_cfg = context['assessment_config'].get('rounds', [])
+        req_skills = context['job_description'].get('required_skills', [])
+        pref_skills = context['job_description'].get('preferred_skills', [])
+        for r in rounds_cfg:
+            if isinstance(r, dict):
+                r_type = r.get('type') or r.get('round_type', '')
+                r_name = r_type.replace('_', ' ').title()
+                r_pct = r.get('weightage_percent') or r.get('percentage', 0)
+                r_time = round(r_pct / 100 * total_duration)
+                topics = r.get('suggested_topics') or r.get('topics') or []
+                # Gather skills for this round
+                r_skills = r.get('required_skills') or r.get('jd_skills') or []
+                if not r_skills and r_type == 'technical':
+                    r_skills = req_skills
+                if not r_skills and r_type == 'technical':
+                    r_skills = pref_skills
+
+                if r_type in ('technical', 'must_have_skills', 'nice_to_have_skills') and (topics or r_skills):
+                    coverage_plan_lines.append(f"  {r_name} ({r_pct}% = {r_time} min):")
+                    if topics:
+                        for t_idx, topic in enumerate(topics, 1):
+                            # Target at least 1-2 questions per topic
+                            topic_time = max(1, round(r_time / len(topics)))
+                            target_q = max(1, topic_time // 2)
+                            coverage_plan_lines.append(f"    {t_idx}. {topic} — minimum {target_q} question(s)")
+                    elif r_skills:
+                        for s_idx, skill in enumerate(r_skills[:20], 1):
+                            skill_name = skill if isinstance(skill, str) else skill.get('name', str(skill))
+                            skill_time = max(1, round(r_time / len(r_skills[:20])))
+                            target_q = max(1, skill_time // 2)
+                            coverage_plan_lines.append(f"    {s_idx}. {skill_name} — minimum {target_q} question(s)")
+
+        coverage_plan_section = ""
+        if coverage_plan_lines:
+            coverage_plan_section = (
+                "\nMANDATORY SKILL/CLUSTER COVERAGE PLAN:\n"
+                "Every entry below MUST appear in at least one question. "
+                "This is non-negotiable — an assessment with uncovered skills is INCOMPLETE.\n"
+                + "\n".join(coverage_plan_lines)
+                + "\nVerify coverage in your autonomous_reasoning before outputting the final JSON.\n"
+            )
+
         return f"""{topic_warning}
 You are a senior technical hiring expert. Generate a COMPLETE {total_duration}-minute assessment from the CONTEXT_JSON below.
 
 CONTEXT_JSON:
 {context_json_str}
-
+{coverage_plan_section}
 ASSESSMENT FORMAT — READ THIS FIRST
 This is a WRITTEN ONLINE TEST — candidates type their answers, not speak them.
 Do NOT use verbal-interview pacing (5-7 min per question).
@@ -165,6 +209,7 @@ QUALITY RULES
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
 7. UNIQUENESS: every generation MUST produce different questions — vary scenarios, numbers, constraints, stakeholders. Never repeat templates.
+8. MANDATORY COVERAGE: Before finalising, cross-check every skill/cluster in the MANDATORY COVERAGE PLAN against your generated questions. Every entry must map to at least one question. Add extra questions if any skill/cluster is missing — do NOT submit an incomplete assessment.
 
 TECHNICAL TOPICS
 - If suggested_topics has specific technologies (React, AWS, Python, etc.) — use ONLY those; every topic in at least one question.
@@ -190,6 +235,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
     "question_count_plan": "<Technical: N (Xmin), Coding: N (Xmin) — breakdown by question type>",
     "skill_based_adjustment": "<how skills count and depth affected question distribution>",
     "topics_used": "<explicit topics or JD-derived skills>",
+    "coverage_audit": "<list every skill/cluster from the MANDATORY COVERAGE PLAN and confirm which question covers it — e.g. React→Q3, TypeScript→Q5. Flag any gaps.>",
     "uniqueness_approach": "<what makes these questions different from any previous run>"
   }},
   "rounds": [

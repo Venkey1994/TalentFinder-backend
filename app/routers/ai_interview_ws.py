@@ -347,6 +347,23 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Question timer helpers (timed mode only)
         async def _start_question_timer():
             nonlocal question_timer_task
+            if not session.timed_mode or session.closing_initiated:
+                session.increment_exchange_count()
+                return
+
+            # Increment exchange count each time Linda finishes speaking.
+            session.increment_exchange_count()
+
+            # ── Follow-up / ack speak: keep the original 2-min timer running ──
+            # When Linda acknowledges an answer or asks a follow-up (exchange > 1),
+            # we do NOT restart the timer. The original 2-minute wall-clock window
+            # continues running uninterrupted so every question consumes exactly
+            # 2 minutes of global interview time regardless of when the candidate answers.
+            if session.question_exchange_count > 1:
+                print(f"[Timed] Linda speak #{session.question_exchange_count} within window — timer continues, session {session_id}")
+                return
+
+            # ── Main question (first speak): start fresh 2-min window ──
             if question_timer_task and not question_timer_task.done():
                 question_timer_task.cancel()
                 try:
@@ -354,36 +371,58 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 except asyncio.CancelledError:
                     pass
             question_timer_task = None
-            if not session.timed_mode or session.closing_initiated:
-                return
+
+            session.start_main_question()   # resets exchange count, candidate_responded, timestamps
             session.start_question_timer()
+
             await handler.send_json({
                 "type": "question_timer_started",
                 "seconds": QUESTION_DURATION_SECONDS,
+                "is_follow_up": False,
             })
 
             async def _auto_skip():
-                # Phase 1: silence nudge at midpoint (45s)
-                NUDGE_SECONDS = 45
-                await asyncio.sleep(NUDGE_SECONDS)
-                if session.closing_initiated:
-                    return
-                print(f"[Timed] Silence nudge at {NUDGE_SECONDS}s — session {session_id}")
-                session.add_system_message(
-                    "[SYSTEM] The candidate has been silent for 45 seconds. "
-                    "Gently encourage them to share their thoughts or let them know they can move on."
-                )
-                await handler.send_json({
-                    "type": "question_timer_nudge",
-                    "seconds_elapsed": NUDGE_SECONDS,
-                    "seconds_remaining": QUESTION_DURATION_SECONDS - NUDGE_SECONDS,
-                })
+                NUDGE_SILENCE_SECONDS = 25   # Phase 0: "Are you there?" TTS (only if silent)
+                NUDGE_SYSTEM_SECONDS = 45    # Phase 1: system message nudge (only if silent)
 
-                # Phase 2: auto-skip at full duration
-                await asyncio.sleep(QUESTION_DURATION_SECONDS - NUDGE_SECONDS)
+                # Phase 0 — fire at 25s, but ONLY if candidate hasn't answered yet
+                await asyncio.sleep(NUDGE_SILENCE_SECONDS)
                 if session.closing_initiated:
                     return
-                print(f"[Timed] Question timer expired — session {session_id}")
+                if not session.question_candidate_responded:
+                    print(f"[Timed] Silence at {NUDGE_SILENCE_SECONDS}s — session {session_id}")
+                    await handler.send_json({
+                        "type": "silence_detected",
+                        "seconds_elapsed": NUDGE_SILENCE_SECONDS,
+                    })
+                    await handler._speak(
+                        "Are you still there? Take your time — share whatever comes to mind, "
+                        "or say 'skip' to move on to the next question."
+                    )
+                if session.closing_initiated:
+                    return
+
+                # Phase 1 — fire at 45s, but ONLY if candidate still hasn't answered
+                await asyncio.sleep(NUDGE_SYSTEM_SECONDS - NUDGE_SILENCE_SECONDS)
+                if session.closing_initiated:
+                    return
+                if not session.question_candidate_responded:
+                    print(f"[Timed] System nudge at {NUDGE_SYSTEM_SECONDS}s — session {session_id}")
+                    session.add_system_message(
+                        "[SYSTEM] The candidate has not responded for 45 seconds. "
+                        "Gently encourage them to share their thoughts or let them know they can move on."
+                    )
+                    await handler.send_json({
+                        "type": "question_timer_nudge",
+                        "seconds_elapsed": NUDGE_SYSTEM_SECONDS,
+                        "seconds_remaining": QUESTION_DURATION_SECONDS - NUDGE_SYSTEM_SECONDS,
+                    })
+
+                # Phase 2 — ALWAYS fires at 2 minutes, regardless of whether candidate answered
+                await asyncio.sleep(QUESTION_DURATION_SECONDS - NUDGE_SYSTEM_SECONDS)
+                if session.closing_initiated:
+                    return
+                print(f"[Timed] 2-min window expired — forcing next question, session {session_id}")
                 await handler.send_json({
                     "type": "question_timer_expired",
                     "seconds": QUESTION_DURATION_SECONDS,
@@ -392,8 +431,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 next_skill = uncovered[0] if uncovered else ""
                 is_medium = session.get_current_uncovered_skill_priority() == "nice_to_have"
                 session.add_system_message(build_question_auto_skip_message(next_skill, is_medium_priority=is_medium))
+                session.reset_exchange_count()
                 await handler.handle_skip_question(source="timer_expired")
-                # Timer auto-restarts via on_speaking_done callback after audio_end
 
             question_timer_task = asyncio.create_task(_auto_skip())
 
@@ -447,23 +486,24 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 msg_type = data.get("type", "")
 
                 if msg_type == "end_turn":
-                    await _stop_question_timer()
+                    # Mark candidate as having responded — suppresses silence nudges.
+                    # Do NOT stop the 2-min timer: the full window always runs out so
+                    # every question slot costs exactly 2 minutes of global time.
+                    session.question_candidate_responded = True
                     await handler.handle_end_turn()
                     await handler.run_pipeline()
                     if session.closing_initiated:
                         await asyncio.sleep(2)
                         break
-                    # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "text_input":
                     text = data.get("text", "").strip()
                     if text:
-                        await _stop_question_timer()
+                        session.question_candidate_responded = True
                         await handler.run_text_pipeline(text)
                         if session.closing_initiated:
                             await asyncio.sleep(2)
                             break
-                        # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "end_interview":
                     await _stop_question_timer()
@@ -474,6 +514,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
                 elif msg_type == "skip_question":
                     await _stop_question_timer()
+                    session.reset_exchange_count()  # reset follow-up state for next question
                     await handler.handle_skip_question(source=data.get("source", "auto"))
                     # Timer auto-starts via on_speaking_done callback after audio_end
 

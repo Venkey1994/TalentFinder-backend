@@ -797,12 +797,15 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
 
             current_violations = list(current_violations) + [violation]
 
-            # Update DB via raw SQL (reliable for JSONB append)
+            # Update DB via raw SQL (reliable for JSONB append).
+            # Use CAST(:param AS jsonb) instead of :param::jsonb — the :: syntax
+            # confuses SQLAlchemy's named-parameter parser and the parameter is
+            # left unsubstituted, causing a PostgresSyntaxError from asyncpg.
             await db.execute(
                 text(
                     "UPDATE ai_interview_sessions "
                     "SET tab_switch_count = :tab, copy_paste_count = :copy, "
-                    "proctoring_violations = :violations::jsonb "
+                    "proctoring_violations = CAST(:violations AS jsonb) "
                     "WHERE id = :id"
                 ),
                 {

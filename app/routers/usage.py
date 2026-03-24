@@ -648,8 +648,13 @@ async def get_quota_status(
                                 local_trial_end = cs_row[5]
 
                                 # Admin API is single source of truth for ALL data including dates and quotas
-                                # Do NOT override any data locally - sync TO Admin API instead
-                                print(f"[USAGE] Using Admin API as single source of truth for all data")
+                                # EXCEPTION: plan_name — if Admin API returns missing/generic name, use local fallback
+                                api_plan_name = api_data.get("plan_name", "")
+                                if local_plan_name and (not api_plan_name or api_plan_name.lower() in ["no plan", "none", "unknown"]):
+                                    api_data["plan_name"] = local_plan_name
+                                    print(f"[USAGE] Overriding plan_name with local company_settings value: {local_plan_name}")
+                                else:
+                                    print(f"[USAGE] Using Admin API as single source of truth for all data")
 
                             # CAPACITY-BASED OVERRIDES: RU and max_seats use actual DB counts
                             # Admin API tracks RU/seats as consumption counters that reset on plan change,

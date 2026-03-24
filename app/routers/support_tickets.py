@@ -13,6 +13,7 @@ from uuid import UUID
 from datetime import datetime
 from app.utils.tz import tz_now
 import uuid as uuid_module
+import asyncio
 import math
 import httpx
 import os
@@ -37,7 +38,7 @@ from app.schemas.support_ticket import (
 router = APIRouter()
 
 # Superadmin API configuration
-SUPERADMIN_API_URL = os.getenv("SUPERADMIN_API_URL", "http://192.168.1.101:8000/api/v1")
+SUPERADMIN_API_URL = os.getenv("ADMIN_API_URL", "http://192.168.1.101:8000/api/v1")
 
 
 async def forward_to_superadmin(
@@ -58,7 +59,7 @@ async def forward_to_superadmin(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             if method == "GET":
                 response = await client.get(url, headers=headers)
             elif method == "POST":
@@ -375,7 +376,7 @@ async def create_ticket(
     auth_header = http_request.headers.get("Authorization", "")
     token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
 
-    superadmin_result = await forward_to_superadmin(
+    asyncio.create_task(forward_to_superadmin(
         method="POST",
         endpoint="",
         tenant_id=str(current_user.tenant_id),
@@ -385,15 +386,10 @@ async def create_ticket(
             "description": request.description,
             "category": request.category.value,
             "priority": request.priority.value,
-            "local_ticket_id": str(ticket.id),  # Reference to local ticket
+            "local_ticket_id": str(ticket.id),
             "ticket_number": ticket.ticket_number,
         },
-    )
-
-    if "error" in superadmin_result:
-        print(f"[Support Tickets] Warning: Failed to sync with superadmin: {superadmin_result}")
-    else:
-        print(f"[Support Tickets] Successfully synced ticket {ticket.ticket_number} with superadmin")
+    ))
 
     # Get responses
     resp_result = await db.execute(
@@ -467,13 +463,13 @@ async def update_ticket(
         update_data["status"] = request.status.value
 
     if update_data:
-        await forward_to_superadmin(
+        asyncio.create_task(forward_to_superadmin(
             method="PUT",
             endpoint=f"/{ticket_id}",
             tenant_id=str(current_user.tenant_id),
             token=token,
             json_data=update_data,
-        )
+        ))
 
     # Get responses
     resp_result = await db.execute(
@@ -543,13 +539,13 @@ async def add_response(
     auth_header = http_request.headers.get("Authorization", "")
     token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
 
-    await forward_to_superadmin(
+    asyncio.create_task(forward_to_superadmin(
         method="POST",
         endpoint=f"/{ticket_id}/responses",
         tenant_id=str(current_user.tenant_id),
         token=token,
         json_data={"message": request.message},
-    )
+    ))
 
     # Get all responses
     resp_result = await db.execute(
@@ -604,12 +600,12 @@ async def close_ticket(
     auth_header = http_request.headers.get("Authorization", "")
     token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
 
-    await forward_to_superadmin(
+    asyncio.create_task(forward_to_superadmin(
         method="POST",
         endpoint=f"/{ticket_id}/close",
         tenant_id=str(current_user.tenant_id),
         token=token,
-    )
+    ))
 
     # Get responses
     resp_result = await db.execute(
@@ -663,12 +659,12 @@ async def reopen_ticket(
     auth_header = http_request.headers.get("Authorization", "")
     token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else ""
 
-    await forward_to_superadmin(
+    asyncio.create_task(forward_to_superadmin(
         method="POST",
         endpoint=f"/{ticket_id}/reopen",
         tenant_id=str(current_user.tenant_id),
         token=token,
-    )
+    ))
 
     # Get responses
     resp_result = await db.execute(

@@ -144,6 +144,33 @@ class InterviewSession:
     last_audio_end_time: Optional[float] = None
     silence_nudge_sent: bool = False
 
+    # ── Follow-up tracking (Timed Mode) ──
+    # Tracks how many times Linda has spoken since the CURRENT main question started.
+    # 0 = Linda just asked the main question; 1+ = follow-up exchanges are in progress.
+    # Resets to 0 whenever a new main question begins (skip, round transition, or
+    # when the evaluator detects a topic change).
+    question_exchange_count: int = 0
+    # Monotonic timestamp when the current MAIN question was first asked.
+    # Used to calculate remaining follow-up time budget.
+    question_main_start_time: Optional[float] = None
+
+    # ── Conditional follow-up gate (Req 11) ──
+    # True once a cross-cluster follow-up has been triggered for the current
+    # main question.  Resets when start_main_question() / reset_exchange_count()
+    # is called so only ONE conditional follow-up fires per question.
+    follow_up_triggered_this_question: bool = False
+
+    # ── Candidate response tracking ──
+    # Set to True as soon as the candidate starts answering (end_turn received).
+    # Used to suppress silence nudges (25s / 45s) once the candidate is actively
+    # engaging — the 2-minute hard deadline still fires regardless.
+    # Resets at the start of each new main question.
+    question_candidate_responded: bool = False
+
+    # ── Per-question metadata log ──
+    # Populated during the interview; stored to DB on finalisation (Req 17).
+    question_history: List[Dict[str, Any]] = field(default_factory=list)
+
     def add_user_message(self, content: str, raw_content: str = None) -> None:
         """Add a user message to conversation history.
 
@@ -654,6 +681,133 @@ class InterviewSession:
         """Clear silence flags for next question."""
         self.last_audio_end_time = None
         self.silence_nudge_sent = False
+
+    # ── Follow-up / exchange tracking methods ──
+
+    def detect_mentioned_skills(self, answer_text: str) -> List[tuple]:
+        """Scan the candidate's answer for any tracked skill names (all clusters).
+
+        Returns a list of (skill_name, current_coverage_level) tuples for every
+        skill whose name appears in the answer text (case-insensitive).
+
+        Matching rules:
+        - Single-word skills: whole-word match (surrounded by non-alphanumeric chars)
+        - Multi-word skills (e.g. "Spring Boot"): substring match after normalisation
+        - Minimum 3 characters to avoid false positives ("C#", "Go", etc. use
+          a relaxed rule since they are short but unambiguous)
+        """
+        if not answer_text or not self.skill_coverage_map:
+            return []
+
+        import re as _re
+        text_lower = answer_text.lower()
+        found = []
+
+        for skill in self.skill_coverage_map:
+            skill_lower = skill.lower().strip()
+            if len(skill_lower) < 2:
+                continue  # skip single-char skill names
+
+            # Build a pattern: word boundary for alphanumeric skills,
+            # looser match for skills containing special chars (C#, C++, .NET)
+            has_special = bool(_re.search(r'[^a-z0-9 ]', skill_lower))
+            if has_special:
+                # Escape and do a simple case-insensitive substring check
+                escaped = _re.escape(skill_lower)
+                match = bool(_re.search(escaped, text_lower))
+            elif ' ' in skill_lower:
+                # Multi-word: substring match is fine (already specific enough)
+                match = skill_lower in text_lower
+            else:
+                # Single word: require word boundary so "go" doesn't hit "good"
+                pattern = r'\b' + _re.escape(skill_lower) + r'\b'
+                match = bool(_re.search(pattern, text_lower))
+
+            if match:
+                found.append((skill, self.skill_coverage_map.get(skill, "not_started")))
+
+        return found
+
+    def start_main_question(self) -> None:
+        """Mark the start of a new main question.
+
+        Resets follow-up counters so the follow-up time budget is fresh.
+        Called when Linda first speaks on a new question (not a follow-up).
+        """
+        self.question_exchange_count = 0
+        self.question_main_start_time = time.monotonic()
+        self.follow_up_triggered_this_question = False
+        self.question_candidate_responded = False
+
+    def increment_exchange_count(self) -> None:
+        """Increment follow-up counter each time Linda finishes speaking.
+
+        Called via on_speaking_done.  exchange_count == 0 means Linda just
+        delivered the main question; 1+ means she's in follow-up territory.
+        """
+        self.question_exchange_count += 1
+        # If this is the first time Linda spoke for this question, also record
+        # the main-question start time (in case start_main_question wasn't called).
+        if self.question_exchange_count == 1 and self.question_main_start_time is None:
+            self.question_main_start_time = time.monotonic()
+
+    def get_followup_remaining_seconds(self) -> int:
+        """Remaining seconds from the ORIGINAL main-question clock.
+
+        Used by the follow-up timer so the total exchange (main Q + follow-up)
+        cannot exceed question_duration_seconds.
+        Returns at least 15 s so the timer is never unreasonably short.
+        """
+        if self.question_main_start_time is None:
+            return self.question_duration_seconds
+        elapsed = time.monotonic() - self.question_main_start_time
+        remaining = int(self.question_duration_seconds - elapsed)
+        return max(15, remaining)
+
+    def reset_exchange_count(self) -> None:
+        """Reset follow-up state for the next main question (on skip or round change)."""
+        self.question_exchange_count = 0
+        self.question_main_start_time = None
+        self.follow_up_triggered_this_question = False
+        self.question_candidate_responded = False
+
+    def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
+        """Mark the first not-started skill in the current round as 'low' coverage.
+
+        Called when the candidate says 'I don't know' or is auto-skipped.
+        Returns the skill name that was marked, or None.
+        """
+        uncovered = self.get_uncovered_skills_for_current_round()
+        if not uncovered:
+            return None
+        skill = uncovered[0]
+        if self.skill_coverage_map.get(skill) == "not_started":
+            self.skill_coverage_map[skill] = "low"
+            print(f"[Coverage] Marked low (skip): {skill}")
+        return skill
+
+    def add_question_history_entry(
+        self,
+        question: str,
+        answer: str,
+        response_type: str,          # "answered" | "skipped" | "timeout" | "low_coverage"
+        skip_source: Optional[str],  # None | "user" | "timer_expired" | "silence"
+        score: Optional[float],
+        topic: Optional[str],
+        round_type: str,
+    ) -> None:
+        """Append a per-question metadata record for finalization storage."""
+        self.question_history.append({
+            "question_number": len(self.question_history) + 1,
+            "question": question,
+            "answer": answer,
+            "response_type": response_type,
+            "skip_source": skip_source,
+            "score": score,
+            "topic": topic or "",
+            "round_type": round_type,
+            "timestamp": tz_now().isoformat(),
+        })
 
     # ── Question timer methods (Timed Mode) ──
 
