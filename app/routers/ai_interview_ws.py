@@ -168,9 +168,39 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
             total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
+            # Parse per_question_seconds from special_instructions JSON (default 120s / 2 min)
+            _si_cfg: dict = {}
+            try:
+                import json as _json_si
+                _si_cfg = _json_si.loads(special_instructions) if special_instructions else {}
+            except Exception:
+                pass
+            _per_question_seconds: int = int(_si_cfg.get("per_question_seconds", 120))
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             # Round order: MTH=1 (first), NTH=2, HR=3 (last — behavioral wrap-up)
             _ORDER_MAP = {"must_have_skills": 1, "nice_to_have_skills": 2, "hr": 3}
+            # Skill-weight-based time reallocation (in-memory only, does not write to DB)
+            # Only runs when recruiter explicitly set skill weights (high/medium/low).
+            # high=3pts, medium=2pts, low=1pt — MTH/NTH minutes redistributed proportionally.
+            _sw_map: dict = _si_cfg.get("skill_weights", {})
+            if not is_flexible and _sw_map:
+                _WVAL = {"high": 3, "medium": 2, "low": 1}
+                _mth_skills = {s for c in _si_cfg.get("mth_clusters", []) for s in c.get("skills", [])}
+                _nth_skills = {s for c in _si_cfg.get("nth_clusters", []) for s in c.get("skills", [])}
+                _mth_score = sum(_WVAL.get(_sw_map.get(s, "medium"), 2) for s in _mth_skills)
+                _nth_score = sum(_WVAL.get(_sw_map.get(s, "medium"), 2) for s in _nth_skills)
+                if _mth_score + _nth_score > 0:
+                    _mth_r = next((r for r in rounds_config if r.get("type") == "must_have_skills"), None)
+                    _nth_r = next((r for r in rounds_config if r.get("type") == "nice_to_have_skills"), None)
+                    if _mth_r and _nth_r:
+                        _avail = (_mth_r.get("duration_minutes") or 0) + (_nth_r.get("duration_minutes") or 0)
+                        if _avail > 0:
+                            _new_mth = max(5, round(_avail * _mth_score / (_mth_score + _nth_score)))
+                            _new_nth = _avail - _new_mth
+                            _mth_r["duration_minutes"] = _new_mth
+                            _nth_r["duration_minutes"] = _new_nth
+                            print(f"[AI-WS] Skill-weight adjusted times: MTH={_new_mth}min, NTH={_new_nth}min "
+                                  f"(scores MTH={_mth_score}, NTH={_nth_score})")
             for r in rounds_config:
                 canonical = _ORDER_MAP.get(r.get("type"))
                 if canonical is not None:
@@ -234,6 +264,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_data={},
         interview_config=interview_config,
         interview_language=selected_language,
+        timed_mode=not is_flexible,
+        per_question_seconds=_per_question_seconds,
     )
 
     # Step 8: Create session with interview context
@@ -271,9 +303,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Initialize per-round time budgets for backend round tracking
     session.initialize_round_budgets()
 
-    # Timed mode: fixed-duration interviews use 2-min per question
+    # Timed mode: fixed-duration interviews use configurable per-question timer
     session.timed_mode = not is_flexible
     if session.timed_mode:
+        session.question_duration_seconds = _per_question_seconds
         print(f"[AI-WS] Timed mode enabled: {session.question_duration_seconds}s per question")
 
     # Ensure max_questions covers ALL planned round questions so no round is skipped
@@ -316,7 +349,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
         # Step 12: Hard cutoff + per-question timer tasks
         BUFFER_MINUTES = 5  # MOM: 5-minute buffer when allocated time expires
-        QUESTION_DURATION_SECONDS = 120  # Timed mode: 2 min per question
+        QUESTION_DURATION_SECONDS = session.question_duration_seconds  # Recruiter-configured per-question limit
         cutoff_task = None
         question_timer_task = None
 
@@ -408,6 +441,17 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             question_timer_task = None
             session.stop_question_timer()
 
+        async def _restart_question_timer_on_speech():
+            """Called when candidate's first actual speech is detected.
+            Resets the timer to full duration so candidate gets the full window
+            from the moment they start speaking (not from when Linda finished)."""
+            if not session.timed_mode or session.closing_initiated:
+                return
+            # Only reset if timer is currently running (Linda has already finished)
+            if question_timer_task and not question_timer_task.done():
+                print(f"[Timed] Speech detected — resetting question timer to {QUESTION_DURATION_SECONDS}s")
+                await _start_question_timer()
+
         # Wire the on_speaking_done callback now that all closures are defined
         handler.on_speaking_done = _start_question_timer
 
@@ -476,6 +520,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     await _stop_question_timer()
                     await handler.handle_skip_question(source=data.get("source", "auto"))
                     # Timer auto-starts via on_speaking_done callback after audio_end
+
+                elif msg_type == "speech_started":
+                    # Candidate's first actual speech detected — reset timer to full duration
+                    await _restart_question_timer_on_speech()
 
                 elif msg_type == "proctor_alert":
                     await handler.handle_proctor_alert(data)
