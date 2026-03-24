@@ -226,10 +226,17 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         key=lambda r: r.get("order", 0),
     ) if rounds_config else []
 
+    _QUESTION_SLOT_SECONDS = 120  # 2 min per question in timed mode
+    _is_timed = not is_flexible
+    _timed_max_q = max(1, int(duration_minutes * 60 / _QUESTION_SLOT_SECONDS)) if _is_timed else None
+
     interview_config = {
         "rounds": enabled_rounds,
         "total_duration_minutes": duration_minutes,
         "special_instructions": special_instructions,
+        "is_timed": _is_timed,
+        "max_questions": _timed_max_q,          # total Qs = floor(duration / 2min)
+        "question_slot_seconds": _QUESTION_SLOT_SECONDS,
     }
 
     # Note: candidate_data is NOT passed to the agent prompt — the agent
@@ -280,14 +287,18 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Timed mode: fixed-duration interviews use 2-min per question
     session.timed_mode = not is_flexible
     if session.timed_mode:
-        print(f"[AI-WS] Timed mode enabled: {session.question_duration_seconds}s per question")
-
-    # Ensure max_questions covers ALL planned round questions so no round is skipped
-    if session.round_budgets:
-        total_planned = sum(b["planned_questions"] for b in session.round_budgets)
-        if session.max_questions < total_planned:
-            print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
-            session.max_questions = total_planned
+        # Enforce strict question cap: floor(total_duration / per-question slot).
+        # 30 min / 2 min = 15 questions exactly — ignore whatever total_questions was configured.
+        timed_max = max(1, int(duration_minutes * 60 / session.question_duration_seconds))
+        session.max_questions = min(timed_max, settings.AI_MAX_QUESTIONS)
+        print(f"[AI-WS] Timed mode: {session.max_questions} questions max ({duration_minutes}min ÷ {session.question_duration_seconds}s/q)")
+    else:
+        # Flexible mode: ensure max_questions covers all planned round questions
+        if session.round_budgets:
+            total_planned = sum(b["planned_questions"] for b in session.round_budgets)
+            if session.max_questions < total_planned:
+                print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
+                session.max_questions = total_planned
 
     # Step 9: Create message handler
     handler = MessageHandler(
@@ -393,6 +404,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 "total_seconds": QUESTION_DURATION_SECONDS,
                 "linda_spoke_seconds": linda_spoke,
                 "is_follow_up": False,
+                "question_number": session.question_count,
+                "total_questions": session.max_questions,
             })
 
             async def _auto_skip():

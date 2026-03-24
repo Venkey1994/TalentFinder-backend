@@ -532,12 +532,40 @@ class MessageHandler:
         # Reset follow-up state — next question is a fresh main question
         self.session.reset_exchange_count()
 
+        # Check round milestones NOW — before running LLM — so the round transition
+        # system message is part of Linda's context when she generates the next question.
+        # This is critical in timed mode where the main user-answer path may be bypassed
+        # (timer_expired fires before a real end_turn) and check_round_milestones would
+        # otherwise never be called for this question slot.
+        round_msg = self.session.check_round_milestones()
+        if round_msg:
+            self.session.add_system_message(round_msg)
+            print(f"[Skip] Round milestone injected: {round_msg[:80]}...")
+
+        # Check if all questions are exhausted — auto-cut in timed mode
+        closing_reason = self.session.check_closing_conditions("[skip]")
+        if closing_reason and not self.session.closing_initiated:
+            self.session.initiate_closing(closing_reason)
+            await self.send_json({
+                "type": "interview_closing",
+                "reason": closing_reason,
+                "question_count": self.session.question_count,
+                "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
+            })
+            print(f"[Skip] Auto-closing interview: {closing_reason}")
+
         self.session.reset_cancel()
         self.transcript_queue = asyncio.Queue()
         self.llm_queue = asyncio.Queue()
 
-        # Timed mode: brief acknowledgement only; no lingering
-        if self.session.timed_mode:
+        # If interview is closing, ask Linda to wrap up instead of asking next question
+        if self.session.closing_initiated:
+            skip_msg = (
+                "[SYSTEM] All questions have been asked and the interview time is up. "
+                "Thank the candidate warmly for their time, give a very brief closing remark "
+                "(1–2 sentences maximum), and say goodbye. Do NOT ask any more questions."
+            )
+        elif self.session.timed_mode:
             skip_msg = (
                 "[SYSTEM] Question skipped (source: {src}). "
                 "Acknowledge in ONE brief phrase only ('No problem, let's keep moving.' or similar) "
