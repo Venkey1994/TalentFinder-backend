@@ -874,45 +874,103 @@ async def find_invitation_tenant(token: str):
     """
     Find which tenant owns this invitation token by searching all tenant schemas.
     Returns (tenant_db_name, tenant_schema, tenant_host, tenant_port) or None.
+
+    Optimized: Groups tenants by database and queries all schemas via UNION ALL
+    instead of opening separate connections per tenant.
     """
     from app.database import get_db, AsyncSessionLocal
     from app.models.tenant import Tenant
     from sqlalchemy import select, text
+    import asyncio
 
     async with AsyncSessionLocal() as db:
-        # Get all tenants that have database info (regardless of status)
-        # Filtering by ACTIVE only would silently skip PROVISIONING/SUSPENDED tenants
-        # and make the /complete endpoint return 404, leaving the candidate in "In Progress"
         result = await db.execute(
             select(Tenant).where(Tenant.database_name.isnot(None))
         )
         tenants = result.scalars().all()
 
-        for tenant in tenants:
-            try:
-                # Try to find the token in this tenant's schema
-                async with TenantDatabaseManager.get_tenant_session_with_schema(
-                    tenant.database_name,
-                    tenant.schema_name,
-                    tenant.database_host,
-                    tenant.database_port,
-                    "SCHEMA" if tenant.schema_name else "DATABASE",
-                ) as tenant_db:
-                    check_result = await tenant_db.execute(
-                        text("SELECT id FROM assessment_invitations WHERE invitation_token = :token"),
-                        {"token": token}
+    if not tenants:
+        return None
+
+    # Group tenants by (database_name, host, port) to minimize connections
+    db_groups: dict = {}
+    for tenant in tenants:
+        key = (tenant.database_name, tenant.database_host, tenant.database_port)
+        if key not in db_groups:
+            db_groups[key] = []
+        db_groups[key].append(tenant)
+
+    async def search_db_group(key, group_tenants):
+        """Search all schemas in one database using UNION ALL query"""
+        db_name, db_host, db_port = key
+        try:
+            schema_queries = []
+            for t in group_tenants:
+                schema = t.schema_name or "public"
+                schema_queries.append(
+                    f"SELECT '{t.database_name}' as db_name, '{t.schema_name or ''}' as schema_name, "
+                    f"'{t.database_host or ''}' as db_host, '{t.database_port or ''}' as db_port "
+                    f"FROM \"{schema}\".assessment_invitations "
+                    f"WHERE invitation_token = :token LIMIT 1"
+                )
+
+            if not schema_queries:
+                return None
+
+            union_sql = " UNION ALL ".join(schema_queries) + " LIMIT 1"
+
+            first_tenant = group_tenants[0]
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                first_tenant.database_name,
+                first_tenant.schema_name,
+                first_tenant.database_host,
+                first_tenant.database_port,
+                "SCHEMA" if first_tenant.schema_name else "DATABASE",
+            ) as tenant_db:
+                check_result = await tenant_db.execute(text(union_sql), {"token": token})
+                row = check_result.fetchone()
+                if row:
+                    return (
+                        row[0],
+                        row[1] or None,
+                        row[2] or None,
+                        row[3] or None,
                     )
-                    if check_result.fetchone():
-                        return (
-                            tenant.database_name,
-                            tenant.schema_name,
-                            tenant.database_host,
-                            tenant.database_port,
+        except Exception as e:
+            print(f"[CANDIDATE] Error searching db group {db_name}: {e}")
+            # Fallback: search tenants individually
+            for tenant in group_tenants:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        tenant.database_name,
+                        tenant.schema_name,
+                        tenant.database_host,
+                        tenant.database_port,
+                        "SCHEMA" if tenant.schema_name else "DATABASE",
+                    ) as tenant_db:
+                        check_result = await tenant_db.execute(
+                            text("SELECT id FROM assessment_invitations WHERE invitation_token = :token"),
+                            {"token": token}
                         )
-            except Exception as e:
-                # Skip tenants with connection issues
-                print(f"[CANDIDATE] Error checking tenant {tenant.id}: {e}")
-                continue
+                        if check_result.fetchone():
+                            return (
+                                tenant.database_name,
+                                tenant.schema_name,
+                                tenant.database_host,
+                                tenant.database_port,
+                            )
+                except Exception as e2:
+                    print(f"[CANDIDATE] Error checking tenant {tenant.id}: {e2}")
+                    continue
+        return None
+
+    # Search all database groups concurrently
+    tasks = [search_db_group(key, group) for key, group in db_groups.items()]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for r in results:
+        if r and not isinstance(r, Exception):
+            return r
 
     return None
 
@@ -3356,6 +3414,80 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 question.status = "answered"
                 question.is_locked = should_lock  # Lock answer if is_draft=False
 
+                # Run test cases for coding questions if not already evaluated
+                if question.question_type == "coding" and not question.candidate_test_results:
+                    code_sub = answer.get_code_submission()
+                    code_lang = answer.get_code_language()
+                    test_cases = question.test_cases or []
+                    if code_sub and code_lang and test_cases:
+                        try:
+                            import httpx
+                            lang_info = LANGUAGE_VERSIONS.get(code_lang.lower().strip())
+                            if lang_info:
+                                piston_url = "https://emkc.org/api/v1/piston/execute"
+                                tests_passed = 0
+                                points_earned = 0
+                                points_total = 0
+                                syntax_valid = True
+                                has_runtime_error = False
+                                details = []
+
+                                async with httpx.AsyncClient(timeout=30.0) as client:
+                                    for idx, tc in enumerate(test_cases, 1):
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        tc_points = tc.get("points", 10)
+                                        points_total += tc_points
+                                        tc_input = tc.get("input", "")
+                                        tc_expected = tc.get("expected_output", "").strip()
+                                        is_hidden = tc.get("is_hidden", False)
+
+                                        try:
+                                            resp = await client.post(piston_url, json={
+                                                "language": lang_info["language"],
+                                                "source": code_sub,
+                                                "stdin": tc_input,
+                                            })
+                                            if resp.status_code == 200:
+                                                r = resp.json()
+                                                stdout = (r.get("stdout", "") or "").strip()
+                                                stderr = (r.get("stderr", "") or "")
+                                                ran = r.get("ran", False)
+
+                                                if not ran:
+                                                    syntax_valid = False
+                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "syntax_error", "error": f"Syntax error: {stderr[:200]}"})
+                                                elif stderr:
+                                                    has_runtime_error = True
+                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "runtime_error", "error": f"Runtime error: {stderr[:200]}"})
+                                                else:
+                                                    passed = (stdout == tc_expected)
+                                                    earned = tc_points if passed else 0
+                                                    if passed:
+                                                        tests_passed += 1
+                                                        points_earned += tc_points
+                                                    details.append({"test_number": idx, "passed": passed, "is_hidden": is_hidden, "points": tc_points, "points_earned": earned, "status": "passed" if passed else "failed", "error": None if passed else "Output mismatch"})
+                                            else:
+                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Execution service error"})
+                                        except Exception as tc_err:
+                                            details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": str(tc_err)[:200]})
+
+                                score_pct = (points_earned / points_total * 100) if points_total > 0 else 0.0
+                                question.candidate_test_results = {
+                                    "passed": tests_passed,
+                                    "failed": len(test_cases) - tests_passed,
+                                    "total": len(test_cases),
+                                    "points_earned": points_earned,
+                                    "points_total": points_total,
+                                    "score_percentage": round(score_pct, 2),
+                                    "syntax_valid": syntax_valid,
+                                    "execution_status": "syntax_error" if not syntax_valid else ("runtime_error" if has_runtime_error else "success"),
+                                    "details": details
+                                }
+                                print(f"[CANDIDATE] Auto-evaluated coding Q{question.id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_pct, 1)}%)")
+                        except Exception as eval_err:
+                            print(f"[CANDIDATE] Error auto-evaluating coding question: {eval_err}")
+
             attempt.auto_saved_at = tz_now()
 
             # Get the next question based on the submitted question's position and round
@@ -5343,11 +5475,14 @@ class TestCaseResult(BaseModel):
     """Result of a single test case"""
     test_number: int
     passed: bool
-    input: Optional[str] = None  # Hidden for hidden tests
-    expected_output: Optional[str] = None  # Hidden for hidden tests
+    input: Optional[str] = None
+    expected_output: Optional[str] = None
     actual_output: Optional[str] = None
     error: Optional[str] = None
     is_hidden: bool
+    points: int = 10
+    points_earned: int = 0
+    status: str = "passed"  # passed | failed | syntax_error | runtime_error | timeout
 
 
 class CodeSubmissionResponse(BaseModel):
@@ -5355,8 +5490,12 @@ class CodeSubmissionResponse(BaseModel):
     success: bool
     tests_passed: int
     tests_total: int
+    points_earned: int = 0
+    points_total: int = 0
     test_results: List[TestCaseResult]
     score_percentage: float
+    syntax_valid: bool = True
+    execution_status: str = "success"  # success | syntax_error | runtime_error | timeout
     message: str
     error: Optional[str] = None
 
@@ -5454,9 +5593,17 @@ async def submit_code_solution(
 
             print(f"[CODE_SUBMIT] Running code against {len(test_cases)} test cases")
 
-            # Run code against each test case
+            # --- Coding Evaluation Logic ---
+            # 1. Output correctness - compare actual vs expected output
+            # 2. Syntax validation  - check if code compiles/parses
+            # 3. Execution result   - run code, capture stdout/stderr/timeout
+
             test_results: List[TestCaseResult] = []
             tests_passed = 0
+            points_earned = 0
+            points_total = 0
+            syntax_valid = True
+            has_runtime_error = False
 
             # Map language to Piston API format
             lang_lower = submission.language.lower().strip()
@@ -5483,8 +5630,9 @@ async def submit_code_solution(
                     test_input = test_case.get("input", "")
                     expected_output = test_case.get("expected_output", "")
                     is_hidden = test_case.get("is_hidden", False)
+                    tc_points = test_case.get("points", 10)
+                    points_total += tc_points
 
-                    # Prepare Piston API v1 payload
                     payload = {
                         "language": lang_info["language"],
                         "source": submission.code,
@@ -5492,91 +5640,143 @@ async def submit_code_solution(
                     }
 
                     try:
-                        # Execute code
+                        # 3. Execution result - run code via Piston API
                         response = await client.post(piston_url, json=payload)
 
                         if response.status_code != 200:
                             test_results.append(TestCaseResult(
-                                test_number=idx,
-                                passed=False,
+                                test_number=idx, passed=False,
                                 input=None if is_hidden else test_input,
                                 expected_output=None if is_hidden else expected_output,
                                 actual_output=None,
                                 error="Code execution service error",
-                                is_hidden=is_hidden
+                                is_hidden=is_hidden,
+                                points=tc_points, points_earned=0, status="failed"
                             ))
                             continue
 
                         result = response.json()
-
                         stdout = (result.get("stdout", "") or "").strip()
                         stderr = (result.get("stderr", "") or "")
+                        ran = result.get("ran", False)
 
-                        # Check for runtime errors
-                        if stderr:
+                        # 2. Syntax validation - code didn't compile/parse
+                        if not ran:
+                            syntax_valid = False
                             test_results.append(TestCaseResult(
-                                test_number=idx,
-                                passed=False,
+                                test_number=idx, passed=False,
+                                input=None if is_hidden else test_input,
+                                expected_output=None if is_hidden else expected_output,
+                                actual_output=None,
+                                error=f"Syntax/Compile error: {stderr[:200]}",
+                                is_hidden=is_hidden,
+                                points=tc_points, points_earned=0, status="syntax_error"
+                            ))
+                            continue
+
+                        # 3. Execution result - runtime error
+                        if stderr:
+                            has_runtime_error = True
+                            test_results.append(TestCaseResult(
+                                test_number=idx, passed=False,
                                 input=None if is_hidden else test_input,
                                 expected_output=None if is_hidden else expected_output,
                                 actual_output=stdout if stdout else None,
                                 error=f"Runtime error: {stderr[:200]}",
-                                is_hidden=is_hidden
+                                is_hidden=is_hidden,
+                                points=tc_points, points_earned=0, status="runtime_error"
                             ))
                             continue
 
-                        # Compare output
+                        # 1. Output correctness - compare actual vs expected
                         expected = expected_output.strip()
                         actual = stdout
                         passed = (actual == expected)
+                        earned = tc_points if passed else 0
 
                         if passed:
                             tests_passed += 1
+                            points_earned += tc_points
 
                         test_results.append(TestCaseResult(
-                            test_number=idx,
-                            passed=passed,
+                            test_number=idx, passed=passed,
                             input=None if is_hidden else test_input,
                             expected_output=None if is_hidden else expected_output,
                             actual_output=actual if not is_hidden or not passed else None,
                             error=None if passed else "Output mismatch",
-                            is_hidden=is_hidden
+                            is_hidden=is_hidden,
+                            points=tc_points, points_earned=earned,
+                            status="passed" if passed else "failed"
                         ))
 
                     except httpx.TimeoutException:
                         test_results.append(TestCaseResult(
-                            test_number=idx,
-                            passed=False,
+                            test_number=idx, passed=False,
                             input=None if is_hidden else test_input,
                             expected_output=None if is_hidden else expected_output,
                             actual_output=None,
                             error="Execution timeout - possible infinite loop",
-                            is_hidden=is_hidden
+                            is_hidden=is_hidden,
+                            points=tc_points, points_earned=0, status="timeout"
                         ))
                     except Exception as e:
                         print(f"[CODE_SUBMIT] Test case {idx} error: {e}")
                         test_results.append(TestCaseResult(
-                            test_number=idx,
-                            passed=False,
+                            test_number=idx, passed=False,
                             input=None if is_hidden else test_input,
                             expected_output=None if is_hidden else expected_output,
                             actual_output=None,
                             error=f"Execution error: {str(e)[:200]}",
-                            is_hidden=is_hidden
+                            is_hidden=is_hidden,
+                            points=tc_points, points_earned=0, status="failed"
                         ))
 
-            # Calculate score
-            score_percentage = (tests_passed / len(test_cases) * 100) if test_cases else 0.0
+            # Calculate score using weighted points
+            score_percentage = (points_earned / points_total * 100) if points_total > 0 else 0.0
 
-            # Save submission to database (update the answer)
+            # Determine execution status
+            if not syntax_valid:
+                execution_status = "syntax_error"
+            elif has_runtime_error:
+                execution_status = "runtime_error"
+            else:
+                execution_status = "success"
+
+            # Save submission to database
             try:
-                question.candidate_answer_text = submission.code
-                question.code_language = submission.language
+                question.candidate_code_submission = submission.code
+                question.candidate_code_language = submission.language
+                question.candidate_test_results = {
+                    "passed": tests_passed,
+                    "failed": len(test_cases) - tests_passed,
+                    "total": len(test_cases),
+                    "points_earned": points_earned,
+                    "points_total": points_total,
+                    "score_percentage": round(score_percentage, 2),
+                    "syntax_valid": syntax_valid,
+                    "execution_status": execution_status,
+                    "details": [
+                        {
+                            "test_number": tr.test_number,
+                            "passed": tr.passed,
+                            "is_hidden": tr.is_hidden,
+                            "points": tr.points,
+                            "points_earned": tr.points_earned,
+                            "status": tr.status,
+                            "error": tr.error,
+                        }
+                        for tr in test_results
+                    ]
+                }
                 question.status = "answered"
+                question.is_locked = True
+                question.answered_at = tz_now()
                 await tenant_db.commit()
-                print(f"[CODE_SUBMIT] Saved submission for question {submission.question_id}")
+                print(f"[CODE_SUBMIT] Question {submission.question_id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_percentage, 1)}%), syntax={syntax_valid}")
             except Exception as e:
                 print(f"[CODE_SUBMIT] Error saving submission: {e}")
+                import traceback
+                traceback.print_exc()
                 await tenant_db.rollback()
 
             # Return results
@@ -5584,9 +5784,13 @@ async def submit_code_solution(
                 success=True,
                 tests_passed=tests_passed,
                 tests_total=len(test_cases),
+                points_earned=points_earned,
+                points_total=points_total,
                 test_results=test_results,
                 score_percentage=round(score_percentage, 2),
-                message=f"Submission evaluated: {tests_passed}/{len(test_cases)} tests passed"
+                syntax_valid=syntax_valid,
+                execution_status=execution_status,
+                message=f"{tests_passed}/{len(test_cases)} tests passed | {points_earned}/{points_total} points ({round(score_percentage, 1)}%)"
             )
 
         except Exception as e:

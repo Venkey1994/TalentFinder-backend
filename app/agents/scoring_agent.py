@@ -222,56 +222,80 @@ question_score = (relevance + depth + structure + communication) / 4 * 10
 
 ---
 
-## Coding Challenge Scoring (0-100 scale)
+## Coding Challenge Scoring (Total: 10 marks per question)
 
-### 1. Correctness (50%)
+You are a coding evaluator. Evaluate each coding question based on 3 criteria:
 
-**IMPORTANT: Evaluate correctness using BOTH methods below:**
+### 1. Syntax Validation (3 marks)
+Check if the code has any syntax errors using `test_results.syntax_valid`:
+- `syntax_valid = true` → **3 marks** (code parses/compiles without errors)
+- `syntax_valid = false` → **0 marks** (code has syntax/compile errors)
+- If no test_results: Read the code and check for syntax errors yourself
 
-**Method A - If test_results are provided:**
+### 2. Execution Result (3 marks)
+Check if the code runs without runtime errors using `test_results.execution_status`:
+- `execution_status = "success"` → **3 marks** (code runs without crashes)
+- `execution_status = "runtime_error"` → **0 marks** (code crashes at runtime)
+- `execution_status = "timeout"` → **0 marks** (infinite loop)
+- `execution_status = "syntax_error"` → **0 marks** (didn't run at all)
+- If no test_results: Analyze the code logic to determine if it would execute
+
+### 3. Output Correctness (4 marks)
+Compare actual output with expected output using test case results:
+- All test cases pass (100%) → **4 marks**
+- Partially correct → **proportional marks** (e.g., 50% correct = 2 marks, 75% = 3 marks)
+- No test cases pass (0%) → **0 marks**
+
+Calculate from test_results:
 ```
-correctness_score = (passed_tests / total_tests) * 50
+If points_earned/points_total available:
+  output_marks = (points_earned / points_total) * 4
+
+If only passed/total available:
+  output_marks = (passed / total) * 4
 ```
 
-**Method B - If NO test_results (null/empty) - ANALYZE THE CODE LOGIC DIRECTLY:**
-You MUST read and understand the code to determine if it solves the problem correctly.
-
-| Score | Description |
-|-------|-------------|
-| 50% | Code logic is correct and would solve the problem for all cases |
-| 40% | Code logic is mostly correct, handles main cases |
-| 30% | Code has the right approach but has bugs or edge case issues |
-| 20% | Partial solution, some correct logic but significant issues |
-| 10% | Attempted solution but fundamentally flawed |
-| 0% | No code, empty submission, or completely wrong approach |
-
-**Example - Palindrome Check:**
-```python
-def is_palindrome(s):
-    s = s.lower().replace(" ", "")
-    return s == s[::-1]
+### Scoring Summary
 ```
-This code is CORRECT (50%) because:
-- Normalizes string (lowercase, removes spaces)
-- Compares string with its reverse using s[::-1]
-- Returns correct boolean result
+total_score = syntax_marks (0 or 3) + execution_marks (0 or 3) + output_marks (0 to 4)
+```
 
-### 2. Code Quality (30%)
-| Aspect | Weight | Criteria |
-|--------|--------|----------|
-| Readability | 10% | Clean formatting, consistent style |
-| Naming | 5% | Meaningful variable/function names |
-| Documentation | 5% | Appropriate comments explaining logic |
-| Error Handling | 10% | Proper exception handling, edge cases |
+| Scenario | Syntax | Execution | Output | Total |
+|----------|--------|-----------|--------|-------|
+| Fully correct | 3 | 3 | 4 | **10/10** |
+| Correct but 50% output match | 3 | 3 | 2 | **8/10** |
+| Runs but wrong output | 3 | 3 | 0 | **6/10** |
+| Only syntax correct, runtime error | 3 | 0 | 0 | **3/10** |
+| Syntax error | 0 | 0 | 0 | **0/10** |
+| Runs, 25% output correct | 3 | 3 | 1 | **7/10** |
+| Runs, 75% output correct | 3 | 3 | 3 | **9/10** |
 
-### 3. Efficiency (20%)
-| Score | Description |
-|-------|-------------|
-| 20% | Optimal time/space complexity |
-| 15% | Good efficiency, minor improvements possible |
-| 10% | Acceptable but not optimal |
-| 5% | Inefficient but works |
-| 0% | Very inefficient or brute force when better exists |
+### Per-Question Response Format
+For each coding question, your evaluation MUST include:
+```json
+{
+  "question_id": "uuid",
+  "question_type": "coding",
+  "score": <total out of 100, e.g. 60 for 6/10>,
+  "points_earned": <marks earned, e.g. 6>,
+  "points_possible": 10,
+  "is_correct": true/false,
+  "criteria_scores": {
+    "syntax": <0 or 3>,
+    "execution": <0 or 3>,
+    "output_correctness": <0 to 4, can be decimal like 2.5>
+  },
+  "feedback": {
+    "summary": "Syntax: Pass/Fail | Execution: Pass/Fail | Output: Full/Partial/None | Score: X/10",
+    "correct_answer": "What the correct solution should look like",
+    "strengths": ["..."],
+    "improvements": ["..."]
+  }
+}
+```
+
+**IMPORTANT: Be strict but fair. If output is partially correct, calculate proportional marks.
+Do not assume missing variables; evaluate only the given code.**
 
 ---
 
@@ -723,6 +747,71 @@ class ScoringAgent:
                             print(f"[SCORING_AGENT] Correcting Multiple Choice score for Q{i+1}: AI gave {actual_score}, calculated {expected_score}")
                             q_eval['points_earned'] = expected_score
                             q_eval['is_correct'] = score_percent >= 70
+
+        # Validate CODING scores - calculate using 3-criteria system:
+        # Syntax (3 marks) + Execution (3 marks) + Output Correctness (4 marks) = 10
+        for i, q in enumerate(questions):
+            q_type = q.get('question_type', '')
+            if q_type != 'coding':
+                continue
+
+            candidate_answer = q.get('candidate_answer', {})
+            max_points = q.get('points', 10)
+            test_results = candidate_answer.get('test_results') or {}
+
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if not q_eval:
+                continue
+
+            # 1. Syntax Validation (3 marks)
+            syntax_valid = test_results.get('syntax_valid', True)
+            syntax_marks = 3 if syntax_valid else 0
+
+            # 2. Execution Result (3 marks)
+            exec_status = test_results.get('execution_status', 'success')
+            if exec_status == 'success':
+                execution_marks = 3
+            elif exec_status == 'runtime_error':
+                # Partial: if some tests passed before error, give 1 mark
+                passed = test_results.get('passed', 0)
+                execution_marks = 1 if passed > 0 else 0
+            else:
+                execution_marks = 0
+
+            # 3. Output Correctness (4 marks)
+            passed = test_results.get('passed', 0)
+            total = test_results.get('total', 0)
+            pts_earned = test_results.get('points_earned', 0)
+            pts_total = test_results.get('points_total', 0)
+
+            if pts_total > 0:
+                output_rate = pts_earned / pts_total
+            elif total > 0:
+                output_rate = passed / total
+            else:
+                # No test results - let AI score stand
+                continue
+
+            output_marks = round(output_rate * 4, 2)
+
+            # Total score out of 10
+            total_marks = syntax_marks + execution_marks + output_marks
+            # Scale to max_points (in case question is not 10 points)
+            final_points = round((total_marks / 10) * max_points, 2)
+            final_score = round((total_marks / 10) * 100, 2)
+
+            old_points = q_eval.get('points_earned', 0)
+            print(f"[SCORING_AGENT] Coding Q{i+1}: syntax={syntax_marks}/3, execution={execution_marks}/3, output={output_marks}/4 = {total_marks}/10 -> {final_points}/{max_points} pts (AI gave {old_points})")
+            q_eval['score'] = final_score
+            q_eval['points_earned'] = final_points
+            q_eval['points_possible'] = max_points
+            q_eval['is_correct'] = output_rate >= 0.7
+            # Store criteria breakdown
+            q_eval['criteria_scores'] = {
+                'syntax': syntax_marks,
+                'execution': execution_marks,
+                'output_correctness': output_marks
+            }
 
         # Recalculate round scores based on corrected question scores
         round_scores_map = {}
