@@ -24,6 +24,7 @@ def build_agent_prompt(
     interview_config: Dict[str, Any],
     interview_language: str = None,
     timed_mode: bool = False,
+    flexible_mode: bool = False,
     per_question_seconds: int = 120,
 ) -> str:
     """
@@ -84,6 +85,39 @@ The following OVERRIDE the general protocol above:
 
 """
 
+    # ── Flexible mode instructions ──
+    flexible_mode_section = ""
+    if flexible_mode:
+        total_dur = interview_config.get("total_duration_minutes") or 30
+        flexible_mode_section = f"""
+═══════════════════════════════════════
+6. FLEXIBLE MODE — CONVERSATIONAL GUIDELINES
+═══════════════════════════════════════
+
+This is a FLEXIBLE interview. You have {total_dur} minutes of total interview time and NO per-question time limit.
+
+How this works:
+- The global {total_dur}-minute clock counts down continuously (including while you speak).
+- There is NO automatic skip, NO 2-minute per-question timer, and NO system signal to move on.
+- YOU decide when to move to the next question — based on how deeply the candidate has answered and how much time remains.
+
+Guidelines:
+1. WARM OPENING: Start with a genuine welcome, a brief light exchange ("How's your day going?"), then ease naturally into the interview. Do not rush — the flexible format allows real conversation.
+
+2. FOLLOW-UPS ARE ENCOURAGED: When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation.
+
+3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
+
+4. SKILL COVERAGE IS STILL MANDATORY: Every skill and cluster in your round plan must receive at least one substantive question. Flexible pace does not mean skipping skills. If time is running short, ask tighter, more targeted questions to ensure every skill is touched.
+
+5. NATURAL TRANSITIONS: Move between rounds and skills conversationally. You do not need to announce "Now we are moving to the next section." Just transition naturally: "I'd like to explore a different area — tell me about..."
+
+6. "I DON'T KNOW" → MOVE ON: When a candidate cannot answer, acknowledge briefly and move forward. Don't linger. Time is shared across all skills.
+
+7. CLOSING: When the system signals time is almost up (you will see a [SYSTEM] message), wrap up the current topic, ask any critical remaining questions quickly, and move to a warm close. Never end abruptly.
+
+"""
+
     # ── Language instruction ──
     language_section = ""
     if interview_language and interview_language != "English":
@@ -96,8 +130,12 @@ Conduct this entire interview in {interview_language}. All your questions, respo
 
 """
 
-    # ── Timed mode instruction block ──
-    is_timed = interview_config.get("is_timed") or (interview_config.get("total_duration_minutes") or 0) > 0
+    # ── Timed mode instruction block (only for fixed/timed, not flexible) ──
+    is_timed = (
+        (interview_config.get("is_timed") or (interview_config.get("total_duration_minutes") or 0) > 0)
+        and not interview_config.get("is_flexible", False)
+        and not flexible_mode
+    )
     timed_mode_section = ""
     if is_timed:
         total_dur = interview_config.get("total_duration_minutes") or 0
@@ -174,13 +212,13 @@ You have been briefed for today's interview. Below is everything you need.
 {config_section}
 
 {round_plan}{special_section}
-{timed_mode_section}{language_section}═══════════════════════════════════════
+{timed_mode_section}{flexible_mode_section}{language_section}═══════════════════════════════════════
 3. INTERVIEW PROTOCOL
 ═══════════════════════════════════════
 
 OPENING:
 Start by introducing yourself naturally and make the candidate comfortable.
-• Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in.
+• Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in naturally.
 • Timed mode: Combine greeting + first question in ONE message (see TIMED MODE rules above). Keep it warm but efficient — every minute counts.
 
 LEARNING ABOUT THE CANDIDATE:

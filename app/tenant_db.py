@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 23  # Bumped to 23: add missing unit_consumption_logs columns (control_plane_consumption_id, match_result, resume_version)
+SCHEMA_VERSION = 24  # Bumped to 24: force re-migration for tenants missing unit_consumption_logs table
 
 
 class TenantDatabaseManager:
@@ -1605,8 +1605,27 @@ class TenantDatabaseManager:
                 await asyncio.sleep(0.5)
                 if cache_key in cls._migrated_databases:
                     return True
-            # If still not complete, skip to avoid blocking - migration will happen on next request
-            return True
+            # Migration didn't complete within 5 seconds — verify critical tables
+            # actually exist rather than blindly returning True, which would let
+            # the request proceed with potentially missing tables.
+            try:
+                _engine = await cls.get_engine(database_name, database_host, database_port)
+                async with _engine.begin() as _check_conn:
+                    for _tbl in ["unit_consumption_logs", "tenant_unit_pools", "audit_logs"]:
+                        _exists = await _check_conn.execute(text(f"""
+                            SELECT EXISTS (
+                                SELECT FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = '{_tbl}'
+                            )
+                        """))
+                        if not _exists.scalar():
+                            # Tables still missing; don't cache — next request retries migration
+                            return False
+                # All critical tables confirmed present; cache and proceed
+                cls._migrated_databases.add(cache_key)
+                return True
+            except Exception:
+                return False  # Cannot verify; let caller decide but don't cache
 
         # Mark migration as in progress
         cls._migrations_in_progress.add(cache_key)
@@ -2450,6 +2469,15 @@ class TenantDatabaseManager:
             """,
         ]
 
+        # Effective cache key includes the number of CREATE TABLE statements.
+        # If a new table is added to CREATE_TABLE_STATEMENTS without bumping
+        # SCHEMA_VERSION, the count changes and the effective key is different —
+        # so migration re-runs automatically for all schemas.
+        effective_key = f"{cache_key}.t{len(CREATE_TABLE_STATEMENTS)}"
+        if effective_key in cls._migrated_databases:
+            cls._migrations_in_progress.discard(cache_key)
+            return True
+
         INDEX_STATEMENTS = [
             # Ensure unique constraint on company_settings.tenant_id to prevent duplicates
             f'CREATE UNIQUE INDEX IF NOT EXISTS company_settings_tenant_id_key ON "{schema_name}".company_settings(tenant_id)',
@@ -2864,7 +2892,34 @@ class TenantDatabaseManager:
                 # Don't fail migration if seeding fails - just log it
                 print(f"[MASTER-DATA] Failed to seed master data (non-fatal): {seed_error}")
 
-            # Mark as migrated and remove in-progress flag
+            # Verify critical tables exist before marking migration complete.
+            # If CREATE TABLE failed silently (e.g. lock timeout), do NOT cache
+            # this version as done — the next request will retry.
+            CRITICAL_TABLES = ["unit_consumption_logs", "tenant_unit_pools", "audit_logs"]
+            missing_tables = []
+            try:
+                async with engine.begin() as check_conn:
+                    for tbl in CRITICAL_TABLES:
+                        exists_result = await check_conn.execute(text(f"""
+                            SELECT EXISTS (
+                                SELECT FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = '{tbl}'
+                            )
+                        """))
+                        if not exists_result.scalar():
+                            missing_tables.append(tbl)
+            except Exception as check_err:
+                print(f"[AUTO-MIGRATION] Warning: could not verify critical tables for {schema_name}: {check_err}")
+
+            if missing_tables:
+                print(f"[AUTO-MIGRATION] Schema {schema_name}: critical tables still missing after migration: {missing_tables}. Will retry on next request.")
+                cls._migrations_in_progress.discard(cache_key)
+                return False
+
+            # Mark as migrated using the effective key (table-count-aware) so that
+            # adding a new table without bumping SCHEMA_VERSION still triggers
+            # re-migration. Also add the base key so the in-progress check stays consistent.
+            cls._migrated_databases.add(effective_key)
             cls._migrated_databases.add(cache_key)
             cls._migrations_in_progress.discard(cache_key)
             return True

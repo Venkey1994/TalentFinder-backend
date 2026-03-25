@@ -114,6 +114,8 @@ class CandidateInterviewInfo(BaseModel):
     # Identity verification for Step 3
     identity_verified: bool = False
     identity_name: Optional[str] = None
+    # Interview mode: 'fixed' (per-question timer) | 'flexible' (global timer only)
+    interview_mode: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -159,6 +161,16 @@ class CandidateIdentityVerifyRequest(BaseModel):
     name: str
     email: str
     candidate_id: Optional[str] = None
+
+
+def _parse_interview_mode(special_instructions: Optional[str]) -> Optional[str]:
+    """Extract interview_mode ('fixed' | 'flexible') from special_instructions JSON."""
+    if not special_instructions:
+        return None
+    try:
+        return json.loads(special_instructions).get("interview_mode")
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
@@ -222,6 +234,7 @@ async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
         introduction_video_url=getattr(interview, 'introduction_video_url', None),
         identity_verified=getattr(interview, 'identity_verified', False) or False,
         identity_name=getattr(interview, 'identity_name', None),
+        interview_mode=_parse_interview_mode(interview.special_instructions),
         **jd_data,
     )
 
