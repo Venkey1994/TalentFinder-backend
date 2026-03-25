@@ -188,7 +188,8 @@ async def generate_clusters(
             "5. Must-To-Have (MTH) topics should have higher priorities (4-5).\n"
             "6. Nice-To-Have (NTH) topics should have moderate-lower priorities (2-3) unless highly relevant.\n"
             "7. Every skill provided MUST be assigned to a topic — do not leave any skill unassigned.\n"
-            "8. Each skill belongs to only one topic.\n\n"
+            "8. Each skill belongs to only one topic.\n"
+            "9. If a category has NO skills (empty or 'None'), do NOT generate any topics for that category.\n\n"
             "Return ONLY valid JSON. No markdown, no extra text.\n\n"
             "Required Output Format:\n"
             '{\n'
@@ -257,9 +258,11 @@ async def generate_clusters(
             }
 
             if category == "NTH":
-                nth_clusters.append(topic_entry)
+                if nth_skills:
+                    nth_clusters.append(topic_entry)
             else:
-                mth_clusters.append(topic_entry)
+                if mth_skills:
+                    mth_clusters.append(topic_entry)
 
         # Sort by priority descending (highest priority first)
         mth_clusters.sort(key=lambda x: x["priority"], reverse=True)
