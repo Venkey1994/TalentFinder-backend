@@ -47,6 +47,8 @@ class UserCreate(BaseModel):
     can_view_jd: bool = False
     can_update_jd: bool = False
     can_delete_jd: bool = False
+    can_archive_jd: bool = False
+    can_disable_jd: bool = False
     can_create_resumes: bool = False
     can_update_resumes: bool = False
     can_delete_resumes: bool = False
@@ -80,11 +82,34 @@ class UserCreate(BaseModel):
     can_create_internal_db: bool = False
     can_update_internal_db: bool = False
     can_delete_internal_db: bool = False
+    # Granular Billing & Settings view/action permissions
+    can_view_current_plan: bool = False
+    can_view_payment_methods: bool = False
+    can_view_billing_history: bool = False
+    can_view_refund_history: bool = False
+    can_view_dispute_history: bool = False
+    can_view_permissions_roles: bool = False
+    can_view_api_management: bool = False
+    can_view_branding: bool = False
+    can_view_security_settings: bool = False
+    can_upgrade_plan: bool = False
+    can_export_usage: bool = False
+    can_add_payment_method: bool = False
+    can_edit_payment_method: bool = False
+    can_delete_payment_method: bool = False
+    can_manage_permissions_roles: bool = False
+    can_manage_api_management: bool = False
+    can_manage_branding: bool = False
+    can_manage_security_settings: bool = False
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: bool = True
     can_view_support: bool = True
     # Teams
     can_view_teams: bool = False
+    can_create_teams: bool = False
+    can_update_teams: bool = False
+    can_delete_teams: bool = False
+    can_view_team_usage: bool = False
     can_download_assessment_pdf: bool = False
     must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
@@ -163,6 +188,8 @@ class UserUpdate(BaseModel):
     can_view_jd: Optional[bool] = None
     can_update_jd: Optional[bool] = None
     can_delete_jd: Optional[bool] = None
+    can_archive_jd: Optional[bool] = None
+    can_disable_jd: Optional[bool] = None
     can_create_resumes: Optional[bool] = None
     can_update_resumes: Optional[bool] = None
     can_delete_resumes: Optional[bool] = None
@@ -223,6 +250,10 @@ class UserUpdate(BaseModel):
     can_view_support: Optional[bool] = None
     # Teams
     can_view_teams: Optional[bool] = None
+    can_create_teams: Optional[bool] = None
+    can_update_teams: Optional[bool] = None
+    can_delete_teams: Optional[bool] = None
+    can_view_team_usage: Optional[bool] = None
     can_download_assessment_pdf: Optional[bool] = None
 
     @field_validator('role', mode='before')

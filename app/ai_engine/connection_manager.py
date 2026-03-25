@@ -529,9 +529,10 @@ class InterviewSession:
         bonus_per_round = 0.0
         if saved_time > 0:
             bonus_per_round = saved_time / len(remaining_rounds)
+            slot_min = (self.question_duration_seconds / 60.0) if self.timed_mode else 1.5
             for rb in remaining_rounds:
                 rb["effective_budget_minutes"] += bonus_per_round
-                rb["planned_questions"] = max(1, int(rb["effective_budget_minutes"] / 1.5))
+                rb["planned_questions"] = max(1, int(rb["effective_budget_minutes"] / slot_min))
 
         # Move to next round
         next_budget = remaining_rounds[0]

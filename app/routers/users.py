@@ -2206,29 +2206,40 @@ async def create_user(
         request.can_export = False
         request.can_api_access = False
         request.can_view_teams = False
+        request.can_create_teams = False
+        request.can_update_teams = False
+        request.can_delete_teams = False
+        request.can_view_team_usage = False
         request.can_download_assessment_pdf = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
-        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
+        # Map RBAC permissions to GRANULAR booleans
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             if perm_code == 'jd:create':
                 request.can_create_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:read':
                 request.can_view_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:update':
                 request.can_update_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:delete':
                 request.can_delete_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
+            elif perm_code == 'jd:archive':
+                request.can_archive_jd = True
+                request.can_manage_jd = True
+            elif perm_code == 'jd:disable':
+                request.can_disable_jd = True
+                request.can_manage_jd = True
+            elif perm_code in ('jd:export', 'jd:invite', 'jd:add_applicants', 'jd:duplicate'):
+                request.can_manage_jd = True
 
             # ========== Resumes ==========
-            elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
+            elif perm_code in ('resumes:create', 'resumes:upload'):
                 request.can_create_resumes = True
                 request.can_upload_resumes = True
             elif perm_code == 'resumes:read':
@@ -2239,37 +2250,60 @@ async def create_user(
             elif perm_code == 'resumes:delete':
                 request.can_delete_resumes = True
 
+            # ========== My Resumes ==========
+            elif perm_code == 'my_resumes:read':
+                request.can_view_resumes = True
+            elif perm_code == 'my_resumes:upload':
+                request.can_upload_resumes = True
+            elif perm_code == 'my_resumes:delete':
+                request.can_delete_resumes = True
+            elif perm_code == 'my_resumes:assessment':
+                request.can_view_assessments = True
+            elif perm_code == 'my_resumes:ai_match':
+                request.can_view_ai_match = True
+            elif perm_code in ('my_resumes:archive', 'my_resumes:apply_job', 'my_resumes:share'):
+                request.can_view_resumes = True
+
             # ========== Internal Database ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'internal_db:read':
                 request.can_view_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
-            elif perm_code == 'internal_db:create':
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:create', 'internal_db:upload'):
                 request.can_create_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
-            elif perm_code == 'internal_db:update':
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:update', 'internal_db:archive'):
                 request.can_update_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
+                request.can_access_internal_db = True
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:apply_job', 'internal_db:share'):
+                request.can_view_internal_db = True
+                request.can_access_internal_db = True
+            elif perm_code == 'internal_db:assessment':
+                request.can_view_assessments = True
+            elif perm_code == 'internal_db:ai_match':
+                request.can_view_ai_match = True
 
             # ========== Assessments ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
-                # Note: can_create_assessments is already the legacy permission
             elif perm_code == 'assessments:read':
                 request.can_view_assessments = True
-                request.can_create_assessments = True  # Also set legacy for read access
             elif perm_code == 'assessments:update':
                 request.can_update_assessments = True
-                request.can_create_assessments = True  # Also set legacy permission
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
-                request.can_create_assessments = True  # Also set legacy permission
-            elif perm_code == 'assessments:download_pdf':
+            elif perm_code in ('assessments:archive', 'assessments:edit_question'):
+                request.can_update_assessments = True
+            elif perm_code in ('assessments:invite', 'assessments:review', 'assessments:export', 'assessments:share'):
+                request.can_view_assessments = True
+            elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
+            elif perm_code == 'assessments:add_question':
+                request.can_create_assessments = True
+            elif perm_code == 'assessments:delete_question':
+                request.can_delete_assessments = True
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':
@@ -2277,65 +2311,65 @@ async def create_user(
                 request.can_view_analytics = True
             elif perm_code == 'analytics:export':
                 request.can_export_analytics = True
+            elif perm_code == 'analytics:custom_reports':
+                request.can_view_analytics_granular = True
+                request.can_view_analytics = True
             elif perm_code.startswith('analytics:'):
                 request.can_view_analytics = True
 
             # ========== Settings ==========
-            # Set BOTH granular AND legacy permissions for compatibility
-            elif perm_code == 'settings:read':
+            elif perm_code in ('settings:read', 'general_settings:read'):
                 request.can_view_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
-            elif perm_code == 'settings:update':
+                request.can_manage_settings = True
+            elif perm_code in ('settings:update', 'general_settings:update'):
                 request.can_update_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
             elif perm_code == 'settings:delete':
                 request.can_delete_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
             elif perm_code == 'settings:manage':
                 request.can_view_settings = True
                 request.can_update_settings = True
                 request.can_delete_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
 
             # ========== Users (GRANULAR) ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'users:read':
                 request.can_view_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:create':
                 request.can_create_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:update':
                 request.can_update_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:delete':
                 request.can_delete_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:manage':
                 request.can_view_users = True
                 request.can_create_users = True
                 request.can_update_users = True
                 request.can_delete_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
 
             # ========== Roles (GRANULAR) ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'roles:read':
                 request.can_view_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:create':
                 request.can_create_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:update':
                 request.can_update_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:delete':
                 request.can_delete_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:manage':
                 request.can_view_roles = True
                 request.can_create_roles = True
@@ -2353,6 +2387,8 @@ async def create_user(
                 request.can_update_billing = True
                 request.can_manage_billing = True
                 request.can_view_billing = True
+            elif perm_code in ('billing:upgrade', 'current_plan:upgrade', 'usage:upgrade'):
+                request.can_upgrade_plan = True
 
             # ========== Invoices & Payments ==========
             elif perm_code == 'invoices:read':
@@ -2371,22 +2407,26 @@ async def create_user(
                 request.can_view_usage = True
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
+            elif perm_code == 'usage:export':
+                request.can_export_usage = True
 
             # ========== Resume Scoring ==========
-            elif perm_code == 'scoring:read':
+            elif perm_code in ('scoring:read', 'scoring:export', 'scoring:download', 'scoring:delete', 'scoring:invite'):
                 request.can_view_scoring = True
             elif perm_code == 'scoring:score':
                 request.can_run_scoring = True
 
             # ========== AI Talent Match ==========
-            elif perm_code == 'ai_match:read':
+            elif perm_code in ('ai_match:read', 'ai_match:delete', 'ai_match:export'):
                 request.can_view_ai_match = True
-            elif perm_code == 'ai_match:run':
+            elif perm_code in ('ai_match:run', 'ai_match:apply', 'ai_match:score'):
                 request.can_run_ai_match = True
 
-            # ========== Other Features ==========
-            elif perm_code == 'ai_interviews:run':
+            # ========== AI Interviews ==========
+            elif perm_code in ('ai_interviews:run', 'ai_interview:read', 'ai_interview:create', 'ai_interview:update', 'ai_interview:share'):
                 request.can_run_ai_interviews = True
+
+            # ========== Other Features ==========
             elif perm_code == 'bulk_operations:execute':
                 request.can_bulk_operations = True
             elif perm_code == 'export:execute':
@@ -2395,8 +2435,68 @@ async def create_user(
                 request.can_api_access = True
 
             # ========== Teams ==========
-            elif perm_code == 'teams:view':
+            elif perm_code in ('teams:view', 'teams:read', 'teams:export'):
                 request.can_view_teams = True
+            elif perm_code == 'teams:create':
+                request.can_create_teams = True
+                request.can_view_teams = True
+            elif perm_code == 'teams:update':
+                request.can_update_teams = True
+                request.can_view_teams = True
+            elif perm_code == 'teams:delete':
+                request.can_delete_teams = True
+                request.can_view_teams = True
+            elif perm_code in ('teams:view_reports', 'team_usage:read'):
+                request.can_view_team_usage = True
+                request.can_view_teams = True
+
+            # ========== Granular Billing & Settings View/Action Permissions ==========
+            elif perm_code == 'current_plan:read':
+                request.can_view_current_plan = True
+            elif perm_code == 'payment_methods:read':
+                request.can_view_payment_methods = True
+            elif perm_code in ('billing_history:read', 'billing_history:view'):
+                request.can_view_billing_history = True
+            elif perm_code in ('refund_history:read', 'refund_history:view'):
+                request.can_view_refund_history = True
+            elif perm_code in ('dispute_history:read', 'dispute_history:view'):
+                request.can_view_dispute_history = True
+            elif perm_code == 'permissions_roles:read':
+                request.can_view_permissions_roles = True
+            elif perm_code == 'permissions_roles:update':
+                request.can_manage_permissions_roles = True
+                request.can_view_permissions_roles = True
+            elif perm_code == 'api_management:read':
+                request.can_view_api_management = True
+            elif perm_code == 'api_management:update':
+                request.can_manage_api_management = True
+                request.can_view_api_management = True
+            elif perm_code == 'branding:read':
+                request.can_view_branding = True
+            elif perm_code == 'branding:update':
+                request.can_manage_branding = True
+                request.can_view_branding = True
+            elif perm_code == 'security_settings:read':
+                request.can_view_security_settings = True
+            elif perm_code == 'security_settings:update':
+                request.can_manage_security_settings = True
+                request.can_view_security_settings = True
+            elif perm_code == 'payment_methods:create':
+                request.can_add_payment_method = True
+            elif perm_code == 'payment_methods:update':
+                request.can_edit_payment_method = True
+            elif perm_code == 'payment_methods:delete':
+                request.can_delete_payment_method = True
+            elif perm_code == 'settings:permissions_roles':
+                request.can_manage_permissions_roles = True
+            elif perm_code == 'settings:api_management':
+                request.can_manage_api_management = True
+            elif perm_code == 'settings:branding':
+                request.can_manage_branding = True
+            elif perm_code == 'support:security_settings':
+                request.can_manage_security_settings = True
+            elif perm_code == 'support:read':
+                pass  # Support access is universal; no dedicated boolean needed
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
@@ -3064,36 +3164,39 @@ async def update_user(
         request.can_manage_api_management = False
         request.can_manage_branding = False
         request.can_manage_security_settings = False
+        request.can_create_teams = False
+        request.can_update_teams = False
+        request.can_delete_teams = False
+        request.can_view_team_usage = False
 
         print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
 
-        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
+        # Map RBAC permissions to GRANULAR booleans
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             if perm_code == 'jd:create':
                 request.can_create_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:read':
                 request.can_view_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:update':
                 request.can_update_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:delete':
                 request.can_delete_jd = True
-                request.can_manage_jd = True  # Also set legacy permission
+                request.can_manage_jd = True
             elif perm_code == 'jd:archive':
                 request.can_archive_jd = True
                 request.can_manage_jd = True
             elif perm_code == 'jd:disable':
                 request.can_disable_jd = True
                 request.can_manage_jd = True
-            elif perm_code in ('jd:export', 'jd:invite', 'jd:add_applicants'):
-                request.can_manage_jd = True  # no dedicated column — grant legacy access
+            elif perm_code in ('jd:export', 'jd:invite', 'jd:add_applicants', 'jd:duplicate'):
+                request.can_manage_jd = True
 
             # ========== Resumes ==========
-            elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
+            elif perm_code in ('resumes:create', 'resumes:upload'):
                 request.can_create_resumes = True
                 request.can_upload_resumes = True
             elif perm_code == 'resumes:read':
@@ -3104,37 +3207,60 @@ async def update_user(
             elif perm_code == 'resumes:delete':
                 request.can_delete_resumes = True
 
+            # ========== My Resumes ==========
+            elif perm_code == 'my_resumes:read':
+                request.can_view_resumes = True
+            elif perm_code == 'my_resumes:upload':
+                request.can_upload_resumes = True
+            elif perm_code == 'my_resumes:delete':
+                request.can_delete_resumes = True
+            elif perm_code == 'my_resumes:assessment':
+                request.can_view_assessments = True
+            elif perm_code == 'my_resumes:ai_match':
+                request.can_view_ai_match = True
+            elif perm_code in ('my_resumes:archive', 'my_resumes:apply_job', 'my_resumes:share'):
+                request.can_view_resumes = True
+
             # ========== Internal Database ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'internal_db:read':
                 request.can_view_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
-            elif perm_code == 'internal_db:create':
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:create', 'internal_db:upload'):
                 request.can_create_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
-            elif perm_code == 'internal_db:update':
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:update', 'internal_db:archive'):
                 request.can_update_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
+                request.can_access_internal_db = True
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
-                request.can_access_internal_db = True  # Also set legacy permission
+                request.can_access_internal_db = True
+            elif perm_code in ('internal_db:apply_job', 'internal_db:share'):
+                request.can_view_internal_db = True
+                request.can_access_internal_db = True
+            elif perm_code == 'internal_db:assessment':
+                request.can_view_assessments = True
+            elif perm_code == 'internal_db:ai_match':
+                request.can_view_ai_match = True
 
             # ========== Assessments ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
-                # Note: can_create_assessments is already the legacy permission
             elif perm_code == 'assessments:read':
                 request.can_view_assessments = True
-                request.can_create_assessments = True  # Also set legacy for read access
             elif perm_code == 'assessments:update':
                 request.can_update_assessments = True
-                request.can_create_assessments = True  # Also set legacy permission
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
-                request.can_create_assessments = True  # Also set legacy permission
-            elif perm_code == 'assessments:download_pdf':
+            elif perm_code in ('assessments:archive', 'assessments:edit_question'):
+                request.can_update_assessments = True
+            elif perm_code in ('assessments:invite', 'assessments:review', 'assessments:export', 'assessments:share'):
+                request.can_view_assessments = True
+            elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
+            elif perm_code == 'assessments:add_question':
+                request.can_create_assessments = True
+            elif perm_code == 'assessments:delete_question':
+                request.can_delete_assessments = True
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':
@@ -3142,65 +3268,65 @@ async def update_user(
                 request.can_view_analytics = True
             elif perm_code == 'analytics:export':
                 request.can_export_analytics = True
+            elif perm_code == 'analytics:custom_reports':
+                request.can_view_analytics_granular = True
+                request.can_view_analytics = True
             elif perm_code.startswith('analytics:'):
                 request.can_view_analytics = True
 
             # ========== Settings ==========
-            # Set BOTH granular AND legacy permissions for compatibility
-            elif perm_code == 'settings:read':
+            elif perm_code in ('settings:read', 'general_settings:read'):
                 request.can_view_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
-            elif perm_code == 'settings:update':
+                request.can_manage_settings = True
+            elif perm_code in ('settings:update', 'general_settings:update'):
                 request.can_update_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
             elif perm_code == 'settings:delete':
                 request.can_delete_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
             elif perm_code == 'settings:manage':
                 request.can_view_settings = True
                 request.can_update_settings = True
                 request.can_delete_settings = True
-                request.can_manage_settings = True  # Also set legacy permission
+                request.can_manage_settings = True
 
             # ========== Users (GRANULAR) ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'users:read':
                 request.can_view_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:create':
                 request.can_create_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:update':
                 request.can_update_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:delete':
                 request.can_delete_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
             elif perm_code == 'users:manage':
                 request.can_view_users = True
                 request.can_create_users = True
                 request.can_update_users = True
                 request.can_delete_users = True
-                request.can_manage_users = True  # Also set legacy permission
+                request.can_manage_users = True
 
             # ========== Roles (GRANULAR) ==========
-            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'roles:read':
                 request.can_view_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:create':
                 request.can_create_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:update':
                 request.can_update_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:delete':
                 request.can_delete_roles = True
-                request.can_manage_roles = True  # Also set legacy permission
-                request.can_manage_users = True  # Also set legacy user management permission
+                request.can_manage_roles = True
+                request.can_manage_users = True
             elif perm_code == 'roles:manage':
                 request.can_view_roles = True
                 request.can_create_roles = True
@@ -3218,6 +3344,8 @@ async def update_user(
                 request.can_update_billing = True
                 request.can_manage_billing = True
                 request.can_view_billing = True
+            elif perm_code in ('billing:upgrade', 'current_plan:upgrade', 'usage:upgrade'):
+                request.can_upgrade_plan = True
 
             # ========== Invoices & Payments ==========
             elif perm_code == 'invoices:read':
@@ -3236,22 +3364,26 @@ async def update_user(
                 request.can_view_usage = True
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
+            elif perm_code == 'usage:export':
+                request.can_export_usage = True
 
             # ========== Resume Scoring ==========
-            elif perm_code == 'scoring:read':
+            elif perm_code in ('scoring:read', 'scoring:export', 'scoring:download', 'scoring:delete', 'scoring:invite'):
                 request.can_view_scoring = True
             elif perm_code == 'scoring:score':
                 request.can_run_scoring = True
 
             # ========== AI Talent Match ==========
-            elif perm_code == 'ai_match:read':
+            elif perm_code in ('ai_match:read', 'ai_match:delete', 'ai_match:export'):
                 request.can_view_ai_match = True
-            elif perm_code == 'ai_match:run':
+            elif perm_code in ('ai_match:run', 'ai_match:apply', 'ai_match:score'):
                 request.can_run_ai_match = True
 
-            # ========== Other Features ==========
-            elif perm_code == 'ai_interviews:run':
+            # ========== AI Interviews ==========
+            elif perm_code in ('ai_interviews:run', 'ai_interview:read', 'ai_interview:create', 'ai_interview:update', 'ai_interview:share'):
                 request.can_run_ai_interviews = True
+
+            # ========== Other Features ==========
             elif perm_code == 'bulk_operations:execute':
                 request.can_bulk_operations = True
             elif perm_code == 'export:execute':
@@ -3260,7 +3392,19 @@ async def update_user(
                 request.can_api_access = True
 
             # ========== Teams ==========
-            elif perm_code == 'teams:view':
+            elif perm_code in ('teams:view', 'teams:read', 'teams:export'):
+                request.can_view_teams = True
+            elif perm_code == 'teams:create':
+                request.can_create_teams = True
+                request.can_view_teams = True
+            elif perm_code == 'teams:update':
+                request.can_update_teams = True
+                request.can_view_teams = True
+            elif perm_code == 'teams:delete':
+                request.can_delete_teams = True
+                request.can_view_teams = True
+            elif perm_code in ('teams:view_reports', 'team_usage:read'):
+                request.can_view_team_usage = True
                 request.can_view_teams = True
 
             # ========== Granular Billing & Settings View/Action Permissions ==========
@@ -3268,24 +3412,32 @@ async def update_user(
                 request.can_view_current_plan = True
             elif perm_code == 'payment_methods:read':
                 request.can_view_payment_methods = True
-            elif perm_code == 'billing_history:read':
+            elif perm_code in ('billing_history:read', 'billing_history:view'):
                 request.can_view_billing_history = True
-            elif perm_code == 'refund_history:read':
+            elif perm_code in ('refund_history:read', 'refund_history:view'):
                 request.can_view_refund_history = True
-            elif perm_code == 'dispute_history:read':
+            elif perm_code in ('dispute_history:read', 'dispute_history:view'):
                 request.can_view_dispute_history = True
             elif perm_code == 'permissions_roles:read':
                 request.can_view_permissions_roles = True
+            elif perm_code == 'permissions_roles:update':
+                request.can_manage_permissions_roles = True
+                request.can_view_permissions_roles = True
             elif perm_code == 'api_management:read':
+                request.can_view_api_management = True
+            elif perm_code == 'api_management:update':
+                request.can_manage_api_management = True
                 request.can_view_api_management = True
             elif perm_code == 'branding:read':
                 request.can_view_branding = True
+            elif perm_code == 'branding:update':
+                request.can_manage_branding = True
+                request.can_view_branding = True
             elif perm_code == 'security_settings:read':
                 request.can_view_security_settings = True
-            elif perm_code == 'billing:upgrade':
-                request.can_upgrade_plan = True
-            elif perm_code == 'usage:export':
-                request.can_export_usage = True
+            elif perm_code == 'security_settings:update':
+                request.can_manage_security_settings = True
+                request.can_view_security_settings = True
             elif perm_code == 'payment_methods:create':
                 request.can_add_payment_method = True
             elif perm_code == 'payment_methods:update':
@@ -3300,6 +3452,8 @@ async def update_user(
                 request.can_manage_branding = True
             elif perm_code == 'support:security_settings':
                 request.can_manage_security_settings = True
+            elif perm_code == 'support:read':
+                pass  # Support access is universal; no dedicated boolean needed
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
@@ -3329,6 +3483,43 @@ async def update_user(
         if request.can_view_internal_db and request.can_create_internal_db and request.can_update_internal_db and request.can_delete_internal_db:
             request.can_access_internal_db = True
         # Otherwise keep whatever was set by role defaults
+
+        # CRITICAL: Mark all permission booleans as "set" in Pydantic's field tracking.
+        # The router sets these fields via direct assignment (request.can_create_jd = False),
+        # but Pydantic's model_dump(exclude_unset=True) in the service ignores fields that
+        # weren't present in the original HTTP request body. Without this, the DB retains
+        # stale values from before the permission update (e.g. can_create_jd stays True
+        # for a recruiter even after the admin removes jd:create).
+        request.__pydantic_fields_set__.update([
+            'can_create_jd', 'can_manage_jd', 'can_view_jd', 'can_update_jd', 'can_delete_jd',
+            'can_archive_jd', 'can_disable_jd',
+            'can_upload_resumes', 'can_view_resumes', 'can_create_resumes', 'can_view_resumes_granular',
+            'can_update_resumes', 'can_delete_resumes',
+            'can_access_internal_db', 'can_view_internal_db', 'can_create_internal_db',
+            'can_update_internal_db', 'can_delete_internal_db',
+            'can_create_assessments', 'can_view_assessments', 'can_update_assessments', 'can_delete_assessments',
+            'can_view_analytics', 'can_view_analytics_granular', 'can_export_analytics',
+            'can_manage_settings', 'can_view_settings', 'can_update_settings', 'can_delete_settings',
+            'can_manage_users', 'can_view_users', 'can_create_users', 'can_update_users', 'can_delete_users',
+            'can_manage_roles', 'can_view_roles', 'can_create_roles', 'can_update_roles', 'can_delete_roles',
+            'can_view_billing', 'can_view_billing_granular', 'can_update_billing', 'can_manage_billing',
+            'can_view_invoices', 'can_view_invoices_granular', 'can_create_invoices',
+            'can_update_invoices', 'can_delete_invoices',
+            'can_view_usage', 'can_view_usage_granular', 'can_manage_usage',
+            'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
+            'can_view_ai_match', 'can_run_ai_match',
+            'can_bulk_operations', 'can_export', 'can_api_access',
+            'can_view_teams', 'can_create_teams', 'can_update_teams', 'can_delete_teams', 'can_view_team_usage',
+            'can_download_assessment_pdf',
+            'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
+            'can_view_refund_history', 'can_view_dispute_history',
+            'can_view_permissions_roles', 'can_view_api_management', 'can_view_branding',
+            'can_view_security_settings',
+            'can_upgrade_plan', 'can_export_usage',
+            'can_add_payment_method', 'can_edit_payment_method', 'can_delete_payment_method',
+            'can_manage_permissions_roles', 'can_manage_api_management',
+            'can_manage_branding', 'can_manage_security_settings',
+        ])
 
     # user_service already declared at the beginning of function
     print(f"[UPDATE USER] Calling update_user service for user_id: {user_id}")

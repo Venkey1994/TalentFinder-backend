@@ -162,19 +162,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             interview_id = str(interview.id)
             tenant_id = str(interview.tenant_id)
             position = interview.position or "General"
-            # 0 means flexible mode (no time restriction)
-            is_flexible = (interview.duration_minutes or 0) == 0
-            # For flexible mode, use a generous safety net; for fixed, use configured duration
-            duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
-            total_questions = interview.total_questions or 15
             special_instructions = interview.special_instructions or ""
-            # Parse per_question_seconds from special_instructions JSON (default 120s / 2 min)
+            # Parse special_instructions JSON first — mode detection depends on it
             _si_cfg: dict = {}
             try:
                 import json as _json_si
                 _si_cfg = _json_si.loads(special_instructions) if special_instructions else {}
             except Exception:
                 pass
+            # interview_mode: 'fixed' = per-question 2-min timer (timed)
+            #                 'flexible' = global timer only, free follow-ups
+            # Legacy: duration_minutes == 0 = unlimited flexible (no global timer)
+            _interview_mode: str = _si_cfg.get("interview_mode", "fixed")
+            is_flexible = _interview_mode == "flexible" or (interview.duration_minutes or 0) == 0
+            # For unlimited legacy flexible, use generous safety net; otherwise use configured duration
+            duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
+            total_questions = interview.total_questions or 15
             _per_question_seconds: int = int(_si_cfg.get("per_question_seconds", 120))
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             # Round order: MTH=1 (first), NTH=2, HR=3 (last — behavioral wrap-up)
@@ -256,10 +259,19 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         key=lambda r: r.get("order", 0),
     ) if rounds_config else []
 
+    _QUESTION_SLOT_SECONDS = 120  # 2 min per question in timed mode
+    _is_timed = not is_flexible
+    _timed_max_q = max(1, int(duration_minutes * 60 / _QUESTION_SLOT_SECONDS)) if _is_timed else None
+
     interview_config = {
         "rounds": enabled_rounds,
         "total_duration_minutes": duration_minutes,
         "special_instructions": special_instructions,
+        "is_timed": _is_timed,
+        "is_flexible": is_flexible,
+        "interview_mode": _interview_mode,
+        "max_questions": _timed_max_q,          # total Qs = floor(duration / 2min); None for flexible
+        "question_slot_seconds": _QUESTION_SLOT_SECONDS,
     }
 
     # Note: candidate_data is NOT passed to the agent prompt — the agent
@@ -271,6 +283,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         interview_config=interview_config,
         interview_language=selected_language,
         timed_mode=not is_flexible,
+        flexible_mode=is_flexible and (interview.duration_minutes or 0) > 0,
         per_question_seconds=_per_question_seconds,
     )
 
@@ -313,14 +326,21 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     session.timed_mode = not is_flexible
     if session.timed_mode:
         session.question_duration_seconds = _per_question_seconds
-        print(f"[AI-WS] Timed mode enabled: {session.question_duration_seconds}s per question")
-
-    # Ensure max_questions covers ALL planned round questions so no round is skipped
-    if session.round_budgets:
-        total_planned = sum(b["planned_questions"] for b in session.round_budgets)
-        if session.max_questions < total_planned:
-            print(f"[AI-WS] Raising max_questions from {session.max_questions} to {total_planned} (sum of round plans)")
-            session.max_questions = total_planned
+        # Enforce strict question cap: floor(total_duration / per-question slot).
+        # 30 min / 2 min = 15 questions exactly — ignore whatever total_questions was configured.
+        timed_max = max(1, int(duration_minutes * 60 / session.question_duration_seconds))
+        session.max_questions = min(timed_max, settings.AI_MAX_QUESTIONS)
+        print(f"[AI-WS] Timed mode: {session.max_questions} questions max ({duration_minutes}min ÷ {session.question_duration_seconds}s/q)")
+    else:
+        # Flexible mode (new: 30-min global timer, no per-question cap)
+        # OR legacy unlimited flexible (duration=0).
+        # Set max_questions to sum of planned round questions so round transitions
+        # still fire at the right time, but no hard cap is enforced.
+        if session.round_budgets:
+            total_planned = sum(b["planned_questions"] for b in session.round_budgets)
+            session.max_questions = max(session.max_questions, total_planned)
+        _mode_label = "Flexible (30-min global)" if (interview.duration_minutes or 0) > 0 else "Flexible (unlimited)"
+        print(f"[AI-WS] {_mode_label}: {session.max_questions} questions planned, no per-question timer")
 
     # Step 9: Create message handler
     handler = MessageHandler(
@@ -359,7 +379,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         cutoff_task = None
         question_timer_task = None
 
-        if not is_flexible:
+        if (interview.duration_minutes or 0) > 0:
             async def enforce_hard_cutoff():
                 """Hard cutoff — gives a 5-min buffer per MOM spec, then ends interview."""
                 await asyncio.sleep(session.max_duration_minutes * 60)
@@ -392,6 +412,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
             # Increment exchange count each time Linda finishes speaking.
             session.increment_exchange_count()
+
+            # ── Greeting phase: question_count == 0 means no question asked yet ──
+            # The greeting is the first assistant message and does NOT count as Q1.
+            # Reset exchange_count to 0 so the NEXT Linda speak (Q1) starts fresh.
+            if session.question_count == 0:
+                session.question_exchange_count = 0
+                print(f"[Timed] Greeting finished — not starting question timer (question_count=0)")
+                return
 
             # ── Follow-up / ack speak: keep the original 2-min timer running ──
             # When Linda acknowledges an answer or asks a follow-up (exchange > 1),
@@ -426,6 +454,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 "total_seconds": QUESTION_DURATION_SECONDS,
                 "linda_spoke_seconds": linda_spoke,
                 "is_follow_up": False,
+                "question_number": session.question_count,
+                "total_questions": session.max_questions,
             })
 
             async def _auto_skip():
@@ -554,10 +584,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
                 if msg_type == "end_turn":
                     # Mark candidate as having responded — suppresses silence nudges.
-                    # Do NOT stop the 2-min timer: the full window always runs out so
-                    # every question slot costs exactly 2 minutes of global time.
                     session.question_candidate_responded = True
                     await handler.handle_end_turn()
+                    # Reset exchange count so Linda's NEXT speak (Q2, follow-up, etc.)
+                    # is treated as a fresh main question and sends question_timer_started.
+                    session.reset_exchange_count()
                     await handler.run_pipeline()
                     if session.closing_initiated:
                         await asyncio.sleep(2)
@@ -567,6 +598,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     text = data.get("text", "").strip()
                     if text:
                         session.question_candidate_responded = True
+                        session.reset_exchange_count()
                         await handler.run_text_pipeline(text)
                         if session.closing_initiated:
                             await asyncio.sleep(2)

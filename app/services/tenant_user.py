@@ -1373,7 +1373,7 @@ class TenantUserService:
             'can_view_analytics', 'can_manage_settings', 'can_manage_users',
             'can_view_billing', 'can_view_invoices', 'can_view_usage', 'can_manage_roles',
             # Granular permissions for Job Descriptions
-            'can_view_jd', 'can_update_jd', 'can_delete_jd',
+            'can_view_jd', 'can_update_jd', 'can_delete_jd', 'can_archive_jd', 'can_disable_jd',
             # Granular permissions for Resumes
             'can_create_resumes', 'can_view_resumes_granular', 'can_update_resumes', 'can_delete_resumes',
             # Granular permissions for Internal Database
@@ -1399,7 +1399,7 @@ class TenantUserService:
             'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
             'can_export', 'can_api_access',
             # Teams
-            'can_view_teams',
+            'can_view_teams', 'can_create_teams', 'can_update_teams', 'can_delete_teams', 'can_view_team_usage',
             'can_download_assessment_pdf',
             # Granular View Permissions — Billing & Settings sidebar visibility
             'can_view_current_plan', 'can_view_payment_methods', 'can_view_billing_history',
@@ -1423,26 +1423,24 @@ class TenantUserService:
                 current_perms = {}
         perms_updated = False
 
-        # Get existing columns in users table to avoid errors with missing columns
+        # Get existing columns in users table to avoid errors with missing columns.
+        # IMPORTANT: If the column check returns empty (e.g. wrong schema context), fall back
+        # to always updating all permission columns — a DB error is preferable to silently
+        # skipping boolean column updates (which leaves stale True values in the DB).
         existing_columns = await self._get_table_columns("users")
+        column_check_reliable = len(existing_columns) > 5  # >5 means the query actually returned data
 
         for key in permission_keys:
             if key in update_data:
                 current_perms[key] = update_data[key]
                 perms_updated = True
-                if key == 'can_view_scoring':
-                    print(f"[UPDATE_USER_SERVICE] ✅ Processing can_view_scoring: {update_data[key]}")
-                # IMPORTANT: Also update individual boolean column to keep both in sync
-                # But only if the column exists in the table
-                if key in existing_columns:
+                # IMPORTANT: Also update individual boolean column to keep both in sync.
+                # Skip only when we have reliable column data AND the column is confirmed missing.
+                if not column_check_reliable or key in existing_columns:
                     set_clauses.append(f"{key} = :{key}")
                     params[key] = update_data[key]
-                    if key == 'can_view_scoring':
-                        print(f"[UPDATE_USER_SERVICE] ✅ can_view_scoring column exists, will update")
                 else:
                     print(f"[DEBUG] Column '{key}' does not exist in users table, skipping column update (but storing in permissions JSON)")
-                    if key == 'can_view_scoring':
-                        print(f"[UPDATE_USER_SERVICE] ⚠️ can_view_scoring column DOES NOT exist in users table!")
 
         if perms_updated:
             set_clauses.append("permissions = :permissions")

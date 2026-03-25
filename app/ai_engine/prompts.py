@@ -24,6 +24,7 @@ def build_agent_prompt(
     interview_config: Dict[str, Any],
     interview_language: str = None,
     timed_mode: bool = False,
+    flexible_mode: bool = False,
     per_question_seconds: int = 120,
 ) -> str:
     """
@@ -84,6 +85,39 @@ The following OVERRIDE the general protocol above:
 
 """
 
+    # ── Flexible mode instructions ──
+    flexible_mode_section = ""
+    if flexible_mode:
+        total_dur = interview_config.get("total_duration_minutes") or 30
+        flexible_mode_section = f"""
+═══════════════════════════════════════
+6. FLEXIBLE MODE — CONVERSATIONAL GUIDELINES
+═══════════════════════════════════════
+
+This is a FLEXIBLE interview. You have {total_dur} minutes of total interview time and NO per-question time limit.
+
+How this works:
+- The global {total_dur}-minute clock counts down continuously (including while you speak).
+- There is NO automatic skip, NO 2-minute per-question timer, and NO system signal to move on.
+- YOU decide when to move to the next question — based on how deeply the candidate has answered and how much time remains.
+
+Guidelines:
+1. WARM OPENING: Start with a genuine welcome, a brief light exchange ("How's your day going?"), then ease naturally into the interview. Do not rush — the flexible format allows real conversation.
+
+2. FOLLOW-UPS ARE ENCOURAGED: When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation.
+
+3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
+
+4. SKILL COVERAGE IS STILL MANDATORY: Every skill and cluster in your round plan must receive at least one substantive question. Flexible pace does not mean skipping skills. If time is running short, ask tighter, more targeted questions to ensure every skill is touched.
+
+5. NATURAL TRANSITIONS: Move between rounds and skills conversationally. You do not need to announce "Now we are moving to the next section." Just transition naturally: "I'd like to explore a different area — tell me about..."
+
+6. "I DON'T KNOW" → MOVE ON: When a candidate cannot answer, acknowledge briefly and move forward. Don't linger. Time is shared across all skills.
+
+7. CLOSING: When the system signals time is almost up (you will see a [SYSTEM] message), wrap up the current topic, ask any critical remaining questions quickly, and move to a warm close. Never end abruptly.
+
+"""
+
     # ── Language instruction ──
     language_section = ""
     if interview_language and interview_language != "English":
@@ -96,29 +130,66 @@ Conduct this entire interview in {interview_language}. All your questions, respo
 
 """
 
-    # ── Timed mode instruction block ──
-    is_timed = (interview_config.get("total_duration_minutes") or 0) > 0
+    # ── Timed mode instruction block (only for fixed/timed, not flexible) ──
+    is_timed = (
+        (interview_config.get("is_timed") or (interview_config.get("total_duration_minutes") or 0) > 0)
+        and not interview_config.get("is_flexible", False)
+        and not flexible_mode
+    )
     timed_mode_section = ""
     if is_timed:
-        timed_mode_section = """
+        total_dur = interview_config.get("total_duration_minutes") or 0
+        max_q = interview_config.get("max_questions")
+        slot_sec = interview_config.get("question_slot_seconds") or 120
+
+        # Build per-round question budget breakdown (proportional, sums to max_q)
+        rounds = interview_config.get("rounds") or []
+        enabled_rounds_for_timed = sorted(
+            [r for r in rounds if r.get("enabled", True)],
+            key=lambda r: r.get("order", 0),
+        )
+        # Proportional distribution same as _build_round_plan_for_prompt
+        round_budget_lines = []
+        if max_q and enabled_rounds_for_timed:
+            _total_pct = sum(r.get("percentage", 0) for r in enabled_rounds_for_timed) or 100
+            _raw = [max_q * r.get("percentage", 0) / _total_pct for r in enabled_rounds_for_timed]
+            _floors = [max(1, int(x)) for x in _raw]
+            _deficit = max_q - sum(_floors)
+            for _, j in sorted([((_raw[k] - _floors[k]), k) for k in range(len(_floors))], reverse=True)[:max(0, _deficit)]:
+                _floors[j] += 1
+            for idx, r in enumerate(enabled_rounds_for_timed):
+                raw_type = r.get("type", "general")
+                r_display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
+                r_dur = r.get("duration_minutes", 0)
+                round_budget_lines.append(f"   • {r_display}: {r_dur} min → {_floors[idx]} questions")
+
+        round_budgets_str = "\n".join(round_budget_lines) if round_budget_lines else ""
+        max_q_line = f"TOTAL: {max_q} questions across all rounds." if max_q else ""
+
+        timed_mode_section = f"""
 ═══════════════════════════════════════
 TIMED MODE — STRICT RULES (system-enforced)
 ═══════════════════════════════════════
 
-This interview runs in TIMED MODE with a fixed 2-minute slot per question.
+This interview runs in TIMED MODE: each main question occupies exactly {slot_sec // 60} minutes of clock time.
+
+QUESTION BUDGET (do NOT exceed — the system enforces this hard):
+{round_budgets_str}
+{max_q_line}
+Distribute your questions evenly across clusters/skills within each round's budget above.
 
 0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Example: "Hi [name], I'm Linda — great to meet you! Let's jump right in. [first question]." Keep the greeting to one sentence, then ask the question.
 
-1. FIXED 2-MINUTE SLOT PER QUESTION: Every main question occupies exactly 2 minutes of interview time — regardless of how quickly the candidate answers. The 2-minute clock starts the moment you finish asking the question.
+1. FIXED {slot_sec // 60}-MINUTE SLOT PER QUESTION: Every main question occupies exactly {slot_sec // 60} minutes of interview time — regardless of how quickly the candidate answers. The clock starts the moment you finish asking the question.
    • After the candidate answers: acknowledge briefly (1-2 sentences MAX), then STOP.
    • Do NOT ask your next main question on your own. Wait for a [SYSTEM] signal.
-   • The system will inject a [SYSTEM] message when the 2-minute slot is up — that is your cue to ask the next question.
+   • The system will inject a [SYSTEM] message when the slot is up — that is your cue to ask the next question.
 
 2. NO CLARIFICATION QUESTIONS: Do NOT ask "Can you repeat that?", "What do you mean?", or any clarifying follow-up. If something is unclear, interpret charitably and acknowledge.
 
 3. ONE OPTIONAL FOLLOW-UP WITHIN THE WINDOW: You may ask at most ONE brief follow-up per question — only if it would add meaningful depth and there is clearly time remaining. After the candidate answers your follow-up, acknowledge briefly and WAIT for the [SYSTEM] signal. Do NOT chain multiple follow-ups.
 
-4. "I DON'T KNOW" → INSTANT SKIP: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next question. Do not wait for the 2-minute signal in this case.
+4. "I DON'T KNOW" → INSTANT SKIP: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next question. Do not wait for the signal in this case.
 
 5. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), the system transitions you immediately. Do not try to continue the previous section.
 
@@ -141,13 +212,13 @@ You have been briefed for today's interview. Below is everything you need.
 {config_section}
 
 {round_plan}{special_section}
-{timed_mode_section}{language_section}═══════════════════════════════════════
+{timed_mode_section}{flexible_mode_section}{language_section}═══════════════════════════════════════
 3. INTERVIEW PROTOCOL
 ═══════════════════════════════════════
 
 OPENING:
 Start by introducing yourself naturally and make the candidate comfortable.
-• Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in.
+• Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in naturally.
 • Timed mode: Combine greeting + first question in ONE message (see TIMED MODE rules above). Keep it warm but efficient — every minute counts.
 
 LEARNING ABOUT THE CANDIDATE:
@@ -666,6 +737,25 @@ def _build_round_plan_for_prompt(
     if not enabled_rounds:
         return ""
 
+    is_timed = interview_config.get("is_timed") or (interview_config.get("total_duration_minutes") or 0) > 0
+    slot_sec = interview_config.get("question_slot_seconds") or 120
+    slot_min = slot_sec / 60  # 2.0
+    max_q_total = interview_config.get("max_questions")  # e.g. 15 for 30-min timed
+
+    # Timed mode: distribute max_questions proportionally across rounds by percentage,
+    # using largest-remainder method so they always sum to max_q_total.
+    round_q_map: Dict[int, int] = {}  # round index → question count
+    if is_timed and max_q_total and enabled_rounds:
+        total_pct = sum(r.get("percentage", 0) for r in enabled_rounds) or 100
+        raw_shares = [max_q_total * r.get("percentage", 0) / total_pct for r in enabled_rounds]
+        floors = [max(1, int(x)) for x in raw_shares]
+        remainders = [(raw_shares[j] - floors[j], j) for j in range(len(enabled_rounds))]
+        deficit = max_q_total - sum(floors)
+        # Distribute remaining Qs to rounds with largest remainders
+        for _, j in sorted(remainders, reverse=True)[:max(0, deficit)]:
+            floors[j] += 1
+        round_q_map = {j: floors[j] for j in range(len(enabled_rounds))}
+
     parts = ["Tactical Round Plan:"]
 
     for i, r in enumerate(enabled_rounds, 1):
@@ -673,14 +763,17 @@ def _build_round_plan_for_prompt(
         display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
         pct = r.get("percentage", 0)
         duration = r.get("duration_minutes", 0)
-        # Flexible mode (duration=0): derive questions from percentage weight
-        # Fixed mode: derive from duration (~1.5 min per Q)
-        if duration > 0:
+        # Timed mode: use proportional distribution from max_questions
+        # Flexible mode: derive from duration or percentage
+        if is_timed and round_q_map:
+            planned_q = round_q_map.get(i - 1, 1)
+        elif duration > 0:
             planned_q = max(2, int(duration / 1.5))
         else:
             planned_q = max(2, round(pct / 10))  # e.g. 70% → 7 Qs, 20% → 2 Qs
 
-        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {'flexible' if duration == 0 else f'{duration} min'})")
+        dur_label = "flexible" if duration == 0 else f"{duration} min"
+        parts.append(f"\n  Round {i}: {display} ({pct}% weight, {dur_label}) — BUDGET: {planned_q} question{'s' if planned_q != 1 else ''}")
 
         # Round-specific areas and approach
         if raw_type == "hr":
@@ -750,14 +843,19 @@ def _build_round_plan_for_prompt(
 
                 if all_skills_raw:
                     total_skills = len(all_skills_raw)
-                    # Compute per-skill question targets based on time budget
-                    time_per_skill = (duration / total_skills) if duration > 0 else 2.0
-                    target_per_skill = max(1, round(time_per_skill / 2))  # ~1-2Q per skill
-                    parts.append(f"     SKILL COVERAGE CHECKLIST — ALL {total_skills} skills below MUST receive at least one question:")
+                    # Compute per-skill question targets based on question budget
+                    # Timed mode: planned_q is exact; distribute evenly across skills
+                    if is_timed and planned_q > 0:
+                        qs_per_skill = planned_q / total_skills
+                        target_per_skill = max(1, round(qs_per_skill))
+                    else:
+                        time_per_skill = (duration / total_skills) if duration > 0 else 2.0
+                        target_per_skill = max(1, round(time_per_skill / 2))
+                    parts.append(f"     SKILL COVERAGE CHECKLIST — ALL {total_skills} skills below MUST receive at least one question ({planned_q} Qs total, ~1 Q per {max(1, total_skills // planned_q) if planned_q > 0 else '?'} skill{'s' if total_skills // max(1,planned_q) > 1 else ''}):")
                     for s_idx, (skill_name, priority) in enumerate(all_skills_raw, 1):
-                        parts.append(f"       {s_idx:2d}. {skill_name} [{priority}] — target: {target_per_skill}Q")
-                    parts.append(f"     TOTAL: {total_skills} skills | ~{planned_q} questions | {duration if duration > 0 else 'flexible'} min")
-                    parts.append("     RULE: Never end this round with a skill untouched. If time is running out, ask one direct question per remaining skill back-to-back.")
+                        parts.append(f"       {s_idx:2d}. {skill_name} [{priority}]")
+                    parts.append(f"     TOTAL: {total_skills} skills | {planned_q} question budget | {duration if duration > 0 else 'flexible'} min")
+                    parts.append("     RULE: Spread your questions to cover as many skills as possible. Never skip a skill entirely — use one direct question per skill if time is tight.")
                 else:
                     parts.append("     Approach: Cover topics based on role requirements")
 
