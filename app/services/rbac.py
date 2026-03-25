@@ -900,6 +900,8 @@ class RBACService:
             "jd:disable": "can_disable_jd",
             "jd:export": "can_export",
             "jd:duplicate": "can_manage_jd",
+            "jd:invite": "can_manage_jd",
+            "jd:add_applicants": "can_manage_jd",
 
             # Resumes - GRANULAR columns only (all resumes in system)
             "resumes:create": "can_create_resumes",
@@ -919,6 +921,10 @@ class RBACService:
             "my_resumes:create": "can_create_resumes",
             "my_resumes:update": "can_update_resumes",
             "my_resumes:apply_assessment": "can_bulk_operations",
+            "my_resumes:apply_job": "can_view_resumes",
+            "my_resumes:assessment": "can_view_resumes",
+            "my_resumes:ai_match": "can_view_resumes",
+            "my_resumes:share": "can_view_resumes",
 
             # Internal Database - Granular CRUD
             "internal_db:create": "can_create_internal_db",
@@ -929,6 +935,10 @@ class RBACService:
             "internal_db:archive": "can_bulk_operations",
             "internal_db:upload": "can_create_internal_db",
             "internal_db:apply_assessment": "can_bulk_operations",
+            "internal_db:apply_job": "can_view_internal_db",
+            "internal_db:assessment": "can_view_internal_db",
+            "internal_db:ai_match": "can_view_internal_db",
+            "internal_db:share": "can_view_internal_db",
 
             # Assessments - Granular CRUD
             "assessments:create": "can_create_assessments",
@@ -940,10 +950,17 @@ class RBACService:
             "assessments:export": "can_export",
             "assessments:invite": "can_create_assessments",
             "assessments:review": "can_view_assessments",
+            "assessments:share": "can_view_assessments",
+            "assessments:download_report": "can_export",
+            "assessments:batch_download": "can_export",
+            "assessments:add_question": "can_update_assessments",
+            "assessments:edit_question": "can_update_assessments",
+            "assessments:delete_question": "can_delete_assessments",
 
             # Analytics - GRANULAR column only
             "analytics:read": "can_view_analytics_granular",  # ✅ Granular, not legacy
             "analytics:export": "can_export_analytics",
+            "analytics:custom_reports": "can_view_analytics_granular",
 
             # Settings - Granular CRUD
             "settings:read": "can_view_settings",
@@ -1036,9 +1053,15 @@ class RBACService:
             "scoring:export": "can_export",
             "scoring:download": "can_export",
             "scoring:delete": "can_view_scoring",
+            "scoring:invite": "can_view_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
+            "ai_interview:read": "can_run_ai_interviews",
+            "ai_interview:create": "can_run_ai_interviews",
+            "ai_interview:update": "can_run_ai_interviews",
+            "ai_interview:share": "can_run_ai_interviews",
             "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
+            "ai_match:score": "can_run_ai_match",
             "ai_match:export": "can_export",
             "ai_match:apply": "can_run_ai_match",
             "ai_match:delete": "can_view_ai_match",
@@ -1053,12 +1076,17 @@ class RBACService:
             "resume_scoring:delete": "can_view_scoring",
             "resume_scoring:create": "can_run_scoring",
 
+            # Resumes - parse
+            "resumes:parse": "can_upload_resumes",
+
             # Teams
             "teams:view": "can_view_teams",
             "teams:read": "can_view_teams",
             "teams:create": "can_create_teams",
             "teams:update": "can_update_teams",
             "teams:delete": "can_delete_teams",
+            "teams:view_reports": "can_view_teams",
+            "teams:export": "can_export",
 
             # Team Usage
             "team_usage:read": "can_view_team_usage",
@@ -1129,14 +1157,25 @@ class RBACService:
         set_clauses.extend([f"{col} = false" for col in columns_to_set_false])
 
         if set_clauses:
+            # Build permissions JSONB to keep it in sync with boolean columns
+            permissions_json = {}
+            all_perm_columns = all_mapped_columns | {col for _, col in multi_code_checks}
+            for col in all_perm_columns:
+                permissions_json[col] = col in columns_to_set_true
+
+            import json
             update_sql = f"""
                 UPDATE users
-                SET {', '.join(set_clauses)}
+                SET {', '.join(set_clauses)},
+                    permissions = permissions || CAST(:perm_json AS jsonb)
                 WHERE id = :user_id
             """
-            await db.execute(text(update_sql), {"user_id": user_id})
+            await db.execute(text(update_sql), {
+                "user_id": user_id,
+                "perm_json": json.dumps(permissions_json),
+            })
             await db.commit()
-            print(f"[SYNC] ✅ Successfully synced permissions to boolean columns")
+            print(f"[SYNC] ✅ Successfully synced permissions to boolean columns + JSONB")
         else:
             print(f"[SYNC] ⚠️  No columns to update")
 

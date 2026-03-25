@@ -1404,9 +1404,7 @@ class MessageHandler:
 
         try:
             from app.tenant_db import TenantDatabaseManager
-            from app.services.ai_interview import AIInterviewService
             from sqlalchemy import text as sql_text
-            from uuid import UUID
 
             # Build clean transcript
             transcript = [
@@ -1501,36 +1499,25 @@ class MessageHandler:
                 session.db_port,
                 "SCHEMA" if session.schema_name else "DATABASE",
             ) as db:
-                # Save transcript + complete interview in a single transaction
-                # (do NOT commit in between — after commit() SQLAlchemy may
-                # return the connection to the pool and the next query would
-                # get a fresh connection without the tenant search_path set)
+                # Save partial transcript + evaluation WITHOUT changing status.
+                # On a transient network disconnect we must keep status=in_progress
+                # so the candidate can reconnect. Only a proper interview_complete
+                # event (or explicit complete API call) should mark it COMPLETED.
                 await db.execute(
                     sql_text(
                         "UPDATE ai_interview_sessions "
                         "SET conversation_transcript = :transcript, "
+                        "    ai_evaluation = :evaluation, "
                         "    updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id = :id"
+                        "WHERE id = :id AND status = 'in_progress'"
                     ),
                     {
                         "transcript": json.dumps(transcript),
+                        "evaluation": json.dumps(ai_evaluation),
                         "id": session.interview_id,
                     },
                 )
-
-                # Complete interview with partial data (commits at the end)
-                service = AIInterviewService(db)
-                try:
-                    await service.complete_interview(
-                        interview_id=UUID(session.interview_id),
-                        tenant_id=UUID(session.tenant_id),
-                        score=avg_score,
-                        ai_evaluation=ai_evaluation,
-                    )
-                except ValueError:
-                    # Interview already completed — just commit the transcript
-                    await db.commit()
-                    logger.debug("[Disconnect] Interview already completed")
+                await db.commit()
 
             # Flush buffered AI usage records for this interview session
             tracker = get_tracker()
