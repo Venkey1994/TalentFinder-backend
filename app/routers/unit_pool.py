@@ -266,7 +266,7 @@ async def get_unit_pool_status(
         raise HTTPException(status_code=403, detail=error_message)
 
     # Get pool status
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     pools = await service.get_pool_status(UUID(tenant_id))
 
     # UN06 AC1 & AC4: Filter based on role
@@ -387,7 +387,7 @@ async def get_consumption_history(
     start_dt = datetime.combine(start_date, datetime.min.time()) if start_date else None
     end_dt = datetime.combine(end_date, datetime.max.time()) if end_date else None
 
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     history = await service.get_consumption_history(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
@@ -594,7 +594,7 @@ async def get_usage_summary(
     end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     summary = await service.get_usage_summary(
         tenant_id=UUID(tenant_id),
         start_date=start_date,
@@ -711,7 +711,7 @@ async def get_usage_transparency(
     end_dt = datetime.combine(end_date, datetime.max.time()) if end_date else None
 
     # Get transparency data from service
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     data = await service.get_usage_transparency_data(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
@@ -804,7 +804,7 @@ async def get_usage_transparency_summary(
     end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     data = await service.get_usage_transparency_data(
         tenant_id=UUID(tenant_id),
         start_date=start_date,
@@ -904,7 +904,7 @@ async def export_consumption_history(
             raise HTTPException(status_code=400, detail="Invalid end_date format. Use YYYY-MM-DD")
 
     # Get consumption history (no limit for export)
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     history = await service.get_consumption_history(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
@@ -1098,7 +1098,7 @@ async def export_usage_summary(
     end_date = tz_now()
     start_date = end_date - timedelta(days=days)
 
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
     summary = await service.get_usage_summary(
         tenant_id=UUID(tenant_id),
         start_date=start_date,
@@ -2014,7 +2014,7 @@ async def consume_units(
     if not tenant_id:
         raise HTTPException(status_code=400, detail="Tenant ID required")
 
-    service = UnitPoolService(db)
+    service = UnitPoolService(tenant_db)
 
     # Team-Level Usage Visibility: Look up user's current team for consumption tracking
     # Must use tenant_db since teams/team_members are in tenant schema
