@@ -142,29 +142,30 @@ Conduct this entire interview in {interview_language}. All your questions, respo
         max_q = interview_config.get("max_questions")
         slot_sec = interview_config.get("question_slot_seconds") or 120
 
-        # Build per-round question budget breakdown (proportional, sums to max_q)
         rounds = interview_config.get("rounds") or []
         enabled_rounds_for_timed = sorted(
             [r for r in rounds if r.get("enabled", True)],
             key=lambda r: r.get("order", 0),
         )
-        # Proportional distribution same as _build_round_plan_for_prompt
+        # Compute static question distribution based on which rounds are enabled
+        enabled_types_for_timed = [r.get("type", "general") for r in enabled_rounds_for_timed]
+        _timed_q_dist = compute_timed_q_distribution(enabled_types_for_timed)
+
         round_budget_lines = []
-        if max_q and enabled_rounds_for_timed:
-            _total_pct = sum(r.get("percentage", 0) for r in enabled_rounds_for_timed) or 100
-            _raw = [max_q * r.get("percentage", 0) / _total_pct for r in enabled_rounds_for_timed]
-            _floors = [max(1, int(x)) for x in _raw]
-            _deficit = max_q - sum(_floors)
-            for _, j in sorted([((_raw[k] - _floors[k]), k) for k in range(len(_floors))], reverse=True)[:max(0, _deficit)]:
-                _floors[j] += 1
-            for idx, r in enumerate(enabled_rounds_for_timed):
-                raw_type = r.get("type", "general")
-                r_display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
-                r_dur = r.get("duration_minutes", 0)
-                round_budget_lines.append(f"   • {r_display}: {r_dur} min → {_floors[idx]} questions")
+        for r in enabled_rounds_for_timed:
+            raw_type = r.get("type", "general")
+            r_display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
+            r_dur = r.get("duration_minutes", 0)
+            q_count = _timed_q_dist.get(raw_type, 2)
+            round_budget_lines.append(f"   • {r_display}: {r_dur} min → {q_count} questions")
 
         round_budgets_str = "\n".join(round_budget_lines) if round_budget_lines else ""
-        max_q_line = f"TOTAL: {max_q} questions across all rounds." if max_q else ""
+        # Build dynamic total line reflecting actual distribution
+        _dist_parts = [
+            f"{q} {ROUND_DISPLAY_NAMES.get(t, t.replace('_', ' ').title())}"
+            for t, q in _timed_q_dist.items()
+        ]
+        max_q_line = f"TOTAL: {_TIMED_TOTAL_QUESTIONS} questions across all rounds ({' + '.join(_dist_parts)})."
 
         timed_mode_section = f"""
 ═══════════════════════════════════════
@@ -625,6 +626,45 @@ ROUND_DISPLAY_NAMES = {
     "behavioral": "Behavioral",
     "leadership": "Leadership",
 }
+
+# Total questions for timed mode is always 15
+_TIMED_TOTAL_QUESTIONS = 15
+
+def compute_timed_q_distribution(enabled_types: list) -> dict:
+    """
+    Returns {round_type: question_count} for timed mode (always sums to 15).
+
+    Explicit allocations:
+      3 sections (MHS + NHS + HR) : 8 + 4 + 3
+      2 sections MHS + NHS        : 9 + 6
+      2 sections MHS + HR         : 10 + 5
+      2 sections NHS + HR         : 9 + 6
+      1 section  (any)            : 15
+    Other/unknown combinations fall back to an even split.
+    """
+    enabled_set = frozenset(enabled_types)
+
+    # Three known sections
+    if {"must_have_skills", "nice_to_have_skills", "hr"} <= enabled_set:
+        return {"must_have_skills": 8, "nice_to_have_skills": 4, "hr": 3}
+
+    # Two-section combos
+    if enabled_set == {"must_have_skills", "nice_to_have_skills"}:
+        return {"must_have_skills": 9, "nice_to_have_skills": 6}
+    if enabled_set == {"must_have_skills", "hr"}:
+        return {"must_have_skills": 10, "hr": 5}
+    if enabled_set == {"nice_to_have_skills", "hr"}:
+        return {"nice_to_have_skills": 9, "hr": 6}
+
+    # Single section
+    if len(enabled_types) == 1:
+        return {enabled_types[0]: _TIMED_TOTAL_QUESTIONS}
+
+    # Fallback: even split, remainder to first
+    per = _TIMED_TOTAL_QUESTIONS // len(enabled_types)
+    dist = {t: per for t in enabled_types}
+    dist[enabled_types[0]] += _TIMED_TOTAL_QUESTIONS - sum(dist.values())
+    return dist
 
 
 def _format_config(interview_config: Dict[str, Any], jd_data: Dict[str, Any] = None) -> str:

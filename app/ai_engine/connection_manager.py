@@ -18,6 +18,7 @@ from app.ai_engine.prompts import (
     build_round_warning_message,
     build_all_rounds_complete_message,
     ROUND_DISPLAY_NAMES,
+    compute_timed_q_distribution,
 )
 
 
@@ -307,16 +308,21 @@ class InterviewSession:
         if not enabled_rounds:
             return
 
+        # Static question budget for timed mode — depends on which rounds are enabled
+        # e.g. MHS+NHS+HR → 8+4+3, MHS+NHS → 9+6, MHS only → 15
+        _timed_q_dist = compute_timed_q_distribution(
+            [r.get("type", "general") for r in enabled_rounds]
+        ) if self.timed_mode else {}
+
         for i, r in enumerate(enabled_rounds):
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
             pct = r.get("percentage", 0)
-            # Flexible mode (duration=0): derive from percentage weight
-            # Timed mode: 2 min per question — derive count from exact time budget
-            if self.timed_mode and duration > 0:
-                q_duration_min = self.question_duration_seconds / 60.0
-                planned_questions = max(1, int(duration / q_duration_min))
-                leftover_seconds = int((duration * 60) % self.question_duration_seconds)
+            # Timed mode: static per-round question counts based on enabled rounds
+            # Flexible/unlimited: derive from time budget or percentage weight
+            if self.timed_mode:
+                planned_questions = _timed_q_dist.get(raw_type, max(1, int(duration / 2) if duration > 0 else 2))
+                leftover_seconds = 0
             elif duration > 0:
                 planned_questions = max(2, int(duration / 1.5))
                 leftover_seconds = 0

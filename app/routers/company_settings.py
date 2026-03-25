@@ -11,6 +11,9 @@ from typing import Optional, Union
 from pydantic import BaseModel
 from uuid import UUID
 import httpx
+import socket
+import subprocess
+import re
 
 from app.dependencies import get_current_user, CurrentUser
 from app.tenant_db import TenantDatabaseManager
@@ -1995,6 +1998,7 @@ class BrandingResponse(BaseModel):
     logo_url: Optional[str] = None
     primary_color: str = "#2563eb"
     secondary_color: str = "#7c3aed"
+    domain_verified: bool = False
     custom_domain: Optional[str] = None
     email_footer: str = "Powered by TalentFlow"
     favicon_url: Optional[str] = None
@@ -2034,6 +2038,9 @@ async def ensure_branding_columns(tenant_db, schema_name: str = None):
             END IF;
             IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='favicon_url') THEN
                 ALTER TABLE company_settings ADD COLUMN favicon_url VARCHAR(500);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='domain_verified') THEN
+                ALTER TABLE company_settings ADD COLUMN domain_verified BOOLEAN DEFAULT FALSE;
             END IF;
         END $$;
     """)
@@ -2147,6 +2154,8 @@ async def update_branding(
             if branding_data.custom_domain is not None:
                 update_fields.append("custom_domain = :custom_domain")
                 params["custom_domain"] = branding_data.custom_domain
+                # Reset verification when domain changes
+                update_fields.append("domain_verified = FALSE")
             if branding_data.email_footer is not None:
                 update_fields.append("email_footer = :email_footer")
                 params["email_footer"] = branding_data.email_footer
@@ -2171,7 +2180,8 @@ async def update_branding(
                           COALESCE(secondary_color, '#7c3aed') as secondary_color,
                           custom_domain,
                           COALESCE(email_footer, 'Powered by TalentFlow') as email_footer,
-                          favicon_url, company_name, created_at, updated_at
+                          favicon_url, company_name, created_at, updated_at,
+                          COALESCE(domain_verified, FALSE) as domain_verified
             """)
 
             result = await tenant_db.execute(sql, params)
@@ -2191,6 +2201,7 @@ async def update_branding(
                     company_name=row[8],
                     created_at=row[9],
                     updated_at=row[10],
+                    domain_verified=row[11] or False,
                 )
 
             raise HTTPException(
@@ -2237,3 +2248,121 @@ async def upload_branding_logo(
         "max_size": "5MB",
         "recommended_size": "200x200px"
     }
+
+
+@router.get("/branding/domain-config")
+async def get_domain_config(current_user: CurrentUser = Depends(get_current_user)):
+    """Return the CNAME target that custom domains should point to."""
+    return {
+        "cname_target": settings.CNAME_TARGET,
+        "base_domain": settings.BASE_DOMAIN,
+    }
+
+
+class DomainVerifyRequest(BaseModel):
+    domain: str
+
+
+@router.post("/branding/verify-domain")
+async def verify_custom_domain(
+    data: DomainVerifyRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Verify that a custom domain has a CNAME record pointing to app.talentflow.com.
+    On success, marks domain_verified = TRUE in the database.
+    """
+    if not current_user.is_tenant_admin and current_user.role.lower() not in ['admin', 'tenant_admin']:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only administrators can verify domains")
+
+    domain = data.domain.strip().lower()
+    if not domain:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Domain cannot be empty")
+
+    # Basic domain format validation
+    domain_pattern = re.compile(r'^([a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$')
+    if not domain_pattern.match(domain):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid domain format")
+
+    TARGET_CNAME = settings.CNAME_TARGET
+    if not TARGET_CNAME:
+        raise HTTPException(status_code=500, detail="Server CNAME target not configured. Set BASE_DOMAIN and APP_SUBDOMAIN in .env")
+
+    # Cloudflare IP ranges (proxied records resolve to these instead of the CNAME)
+    CLOUDFLARE_IP_RANGES = [
+        "103.21.", "103.22.", "103.31.", "104.16.", "104.17.", "104.18.", "104.19.",
+        "108.162.", "131.0.", "141.101.", "162.158.", "172.64.", "172.65.", "172.66.",
+        "172.67.", "173.245.", "188.114.", "190.93.", "197.234.", "198.41.",
+    ]
+
+    # Run dig CNAME lookup
+    try:
+        cname_result = subprocess.run(
+            ["dig", "+short", "CNAME", domain],
+            capture_output=True, text=True, timeout=10
+        )
+        cname_output = cname_result.stdout.strip().rstrip('.')
+    except subprocess.TimeoutExpired:
+        return {"verified": False, "error": "DNS lookup timed out. Please try again."}
+    except Exception as e:
+        return {"verified": False, "error": f"DNS lookup failed: {str(e)}"}
+
+    # If no CNAME, check if it resolves to an A record (Cloudflare proxy hides CNAME)
+    if not cname_output:
+        try:
+            a_result = subprocess.run(
+                ["dig", "+short", "A", domain],
+                capture_output=True, text=True, timeout=10
+            )
+            a_output = a_result.stdout.strip()
+            resolved_ips = [line.strip() for line in a_output.splitlines() if line.strip()]
+
+            is_cloudflare_proxied = any(
+                any(ip.startswith(cf_range) for cf_range in CLOUDFLARE_IP_RANGES)
+                for ip in resolved_ips
+            )
+
+            if is_cloudflare_proxied:
+                return {
+                    "verified": False,
+                    "error": (
+                        "Your domain is behind Cloudflare's orange-cloud proxy. "
+                        "CNAME verification requires DNS-only mode. "
+                        "In Cloudflare DNS settings, click the orange cloud icon next to your CNAME record to turn it grey."
+                    ),
+                    "cloudflare_proxied": True,
+                    "found": None,
+                    "target": TARGET_CNAME,
+                }
+        except Exception:
+            pass
+
+    verified = cname_output.lower() == TARGET_CNAME.lower()
+
+    if not verified:
+        msg = (
+            f"CNAME record not found or incorrect. "
+            f"Found: '{cname_output or 'none'}'. "
+            f"Expected CNAME pointing to: {TARGET_CNAME}"
+        )
+        return {"verified": False, "error": msg, "found": cname_output or None, "target": TARGET_CNAME}
+
+    # Persist verification in DB
+    try:
+        async with TenantDatabaseManager(
+            tenant_id=str(current_user.tenant_id),
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
+        ) as tenant_db:
+            await tenant_db.execute(
+                text("UPDATE company_settings SET domain_verified = TRUE, custom_domain = :domain WHERE tenant_id = :tenant_id"),
+                {"domain": domain, "tenant_id": current_user.tenant_id}
+            )
+            await tenant_db.commit()
+    except Exception as e:
+        print(f"[DEBUG] Failed to persist domain verification: {e}")
+
+    return {"verified": True, "domain": domain, "cname": cname_output}

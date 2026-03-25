@@ -833,8 +833,8 @@ class MessageHandler:
             # Add user message to history
             self.session.add_user_message(final_transcript, raw_content=raw_transcript)
 
-        # Timed mode: fire background evaluator and sentiment analyzer
-        if self.session.timed_mode and not _is_skip and _prev_question_for_eval.strip():
+        # Timed + flexible modes: fire background evaluator and sentiment analyzer
+        if (self.session.timed_mode or self.session.round_budgets) and not _is_skip and _prev_question_for_eval.strip():
             asyncio.create_task(self._run_background_evaluator(
                 question=_prev_question_for_eval,
                 answer=final_transcript,

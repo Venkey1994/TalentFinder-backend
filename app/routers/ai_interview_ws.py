@@ -551,7 +551,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         await handler.send_greeting()
 
         # Send initial skill coverage so the frontend panel appears immediately
-        if session.timed_mode and session.skill_coverage_map:
+        # (both timed and flexible modes track skills)
+        if session.skill_coverage_map:
             initial_coverage = session.get_skill_coverage_for_ws()
             if initial_coverage:
                 await handler.send_json({"type": "skill_coverage_update", **initial_coverage})

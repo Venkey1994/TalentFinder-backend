@@ -24,6 +24,19 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
     FRONTEND_URL: str = ""  # Required: Set in .env (e.g., "http://localhost:3000")
+    BASE_DOMAIN: str = ""  # e.g. "0sms.com"
+    APP_SUBDOMAIN: str = "app"  # subdomain prefix, e.g. "xmedia" → xmedia.0sms.com
+
+    @property
+    def CNAME_TARGET(self) -> str:
+        """The hostname custom domains should CNAME to."""
+        if self.BASE_DOMAIN:
+            return f"{self.APP_SUBDOMAIN}.{self.BASE_DOMAIN}"
+        # Fall back to FRONTEND_URL hostname
+        if self.FRONTEND_URL:
+            from urllib.parse import urlparse
+            return urlparse(self.FRONTEND_URL).hostname or ""
+        return ""
 
     # Startup options
     SKIP_TENANT_MIGRATIONS: bool = False  # Set to true to skip tenant schema migrations on startup
