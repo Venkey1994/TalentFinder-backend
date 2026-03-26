@@ -880,6 +880,8 @@ async def complete_registration(
                                                     "cp_subscription_id": cp_subscription_id,
                                                     "cp_billing_account_id": cp_billing_account_id,
                                                 },
+                                                ip_address=client_ip,
+                                                user_agent=user_agent,
                                                 auto_commit=True,
                                                 actor_role="tenant_admin",
                                             )
@@ -967,6 +969,8 @@ async def complete_registration(
                                     "company_name": actual_company_name,
                                     "source": "complete_registration",
                                 },
+                                ip_address=client_ip,
+                                user_agent=user_agent,
                                 auto_commit=True,
                                 actor_role="tenant_admin",
                             )
@@ -1056,6 +1060,7 @@ class CreateOrderRequest(BaseModel):
 @router.post("/create-order")
 async def create_signup_order(
     request_body: CreateOrderRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -1064,6 +1069,15 @@ async def create_signup_order(
     """
     import uuid as uuid_module
     from sqlalchemy import text
+
+    # Extract client IP and user-agent for audit logs
+    client_ip: Optional[str] = None
+    forwarded_for = http_request.headers.get("X-Forwarded-For")
+    if forwarded_for:
+        client_ip = forwarded_for.split(",")[0].strip()
+    elif http_request.client:
+        client_ip = http_request.client.host
+    user_agent: Optional[str] = http_request.headers.get("User-Agent")
 
     tenant_id = request_body.tenant_id
     plan_id = request_body.plan_id
@@ -1162,6 +1176,8 @@ async def create_signup_order(
                         "amount_paise": amount_paise,
                         "flow": "signup",
                     },
+                    ip_address=client_ip,
+                    user_agent=user_agent,
                 )
             except Exception:
                 pass
@@ -1180,6 +1196,8 @@ async def create_signup_order(
                     "total_amount_inr": total_amount,
                     "flow": "signup",
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
         except Exception:
             pass
@@ -1220,6 +1238,7 @@ class SignupPaymentRequest(BaseModel):
 @router.post("/process-payment")
 async def process_signup_payment(
     request_body: SignupPaymentRequest,
+    http_request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -1229,6 +1248,15 @@ async def process_signup_payment(
     import uuid as uuid_module
     from datetime import timedelta
     from sqlalchemy import text
+
+    # Extract client IP and user-agent for audit logs
+    client_ip: Optional[str] = None
+    forwarded_for = http_request.headers.get("X-Forwarded-For")
+    if forwarded_for:
+        client_ip = forwarded_for.split(",")[0].strip()
+    elif http_request.client:
+        client_ip = http_request.client.host
+    user_agent: Optional[str] = http_request.headers.get("User-Agent")
 
     tenant_id = request_body.tenant_id
     plan_id = request_body.plan_id
@@ -1254,6 +1282,8 @@ async def process_signup_payment(
                     "tenant_id_provided": tenant_id,
                     "plan_id": plan_id,
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
             raise HTTPException(status_code=400, detail="Invalid tenant ID")
 
@@ -1275,6 +1305,8 @@ async def process_signup_payment(
                     "tenant_id": tenant_id,
                     "plan_id": plan_id,
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
             raise HTTPException(status_code=404, detail="Tenant not found")
 
@@ -1377,6 +1409,8 @@ async def process_signup_payment(
                     "plan_id": plan_id,
                     "billing_interval": billing_interval,
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
             raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found. Please select a valid plan.")
 
@@ -1418,6 +1452,8 @@ async def process_signup_payment(
                         "razorpay_order_id": razorpay_order_id,
                         "razorpay_payment_id": razorpay_payment_id,
                     },
+                    ip_address=client_ip,
+                    user_agent=user_agent,
                 )
                 raise HTTPException(
                     status_code=400,
@@ -1425,6 +1461,99 @@ async def process_signup_payment(
                 )
             payment_ref = razorpay_payment_id
             print(f"[SIGNUP-PAYMENT] Razorpay signature verified: {razorpay_payment_id}")
+
+            # ── IDEMPOTENCY CHECK ──────────────────────────────────────────────
+            _signup_billing_id = None
+            _signup_skip_to_activation = False
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                from sqlalchemy import text as _sql_text
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=database_name, schema_name=schema_name,
+                    database_host=database_host, database_port=database_port,
+                    isolation_type=isolation_type,
+                ) as _idem_tenant_db:
+                    _idem_row = await _idem_tenant_db.execute(
+                        _sql_text("SELECT id, external_transaction_id, status FROM billing_transactions WHERE razorpay_order_id = :oid LIMIT 1"),
+                        {"oid": razorpay_order_id}
+                    )
+                    _idem_existing = _idem_row.fetchone()
+                    if _idem_existing:
+                        if _idem_existing[2] == "paid":
+                            print(f"[SIGNUP-PAYMENT] IDEMPOTENT: Order {razorpay_order_id} already paid & activated.")
+                            return {
+                                "status": "success",
+                                "message": "Payment already processed. Your plan is active.",
+                                "already_processed": True,
+                                "payment_reference": _idem_existing[1],
+                            }
+                        elif _idem_existing[2] in ("payment_completed", "activation_failed"):
+                            _signup_billing_id = _idem_existing[0]
+                            _signup_skip_to_activation = True
+                            print(f"[SIGNUP-PAYMENT] Payment captured, retrying activation for order {razorpay_order_id} (status={_idem_existing[2]})")
+            except Exception as _idem_err:
+                print(f"[SIGNUP-PAYMENT] Idempotency check failed (proceeding): {_idem_err}")
+
+            # ── STORE payment_completed ────────────────────────────────────────
+            if not _signup_skip_to_activation:
+                try:
+                    from app.tenant_db import TenantDatabaseManager
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=database_name, schema_name=schema_name,
+                        database_host=database_host, database_port=database_port,
+                        isolation_type=isolation_type,
+                    ) as _pc_db:
+                        _pc_result = await _pc_db.execute(
+                            text("""INSERT INTO billing_transactions
+                                (id, tenant_id, invoice_number, external_transaction_id, razorpay_order_id,
+                                 transaction_type, status, amount, total_amount, currency,
+                                 plan_id, plan_name, billing_interval, description, transaction_date, created_at, updated_at)
+                                VALUES (uuid_generate_v4(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
+                                        :amount, :amount, :currency, :plan_id, :plan_name, :interval, :desc, :now, :now, :now)
+                                RETURNING id"""),
+                            {"tid": tenant_uuid, "inv": invoice_number, "ext": razorpay_payment_id,
+                             "oid": razorpay_order_id, "amount": total_amount,
+                             "currency": plan_data.get("currency", "INR"),
+                             "plan_id": plan_id, "plan_name": plan_data.get("plan_name"),
+                             "interval": billing_interval,
+                             "desc": f"Plan purchase: {plan_data.get('plan_name')} ({billing_interval})",
+                             "now": now}
+                        )
+                        _pc_row = _pc_result.fetchone()
+                        if _pc_row:
+                            _signup_billing_id = _pc_row[0]
+                        await _pc_db.commit()
+                        print(f"[SIGNUP-PAYMENT] Stored payment_completed for order {razorpay_order_id}")
+                        # ── Audit: payment_completed ───────────────────────────
+                        try:
+                            from app.services.audit import log_audit as _log_audit
+                            from app.models.audit import AuditAction as _AuditAction
+                            await _log_audit(
+                                db=_pc_db,
+                                tenant_id=tenant_uuid,
+                                user_id=tenant_uuid,  # user not yet created at signup
+                                action=_AuditAction.PAYMENT_CONFIRMED,
+                                entity_type="signup",
+                                details={
+                                    "razorpay_order_id": razorpay_order_id,
+                                    "razorpay_payment_id": razorpay_payment_id,
+                                    "plan_id": plan_id,
+                                    "plan_name": plan_data.get("plan_name"),
+                                    "billing_interval": billing_interval,
+                                    "total_amount": total_amount,
+                                    "currency": plan_data.get("currency", "INR"),
+                                    "status": "payment_completed",
+                                    "note": "Payment captured by Razorpay. Signup activation pending.",
+                                },
+                                ip_address=client_ip,
+                                user_agent=user_agent,
+                                auto_commit=True,
+                                actor_role="admin",
+                            )
+                        except Exception as _audit_err:
+                            print(f"[SIGNUP-PAYMENT] payment_confirmed audit failed (non-fatal): {_audit_err}")
+                except Exception as _pc_err:
+                    print(f"[SIGNUP-PAYMENT] Could not store payment_completed record: {_pc_err}")
 
             # Fetch full payment details from Razorpay (method, card info, upi vpa, bank, etc.)
             try:
@@ -1454,6 +1583,61 @@ async def process_signup_payment(
         await db.commit()
         print(f"[SIGNUP-PAYMENT] Updated tenant plan to {plan_id}, status to active")
 
+        # Build activation payload (reused for admin API call, extra_data, and Celery retry)
+        activate_plan_payload = {
+            "tenant_id": tenant_id,
+            "plan_id": plan_id,
+            "plan_name": plan_data.get("plan_name"),
+            "billing_interval": billing_interval,
+            "payment_amount": total_amount,
+            "payment_currency": plan_data.get("currency", "INR"),
+            "payment_method": "razorpay",
+            "payment_status": "captured",
+            "razorpay_payment_id": payment_ref,
+            "razorpay_order_id": razorpay_order_id,
+            "razorpay_payment_details": razorpay_payment_details,
+            "invoice_number": invoice_number,
+            "status": "active",
+            "plan_start_date": now.isoformat() + "Z",
+            "plan_end_date": plan_end.isoformat() + "Z",
+            "quotas": plan_data.get("quotas", {}),
+        }
+
+        # Store activation payload + plan data in extra_data so Retry button and Celery can use it
+        if _signup_billing_id:
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                from sqlalchemy import text as _sql_text
+                import json as _json_ed
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=database_name, schema_name=schema_name,
+                    database_host=database_host, database_port=database_port,
+                    isolation_type=isolation_type,
+                ) as _ed_db:
+                    await _ed_db.execute(
+                        _sql_text("UPDATE billing_transactions SET extra_data = :data, updated_at = :now WHERE id = :id"),
+                        {
+                            "data": _json_ed.dumps({
+                                "activation_payload": activate_plan_payload,
+                                "admin_api_endpoint": f"/tenants/{tenant_id}/activate-plan",
+                                "activation_type": "subscription",
+                                "plan_data": plan_data,
+                                "database_name": database_name,
+                                "schema_name": schema_name,
+                                "database_host": database_host,
+                                "database_port": database_port,
+                                "isolation_type": isolation_type,
+                                "plan_end": plan_end.isoformat(),
+                            }),
+                            "now": now,
+                            "id": _signup_billing_id,
+                        }
+                    )
+                    await _ed_db.commit()
+                print(f"[SIGNUP-PAYMENT] Stored extra_data with activation payload for billing {_signup_billing_id}")
+            except Exception as _ed_err:
+                print(f"[SIGNUP-PAYMENT] Could not store extra_data (non-fatal): {_ed_err}")
+
         # POST to Admin API to sync - THIS IS MANDATORY
         # If Admin API fails, payment should NOT be marked as successful
         admin_api_success = False
@@ -1461,24 +1645,7 @@ async def process_signup_payment(
             async with httpx.AsyncClient(timeout=30.0, verify=False) as admin_client:
                 sync_response = await admin_client.post(
                     f"{settings.ADMIN_API_URL}/tenants/{tenant_id}/activate-plan",
-                    json={
-                        "tenant_id": tenant_id,
-                        "plan_id": plan_id,
-                        "plan_name": plan_data.get("plan_name"),
-                        "billing_interval": billing_interval,
-                        "payment_amount": total_amount,
-                        "payment_currency": plan_data.get("currency", "INR"),
-                        "payment_method": "razorpay",
-                        "payment_status": "captured",
-                        "razorpay_payment_id": payment_ref,
-                        "razorpay_order_id": razorpay_order_id,
-                        "razorpay_payment_details": razorpay_payment_details,
-                        "invoice_number": invoice_number,
-                        "status": "active",
-                        "plan_start_date": now.isoformat() + "Z",
-                        "plan_end_date": plan_end.isoformat() + "Z",
-                        "quotas": plan_data.get("quotas", {}),
-                    },
+                    json=activate_plan_payload,
                 )
                 print(f"[SIGNUP-PAYMENT] Admin API sync response: {sync_response.status_code}")
                 print(f"[SIGNUP-PAYMENT] Admin API response body: {sync_response.text}")
@@ -1508,9 +1675,64 @@ async def process_signup_payment(
                             "billing_interval": billing_interval,
                             "payment_amount": total_amount,
                         },
+                        ip_address=client_ip,
+                        user_agent=user_agent,
                     )
 
-                    # Rollback tenant status to pending since Admin API failed
+                    # ALWAYS return pending if payment was captured — never show admin errors to user
+                    if _signup_billing_id:
+                        # Mark billing as activation_failed so retry button appears in Billing History
+                        try:
+                            from app.tenant_db import TenantDatabaseManager
+                            from sqlalchemy import text as _sql_text
+                            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                                database_name=database_name, schema_name=schema_name,
+                                database_host=database_host, database_port=database_port,
+                                isolation_type=isolation_type,
+                            ) as _fail_db:
+                                await _fail_db.execute(
+                                    _sql_text("UPDATE billing_transactions SET status = 'activation_failed', updated_at = :now WHERE id = :id"),
+                                    {"now": now, "id": _signup_billing_id}
+                                )
+                                await _fail_db.commit()
+                        except Exception as _upd_err:
+                            print(f"[SIGNUP-PAYMENT] Could not mark billing as activation_failed: {_upd_err}")
+                        # Queue Celery retry
+                        try:
+                            import json as _json_retry
+                            from app.tasks.payment_tasks import retry_payment_activation_task
+                            retry_payment_activation_task.apply_async(
+                                kwargs={
+                                    "billing_txn_id": str(_signup_billing_id),
+                                    "tenant_id": tenant_id,
+                                    "activation_type": "subscription",
+                                    "admin_api_endpoint": f"/tenants/{tenant_id}/activate-plan",
+                                    "activation_payload": _json_retry.dumps(activate_plan_payload),
+                                    "database_name": database_name,
+                                    "schema_name": schema_name,
+                                    "database_host": database_host,
+                                    "database_port": database_port,
+                                    "isolation_type": isolation_type,
+                                    "user_email": "",  # No email in SignupPaymentRequest; admin gets notified via SYSTEM_ADMIN_EMAIL
+                                    "user_name": "",
+                                    "company_name": "",
+                                    "addon_name": plan_data.get("plan_name", "Plan"),
+                                },
+                                countdown=60,
+                            )
+                            print(f"[SIGNUP-PAYMENT] Queued Celery retry for billing {_signup_billing_id}")
+                        except Exception as _celery_err:
+                            print(f"[SIGNUP-PAYMENT] Could not queue retry task: {_celery_err}")
+                        print(f"[SIGNUP-PAYMENT] Admin API failed but payment captured — returning pending")
+                        return {
+                            "status": "pending",
+                            "message": "Payment captured. Your plan will be activated shortly. Check Billing History for status.",
+                            "tenant_id": tenant_id,
+                            "plan_id": plan_id,
+                            "razorpay_order_id": razorpay_order_id,
+                        }
+
+                    # Payment was never captured — Rollback tenant status and surface error
                     await db.execute(
                         text("""
                             UPDATE tenants SET
@@ -1521,8 +1743,7 @@ async def process_signup_payment(
                         {"tenant_id": tenant_id, "now": now}
                     )
                     await db.commit()
-                    print(f"[SIGNUP-PAYMENT] Rolled back tenant status to PROVISIONING due to Admin API failure")
-
+                    print(f"[SIGNUP-PAYMENT] No billing captured — rolled back to PROVISIONING")
                     raise HTTPException(
                         status_code=sync_response.status_code,
                         detail=f"Payment activation failed: {error_detail}"
@@ -1547,9 +1768,62 @@ async def process_signup_payment(
                     "billing_interval": billing_interval,
                     "payment_amount": total_amount,
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
 
-            # Rollback tenant status to pending since Admin API failed
+            # ALWAYS return pending if payment was captured — never surface connection errors
+            if _signup_billing_id:
+                try:
+                    from app.tenant_db import TenantDatabaseManager
+                    from sqlalchemy import text as _sql_text
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=database_name, schema_name=schema_name,
+                        database_host=database_host, database_port=database_port,
+                        isolation_type=isolation_type,
+                    ) as _fail_db:
+                        await _fail_db.execute(
+                            _sql_text("UPDATE billing_transactions SET status = 'activation_failed', updated_at = :now WHERE id = :id"),
+                            {"now": now, "id": _signup_billing_id}
+                        )
+                        await _fail_db.commit()
+                except Exception as _upd_err:
+                    print(f"[SIGNUP-PAYMENT] Could not mark billing as activation_failed: {_upd_err}")
+                try:
+                    import json as _json_retry
+                    from app.tasks.payment_tasks import retry_payment_activation_task
+                    retry_payment_activation_task.apply_async(
+                        kwargs={
+                            "billing_txn_id": str(_signup_billing_id),
+                            "tenant_id": tenant_id,
+                            "activation_type": "subscription",
+                            "admin_api_endpoint": f"/tenants/{tenant_id}/activate-plan",
+                            "activation_payload": _json_retry.dumps(activate_plan_payload),
+                            "database_name": database_name,
+                            "schema_name": schema_name,
+                            "database_host": database_host,
+                            "database_port": database_port,
+                            "isolation_type": isolation_type,
+                            "user_email": "",
+                            "user_name": "",
+                            "company_name": "",
+                            "addon_name": plan_data.get("plan_name", "Plan"),
+                        },
+                        countdown=60,
+                    )
+                    print(f"[SIGNUP-PAYMENT] Queued Celery retry for billing {_signup_billing_id}")
+                except Exception as _celery_err:
+                    print(f"[SIGNUP-PAYMENT] Could not queue retry task: {_celery_err}")
+                print(f"[SIGNUP-PAYMENT] Admin API unreachable but payment captured — returning pending")
+                return {
+                    "status": "pending",
+                    "message": "Payment captured. Your plan will be activated shortly. Check Billing History for status.",
+                    "tenant_id": tenant_id,
+                    "plan_id": plan_id,
+                    "razorpay_order_id": razorpay_order_id,
+                }
+
+            # Payment was never captured — rollback and surface error
             await db.execute(
                 text("""
                     UPDATE tenants SET
@@ -1560,8 +1834,7 @@ async def process_signup_payment(
                 {"tenant_id": tenant_id, "now": now}
             )
             await db.commit()
-            print(f"[SIGNUP-PAYMENT] Rolled back tenant status to PROVISIONING due to Admin API connection error")
-
+            print(f"[SIGNUP-PAYMENT] No billing captured — rolled back to PROVISIONING")
             raise HTTPException(
                 status_code=503,
                 detail=f"Unable to connect to payment service. Please try again later."
@@ -1744,48 +2017,38 @@ async def process_signup_payment(
                 except Exception as prov_audit_err:
                     print(f"[SIGNUP-PAYMENT] Provisioning audit failed (non-fatal): {prov_audit_err}")
 
-                # Store billing transaction record
+                # ── UPDATE billing record to paid ──────────────────────────────
                 try:
-                    import uuid as billing_uuid
-                    await tenant_db.execute(
-                        text("""
-                            INSERT INTO billing_transactions (
-                                id, tenant_id, invoice_number, transaction_id, external_transaction_id,
-                                transaction_type, status, amount, currency, tax_amount, discount_amount,
-                                total_amount, plan_id, plan_name, billing_interval,
-                                billing_period_start, billing_period_end, payment_method,
-                                description, extra_data, transaction_date, created_at, updated_at
-                            ) VALUES (
-                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
-                                'subscription', 'paid', :amount, :currency, 0, 0,
-                                :total_amount, :plan_id, :plan_name, :billing_interval,
-                                :billing_period_start, :billing_period_end, 'card',
-                                :description, :extra_data, :transaction_date, :now, :now
-                            )
-                        """),
-                        {
-                            "tenant_id": tenant_uuid,
-                            "invoice_number": invoice_number,
-                            "transaction_id": f"txn_{billing_uuid.uuid4().hex[:16]}",
-                            "external_transaction_id": payment_ref,
-                            "amount": total_amount,
-                            "currency": plan_data.get("currency", "INR"),
-                            "total_amount": total_amount,
-                            "plan_id": plan_id,
-                            "plan_name": plan_data.get("plan_name"),
-                            "billing_interval": billing_interval,
-                            "billing_period_start": now,
-                            "billing_period_end": plan_end,
-                            "description": f"Subscription to {plan_data.get('plan_name')} ({billing_interval})",
-                            "extra_data": json.dumps({}),
-                            "transaction_date": now,
-                            "now": now,
-                        }
-                    )
+                    if _signup_billing_id:
+                        await tenant_db.execute(
+                            text("UPDATE billing_transactions SET status = 'paid', billing_period_start = :start, billing_period_end = :end, updated_at = :now WHERE id = :id"),
+                            {"start": now, "end": plan_end, "now": now, "id": _signup_billing_id}
+                        )
+                    else:
+                        import uuid as billing_uuid
+                        await tenant_db.execute(
+                            text("""INSERT INTO billing_transactions
+                                (id, tenant_id, invoice_number, transaction_id, external_transaction_id,
+                                 transaction_type, status, amount, currency, tax_amount, discount_amount,
+                                 total_amount, plan_id, plan_name, billing_interval,
+                                 billing_period_start, billing_period_end, payment_method,
+                                 description, extra_data, transaction_date, created_at, updated_at)
+                                VALUES (uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                 'subscription', 'paid', :amount, :currency, 0, 0, :total_amount, :plan_id, :plan_name,
+                                 :billing_interval, :billing_period_start, :billing_period_end, 'card',
+                                 :description, :extra_data, :transaction_date, :now, :now)"""),
+                            {"tenant_id": tenant_uuid, "invoice_number": invoice_number,
+                             "transaction_id": f"txn_{billing_uuid.uuid4().hex[:16]}", "external_transaction_id": payment_ref,
+                             "amount": total_amount, "currency": plan_data.get("currency", "INR"), "total_amount": total_amount,
+                             "plan_id": plan_id, "plan_name": plan_data.get("plan_name"), "billing_interval": billing_interval,
+                             "billing_period_start": now, "billing_period_end": plan_end,
+                             "description": f"Subscription to {plan_data.get('plan_name')} ({billing_interval})",
+                             "extra_data": json.dumps({}), "transaction_date": now, "now": now}
+                        )
                     await tenant_db.commit()
-                    print(f"[SIGNUP-PAYMENT] Stored billing transaction: {invoice_number}")
+                    print(f"[SIGNUP-PAYMENT] Billing record updated to paid for order {razorpay_order_id}")
                 except Exception as billing_err:
-                    print(f"[SIGNUP-PAYMENT] Warning: Could not store billing record: {billing_err}")
+                    print(f"[SIGNUP-PAYMENT] Warning: Could not update billing to paid: {billing_err}")
 
                 # Send dashboard activation notification for paid signup
                 try:
@@ -1869,6 +2132,8 @@ async def process_signup_payment(
                     "plan_id": plan_id if 'plan_id' in locals() else None,
                     "billing_interval": billing_interval if 'billing_interval' in locals() else None,
                 },
+                ip_address=client_ip,
+                user_agent=user_agent,
             )
         except Exception as audit_err:
             logger.error(f"Failed to log audit: {audit_err}")

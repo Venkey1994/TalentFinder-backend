@@ -691,45 +691,9 @@ async def get_quota_status(
                                 else:
                                     print(f"[USAGE] Using Admin API as single source of truth for all data")
 
-                            # CAPACITY-BASED OVERRIDES: RU and max_seats use actual DB counts
-                            # Admin API tracks RU/seats as consumption counters that reset on plan change,
-                            # but RU (Resume Storage) and max_seats are capacity-based — "used" = items currently in DB
+                            # CAPACITY-BASED OVERRIDES: max_seats uses actual DB count
+                            # RU uses admin API as source of truth (tracks upload/delete events)
                             quotas = api_data.get("quotas", {})
-
-                            # Override RU "used" with actual resume count
-                            try:
-                                ru_count_result = await tenant_db.execute(
-                                    text("SELECT COUNT(*) FROM resumes WHERE is_active = true")
-                                )
-                                actual_resume_count = ru_count_result.scalar() or 0
-                                ru_quota = quotas.get("RU")
-                                if ru_quota and isinstance(ru_quota, dict):
-                                    sub = ru_quota.get("subscription", {})
-                                    if sub:
-                                        limit_val = sub.get("limit", 0)
-                                        numeric_limit = int(limit_val) if isinstance(limit_val, (int, float)) else 0
-                                        is_unlimited_ru = str(limit_val).lower() == "unlimited"
-
-                                        # Only update sub.used — new API has no sub.remaining or sub.percentage
-                                        sub["used"] = actual_resume_count
-
-                                        # Recalculate top-level fields to match new API format
-                                        addon_purchased = (ru_quota.get("addon") or {}).get("total_purchased", 0) or 0
-                                        addon_consumed = (ru_quota.get("addon") or {}).get("total_consumed", 0) or 0
-                                        addon_remaining = max(0, addon_purchased - addon_consumed)
-                                        if is_unlimited_ru:
-                                            ru_quota["total_remaining"] = "unlimited"
-                                            ru_quota["percentage"] = 0
-                                            ru_quota["remain_percentage"] = 100
-                                        else:
-                                            total_capacity = numeric_limit + int(addon_purchased)
-                                            total_remaining = max(0, total_capacity - actual_resume_count)
-                                            ru_quota["total_remaining"] = total_remaining
-                                            ru_quota["percentage"] = round((actual_resume_count / total_capacity) * 100, 2) if total_capacity > 0 else 0
-                                            ru_quota["remain_percentage"] = round(100 - ru_quota["percentage"], 2)
-                                        print(f"[USAGE] RU override: used={actual_resume_count}, limit={limit_val}, total_remaining={ru_quota['total_remaining']}")
-                            except Exception as ru_err:
-                                print(f"[USAGE] RU count override failed: {ru_err}")
 
                             # Override max_seats "used" with actual active user count
                             try:

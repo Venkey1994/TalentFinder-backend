@@ -2956,18 +2956,37 @@ class TenantDatabaseManager:
             )
             async with session_maker() as session:
                 try:
-                    # PERMANENT FIX: Set search_path at raw connection level IMMEDIATELY
-                    # This ensures search_path is set BEFORE any queries run,
-                    # including queries in _get_password_column() or anywhere else
+                    # Set search_path for this tenant's schema.
+                    # NOTE: SQLAlchemy + asyncpg releases the underlying connection back
+                    # to the pool on every commit()/rollback(), so the next operation
+                    # acquires a fresh connection that may have another tenant's stale
+                    # search_path.  To fix this we re-apply SET search_path immediately
+                    # after every commit/rollback by wrapping those methods.
 
-                    # Get the raw asyncpg connection from the pool
-                    connection = await session.connection()
-                    raw_connection = await connection.get_raw_connection()
-                    asyncpg_connection = raw_connection._connection
+                    _set_sp_sql = text(f'SET search_path TO "{schema_name}", public')
 
-                    # Execute SET search_path directly on the asyncpg connection
-                    # This happens at the driver level, before SQLAlchemy can run any queries
-                    await asyncpg_connection.execute(f'SET search_path TO "{schema_name}", public')
+                    async def _apply_search_path():
+                        await session.execute(_set_sp_sql)
+
+                    await _apply_search_path()
+
+                    # Wrap commit so search_path is restored on the new connection
+                    _orig_commit = session.commit
+
+                    async def _commit_with_schema():
+                        await _orig_commit()
+                        await _apply_search_path()
+
+                    session.commit = _commit_with_schema  # type: ignore[method-assign]
+
+                    # Wrap rollback for the same reason
+                    _orig_rollback = session.rollback
+
+                    async def _rollback_with_schema():
+                        await _orig_rollback()
+                        await _apply_search_path()
+
+                    session.rollback = _rollback_with_schema  # type: ignore[method-assign]
 
                     # Only log in DEBUG mode to reduce log noise
                     if settings.DEBUG:

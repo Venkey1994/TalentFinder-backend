@@ -644,6 +644,52 @@ async def consume_assessment_units(
         return True, 0.0
 
 
+# ==========================================
+# AI Interview Unit Consumption
+# 1 AI Interview = 1 AIU Unit (deducted when candidate starts the interview)
+# ==========================================
+
+async def consume_ai_interview_units(
+    tenant_id: UUID,
+    interview_id: UUID,
+    candidate_email: str,
+) -> tuple[bool, float]:
+    """
+    Consume 1 AIU unit when an AI Interview starts.
+
+    Simple flat-rate model: 1 interview session = 1 unit.
+    Deducted upfront when candidate clicks Start Interview.
+
+    Returns:
+        (success, remaining_units)
+    """
+    try:
+        from app.services.usage_tracking import track_usage_external
+        ext_result = await track_usage_external(
+            api_key=str(tenant_id),
+            quota_type="AIU",
+            amount=1,
+            operation_type="ai_interview_start",
+            resource_id=str(interview_id),
+            metadata={"candidate_email": mask_email(candidate_email)},
+            tenant_id=str(tenant_id),
+        )
+
+        if ext_result.get("recorded") or ext_result.get("status") == "success":
+            remaining_units = ext_result.get("remaining_units", {})
+            remaining = remaining_units.get("AIU", 0) if isinstance(remaining_units, dict) else 0
+            print(f"[UNIT] External API deducted 1 AIU unit for tenant {tenant_id}. Remaining: {remaining}")
+            return True, remaining
+        else:
+            print(f"[UNIT WARNING] External API rejected AIU deduction for tenant {tenant_id}: {ext_result}")
+            return False, 0
+
+    except Exception as e:
+        print(f"[UNIT ERROR] External API call failed for tenant {tenant_id}: {str(e)}")
+        # Fail open: don't block interview if external API is unreachable
+        return True, 0.0
+
+
 async def log_assessment_attempt(
     db: AsyncSession,
     tenant_id: UUID,

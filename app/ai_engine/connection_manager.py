@@ -921,26 +921,51 @@ class InterviewSession:
     def get_skill_coverage_for_ws(self) -> dict:
         """Get skill coverage formatted for WebSocket message to frontend.
 
-        Works before rounds start (current_round_index == -1) by previewing
-        the first skill-type round so the frontend panel appears immediately.
+        - When in a skill round (MHS/NHS): shows that round's skills.
+        - When in HR round or pre-start: aggregates ALL skill rounds so the
+          panel never goes blank (important for flexible mode which spends time
+          in the HR round after skills have been discussed).
         """
-        if not self.round_budgets:
+        if not self.round_budgets or not self.skill_coverage_map:
             return {}
 
-        # Use current round if started, else preview the first skill round
-        if self.current_round_index >= 0 and self.current_round_index < len(self.round_budgets):
-            current = self.round_budgets[self.current_round_index]
-        else:
-            # Pre-start: find first skill round to preview
-            skill_rounds = [
-                b for b in self.round_budgets
-                if b.get("type") in ("must_have_skills", "nice_to_have_skills")
-            ]
-            if not skill_rounds:
-                return {}
-            current = skill_rounds[0]
+        # Determine which skill set to display
+        skill_rounds = [
+            b for b in self.round_budgets
+            if b.get("type") in ("must_have_skills", "nice_to_have_skills")
+        ]
+        if not skill_rounds:
+            return {}
 
-        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        current_is_skill_round = False
+        current = None
+        if self.current_round_index >= 0 and self.current_round_index < len(self.round_budgets):
+            candidate = self.round_budgets[self.current_round_index]
+            if candidate.get("type") in ("must_have_skills", "nice_to_have_skills"):
+                current = candidate
+                current_is_skill_round = True
+
+        if current_is_skill_round:
+            # Show current skill round's skills only
+            all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+            round_type = current.get("type", "")
+            round_name = current.get("display_name", "")
+            total_questions = current.get("planned_questions", 0)
+            leftover_seconds = current.get("leftover_seconds", 0)
+        else:
+            # Pre-start OR HR round — aggregate all skill rounds into one overview
+            seen: set = set()
+            all_skills = []
+            for b in skill_rounds:
+                for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or []):
+                    if s not in seen:
+                        all_skills.append(s)
+                        seen.add(s)
+            round_type = "skills_overview"
+            round_name = "Skills Overview"
+            total_questions = sum(b.get("planned_questions", 0) for b in skill_rounds)
+            leftover_seconds = 0
+
         covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "covered"]
         medium_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "medium"]
         low_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "low"]
@@ -948,16 +973,16 @@ class InterviewSession:
         nice_to_have_skills = [s for s in all_skills if self.skill_priority_map.get(s) == "nice_to_have"]
 
         return {
-            "round": current.get("type", ""),
-            "round_name": current.get("display_name", ""),
+            "round": round_type,
+            "round_name": round_name,
             "covered": covered,
             "medium_covered": medium_covered,
             "low_covered": low_covered,
             "uncovered": uncovered,
             "nice_to_have_skills": nice_to_have_skills,
-            "total_questions": current.get("planned_questions", 0),
+            "total_questions": total_questions,
             "questions_asked": self.round_question_count,
-            "leftover_seconds": current.get("leftover_seconds", 0),
+            "leftover_seconds": leftover_seconds,
         }
 
     def get_current_uncovered_skill_priority(self) -> str:

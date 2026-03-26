@@ -353,7 +353,8 @@ class AssessmentPDFTemplate:
         if not jd:
             return []
         items = [(k, v) for k, v in [
-            ("Title", jd.get('title')), ("Department", jd.get('department')),
+            ("JD ID", jd.get('short_id')), ("Title", jd.get('title')),
+            ("Department", jd.get('department')),
             ("Location", jd.get('location')), ("Experience", jd.get('experience')),
             ("JD Version", jd.get('version')),
         ] if v and v != 'N/A']

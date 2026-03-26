@@ -217,6 +217,7 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE"))
             # Make candidate fields nullable for config-first flow (safe — uses PL/pgSQL to ignore errors)
             await self.db.execute(text("""
                 DO $$ BEGIN

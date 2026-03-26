@@ -319,11 +319,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_skills=candidate_skills,
     )
 
+    # Set timed_mode BEFORE initialize_round_budgets — the function uses it
+    # to pick the correct question distribution (compute_timed_q_distribution).
+    session.timed_mode = not is_flexible
+
     # Initialize per-round time budgets for backend round tracking
     session.initialize_round_budgets()
 
     # Timed mode: fixed-duration interviews use configurable per-question timer
-    session.timed_mode = not is_flexible
     if session.timed_mode:
         session.question_duration_seconds = _per_question_seconds
         # Enforce strict question cap: floor(total_duration / per-question slot).
@@ -413,13 +416,19 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Increment exchange count each time Linda finishes speaking.
             session.increment_exchange_count()
 
-            # ── Greeting phase: question_count == 0 means no question asked yet ──
-            # The greeting is the first assistant message and does NOT count as Q1.
-            # Reset exchange_count to 0 so the NEXT Linda speak (Q1) starts fresh.
+            # ── Greeting phase: question_count == 0 after greeting ──
+            # In timed mode the greeting IS Q1 (combined in one turn).
+            # Manually set question_count=1 so the timer fires for Q1.
+            # In flexible/unlimited mode the greeting is pure intro — no timer needed.
             if session.question_count == 0:
-                session.question_exchange_count = 0
-                print(f"[Timed] Greeting finished — not starting question timer (question_count=0)")
-                return
+                if not session.timed_mode:
+                    session.question_exchange_count = 0
+                    print(f"[Timed] Greeting finished — not starting question timer (question_count=0)")
+                    return
+                # Timed mode: greeting+Q1 combined — count it as Q1
+                session.question_count = 1
+                session.round_question_count = 1
+                print(f"[Timed] Greeting=Q1 in timed mode — starting timer for Q1")
 
             # ── Follow-up / ack speak: keep the original 2-min timer running ──
             # When Linda acknowledges an answer or asks a follow-up (exchange > 1),

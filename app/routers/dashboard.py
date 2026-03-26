@@ -165,26 +165,30 @@ async def get_dashboard(
     now = tz_now()
     week_ago = now - timedelta(days=7)
 
-    # Get resume stats (filtered by tenant_id for data isolation)
+    # Get resume stats (active, non-archived only)
     total_resumes_result = await db.execute(
-        select(func.count(Resume.id)).where(Resume.tenant_id == tenant_id)
+        select(func.count(Resume.id)).where(
+            and_(Resume.tenant_id == tenant_id, Resume.is_active == True, Resume.is_archived == False)
+        )
     )
     total_resumes = total_resumes_result.scalar() or 0
 
-    # My Resumes: uploaded by current user
+    # My Resumes: uploaded by current user (active, non-archived)
     my_resumes_result = await db.execute(
         select(func.count(Resume.id)).where(
-            and_(Resume.tenant_id == tenant_id, Resume.uploaded_by == current_user.id)
+            and_(Resume.tenant_id == tenant_id, Resume.uploaded_by == current_user.id,
+                 Resume.is_active == True, Resume.is_archived == False)
         )
     )
     my_resumes = my_resumes_result.scalar() or 0
 
-    # Internal DB resumes: all tenant resumes (same as total_resumes)
+    # Internal DB resumes: all active resumes in the tenant (including current user's uploads)
     internal_db_resumes = total_resumes
 
     resumes_this_week_result = await db.execute(
         select(func.count(Resume.id)).where(
-            and_(Resume.tenant_id == tenant_id, Resume.created_at >= week_ago)
+            and_(Resume.tenant_id == tenant_id, Resume.created_at >= week_ago,
+                 Resume.is_active == True, Resume.is_archived == False)
         )
     )
     resumes_this_week = resumes_this_week_result.scalar() or 0
@@ -413,8 +417,7 @@ async def get_dashboard(
                         max_seats_data.percentage_used = round((active_users / max_seats_data.limit) * 100, 1)
                         max_seats_data.available = max(0, max_seats_data.limit - active_users)
 
-                    # Build RU with ACTUAL resume count instead of quota tracking
-                    # RU is capacity-based (like seats) — 'used' = resumes currently in DB
+                    # RU used = total_resumes (each resume = 1 storage unit)
                     ru_data = build_unit_from_quota(quotas.get("RU", {}))
                     ru_data.used = total_resumes
                     if not ru_data.is_unlimited and ru_data.limit > 0:
@@ -428,7 +431,7 @@ async def get_dashboard(
                         AIU=build_unit_from_quota(quotas.get("AIU", {})),
                         max_seats=max_seats_data,
                     )
-                    print(f"[DASHBOARD] Subscription units built successfully (RU uses actual resume count: {total_resumes}, max_seats uses actual user count: {active_users})")
+                    print(f"[DASHBOARD] Subscription units built successfully (RU from quota API, max_seats uses actual user count: {active_users})")
                 else:
                     print(f"[DASHBOARD] /quota-status returned {response.status_code}")
         else:

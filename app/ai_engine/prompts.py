@@ -817,8 +817,18 @@ def _build_round_plan_for_prompt(
 
         # Round-specific areas and approach
         if raw_type == "hr":
-            parts.append("     Areas: Self-introduction & background, Why this role, Strengths & weaknesses")
-            parts.append("     Approach: Build rapport, learn about the candidate naturally, ask 1-2 follow-ups on interesting answers")
+            hr_questions = r.get("hr_questions") or []
+            if hr_questions:
+                parts.append(f"     Questions to ask ({len(hr_questions)} selected — ask ALL of them, in order):")
+                for qi, q in enumerate(hr_questions, 1):
+                    q_text = q.get("question_text", "")
+                    q_type = q.get("answer_type", "text")
+                    type_hint = " [Yes/No]" if q_type == "yes_no" else ""
+                    parts.append(f"       {qi}. {q_text}{type_hint}")
+                parts.append("     Approach: Ask each question in order. For text answers, one brief follow-up is allowed if time permits.")
+            else:
+                parts.append("     Areas: Self-introduction & background, Why this role, Strengths & weaknesses")
+                parts.append("     Approach: Build rapport, learn about the candidate naturally, ask 1-2 follow-ups on interesting answers")
         else:
             # Skills from JD and custom
             jd_skills = r.get("jd_skills") or []
@@ -1269,6 +1279,7 @@ def build_evaluator_turn_prompt(
     response: str,
     position: str = "",
     experience_level: str = "",
+    known_skills: list | None = None,
 ) -> str:
     """
     Build a lightweight per-turn evaluation prompt.
@@ -1282,8 +1293,13 @@ def build_evaluator_turn_prompt(
     if experience_level:
         context += f"Experience level: {experience_level}. "
 
+    skills_hint = ""
+    if known_skills:
+        skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
+        skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
+
     return f"""Evaluate this interview Q&A concisely.
-{context}
+{context}{skills_hint}
 Interviewer asked: "{question}"
 Candidate answered: "{response}"
 

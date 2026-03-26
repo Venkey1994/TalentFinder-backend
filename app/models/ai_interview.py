@@ -129,6 +129,9 @@ class AIInterviewSession(Base):
     copy_paste_count = Column(Integer, default=0)
     proctoring_violations = Column(JSONB, default=list)
 
+    # Unit consumption tracking
+    unit_consumed = Column(Boolean, default=False)   # True once 1 AIU has been deducted
+
     # Invitation tracking
     invitation_sent = Column(Boolean, default=False)
     reminder_sent_at = Column(DateTime)

@@ -1226,17 +1226,9 @@ class ResumeService:
             return latest
 
         # Fallback: If no resume is marked as latest, get by highest version and most recent created_at
-        result = await self.db.execute(
-            select(Resume).where(
-                Resume.tenant_id == tenant_id,
-                Resume.candidate_email == email.lower(),
-                Resume.is_active == True,
-            ).order_by(
-                Resume.version.desc().nullslast(),
-                Resume.created_at.desc()
-            ).limit(1)
-        )
-        return result.scalars().first()
+        # Still require is_latest_version=True to avoid matching stale old versions whose
+        # latest version has since been deleted — those should not block new uploads.
+        return None
 
     async def _get_max_version_by_email(
         self, tenant_id: UUID, email: str

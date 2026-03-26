@@ -579,7 +579,7 @@ class ReportService:
                         SELECT id, title, description, department, location,
                                must_have_skills, nice_to_have_skills,
                                experience_min, experience_max, job_level,
-                               current_version
+                               current_version, job_id
                         FROM job_descriptions
                         WHERE id = :jd_id
                     """),
@@ -590,6 +590,7 @@ class ReportService:
                     jd_title = jd_row.title
                     jd_data = {
                         'id': jd_row.id,
+                        'short_id': jd_row.job_id,  # e.g. "JD-001"
                         'title': jd_row.title,
                         'description': jd_row.description,
                         'department': jd_row.department,
@@ -643,15 +644,14 @@ class ReportService:
 
         invitation = primary_result.attempt.invitation
 
-        # Helper to format datetime in IST
-        from zoneinfo import ZoneInfo
-        ist = ZoneInfo('Asia/Kolkata')
+        # Helper to format datetime in IST — use app utility so naive-IST and UTC-aware datetimes
+        # are both handled correctly (naive treated as IST, aware converted from UTC).
+        from app.utils.tz import format_ist as _format_ist_util
 
         def format_ist(dt):
             if not dt:
                 return 'N/A'
-            dt_ist = dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(ist)
-            return dt_ist.strftime('%b %d, %Y at %I:%M %p IST')
+            return _format_ist_util(dt, fmt='%b %d, %Y at %I:%M %p IST')
 
         # Calculate time taken
         time_taken = "N/A"
@@ -807,12 +807,14 @@ class ReportService:
 
             # Job Description Summary
             'jd': {
+                'short_id': jd_data.get('short_id') if jd_data else None,  # e.g. "JD-001"
                 'title': jd_data['title'] if jd_data else 'N/A',
                 'department': jd_data['department'] if jd_data else 'N/A',
                 'location': jd_data['location'] if jd_data else 'N/A',
                 'experience': f"{jd_data.get('experience_min', 0)}-{jd_data.get('experience_max', 0)} years" if jd_data else 'N/A',
                 'employment_type': 'N/A',
-                'version': jd_data.get('current_version', assessment.jd_version) if jd_data else (assessment.jd_version or 'N/A'),
+                # Prefer the version snapshotted when assessment was created; fall back to current JD version
+                'version': assessment.jd_version or (jd_data.get('current_version') if jd_data else None) or 'N/A',
                 'description': jd_data.get('description', '') if jd_data else '',
                 'must_have_skills': jd_data.get('must_have_skills', []) if jd_data else [],
                 'nice_to_have_skills': jd_data.get('nice_to_have_skills', []) if jd_data else [],

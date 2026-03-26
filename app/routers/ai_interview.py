@@ -36,6 +36,7 @@ from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import require_rbac_permission, get_tenant_db, CurrentUser
+from app.utils.privacy import mask_email, mask_candidate_name
 
 router = APIRouter()
 
@@ -740,6 +741,26 @@ async def invite_candidate_from_config(
             custom_message=data.custom_message,
             base_url=data.base_url,
         )
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_INVITE,
+                entity_type="ai_interview_session", entity_id=session.id,
+                details={
+                    "config_id": str(interview_id),
+                    "jd_id": str(session.jd_id) if session.jd_id else None,
+                    "position": session.position,
+                    "candidate_name": mask_candidate_name(session.candidate_name or ""),
+                    "candidate_email": mask_email(session.candidate_email or ""),
+                    "invited_by": str(current_user.id),
+                    "invited_by_email": current_user.email,
+                    "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                },
+                actor_role=current_user.role,
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         return session
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -899,6 +920,31 @@ async def send_invite(
         )
         if not invitations:
             raise HTTPException(status_code=404, detail="Interview not found")
+        try:
+            masked_candidates = [
+                {
+                    "name": mask_candidate_name(c.get("name") or c.get("candidate_name") or ""),
+                    "email": mask_email(c.get("email") or c.get("candidate_email") or ""),
+                }
+                for c in (data.candidates or [])
+            ]
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_INVITE,
+                entity_type="ai_interview_session_bulk", entity_id=interview_id,
+                details={
+                    "config_id": str(interview_id),
+                    "candidate_count": len(invitations),
+                    "candidates": masked_candidates,
+                    "invited_by": str(current_user.id),
+                    "invited_by_email": current_user.email,
+                    "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
+                },
+                actor_role=current_user.role,
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         return {"message": f"Invitations sent to {len(invitations)} candidate(s)", "count": len(invitations)}
     except HTTPException:
         raise

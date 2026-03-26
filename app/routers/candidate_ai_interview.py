@@ -25,7 +25,7 @@ from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.utils.privacy import mask_candidate_name
+from app.utils.privacy import mask_candidate_name, mask_email
 from app.tenant_db import TenantDatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -455,18 +455,46 @@ async def start_interview(token: str):
                 pass
             raise
 
-        # Log successful AI interview start
+        # ── Unit deduction: 1 AIU per AI Interview start ──────────────────────
+        # Deduct only once (guard against double-start via unit_consumed flag)
+        units_consumed = 0
+        remaining_aiu = 0.0
+        if not getattr(result, 'unit_consumed', False):
+            try:
+                from app.middleware.unit_validation import consume_ai_interview_units
+                _unit_ok, remaining_aiu = await consume_ai_interview_units(
+                    tenant_id=result.tenant_id,
+                    interview_id=result.id,
+                    candidate_email=result.candidate_email or '',
+                )
+                if _unit_ok:
+                    units_consumed = 1
+                    # Mark unit as consumed so re-connects don't double-deduct
+                    result.unit_consumed = True
+                    await db.commit()
+            except Exception as _ue:
+                logger.warning(f"[AIU] Unit deduction failed for interview {result.id}: {_ue}")
+                # Fail open — don't block the candidate
+
+        # Log successful AI interview start (with unit consumption details)
         try:
             await log_audit(
-                db=db, tenant_id=interview.tenant_id, user_id=None,
+                db=db, tenant_id=result.tenant_id, user_id=None,
                 action=AuditAction.AI_INTERVIEW_START,
                 entity_type="ai_interview_session", entity_id=result.id,
                 details={
                     "status": "completed",
-                    "candidate_name": mask_candidate_name(result.candidate_name or ''),  # GDPR: Masked
+                    "interview_id": str(result.id),
+                    "candidate_name": mask_candidate_name(result.candidate_name or ''),
+                    "candidate_email": mask_email(result.candidate_email or '') if result.candidate_email else '',
                     "position": result.position,
                     "interview_type": str(result.interview_type.value) if hasattr(result.interview_type, 'value') else str(result.interview_type),
+                    "units_consumed": units_consumed,
+                    "remaining_aiu_balance": remaining_aiu,
+                    "start_time": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 },
+                units_consumed=units_consumed,
+                unit_type="AIU" if units_consumed else None,
                 auto_commit=True,
                 actor_role="candidate",
                 session_start_time=tz_now(),
@@ -608,7 +636,7 @@ async def upload_recording(token: str, file: UploadFile = File(...)):
         if not getattr(interview, 'recording_enabled', True):
             raise HTTPException(status_code=403, detail="Recording is disabled for this interview")
 
-        # Save file to uploads directory
+        # Save file to uploads directory (streaming to avoid loading full video into memory)
         from app.config import settings
         tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(interview.tenant_id))
         os.makedirs(tenant_upload_dir, exist_ok=True)
@@ -617,9 +645,12 @@ async def upload_recording(token: str, file: UploadFile = File(...)):
         ext = os.path.splitext(file.filename or "recording.webm")[1] or ".webm"
         file_path = os.path.join(tenant_upload_dir, f"{file_id}{ext}")
 
-        content = await file.read()
         with open(file_path, "wb") as f:
-            f.write(content)
+            while True:
+                chunk = await file.read(1024 * 1024)  # 1 MB chunks
+                if not chunk:
+                    break
+                f.write(chunk)
 
         # Update DB
         relative_path = f"{interview.tenant_id}/{file_id}{ext}"

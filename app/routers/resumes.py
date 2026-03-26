@@ -1093,6 +1093,20 @@ async def upload_single_resume(
                 # Only the resolution (discard/overwrite/version) is logged as DUPLICATE_RESOLVED
                 # to avoid cluttering audit logs with detection-only entries.
 
+                # Refund the pre-consumed RU unit — upload is rejected, unit should not be consumed
+                try:
+                    await track_usage_external(
+                        api_key=str(current_user.tenant_id),
+                        quota_type="RU",
+                        amount=-1,
+                        operation_type="duplicate_rejected_refund",
+                        tenant_id=str(current_user.tenant_id),
+                        metadata={"file_name": file.filename},
+                    )
+                    print(f"[DUPLICATE-CHECK] Refunded 1 RU unit for duplicate rejection: {file.filename}")
+                except Exception as _refund_err:
+                    print(f"[DUPLICATE-CHECK] Failed to refund RU unit: {_refund_err}")
+
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
                 raise HTTPException(

@@ -89,6 +89,7 @@ class DeepInterviewAgent:
         response: str,
         position: str = "",
         experience_level: str = "",
+        known_skills: list | None = None,
     ) -> Dict[str, Any]:
         """Lightweight per-turn evaluation — fire-and-forget background call.
 
@@ -100,6 +101,7 @@ class DeepInterviewAgent:
             response=response,
             position=position,
             experience_level=experience_level,
+            known_skills=known_skills or [],
         )
 
         _start = time.time()

@@ -2274,7 +2274,7 @@ async def bulk_invite_candidates(
     # Block inviting tenant's own users (check all emails upfront)
     tenant_emails = await _get_tenant_user_emails(db)
     for candidate in request.candidates:
-        _check_candidate_email_not_tenant_user(candidate.email, tenant_emails)
+        _check_candidate_email_not_tenant_user(candidate.candidate_email, tenant_emails)
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 

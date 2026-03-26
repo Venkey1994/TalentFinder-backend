@@ -203,6 +203,7 @@ class MessageHandler:
         question: str,
         answer: str,
         question_number: int,
+        known_skills: list | None = None,
     ) -> None:
         """Fire-and-forget per-turn evaluator for timed mode skill coverage.
 
@@ -217,6 +218,7 @@ class MessageHandler:
                 response=answer,
                 position=self.session.position,
                 experience_level=self.session.experience_level,
+                known_skills=known_skills or [],
             )
             if not result:
                 return
@@ -833,12 +835,23 @@ class MessageHandler:
             # Add user message to history
             self.session.add_user_message(final_transcript, raw_content=raw_transcript)
 
-        # Timed + flexible modes: fire background evaluator and sentiment analyzer
-        if (self.session.timed_mode or self.session.round_budgets) and not _is_skip and _prev_question_for_eval.strip():
+        # Timed + flexible modes: fire background evaluator and sentiment analyzer.
+        # Fires when: timed mode, OR rounds configured, OR skill tracking active.
+        _should_evaluate = (
+            self.session.timed_mode
+            or self.session.round_budgets
+            or self.session.skill_coverage_map
+        )
+        if _should_evaluate and not _is_skip and _prev_question_for_eval.strip():
+            # Collect all known skill names so the evaluator can pick the exact match
+            _known_skills: list[str] = list(dict.fromkeys(
+                list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
+            ))
             asyncio.create_task(self._run_background_evaluator(
                 question=_prev_question_for_eval,
                 answer=final_transcript,
                 question_number=self.session.question_count + 1,
+                known_skills=_known_skills,
             ))
             asyncio.create_task(self._run_background_sentiment(
                 question=_prev_question_for_eval,
@@ -1230,6 +1243,26 @@ class MessageHandler:
                 if s >= 40: return "Developing"
                 return "Weak"
 
+            # Build a lowercase index for fuzzy topic matching.
+            # The LLM evaluator freely generates topic strings (e.g. "Python programming")
+            # that may not exactly match the JD skill name (e.g. "Python"). We do
+            # case-insensitive substring matching to find the best match.
+            _eval_lower: dict[str, dict] = {k.lower().strip(): v for k, v in cluster_evaluations.items()}
+
+            def _find_topic_data(skill: str) -> dict:
+                sl = skill.lower().strip()
+                # 1. Exact match
+                if skill in cluster_evaluations:
+                    return cluster_evaluations[skill]
+                # 2. Case-insensitive exact match
+                if sl in _eval_lower:
+                    return _eval_lower[sl]
+                # 3. Substring: skill is contained in topic or topic is contained in skill
+                for kl, v in _eval_lower.items():
+                    if sl in kl or kl in sl:
+                        return v
+                return {}
+
             cluster_insights: list = []
             for round_cfg in (session.round_budgets or []):
                 round_type = round_cfg.get("type", "")
@@ -1244,7 +1277,7 @@ class MessageHandler:
                 ))
                 skill_scores = []
                 for skill in all_skills:
-                    topic_data = cluster_evaluations.get(skill, {})
+                    topic_data = _find_topic_data(skill)
                     avg_raw = topic_data.get("avg_score", 0)  # 1-5 scale
                     covered = topic_data.get("coverage", "not_covered") != "not_covered"
                     if covered and avg_raw > 0:
@@ -1261,7 +1294,7 @@ class MessageHandler:
                 cluster_insights.append({
                     "cluster_name": round_cfg.get("display_name") or round_type.replace("_", " ").title(),
                     "category": category,
-                    "band": _band_from_score(band_score) if band_score > 0 else "Weak",
+                    "band": _band_from_score(band_score) if band_score > 0 else "Not Covered",
                     "band_score": band_score,
                     "skill_scores": skill_scores,
                 })
