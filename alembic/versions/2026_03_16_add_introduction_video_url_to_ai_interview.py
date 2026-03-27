@@ -31,8 +31,8 @@ def _get_tenant_schemas(connection) -> list[str]:
     """Get all tenant schemas that have the ai_interview_sessions table."""
     result = connection.execute(
         text(
-            "SELECT schema_name FROM information_schema.tables "
-            "WHERE table_name = :tbl AND schema_name NOT IN ('information_schema', 'pg_catalog')"
+            "SELECT table_schema FROM information_schema.tables "
+            "WHERE table_name = :tbl AND table_schema NOT IN ('information_schema', 'pg_catalog')"
         ),
         {"tbl": TABLE},
     )

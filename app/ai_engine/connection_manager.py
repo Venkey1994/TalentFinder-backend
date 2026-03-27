@@ -308,8 +308,8 @@ class InterviewSession:
         if not enabled_rounds:
             return
 
-        # Static question budget for timed mode — depends on which rounds are enabled
-        # e.g. MHS+NHS+HR → 8+4+3, MHS+NHS → 9+6, MHS only → 15
+        # Static question budget for timed mode — falls back to computed distribution
+        # if planned_questions is not set in the round config.
         _timed_q_dist = compute_timed_q_distribution(
             [r.get("type", "general") for r in enabled_rounds]
         ) if self.timed_mode else {}
@@ -318,10 +318,14 @@ class InterviewSession:
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
             pct = r.get("percentage", 0)
-            # Timed mode: static per-round question counts based on enabled rounds
-            # Flexible/unlimited: derive from time budget or percentage weight
+            # Timed mode: use configured planned_questions from round config (set at config time),
+            # fall back to static distribution based on enabled round types
             if self.timed_mode:
-                planned_questions = _timed_q_dist.get(raw_type, max(1, int(duration / 2) if duration > 0 else 2))
+                planned_questions = (
+                    r.get("planned_questions")
+                    or _timed_q_dist.get(raw_type)
+                    or max(1, int(duration / 2) if duration > 0 else 2)
+                )
                 leftover_seconds = 0
             elif duration > 0:
                 planned_questions = max(2, int(duration / 1.5))

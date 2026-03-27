@@ -100,13 +100,20 @@ async def run_auto_migrations_for_all_tenants():
 
     try:
         async with AsyncSessionLocal() as db:
-            # Get all active tenants
+            # Get all tenants that have been assigned a database — regardless of
+            # subscription/payment status. This covers "Pending Payment", "PROVISIONING",
+            # "ACTIVE", etc. so that tenants whose schema setup failed mid-signup are
+            # automatically repaired on restart.
+            # Exclude DELETED tenants only (no point recreating a removed schema).
             result = await db.execute(
-                select(Tenant).where(Tenant.status == "ACTIVE")
+                select(Tenant).where(
+                    Tenant.database_name != None,
+                    Tenant.status != "DELETED"
+                )
             )
             tenants = result.scalars().all()
 
-            print(f"[STARTUP] Found {len(tenants)} active tenants to migrate")
+            print(f"[STARTUP] Found {len(tenants)} provisioned tenants to migrate")
 
             migrated_count = 0
             error_count = 0

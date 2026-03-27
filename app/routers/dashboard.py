@@ -417,12 +417,8 @@ async def get_dashboard(
                         max_seats_data.percentage_used = round((active_users / max_seats_data.limit) * 100, 1)
                         max_seats_data.available = max(0, max_seats_data.limit - active_users)
 
-                    # RU used = total_resumes (each resume = 1 storage unit)
+                    # RU from quota API (same source as Usage & Quotas page)
                     ru_data = build_unit_from_quota(quotas.get("RU", {}))
-                    ru_data.used = total_resumes
-                    if not ru_data.is_unlimited and ru_data.limit > 0:
-                        ru_data.percentage_used = round((total_resumes / ru_data.limit) * 100, 1)
-                        ru_data.available = max(0, ru_data.limit - total_resumes)
 
                     subscription_units = SubscriptionUnits(
                         RU=ru_data,

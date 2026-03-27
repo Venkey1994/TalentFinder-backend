@@ -206,7 +206,11 @@ MIGRATION_TABLES = {
             can_manage_security_settings BOOLEAN DEFAULT FALSE,
 
             -- Invite / password reset flow
-            must_reset_password BOOLEAN DEFAULT FALSE
+            must_reset_password BOOLEAN DEFAULT FALSE,
+            user_display_id VARCHAR(20),
+            can_view_dashboard BOOLEAN DEFAULT TRUE,
+            can_view_support BOOLEAN DEFAULT TRUE,
+            can_download_assessment_pdf BOOLEAN DEFAULT FALSE
         )
     """,
 
@@ -257,6 +261,16 @@ MIGRATION_TABLES = {
             is_remote BOOLEAN DEFAULT FALSE,
             positions_count INTEGER DEFAULT 1,
             application_deadline DATE,
+            experience_mandatory BOOLEAN DEFAULT FALSE,
+            education_mandatory BOOLEAN DEFAULT FALSE,
+            industry_mandatory BOOLEAN DEFAULT FALSE,
+            location_mandatory BOOLEAN DEFAULT FALSE,
+            ai_prompt TEXT,
+            embedding JSONB,
+            embedding_model_name VARCHAR(100) DEFAULT 'bge-small-en-v1.5',
+            embedding_model_version VARCHAR(20) DEFAULT '1.5',
+            embedding_created_at TIMESTAMP,
+            embedding_text_hash VARCHAR(64),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -309,7 +323,7 @@ MIGRATION_TABLES = {
             user_agent TEXT,
             units_consumed INTEGER DEFAULT 0,
             unit_type VARCHAR(50),
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -364,6 +378,12 @@ MIGRATION_TABLES = {
             is_valid_resume BOOLEAN DEFAULT FALSE,
             is_active BOOLEAN DEFAULT TRUE,
             folder_id UUID REFERENCES folders(id) ON DELETE SET NULL,
+            embedding_model_name VARCHAR(100) DEFAULT 'bge-small-en-v1.5',
+            embedding_model_version VARCHAR(20) DEFAULT '1.5',
+            embedding_dimension INTEGER DEFAULT 384,
+            embedding_created_at TIMESTAMP,
+            is_archived BOOLEAN DEFAULT FALSE,
+            archived_at TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -463,35 +483,10 @@ MIGRATION_TABLES = {
             settings JSONB DEFAULT '{}',
             is_proctored BOOLEAN DEFAULT FALSE,
             randomize_questions BOOLEAN DEFAULT FALSE,
-            show_results BOOLEAN DEFAULT TRUE
+            show_results BOOLEAN DEFAULT TRUE,
+            sequence_number INTEGER,
+            version INTEGER DEFAULT 1
         )
-    """,
-
-    "assessment_version_history": """
-        CREATE TABLE IF NOT EXISTS assessment_version_history (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
-            version INTEGER NOT NULL,
-            title VARCHAR(255),
-            description TEXT,
-            hr_enabled BOOLEAN,
-            hr_percentage INTEGER,
-            hr_topics JSONB DEFAULT '[]',
-            technical_enabled BOOLEAN,
-            technical_percentage INTEGER,
-            technical_topics JSONB DEFAULT '[]',
-            coding_enabled BOOLEAN,
-            coding_percentage INTEGER,
-            coding_topics JSONB DEFAULT '[]',
-            coding_languages JSONB DEFAULT '[]',
-            changed_by UUID NOT NULL REFERENCES users(id),
-            changed_by_name VARCHAR(255),
-            change_summary TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_version_history_assessment_id ON assessment_version_history(assessment_id);
-        CREATE INDEX IF NOT EXISTS idx_version_history_version ON assessment_version_history(version);
     """,
 
     "assessment_submissions": """
@@ -976,6 +971,15 @@ MIGRATION_TABLES = {
             assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored',
             assessment_coding_enabled BOOLEAN DEFAULT TRUE,
             assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored',
+            is_read_only VARCHAR(10) DEFAULT 'false',
+            read_only_reason TEXT,
+            read_only_since TIMESTAMP,
+            read_only_violations JSONB,
+            current_resume_count INTEGER DEFAULT 0,
+            current_seat_count INTEGER DEFAULT 0,
+            current_job_count INTEGER DEFAULT 0,
+            current_storage_used_gb NUMERIC(10,2) DEFAULT 0,
+            payment_gateway VARCHAR(50) DEFAULT 'razorpay',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -1132,6 +1136,9 @@ MIGRATION_TABLES = {
             candidate_name VARCHAR(255),
             existing_location TEXT,
             version_info TEXT,
+            pre_consumed BOOLEAN,
+            queued_at TIMESTAMP,
+            candidate_email VARCHAR(255),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             processed_at TIMESTAMP
         )
@@ -1166,44 +1173,6 @@ MIGRATION_TABLES = {
             window_start TIMESTAMP NOT NULL,
             last_attempt_at TIMESTAMP NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """,
-
-    # Scoring Batches Table (for tracking async bulk resume scoring via Celery)
-    "scoring_batches": """
-        CREATE TABLE IF NOT EXISTS scoring_batches (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            tenant_id UUID NOT NULL,
-            user_id UUID NOT NULL,
-            jd_id UUID NOT NULL,
-            jd_title VARCHAR(500),
-            total_resumes INTEGER DEFAULT 0,
-            queued INTEGER DEFAULT 0,
-            processing INTEGER DEFAULT 0,
-            completed INTEGER DEFAULT 0,
-            failed INTEGER DEFAULT 0,
-            status VARCHAR(50) DEFAULT 'pending',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            started_at TIMESTAMP,
-            completed_at TIMESTAMP
-        )
-    """,
-
-    # Scoring Batch Items Table (for tracking individual resume scoring in a batch)
-    "scoring_batch_items": """
-        CREATE TABLE IF NOT EXISTS scoring_batch_items (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            batch_id UUID NOT NULL,
-            resume_id UUID NOT NULL,
-            candidate_name VARCHAR(500),
-            status VARCHAR(50) DEFAULT 'queued',
-            score_id UUID,
-            overall_score INTEGER,
-            error_message TEXT,
-            celery_task_id VARCHAR(255),
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            started_at TIMESTAMP,
-            completed_at TIMESTAMP
         )
     """,
 
@@ -1528,21 +1497,21 @@ MIGRATION_TABLES = {
     "assessment_version_history": """
         CREATE TABLE IF NOT EXISTS assessment_version_history (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            assessment_id UUID NOT NULL,
+            assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
             version INTEGER NOT NULL,
             title VARCHAR(255),
             description TEXT,
             hr_enabled BOOLEAN,
             hr_percentage INTEGER,
-            hr_topics JSONB,
+            hr_topics JSONB DEFAULT '[]',
             technical_enabled BOOLEAN,
             technical_percentage INTEGER,
-            technical_topics JSONB,
+            technical_topics JSONB DEFAULT '[]',
             coding_enabled BOOLEAN,
             coding_percentage INTEGER,
-            coding_topics JSONB,
-            coding_languages JSONB,
-            changed_by UUID NOT NULL,
+            coding_topics JSONB DEFAULT '[]',
+            coding_languages JSONB DEFAULT '[]',
+            changed_by UUID NOT NULL REFERENCES users(id),
             changed_by_name VARCHAR(255),
             change_summary TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -2089,6 +2058,32 @@ MIGRATION_TABLES = {
             scheduled_at TIMESTAMP,
             started_at TIMESTAMP,
             completed_at TIMESTAMP,
+            jd_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
+            resume_id UUID REFERENCES resumes(id) ON DELETE SET NULL,
+            config_id UUID,
+            jd_title VARCHAR(255),
+            jd_experience_level VARCHAR(50),
+            jd_must_have_skills JSONB DEFAULT '[]',
+            jd_nice_to_have_skills JSONB DEFAULT '[]',
+            jd_description TEXT,
+            rounds_config JSONB DEFAULT '[]',
+            version INTEGER DEFAULT 1,
+            available_languages JSONB DEFAULT '["English"]',
+            selected_language VARCHAR(50),
+            identity_name VARCHAR(255),
+            identity_verified BOOLEAN DEFAULT FALSE,
+            identity_photo_path TEXT,
+            introduction_video_url VARCHAR(500),
+            conversation_transcript JSONB DEFAULT '[]',
+            recording_file_path TEXT,
+            recording_duration_seconds INTEGER,
+            tab_switch_count INTEGER DEFAULT 0,
+            copy_paste_count INTEGER DEFAULT 0,
+            proctoring_violations JSONB DEFAULT '[]',
+            unit_consumed BOOLEAN DEFAULT FALSE,
+            reminder_sent_at TIMESTAMP,
+            display_id VARCHAR(20),
+            jd_version INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -2741,9 +2736,6 @@ RBAC_SEED_ROLE_PERMISSIONS = [
 
 # Master Data Seed
 MASTER_EXPERIENCE_LEVELS_SEED = """
--- Delete old experience levels
-DELETE FROM master_experience_levels;
--- Insert new experience levels with is_active = true
 INSERT INTO master_experience_levels (code, label, min_years, max_years, sort_order, is_active) VALUES
 ('entry', 'Entry Level (0-2 Years)', 0, 2, 1, true),
 ('junior', 'Junior Level (2-4 Years)', 2, 4, 2, true),
@@ -2760,14 +2752,6 @@ ON CONFLICT (code) DO UPDATE SET
 """
 
 MASTER_EDUCATION_LEVELS_SEED = """
--- First delete old education levels
-DELETE FROM master_education_levels WHERE code IN ('high_school', 'phd', 'any');
--- Update existing ones
-UPDATE master_education_levels SET label = 'Diploma', level = 1, sort_order = 1 WHERE code = 'diploma';
-UPDATE master_education_levels SET label = 'Associate Degree', level = 2, sort_order = 2 WHERE code = 'associate';
-UPDATE master_education_levels SET label = 'Bachelor''s Degree', level = 3, sort_order = 3 WHERE code = 'bachelors';
-UPDATE master_education_levels SET label = 'Master''s Degree', level = 4, sort_order = 4 WHERE code = 'masters';
--- Insert new ones
 INSERT INTO master_education_levels (code, label, level, sort_order) VALUES
 ('diploma', 'Diploma', 1, 1),
 ('associate', 'Associate Degree', 2, 2),
@@ -2776,7 +2760,10 @@ INSERT INTO master_education_levels (code, label, level, sort_order) VALUES
 ('doctorate', 'Doctorate', 5, 5),
 ('none', 'No Formal Education', 0, 6),
 ('others', 'Others', 0, 7)
-ON CONFLICT (code) DO UPDATE SET label = EXCLUDED.label, level = EXCLUDED.level, sort_order = EXCLUDED.sort_order
+ON CONFLICT (code) DO UPDATE SET
+  label = EXCLUDED.label,
+  level = EXCLUDED.level,
+  sort_order = EXCLUDED.sort_order
 """
 
 MASTER_INDUSTRY_TYPES_SEED = """
@@ -2933,6 +2920,349 @@ async def create_database_if_not_exists(database_name: str) -> bool:
         return False
 
 
+# Indexes grouped by table — created immediately after each table in one pass
+TABLE_INDEXES: dict = {
+    "users": [
+        "CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)",
+        "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
+        "CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id)",
+    ],
+    "resumes": [
+        "CREATE INDEX IF NOT EXISTS idx_resumes_candidate_email ON resumes(candidate_email)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_status ON resumes(status)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_folder_id ON resumes(folder_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_experience_years ON resumes(experience_years)",
+        "CREATE INDEX IF NOT EXISTS idx_resumes_file_hash ON resumes(file_hash)",
+    ],
+    "job_descriptions": [
+        "CREATE INDEX IF NOT EXISTS idx_job_descriptions_status ON job_descriptions(status)",
+        "CREATE INDEX IF NOT EXISTS idx_job_descriptions_created_by ON job_descriptions(created_by)",
+        "CREATE INDEX IF NOT EXISTS idx_job_descriptions_job_id ON job_descriptions(job_id)",
+    ],
+    "jd_locations": [
+        "CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)",
+    ],
+    "jd_versions": [
+        "CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON jd_versions(jd_id)",
+        "CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant ON jd_versions(tenant_id)",
+    ],
+    "folders": [],
+    "assessments": [
+        "CREATE INDEX IF NOT EXISTS idx_assessments_job_description_id ON assessments(job_description_id)",
+    ],
+    "assessment_version_history": [
+        "CREATE INDEX IF NOT EXISTS idx_assessment_version_history_assessment ON assessment_version_history(assessment_id)",
+        "CREATE INDEX IF NOT EXISTS idx_assessment_version_history_version ON assessment_version_history(assessment_id, version)",
+    ],
+    "assessment_submissions": [
+        "CREATE INDEX IF NOT EXISTS idx_assessment_submissions_assessment_id ON assessment_submissions(assessment_id)",
+    ],
+    "assessment_invitations": [
+        "CREATE INDEX IF NOT EXISTS idx_invitations_assessment_id ON assessment_invitations(assessment_id)",
+        "CREATE INDEX IF NOT EXISTS idx_invitations_tenant_id ON assessment_invitations(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_invitations_token ON assessment_invitations(invitation_token)",
+        "CREATE INDEX IF NOT EXISTS idx_invitations_email ON assessment_invitations(candidate_email)",
+        "CREATE INDEX IF NOT EXISTS idx_invitations_status ON assessment_invitations(status)",
+    ],
+    "assessment_attempts": [
+        "CREATE INDEX IF NOT EXISTS idx_attempts_invitation_id ON assessment_attempts(invitation_id)",
+        "CREATE INDEX IF NOT EXISTS idx_attempts_assessment_id ON assessment_attempts(assessment_id)",
+        "CREATE INDEX IF NOT EXISTS idx_attempts_status ON assessment_attempts(status)",
+    ],
+    "assessment_quiz_ans": [
+        "CREATE INDEX IF NOT EXISTS idx_quiz_ans_attempt_id ON assessment_quiz_ans(attempt_id)",
+        "CREATE INDEX IF NOT EXISTS idx_quiz_ans_assessment_id ON assessment_quiz_ans(assessment_id)",
+        "CREATE INDEX IF NOT EXISTS idx_quiz_ans_round_order ON assessment_quiz_ans(attempt_id, round_order, question_order)",
+        "CREATE INDEX IF NOT EXISTS idx_quiz_ans_status ON assessment_quiz_ans(attempt_id, status)",
+    ],
+    "assessment_results": [
+        "CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON assessment_results(attempt_id)",
+    ],
+    "proctoring_settings": [
+        "CREATE INDEX IF NOT EXISTS idx_proctoring_settings_tenant ON proctoring_settings(tenant_id)",
+    ],
+    "proctoring_events": [],
+    "resume_scores": [
+        "CREATE INDEX IF NOT EXISTS idx_resume_scores_resume_id ON resume_scores(resume_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_scores_job_description_id ON resume_scores(job_description_id)",
+    ],
+    "resume_score_details": [
+        "CREATE INDEX IF NOT EXISTS idx_resume_score_details_score_id ON resume_score_details(resume_score_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_score_details_criterion_type ON resume_score_details(criterion_type)",
+    ],
+    "ai_matches": [
+        "CREATE INDEX IF NOT EXISTS idx_ai_matches_job_description_id ON ai_matches(job_description_id)",
+        "CREATE INDEX IF NOT EXISTS idx_ai_matches_resume_id ON ai_matches(resume_id)",
+    ],
+    "interviews": [],
+    "activity_logs": [
+        "CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_activity_logs_entity_type ON activity_logs(entity_type)",
+        "CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at)",
+    ],
+    "audit_logs": [
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)",
+    ],
+    "settings": [],
+    "email_templates": [],
+    "permissions": [
+        "CREATE INDEX IF NOT EXISTS idx_permissions_module ON permissions(module)",
+        "CREATE INDEX IF NOT EXISTS idx_permissions_code ON permissions(code)",
+    ],
+    "roles": [
+        "CREATE INDEX IF NOT EXISTS idx_roles_code ON roles(code)",
+        "CREATE INDEX IF NOT EXISTS idx_roles_parent ON roles(parent_role_id)",
+    ],
+    "role_permissions": [
+        "CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id)",
+        "CREATE INDEX IF NOT EXISTS idx_role_permissions_permission ON role_permissions(permission_id)",
+    ],
+    "user_roles": [
+        "CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id)",
+        "CREATE INDEX IF NOT EXISTS idx_user_roles_active ON user_roles(user_id, is_active)",
+    ],
+    "user_permissions": [
+        "CREATE INDEX IF NOT EXISTS idx_user_permissions_user_id ON user_permissions(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_user_permissions_permission_id ON user_permissions(permission_id)",
+    ],
+    "rbac_audit_log": [
+        "CREATE INDEX IF NOT EXISTS idx_rbac_audit_entity ON rbac_audit_log(entity_type, entity_id)",
+        "CREATE INDEX IF NOT EXISTS idx_rbac_audit_user ON rbac_audit_log(performed_by)",
+        "CREATE INDEX IF NOT EXISTS idx_rbac_audit_date ON rbac_audit_log(performed_at)",
+    ],
+    "company_settings": [
+        "CREATE INDEX IF NOT EXISTS idx_company_settings_tenant ON company_settings(tenant_id)",
+    ],
+    "master_experience_levels": [
+        "CREATE INDEX IF NOT EXISTS idx_master_experience_active ON master_experience_levels(is_active)",
+    ],
+    "master_education_levels": [
+        "CREATE INDEX IF NOT EXISTS idx_master_education_active ON master_education_levels(is_active)",
+    ],
+    "master_industry_types": [
+        "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
+    ],
+    "usage_records": [
+        "CREATE INDEX IF NOT EXISTS idx_usage_records_tenant ON usage_records(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_usage_records_quota_type ON usage_records(quota_type)",
+        "CREATE INDEX IF NOT EXISTS idx_usage_records_created_at ON usage_records(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_quota ON usage_records(tenant_id, quota_type)",
+    ],
+    "billing_transactions": [
+        "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
+        "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_billing_transactions_type ON billing_transactions(transaction_type)",
+    ],
+    "queued_plan_upgrades": [],
+    "resume_upload_batches": [
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_batches_tenant ON resume_upload_batches(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_batches_status ON resume_upload_batches(status)",
+    ],
+    "resume_upload_items": [
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_batch ON resume_upload_items(batch_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_status ON resume_upload_items(status)",
+    ],
+    "email_verifications": [
+        "CREATE INDEX IF NOT EXISTS idx_email_verifications_email ON email_verifications(email)",
+        "CREATE INDEX IF NOT EXISTS idx_email_verifications_type ON email_verifications(verification_type)",
+        "CREATE INDEX IF NOT EXISTS idx_email_verifications_created ON email_verifications(created_at)",
+    ],
+    "password_reset_rate_limits": [
+        "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_email ON password_reset_rate_limits(email)",
+        "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_created ON password_reset_rate_limits(created_at)",
+    ],
+    "scoring_batches": [
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant ON scoring_batches(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd ON scoring_batches(jd_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON scoring_batches(status)",
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batches_created_at ON scoring_batches(created_at)",
+    ],
+    "scoring_batch_items": [
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch ON scoring_batch_items(batch_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume ON scoring_batch_items(resume_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
+    ],
+    "audit_modification_attempts": [
+        "CREATE INDEX IF NOT EXISTS idx_audit_mod_attempts_table ON audit_modification_attempts(table_name, attempted_at)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_mod_attempts_date ON audit_modification_attempts(attempted_at)",
+    ],
+    "audit_corrections": [
+        "CREATE INDEX IF NOT EXISTS idx_audit_corrections_original ON audit_corrections(original_table, original_record_id)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_corrections_date ON audit_corrections(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_audit_corrections_type ON audit_corrections(correction_type, created_at)",
+    ],
+    "compliance_metadata": [
+        "CREATE INDEX IF NOT EXISTS idx_compliance_meta_record ON compliance_metadata(record_table, record_id)",
+        "CREATE INDEX IF NOT EXISTS idx_compliance_meta_subject ON compliance_metadata(data_subject_email)",
+    ],
+    "candidate_consent_logs": [
+        "CREATE INDEX IF NOT EXISTS idx_consent_logs_tenant ON candidate_consent_logs(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_consent_logs_email ON candidate_consent_logs(candidate_email)",
+        "CREATE INDEX IF NOT EXISTS idx_consent_logs_feature ON candidate_consent_logs(feature_name)",
+        "CREATE INDEX IF NOT EXISTS idx_consent_logs_date ON candidate_consent_logs(created_at)",
+    ],
+    "consent_audit_logs": [
+        "CREATE INDEX IF NOT EXISTS idx_consent_audit_tenant ON consent_audit_logs(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_consent_audit_date ON consent_audit_logs(created_at)",
+    ],
+    "hr_question_bank": [
+        "CREATE INDEX IF NOT EXISTS idx_hr_qb_tenant_id ON hr_question_bank(tenant_id)",
+    ],
+    "teams": [
+        "CREATE INDEX IF NOT EXISTS idx_teams_tenant ON teams(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_teams_active ON teams(is_active)",
+    ],
+    "team_members": [
+        "CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id)",
+        "CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id)",
+    ],
+    "team_membership_history": [
+        "CREATE INDEX IF NOT EXISTS idx_team_membership_history_tenant ON team_membership_history(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_team_membership_history_team ON team_membership_history(team_id)",
+        "CREATE INDEX IF NOT EXISTS idx_team_membership_history_user ON team_membership_history(user_id)",
+    ],
+    "chat_channels": [
+        "CREATE INDEX IF NOT EXISTS idx_chat_channels_tenant ON chat_channels(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_channels_type ON chat_channels(type)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_channels_created_by ON chat_channels(created_by)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_channels_active ON chat_channels(is_active)",
+    ],
+    "chat_channel_members": [
+        "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_channel ON chat_channel_members(channel_id)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_user ON chat_channel_members(user_id)",
+    ],
+    "chat_messages": [
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel ON chat_messages(channel_id)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_user ON chat_messages(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created ON chat_messages(channel_id, created_at)",
+    ],
+    "chat_message_reactions": [
+        "CREATE INDEX IF NOT EXISTS idx_chat_reactions_message ON chat_message_reactions(message_id)",
+    ],
+    "notifications": [
+        "CREATE INDEX IF NOT EXISTS idx_notifications_tenant ON notifications(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, is_read)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_tenant_user ON notifications(tenant_id, user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at)",
+    ],
+    "proctoring_settings": [
+        "CREATE INDEX IF NOT EXISTS idx_proctoring_settings_tenant ON proctoring_settings(tenant_id)",
+    ],
+    "resume_upload_attempts": [
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant ON resume_upload_attempts(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user ON resume_upload_attempts(user_id)",
+        "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created ON resume_upload_attempts(created_at)",
+    ],
+    "user_sessions": [],
+    "user_column_preferences": [],
+    "tenant_unit_pools": [
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)",
+    ],
+    "unit_consumption_logs": [
+        "CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_consumption_user_date ON unit_consumption_logs(user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_consumption_type_status ON unit_consumption_logs(unit_type, status)",
+        "CREATE INDEX IF NOT EXISTS ix_consumption_team_date ON unit_consumption_logs(team_id, created_at)",
+    ],
+    "unit_adjustment_logs": [
+        "CREATE INDEX IF NOT EXISTS ix_adjustment_tenant_date ON unit_adjustment_logs(tenant_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_adjustment_actor ON unit_adjustment_logs(actor_id, created_at)",
+    ],
+    "unit_pool_summaries": [
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_summary_tenant_date ON unit_pool_summaries(tenant_id, summary_date)",
+        "CREATE INDEX IF NOT EXISTS ix_summary_type_date ON unit_pool_summaries(unit_type, summary_date)",
+    ],
+    "unit_addons": [
+        "CREATE INDEX IF NOT EXISTS ix_addons_tenant_status ON unit_addons(tenant_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_addons_status_created ON unit_addons(status, created_at)",
+    ],
+    "manual_refund_logs": [
+        "CREATE INDEX IF NOT EXISTS ix_manual_refund_tenant_date ON manual_refund_logs(tenant_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_manual_refund_bi_staff ON manual_refund_logs(bi_staff_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_manual_refund_status ON manual_refund_logs(acknowledgement_status, created_at)",
+    ],
+    "support_tickets": [
+        "CREATE INDEX IF NOT EXISTS idx_support_tickets_tenant ON support_tickets(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status)",
+    ],
+    "ticket_responses": [
+        "CREATE INDEX IF NOT EXISTS idx_ticket_responses_ticket ON ticket_responses(ticket_id)",
+    ],
+    "ticket_attachments": [
+        "CREATE INDEX IF NOT EXISTS idx_ticket_attachments_ticket ON ticket_attachments(ticket_id)",
+    ],
+    "tenant_agreement_logs": [
+        "CREATE INDEX IF NOT EXISTS ix_agreement_tenant_type ON tenant_agreement_logs(tenant_id, agreement_type)",
+        "CREATE INDEX IF NOT EXISTS ix_agreement_tenant_date ON tenant_agreement_logs(tenant_id, created_at)",
+    ],
+    "agreement_audit_logs": [
+        "CREATE INDEX IF NOT EXISTS ix_agreement_audit_tenant_date ON agreement_audit_logs(tenant_id, created_at)",
+    ],
+    "agreement_versions": [
+        "CREATE INDEX IF NOT EXISTS ix_agreement_version_type_active ON agreement_versions(agreement_type, is_active)",
+    ],
+    "api_keys": [
+        "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
+    ],
+    "integrations": [
+        "CREATE INDEX IF NOT EXISTS idx_integrations_tenant ON integrations(tenant_id)",
+    ],
+    "internal_support_tickets": [
+        "CREATE INDEX IF NOT EXISTS idx_internal_tickets_tenant ON internal_support_tickets(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_internal_tickets_status ON internal_support_tickets(status)",
+    ],
+    "internal_ticket_responses": [
+        "CREATE INDEX IF NOT EXISTS idx_internal_ticket_responses_ticket ON internal_ticket_responses(ticket_id)",
+    ],
+    "bulk_scoring_jobs": [
+        "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_jobs_tenant ON bulk_scoring_jobs(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_jobs_status ON bulk_scoring_jobs(status)",
+    ],
+    "bulk_scoring_items": [
+        "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_items_job ON bulk_scoring_items(job_id)",
+        "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_items_status ON bulk_scoring_items(status)",
+    ],
+    "user_settings": [
+        "CREATE INDEX IF NOT EXISTS idx_user_settings_user ON user_settings(user_id)",
+    ],
+    "ai_interview_sessions": [
+        "CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant ON ai_interview_sessions(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_display_id ON ai_interview_sessions(display_id)",
+    ],
+    "ai_interview_invitations": [
+        "CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session ON ai_interview_invitations(session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_tenant ON ai_interview_invitations(tenant_id)",
+    ],
+    "ai_interview_settings": [
+        "CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant ON ai_interview_settings(tenant_id)",
+    ],
+    "ai_interview_version_history": [],
+    "disputes": [],
+    "ai_talent_match_sessions": [
+        "CREATE INDEX IF NOT EXISTS idx_match_sessions_tenant ON ai_talent_match_sessions(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS idx_match_sessions_jd ON ai_talent_match_sessions(jd_id)",
+        "CREATE INDEX IF NOT EXISTS idx_match_sessions_status ON ai_talent_match_sessions(status)",
+    ],
+    "ai_talent_match_results": [
+        "CREATE INDEX IF NOT EXISTS idx_match_results_session ON ai_talent_match_results(session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_match_results_resume ON ai_talent_match_results(resume_id)",
+        "CREATE INDEX IF NOT EXISTS idx_match_results_status ON ai_talent_match_results(status)",
+    ],
+}
+
+
 async def run_migrations(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
     """Run all migrations on a database - AUTO-GENERATES ALL TABLES FROM MODELS.
     Uses SQLAlchemy Base.metadata.create_all() to automatically include all tables.
@@ -3054,7 +3384,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
                     print(f"[MIGRATION] Set search_path to: {schema_name}, public")
 
-                # Create tables in dependency order using raw SQL
+                # Create tables in dependency order using raw SQL, with per-table indexes
                 for table_name, create_sql in MIGRATION_TABLES.items():
                     try:
                         await conn.execute(text(create_sql))
@@ -3068,13 +3398,19 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         else:
                             tables_failed += 1
                             print(f"[MIGRATION] Error creating {table_name}: {table_error}")
+                    # Create indexes for this table immediately
+                    for index_sql in TABLE_INDEXES.get(table_name, []):
+                        try:
+                            await conn.execute(text(index_sql))
+                        except Exception:
+                            pass  # Index may already exist
 
             results.append(TableInfo(
                 name="raw_sql_tables",
                 status="created" if tables_failed == 0 else "partial",
                 message=f"Created {tables_created} tables, {tables_skipped} existed, {tables_failed} failed"
             ))
-            print(f"[MIGRATION] Raw SQL tables: {tables_created} created, {tables_skipped} existed, {tables_failed} failed")
+            print(f"[MIGRATION] Raw SQL tables: {tables_created} created, {tables_skipped} existed, {tables_failed} failed (indexes created inline per table)")
         except Exception as e:
             results.append(TableInfo(
                 name="raw_sql_tables",
@@ -3085,336 +3421,204 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         finally:
             await autocommit_engine.dispose()
 
-        # Run ALL ALTER TABLE statements in a SINGLE transaction
+        # CATCH-UP: Add all columns that existing tenants may be missing.
+        # New tenants already have every column via the CREATE TABLE definitions above — these are no-ops for them.
+        # One single DO $$ block so there is only one round-trip to the database.
         try:
             async with engine.begin() as conn:
                 if schema_name:
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
-                # Combined ALTER statements for users table
-                alter_users_sql = """
+                catchup_sql = """
                     DO $$
                     BEGIN
-                        ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID;
-                        ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);
-                        ALTER TABLE users ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE;
+                        -- ── users ──────────────────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS user_display_id VARCHAR(20);
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_dashboard BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_support BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_download_assessment_pdf BOOLEAN DEFAULT FALSE;
                         CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_users_sql))
 
-                # Combined ALTER statements for resumes table
-                alter_resumes_sql = """
-                    DO $$
-                    BEGIN
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS projects JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS publications JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS awards JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS hobbies JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS "references" JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS volunteer_experience JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS achievements JSONB DEFAULT '[]';
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS linkedin_url VARCHAR(500);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS github_url VARCHAR(500);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS portfolio_url VARCHAR(500);
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS objective TEXT;
-                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS additional_info TEXT;
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_resumes_sql))
+                        -- ── resumes ────────────────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS embedding JSONB;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS projects JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS publications JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS awards JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS hobbies JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS "references" JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS volunteer_experience JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS achievements JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS linkedin_url VARCHAR(500);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS github_url VARCHAR(500);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS portfolio_url VARCHAR(500);
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS objective TEXT;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS additional_info TEXT;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS embedding_model_name VARCHAR(100) DEFAULT 'bge-small-en-v1.5';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS embedding_model_version VARCHAR(20) DEFAULT '1.5';
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS embedding_dimension INTEGER DEFAULT 384;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS embedding_created_at TIMESTAMP;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS is_archived BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP;
 
-                # Combined ALTER statements for job_descriptions table
-                alter_jd_sql = """
-                    DO $$
-                    BEGIN
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS remote_type VARCHAR(50);
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_skills JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_skills JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS education_requirements TEXT;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS certifications JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_min INTEGER;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_max INTEGER;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(100);
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100);
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50);
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual';
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
-                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1;
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_jd_sql))
+                        -- ── resume_upload_items ────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS resume_upload_items ADD COLUMN IF NOT EXISTS pre_consumed BOOLEAN;
+                        ALTER TABLE IF EXISTS resume_upload_items ADD COLUMN IF NOT EXISTS queued_at TIMESTAMP;
+                        ALTER TABLE IF EXISTS resume_upload_items ADD COLUMN IF NOT EXISTS candidate_email VARCHAR(255);
 
-                # Combined ALTER statements for assessments table
-                alter_assessments_sql = """
-                    DO $$
-                    BEGIN
-                        -- Core columns
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS created_by UUID;
+                        -- ── job_descriptions ──────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS remote_type VARCHAR(50);
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS must_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS education_requirements TEXT;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS certifications JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS experience_min INTEGER;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS experience_max INTEGER;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(100);
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100);
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50);
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS experience_mandatory BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS education_mandatory BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS industry_mandatory BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS location_mandatory BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS ai_prompt TEXT;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS embedding JSONB;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS embedding_model_name VARCHAR(100) DEFAULT 'bge-small-en-v1.5';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS embedding_model_version VARCHAR(20) DEFAULT '1.5';
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS embedding_created_at TIMESTAMP;
+                        ALTER TABLE IF EXISTS job_descriptions ADD COLUMN IF NOT EXISTS embedding_text_hash VARCHAR(64);
 
-                        -- JD Metadata Snapshot columns
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50);
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100);
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]';
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]';
+                        -- ── assessments ────────────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_id UUID;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS created_by UUID;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50);
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100);
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS technical_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS technical_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS technical_topics JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS coding_enabled BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS sequence_number INTEGER;
+                        ALTER TABLE IF EXISTS assessments ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
 
-                        -- Section Configuration columns
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]';
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_percentage INTEGER DEFAULT 0;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_topics JSONB DEFAULT '[]';
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_enabled BOOLEAN DEFAULT FALSE;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]';
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]';
+                        -- ── assessment_attempts ────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP;
 
-                        -- Proctoring and status columns
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_assessments_sql))
+                        -- ── company_settings ──────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS is_read_only VARCHAR(10) DEFAULT 'false';
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS read_only_reason TEXT;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS read_only_since TIMESTAMP;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS read_only_violations JSONB;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS current_resume_count INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS current_seat_count INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS current_job_count INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS current_storage_used_gb NUMERIC(10,2) DEFAULT 0;
+                        ALTER TABLE IF EXISTS company_settings ADD COLUMN IF NOT EXISTS payment_gateway VARCHAR(50) DEFAULT 'razorpay';
 
-                # Combined ALTER statements for assessment_attempts table
-                alter_assessment_attempts_sql = """
-                    DO $$
-                    BEGIN
-                        ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP;
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_assessment_attempts_sql))
-
-                # Combined ALTER statements for ai_interview_sessions table
-                alter_ai_interview_sql = """
-                    DO $$
-                    BEGIN
-                        ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS display_id VARCHAR(20);
-                        ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_version INTEGER;
+                        -- ── ai_interview_sessions ─────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS display_id VARCHAR(20);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_version INTEGER;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_id UUID;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_description TEXT;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS rounds_config JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS available_languages JSONB DEFAULT '["English"]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS selected_language VARCHAR(50);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS identity_name VARCHAR(255);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS identity_verified BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS identity_photo_path TEXT;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS introduction_video_url VARCHAR(500);
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS conversation_transcript JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS recording_file_path TEXT;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS recording_duration_seconds INTEGER;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]';
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMP;
                         CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_display_id ON ai_interview_sessions(display_id);
+
+                        -- ── timestamp timezone fix ────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
+                        ALTER TABLE IF EXISTS activity_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
-                await conn.execute(text(alter_ai_interview_sql))
-
-                # Combined ALTER statements for company_settings table
-                alter_company_settings_sql = """
-                    DO $$
-                    BEGIN
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
-                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_company_settings_sql))
-
-                # Fix timestamp columns to use TIMESTAMP WITH TIME ZONE
-                # This ensures timezone-aware datetimes work correctly
-                alter_timestamp_tz_sql = """
-                    DO $$
-                    BEGIN
-                        -- Fix audit_logs.created_at
-                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'audit_logs') THEN
-                            ALTER TABLE audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
-                        END IF;
-
-                        -- Fix activity_logs.created_at
-                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'activity_logs') THEN
-                            ALTER TABLE activity_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
-                        END IF;
-                    EXCEPTION WHEN OTHERS THEN NULL;
-                    END $$;
-                """
-                await conn.execute(text(alter_timestamp_tz_sql))
+                await conn.execute(text(catchup_sql))
 
             results.append(TableInfo(
-                name="column_updates",
+                name="catchup_columns",
                 status="created",
-                message="Added new columns to resumes, job_descriptions, assessments, assessment_attempts, and company_settings tables"
+                message="Catch-up ALTER TABLE for existing tenant schemas completed"
             ))
-            print(f"[MIGRATION] Column updates complete")
+            print(f"[MIGRATION] Catch-up column sync complete")
         except Exception as e:
+            print(f"[MIGRATION] Catch-up column sync warning: {e}")
             results.append(TableInfo(
-                name="column_updates",
-                status="error",
-                message=str(e)
-            ))
-            print(f"[MIGRATION] Column update error: {e}")
-
-        # Create ALL indexes in a SINGLE transaction
-        try:
-            async with engine.begin() as conn:
-                if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
-
-                for index_sql in MIGRATION_INDEXES:
-                    try:
-                        await conn.execute(text(index_sql))
-                    except Exception:
-                        pass  # Index may already exist
-
-            results.append(TableInfo(
-                name="indexes",
-                status="created",
-                message=f"Created {len(MIGRATION_INDEXES)} indexes"
-            ))
-            print(f"[MIGRATION] Created {len(MIGRATION_INDEXES)} indexes")
-        except Exception as e:
-            print(f"[MIGRATION] Index creation error: {e}")
-
-        # AUTO-SYNC: Automatically detect and add missing columns
-        # This prevents future "column does not exist" errors
-        try:
-            from sqlalchemy import inspect
-
-            async with engine.begin() as conn:
-                if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
-
-                # Use run_sync to call synchronous inspector
-                def sync_columns(sync_conn):
-                    inspector = inspect(sync_conn)
-                    added_columns = []
-
-                    # Get all tables from Base.metadata
-                    for table_name, table in Base.metadata.tables.items():
-                        # Check if table exists in database
-                        if not inspector.has_table(table_name):
-                            continue
-
-                        # Get existing columns in database
-                        db_columns = {col['name'] for col in inspector.get_columns(table_name)}
-
-                        # Get columns from model
-                        model_columns = {col.name for col in table.columns}
-
-                        # Find missing columns
-                        missing_columns = model_columns - db_columns
-
-                        # NOTE: Previously we skipped certain columns for users table, but this caused
-                        # schema mismatch errors. Now we sync ALL columns from the models.
-                        # The users table in tenant DBs should match the SQLAlchemy model.
-
-                        if missing_columns:
-                            print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")
-
-                            for col_name in missing_columns:
-                                col = table.columns[col_name]
-
-                                # Build column type string
-                                col_type = str(col.type.compile(dialect=sync_conn.dialect))
-
-                                # Handle default values
-                                default_clause = ""
-                                if col.default is not None:
-                                    if hasattr(col.default, 'arg'):
-                                        if callable(col.default.arg):
-                                            # Skip callable defaults (like uuid4)
-                                            pass
-                                        elif isinstance(col.default.arg, (list, dict)):
-                                            import json
-                                            default_clause = f" DEFAULT '{json.dumps(col.default.arg)}'::jsonb"
-                                        elif isinstance(col.default.arg, bool):
-                                            default_clause = f" DEFAULT {str(col.default.arg).upper()}"
-                                        elif isinstance(col.default.arg, (int, float)):
-                                            default_clause = f" DEFAULT {col.default.arg}"
-                                        elif isinstance(col.default.arg, str):
-                                            default_clause = f" DEFAULT '{col.default.arg}'"
-
-                                # Handle nullable - IMPORTANT: Can't add NOT NULL column without default to table with existing rows
-                                # So we skip NOT NULL when there's no default value
-                                if not col.nullable and not default_clause:
-                                    # Skip NOT NULL constraint - can't add NOT NULL column without default to existing table
-                                    nullable_clause = ""  # Add as nullable to avoid error
-                                    print(f"[AUTO-SYNC] Note: Adding {table_name}.{col_name} as nullable (no default for NOT NULL)")
-                                else:
-                                    nullable_clause = "" if col.nullable else " NOT NULL"
-
-                                # Execute ALTER TABLE with savepoint to prevent cascade failures
-                                try:
-                                    # Use savepoint so one failure doesn't abort the whole transaction
-                                    savepoint_name = f"sp_{table_name}_{col_name}".replace(".", "_")[:60]
-                                    sync_conn.execute(text(f"SAVEPOINT {savepoint_name}"))
-
-                                    alter_sql = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}{nullable_clause}"
-                                    sync_conn.execute(text(alter_sql))
-
-                                    sync_conn.execute(text(f"RELEASE SAVEPOINT {savepoint_name}"))
-                                    added_columns.append(f"{table_name}.{col_name}")
-                                    print(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
-                                except Exception as col_error:
-                                    # Rollback to savepoint so we can continue with other columns
-                                    try:
-                                        sync_conn.execute(text(f"ROLLBACK TO SAVEPOINT {savepoint_name}"))
-                                    except:
-                                        pass
-                                    print(f"[AUTO-SYNC] Skipped {table_name}.{col_name}: {str(col_error)[:80]}")
-
-                    return added_columns
-
-                added = await conn.run_sync(sync_columns)
-
-                if added:
-                    results.append(TableInfo(
-                        name="auto_sync_columns",
-                        status="created",
-                        message=f"Auto-synced {len(added)} missing columns: {', '.join(added[:10])}{' ...' if len(added) > 10 else ''}"
-                    ))
-                    print(f"[AUTO-SYNC] Successfully added {len(added)} missing columns")
-                else:
-                    print(f"[AUTO-SYNC] No missing columns detected - schema is in sync")
-        except Exception as e:
-            print(f"[AUTO-SYNC] Warning during auto-sync: {e}")
-            results.append(TableInfo(
-                name="auto_sync_columns",
+                name="catchup_columns",
                 status="warning",
-                message=f"Auto-sync warning: {str(e)}"
+                message=f"Catch-up warning: {str(e)}"
             ))
 
         await engine.dispose()
@@ -4816,69 +5020,27 @@ async def seed_master_data(database_name: str, schema_name: Optional[str] = None
     """Seed master data (experience, education, industry) in a tenant database"""
     results = []
 
-    try:
-        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+    tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+    engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
-        async with engine.begin() as conn:
-            # Set search_path to schema if specified
-            if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+    # Each seed runs in its own transaction so a failure in one does not abort the others.
+    seeds = [
+        ("master_experience_levels_seed", MASTER_EXPERIENCE_LEVELS_SEED, "6 default experience levels seeded"),
+        ("master_education_levels_seed",  MASTER_EDUCATION_LEVELS_SEED,  "7 default education levels seeded"),
+        ("master_industry_types_seed",    MASTER_INDUSTRY_TYPES_SEED,    "39 default industry types seeded"),
+    ]
 
-            # Seed experience levels
-            try:
-                await conn.execute(text(MASTER_EXPERIENCE_LEVELS_SEED))
-                results.append(TableInfo(
-                    name="master_experience_levels_seed",
-                    status="created",
-                    message="6 default experience levels seeded"
-                ))
-            except Exception as e:
-                results.append(TableInfo(
-                    name="master_experience_levels_seed",
-                    status="error",
-                    message=str(e)
-                ))
+    for seed_name, seed_sql, success_msg in seeds:
+        try:
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                await conn.execute(text(seed_sql))
+            results.append(TableInfo(name=seed_name, status="created", message=success_msg))
+        except Exception as e:
+            results.append(TableInfo(name=seed_name, status="error", message=str(e)))
 
-            # Seed education levels
-            try:
-                await conn.execute(text(MASTER_EDUCATION_LEVELS_SEED))
-                results.append(TableInfo(
-                    name="master_education_levels_seed",
-                    status="created",
-                    message="7 default education levels seeded"
-                ))
-            except Exception as e:
-                results.append(TableInfo(
-                    name="master_education_levels_seed",
-                    status="error",
-                    message=str(e)
-                ))
-
-            # Seed industry types
-            try:
-                await conn.execute(text(MASTER_INDUSTRY_TYPES_SEED))
-                results.append(TableInfo(
-                    name="master_industry_types_seed",
-                    status="created",
-                    message="21 default industry types seeded"
-                ))
-            except Exception as e:
-                results.append(TableInfo(
-                    name="master_industry_types_seed",
-                    status="error",
-                    message=str(e)
-                ))
-
-        await engine.dispose()
-
-    except Exception as e:
-        results.append(TableInfo(
-            name="master_data_seed",
-            status="error",
-            message=f"Failed to seed master data: {str(e)}"
-        ))
-
+    await engine.dispose()
     return results
 
 

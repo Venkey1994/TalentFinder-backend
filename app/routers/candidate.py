@@ -911,7 +911,7 @@ async def find_invitation_tenant(token: str):
                     f"SELECT '{t.database_name}' as db_name, '{t.schema_name or ''}' as schema_name, "
                     f"'{t.database_host or ''}' as db_host, '{t.database_port or ''}' as db_port "
                     f"FROM \"{schema}\".assessment_invitations "
-                    f"WHERE invitation_token = :token LIMIT 1"
+                    f"WHERE invitation_token = :token"
                 )
 
             if not schema_queries:

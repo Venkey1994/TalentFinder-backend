@@ -147,25 +147,31 @@ Conduct this entire interview in {interview_language}. All your questions, respo
             [r for r in rounds if r.get("enabled", True)],
             key=lambda r: r.get("order", 0),
         )
-        # Compute static question distribution based on which rounds are enabled
+        # Use planned_questions from round config (set at config time) if available,
+        # fall back to static distribution based on enabled round types.
         enabled_types_for_timed = [r.get("type", "general") for r in enabled_rounds_for_timed]
-        _timed_q_dist = compute_timed_q_distribution(enabled_types_for_timed)
+        _timed_q_dist_fallback = compute_timed_q_distribution(enabled_types_for_timed)
 
         round_budget_lines = []
+        _total_q = 0
+        _dist_parts = []
         for r in enabled_rounds_for_timed:
             raw_type = r.get("type", "general")
             r_display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
             r_dur = r.get("duration_minutes", 0)
-            q_count = _timed_q_dist.get(raw_type, 2)
-            round_budget_lines.append(f"   • {r_display}: {r_dur} min → {q_count} questions")
+            q_count = (
+                r.get("planned_questions")
+                or _timed_q_dist_fallback.get(raw_type)
+                or 2
+            )
+            _total_q += q_count
+            round_budget_lines.append(
+                f"   • {r_display}: {r_dur} min → EXACTLY {q_count} question{'s' if q_count != 1 else ''} (system enforced)"
+            )
+            _dist_parts.append(f"{q_count} {r_display}")
 
         round_budgets_str = "\n".join(round_budget_lines) if round_budget_lines else ""
-        # Build dynamic total line reflecting actual distribution
-        _dist_parts = [
-            f"{q} {ROUND_DISPLAY_NAMES.get(t, t.replace('_', ' ').title())}"
-            for t, q in _timed_q_dist.items()
-        ]
-        max_q_line = f"TOTAL: {_TIMED_TOTAL_QUESTIONS} questions across all rounds ({' + '.join(_dist_parts)})."
+        max_q_line = f"TOTAL: {_total_q} questions across all rounds ({' + '.join(_dist_parts)})."
 
         timed_mode_section = f"""
 ═══════════════════════════════════════
@@ -174,10 +180,10 @@ TIMED MODE — STRICT RULES (system-enforced)
 
 This interview runs in TIMED MODE: each main question occupies exactly {slot_sec // 60} minutes of clock time.
 
-QUESTION BUDGET (do NOT exceed — the system enforces this hard):
+QUESTION BUDGET — FIXED, SYSTEM-ENFORCED (you must stay within these counts):
 {round_budgets_str}
 {max_q_line}
-Distribute your questions evenly across clusters/skills within each round's budget above.
+The system will automatically transition you to the next round after you ask the exact number of questions shown above. You cannot ask more or fewer. Plan your skill coverage to fit within these counts.
 
 0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Example: "Hi [name], I'm Linda — great to meet you! Let's jump right in. [first question]." Keep the greeting to one sentence, then ask the question.
 
@@ -192,7 +198,7 @@ Distribute your questions evenly across clusters/skills within each round's budg
 
 4. "I DON'T KNOW" → INSTANT SKIP: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next question. Do not wait for the signal in this case.
 
-5. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), the system transitions you immediately. Do not try to continue the previous section.
+5. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), the system transitions you immediately. Do not try to continue the previous section. Use the exact question count per round to plan which skills to cover — if Must-Have has 8 questions and 10 skills, group related skills into single questions strategically.
 
 """
 

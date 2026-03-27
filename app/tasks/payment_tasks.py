@@ -199,6 +199,10 @@ def _send_activation_success_email(
 
     logger = logging.getLogger(__name__)
 
+    if not user_email:
+        logger.info(f"[PAYMENT-RETRY] Skipping success email — no user_email provided ({item_name}, {company_name})")
+        return
+
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
         logger.info(
             f"[PAYMENT-RETRY] Activation success email (dev mode) → {user_email}: "

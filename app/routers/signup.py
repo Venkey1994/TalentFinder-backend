@@ -642,7 +642,10 @@ async def complete_registration(
                     tenant_uuid = tenant_id_str
 
                 # Lookup tenant info from landlord database
+                # The httpx call above may have taken a long time — rollback the idle session
+                # so SQLAlchemy checks out a fresh connection from the pool.
                 from sqlalchemy import text
+                await db.rollback()
                 result = await db.execute(
                     text("SELECT database_name, schema_name, admin_email, admin_name, password, database_host, database_port, isolation_type FROM tenants WHERE id = :id"),
                     {"id": tenant_uuid}
@@ -1048,6 +1051,132 @@ async def complete_registration(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Signup service unreachable: {type(exc).__name__} - {str(exc) or 'Connection failed'}"
         )
+
+
+class RetrySetupRequest(BaseModel):
+    """Request to retry tenant schema setup after a failed signup"""
+    tenant_id: str  # UUID of the tenant (returned in the original complete-registration response)
+
+
+@router.post("/retry-setup")
+async def retry_tenant_setup(
+    request_body: RetrySetupRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Retry tenant schema setup after a failed or incomplete signup.
+
+    Safe to call multiple times — every operation uses IF NOT EXISTS / ON CONFLICT DO NOTHING.
+
+    Call conditions (all must be true before showing Retry to the user):
+      - The original /complete-registration call returned an error OR timed out
+      - A tenant_id was visible in the original response (or known from the URL/email)
+      - The user wants to retry without going through the full signup flow again
+
+    This endpoint does NOT re-call the control plane. It only sets up the data plane
+    schema for a tenant that was already created in the control plane.
+    """
+    from sqlalchemy import text
+    from uuid import UUID as PyUUID
+
+    try:
+        tenant_uuid = PyUUID(request_body.tenant_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid tenant_id format")
+
+    # Lookup tenant in landlord DB
+    await db.rollback()  # force fresh connection
+    result = await db.execute(
+        text(
+            "SELECT database_name, schema_name, admin_email, admin_name, password, "
+            "database_host, database_port, isolation_type, status, subdomain "
+            "FROM tenants WHERE id = :id"
+        ),
+        {"id": tenant_uuid},
+    )
+    tenant_row = result.fetchone()
+
+    if not tenant_row:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    database_name = tenant_row[0]
+    schema_name = tenant_row[1]
+    admin_email = tenant_row[2]
+    admin_name = tenant_row[3]
+    password_hash = tenant_row[4]
+    isolation_type = tenant_row[7] or "DATABASE"
+    tenant_status = tenant_row[8]
+    subdomain = tenant_row[9]
+
+    # Guard: refuse to run on fully DELETED tenants
+    if tenant_status == "DELETED":
+        raise HTTPException(status_code=400, detail="Cannot retry setup for a deleted tenant")
+
+    if not database_name:
+        raise HTTPException(
+            status_code=400,
+            detail="Tenant has no database assigned yet. The control plane has not provisioned it."
+        )
+
+    steps = []
+
+    # STEP 1: Run migrations (CREATE TABLE IF NOT EXISTS + catch-up columns + indexes)
+    try:
+        from app.routers.migrations import run_migrations
+        table_results = await run_migrations(database_name, schema_name)
+        steps.append({"step": "migrations", "status": "ok", "tables": len(table_results)})
+        print(f"[RETRY-SETUP] {subdomain}: migrations done ({len(table_results)} tables)")
+    except Exception as e:
+        steps.append({"step": "migrations", "status": "error", "error": str(e)})
+        print(f"[RETRY-SETUP] {subdomain}: migration error: {e}")
+        raise HTTPException(status_code=500, detail=f"Migration failed: {e}")
+
+    # STEP 2: Seed RBAC data (idempotent — ON CONFLICT DO NOTHING)
+    try:
+        from app.routers.migrations import seed_rbac_data
+        rbac_results = await seed_rbac_data(database_name, schema_name)
+        steps.append({"step": "rbac_seed", "status": "ok", "components": len(rbac_results)})
+        print(f"[RETRY-SETUP] {subdomain}: RBAC seeded ({len(rbac_results)} components)")
+    except Exception as e:
+        steps.append({"step": "rbac_seed", "status": "skipped", "error": str(e)})
+        print(f"[RETRY-SETUP] {subdomain}: RBAC seed skipped: {e}")
+
+    # STEP 3: Seed master data (idempotent)
+    try:
+        from app.routers.migrations import seed_master_data
+        master_results = await seed_master_data(database_name, schema_name)
+        steps.append({"step": "master_data_seed", "status": "ok", "records": len(master_results)})
+        print(f"[RETRY-SETUP] {subdomain}: master data seeded ({len(master_results)} records)")
+    except Exception as e:
+        steps.append({"step": "master_data_seed", "status": "skipped", "error": str(e)})
+        print(f"[RETRY-SETUP] {subdomain}: master data seed skipped: {e}")
+
+    # STEP 4: Copy admin user (idempotent — only inserts if not already present)
+    if password_hash and admin_email:
+        try:
+            from app.routers.migrations import copy_tenant_admin_to_users
+            admin_result = await copy_tenant_admin_to_users(
+                database_name=database_name,
+                schema_name=schema_name,
+                admin_email=admin_email,
+                admin_name=admin_name or "",
+                password_hash=password_hash,
+            )
+            steps.append({"step": "admin_user", "status": admin_result.status, "message": admin_result.message})
+            print(f"[RETRY-SETUP] {subdomain}: admin user — {admin_result.status}: {admin_result.message}")
+        except Exception as e:
+            steps.append({"step": "admin_user", "status": "skipped", "error": str(e)})
+            print(f"[RETRY-SETUP] {subdomain}: admin user skipped: {e}")
+    else:
+        steps.append({"step": "admin_user", "status": "skipped", "reason": "no credentials in landlord DB"})
+
+    return {
+        "message": "Tenant setup completed successfully",
+        "tenant_id": request_body.tenant_id,
+        "subdomain": subdomain,
+        "tenant_status": tenant_status,
+        "steps": steps,
+    }
 
 
 class CreateOrderRequest(BaseModel):

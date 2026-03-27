@@ -201,15 +201,18 @@ def send_user_invite_email(
         logger.warning("SMTP credentials not configured — invite email not sent")
         return False, "SMTP not configured"
 
+    from email.utils import formatdate, make_msgid
+
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"You've been invited to {org_name} on TalentFlow"
     msg["From"] = f"TalentFlow <{from_email}>"
     msg["To"] = to_email
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain=from_email.split('@')[-1] if '@' in from_email else 'talentflow.app')
 
     greeting = f"Hello {full_name}," if full_name else "Hello,"
 
-    text_content = f"""
-{greeting}
+    text_content = f"""{greeting}
 
 You have been added to {org_name} on TalentFlow.
 
@@ -226,66 +229,169 @@ If you did not expect this invitation, please ignore this email.
 — The TalentFlow Team
 """
 
-    html_content = f"""
-<!DOCTYPE html>
-<html>
+    html_content = f"""<!DOCTYPE html>
+<html lang="en" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript><![endif]-->
+<style type="text/css">
+body, table, td, a {{ -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }}
+table, td {{ mso-table-lspace: 0pt; mso-table-rspace: 0pt; border-collapse: collapse; }}
+a[x-apple-data-detectors] {{ color: inherit !important; text-decoration: none !important; }}
+#MessageViewBody a {{ color: inherit; text-decoration: none; }}
+</style>
 </head>
-<body style="margin:0;padding:0;font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#f4f6f9;">
-  <div style="max-width:600px;margin:0 auto;padding:40px 20px;">
-    <div style="background:#fff;border-radius:16px;box-shadow:0 4px 20px rgba(0,0,0,0.08);overflow:hidden;">
-      <div style="background:linear-gradient(135deg,#2563EB 0%,#4338CA 100%);padding:32px;text-align:center;">
-        <h1 style="margin:0;color:#fff;font-size:28px;font-weight:700;">TalentFlow</h1>
-        <p style="margin:8px 0 0;color:rgba(255,255,255,0.9);font-size:14px;">Recruitment Platform</p>
-      </div>
-      <div style="padding:40px 32px;">
-        <p style="margin:0 0 16px;color:#374151;font-size:16px;line-height:1.6;">{greeting}</p>
-        <p style="margin:0 0 24px;color:#374151;font-size:16px;line-height:1.6;">
+<body style="margin:0;padding:0;background-color:#f4f6f9;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f6f9">
+<tr><td align="center" style="padding:40px 20px;">
+
+  <!-- Wrapper -->
+  <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"
+         style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #d1d5db;">
+
+    <!-- Header -->
+    <tr>
+      <td align="center" bgcolor="#2563eb"
+          style="background-color:#2563eb;padding:32px 24px;text-align:center;">
+        <h1 style="margin:0;color:#ffffff;font-size:26px;font-weight:700;
+                   font-family:Arial,Helvetica,sans-serif;line-height:1.3;">
+          TalentFlow
+        </h1>
+        <p style="margin:8px 0 0;color:#bfdbfe;font-size:14px;
+                  font-family:Arial,Helvetica,sans-serif;">
+          Recruitment Platform
+        </p>
+      </td>
+    </tr>
+
+    <!-- Body -->
+    <tr>
+      <td style="padding:36px 32px;font-family:Arial,Helvetica,sans-serif;color:#374151;">
+
+        <p style="margin:0 0 16px;font-size:16px;line-height:1.6;">{greeting}</p>
+        <p style="margin:0 0 24px;font-size:16px;line-height:1.6;">
           You've been invited to join <strong>{org_name}</strong> on TalentFlow.
         </p>
-        <div style="background:#F0F9FF;border:1px solid #BFDBFE;border-radius:12px;padding:24px;margin-bottom:24px;">
-          <p style="margin:0 0 8px;color:#1E40AF;font-size:14px;font-weight:600;">Your Login Details</p>
-          <p style="margin:4px 0;color:#374151;font-size:15px;">
-            <strong>Email:</strong> {to_email}
-          </p>
-          <p style="margin:4px 0;color:#374151;font-size:15px;">
-            <strong>Temporary Password:</strong>
-            <span style="font-family:monospace;background:#E5E7EB;padding:2px 8px;border-radius:4px;">{temp_password}</span>
-          </p>
-        </div>
-        <p style="margin:0 0 24px;color:#374151;font-size:14px;line-height:1.6;">
+
+        <!-- Login details box -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:24px;">
+          <tr>
+            <td bgcolor="#eff6ff"
+                style="background-color:#eff6ff;border:1px solid #bfdbfe;padding:20px 24px;">
+              <p style="margin:0 0 10px;color:#1e40af;font-size:14px;font-weight:700;
+                        font-family:Arial,Helvetica,sans-serif;">
+                Your Login Details
+              </p>
+              <p style="margin:0 0 6px;font-size:15px;color:#374151;
+                        font-family:Arial,Helvetica,sans-serif;">
+                <strong>Email:</strong> {to_email}
+              </p>
+              <p style="margin:0;font-size:15px;color:#374151;
+                        font-family:Arial,Helvetica,sans-serif;">
+                <strong>Temporary Password:</strong>&nbsp;
+                <span style="font-family:Courier New,Courier,monospace;
+                             background-color:#e5e7eb;padding:2px 8px;
+                             font-size:14px;">{temp_password}</span>
+              </p>
+            </td>
+          </tr>
+        </table>
+
+        <p style="margin:0 0 24px;font-size:14px;line-height:1.6;color:#374151;
+                  font-family:Arial,Helvetica,sans-serif;">
           You will be prompted to set a new password on your first login.
         </p>
-        <div style="text-align:center;margin-bottom:24px;">
-          <a href="{workspace_url}"
-             style="display:inline-block;background:linear-gradient(135deg,#2563EB 0%,#4338CA 100%);
-                    color:#fff;text-decoration:none;padding:14px 32px;border-radius:8px;
-                    font-size:16px;font-weight:600;">
-            Login to Workspace
-          </a>
-        </div>
-        <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+
+        <!-- CTA Button — VML for Outlook, <a> for all others -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:20px;">
+          <tr>
+            <td align="center">
+              <!--[if mso]>
+              <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml"
+                           xmlns:w="urn:schemas-microsoft-com:office:word"
+                           href="{workspace_url}"
+                           style="height:48px;v-text-anchor:middle;width:220px;"
+                           arcsize="8%" stroke="f" fillcolor="#2563eb">
+                <w:anchorlock/>
+                <center style="color:#ffffff;font-family:Arial,Helvetica,sans-serif;
+                               font-size:16px;font-weight:bold;">
+                  Login to Workspace
+                </center>
+              </v:roundrect>
+              <![endif]-->
+              <!--[if !mso]><!-->
+              <a href="{workspace_url}"
+                 style="display:inline-block;background-color:#2563eb;color:#ffffff;
+                        text-decoration:none;padding:14px 36px;font-size:16px;
+                        font-weight:700;font-family:Arial,Helvetica,sans-serif;
+                        border:2px solid #2563eb;mso-hide:all;">
+                Login to Workspace
+              </a>
+              <!--<![endif]-->
+            </td>
+          </tr>
+        </table>
+
+        <!-- Fallback plain link -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:20px;">
+          <tr>
+            <td align="center"
+                style="padding:12px 16px;background-color:#f9fafb;border:1px solid #e5e7eb;">
+              <p style="margin:0 0 6px;font-size:12px;color:#6b7280;
+                        font-family:Arial,Helvetica,sans-serif;">
+                Button not showing? Copy this link into your browser:
+              </p>
+              <a href="{workspace_url}"
+                 style="font-size:12px;color:#2563eb;word-break:break-all;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {workspace_url}
+              </a>
+            </td>
+          </tr>
+        </table>
+
+        <p style="margin:0;color:#9ca3af;font-size:13px;line-height:1.6;
+                  font-family:Arial,Helvetica,sans-serif;">
           If you didn't expect this invitation, you can safely ignore this email.
         </p>
-      </div>
-      <div style="background:#F9FAFB;padding:24px 32px;text-align:center;border-top:1px solid #E5E7EB;">
-        <p style="margin:0;color:#9CA3AF;font-size:12px;">&copy; 2026 TalentFlow. All rights reserved.</p>
-      </div>
-    </div>
-  </div>
-</body>
-</html>
-"""
 
-    msg.attach(MIMEText(text_content, "plain"))
-    msg.attach(MIMEText(html_content, "html"))
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td align="center" bgcolor="#f9fafb"
+          style="background-color:#f9fafb;padding:20px 32px;
+                 border-top:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;">
+        <p style="margin:0;color:#9ca3af;font-size:12px;">
+          &copy; 2026 TalentFlow. All rights reserved.
+        </p>
+        <p style="margin:6px 0 0;color:#9ca3af;font-size:11px;">
+          This is a transactional email. If you did not expect it, please ignore it.
+        </p>
+      </td>
+    </tr>
+
+  </table>
+
+</td></tr>
+</table>
+</body>
+</html>"""
+
+    msg.attach(MIMEText(text_content, "plain", "utf-8"))
+    msg.attach(MIMEText(html_content, "html", "utf-8"))
 
     try:
         with smtplib.SMTP(smtp_host, smtp_port) as server:
             server.ehlo()
             server.starttls()
+            server.ehlo()
             server.login(smtp_user, smtp_password)
             server.sendmail(from_email, to_email, msg.as_string())
         logger.info(f"Invite email sent to {to_email}")
@@ -880,93 +986,210 @@ Good luck!"""
         return True, "Invitation email logged (SMTP not configured - check console)"
 
     try:
+        import uuid as _uuid
+        from email.utils import formatdate, make_msgid
+
         msg = MIMEMultipart('alternative')
-        msg['Subject'] = f'You are invited to take: {assessment_title}'
+        msg['Subject'] = f'Assessment Invitation: {assessment_title}'
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
+        msg['Date'] = formatdate(localtime=False)
+        msg['Message-ID'] = make_msgid(domain=settings.SMTP_FROM_EMAIL.split('@')[-1] if '@' in settings.SMTP_FROM_EMAIL else 'talentflow.app')
         # Return-Path directs NDR/bounce emails back to our sender inbox so
         # the bounce monitor can detect failed deliveries via IMAP polling.
         msg['Return-Path'] = settings.SMTP_FROM_EMAIL
 
-        # Plain text version
-        text_content = f"""
-Hi {candidate_name},
+        # Plain text version (always include a high-quality plain text — helps spam scoring)
+        text_content = f"""Hi {candidate_name},
 
 {email_message}
 
-Click here to start your assessment:
-{full_link}
+---
+Assessment: {assessment_title}
+Start your assessment: {full_link}
+Expires: {expiry_str}
+---
 
-This invitation will expire on {expiry_str}.
+If the link above does not work, copy and paste it into your browser.
 
 Best regards,
 {company_name} Recruitment Team
+
+This is a transactional email sent because you were invited to an assessment.
+If you did not expect this, please ignore it.
 """
 
-        # HTML version
-        html_content = f"""
-<!DOCTYPE html>
-<html>
+        # Convert plain-text message to HTML-safe lines (preserves bullets & newlines
+        # across all clients — Outlook collapses whitespace so we use <br> instead of
+        # white-space:pre-line which is stripped by Outlook's Word renderer).
+        email_message_html = ''.join(
+            f'<br>' if line.strip() == '' else f'{line}<br>'
+            for line in email_message.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').splitlines()
+        )
+
+        # Tracking pixel — standard 1×1 approach WITHOUT display:none
+        # (display:none triggers spam filters in Yahoo/Outlook)
+        tracking_pixel = (
+            f'<img src="{backend_url}/api/v1/candidate/track/email/{invitation_token}/open"'
+            f' width="1" height="1" border="0" alt="" style="height:1px;width:1px;min-height:1px;" />'
+            if invitation_token and backend_url else ''
+        )
+
+        # HTML version — table-based layout for universal email client compatibility.
+        # Key rules applied:
+        #   • No CSS gradients       → not supported in Outlook (Word engine)
+        #   • No border-radius       → ignored by Outlook; removed to avoid phantom borders
+        #   • No box-shadow          → not supported in Outlook
+        #   • No rgba() colors       → replaced with hex equivalents
+        #   • Table layout only      → Outlook ignores div-based positioning
+        #   • VML button             → renders a real button in Outlook 2007–2021
+        #   • Fallback plain link    → always visible regardless of client
+        #   • Arial/sans-serif only  → web-safe fonts, no Segoe UI dependency
+        #   • No display:none        → spam trigger in Yahoo/Outlook filters
+        html_content = f"""<!DOCTYPE html>
+<html lang="en" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript><![endif]-->
+<style type="text/css">
+body, table, td, a {{ -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }}
+table, td {{ mso-table-lspace: 0pt; mso-table-rspace: 0pt; border-collapse: collapse; }}
+a[x-apple-data-detectors] {{ color: inherit !important; text-decoration: none !important; }}
+#MessageViewBody a {{ color: inherit; text-decoration: none; }}
+</style>
 </head>
-<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
-    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
-        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
-            <!-- Header -->
-            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); padding: 32px; text-align: center;">
-                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">Assessment Invitation</h1>
-                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
-            </div>
+<body style="margin:0;padding:0;background-color:#f4f6f9;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f6f9">
+<tr><td align="center" style="padding:40px 20px;">
 
-            <!-- Content -->
-            <div style="padding: 40px 32px;">
-                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
-                    Hi <strong>{candidate_name}</strong>,
-                </p>
+  <!-- Wrapper -->
+  <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"
+         style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #d1d5db;">
 
-                <div style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6; white-space: pre-line;">
-                    {email_message}
-                </div>
+    <!-- Header -->
+    <tr>
+      <td align="center" bgcolor="#059669"
+          style="background-color:#059669;padding:32px 24px;text-align:center;">
+        <h1 style="margin:0;color:#ffffff;font-size:22px;font-weight:700;font-family:Arial,Helvetica,sans-serif;line-height:1.3;">
+          Assessment Invitation
+        </h1>
+        <p style="margin:8px 0 0;color:#d1fae5;font-size:14px;font-family:Arial,Helvetica,sans-serif;">
+          {company_name}
+        </p>
+      </td>
+    </tr>
 
-                <!-- Assessment Title Box -->
-                <div style="background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%); border: 2px solid #10B981; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 24px;">
-                    <div style="font-size: 20px; font-weight: 700; color: #065F46;">
-                        {assessment_title}
-                    </div>
-                </div>
+    <!-- Body -->
+    <tr>
+      <td style="padding:36px 32px;font-family:Arial,Helvetica,sans-serif;color:#374151;">
 
-                <!-- CTA Button -->
-                <div style="text-align: center; margin-bottom: 24px;">
-                    <a href="{full_link}" style="display: inline-block; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
-                        Start Assessment
-                    </a>
-                </div>
+        <p style="margin:0 0 20px;font-size:16px;line-height:1.6;">
+          Hi <strong>{candidate_name}</strong>,
+        </p>
 
-                <p style="margin: 0 0 16px; color: #6B7280; font-size: 14px; line-height: 1.6; text-align: center;">
-                    This invitation expires on: <strong>{expiry_str}</strong>
-                </p>
-            </div>
+        <p style="margin:0 0 24px;font-size:15px;line-height:1.8;color:#374151;">
+          {email_message_html}
+        </p>
 
-            <!-- Footer -->
-            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2026 {company_name}. All rights reserved.
-                </p>
-                <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
-                    If you did not expect this email, please ignore it.
-                </p>
-            </div>
-        </div>
-    </div>
-    {f'<img src="{backend_url}/api/v1/candidate/track/email/{invitation_token}/open" width="1" height="1" style="display:none" alt="" />' if invitation_token and backend_url else ''}
+        <!-- Assessment title box -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:28px;">
+          <tr>
+            <td align="center" bgcolor="#f0fdf4"
+                style="background-color:#f0fdf4;border:2px solid #10b981;padding:18px 24px;">
+              <p style="margin:0;font-size:17px;font-weight:700;color:#065f46;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {assessment_title}
+              </p>
+            </td>
+          </tr>
+        </table>
+
+        <!-- CTA Button — VML renders a real button in Outlook; the <a> fallback covers all others -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:20px;">
+          <tr>
+            <td align="center">
+              <!--[if mso]>
+              <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml"
+                           xmlns:w="urn:schemas-microsoft-com:office:word"
+                           href="{full_link}"
+                           style="height:48px;v-text-anchor:middle;width:220px;"
+                           arcsize="8%" stroke="f" fillcolor="#059669">
+                <w:anchorlock/>
+                <center style="color:#ffffff;font-family:Arial,Helvetica,sans-serif;
+                               font-size:16px;font-weight:bold;">
+                  Start Assessment
+                </center>
+              </v:roundrect>
+              <![endif]-->
+              <!--[if !mso]><!-->
+              <a href="{full_link}"
+                 style="display:inline-block;background-color:#059669;color:#ffffff;
+                        text-decoration:none;padding:14px 36px;font-size:16px;
+                        font-weight:700;font-family:Arial,Helvetica,sans-serif;
+                        border:2px solid #059669;mso-hide:all;">
+                Start Assessment
+              </a>
+              <!--<![endif]-->
+            </td>
+          </tr>
+        </table>
+
+        <!-- Plain fallback link (always visible — critical for Outlook plain-text mode & Yahoo) -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:24px;">
+          <tr>
+            <td align="center"
+                style="padding:12px 16px;background-color:#f9fafb;border:1px solid #e5e7eb;">
+              <p style="margin:0 0 6px;font-size:12px;color:#6b7280;
+                        font-family:Arial,Helvetica,sans-serif;">
+                Button not showing? Copy this link into your browser:
+              </p>
+              <a href="{full_link}"
+                 style="font-size:12px;color:#059669;word-break:break-all;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {full_link}
+              </a>
+            </td>
+          </tr>
+        </table>
+
+        <p style="margin:0;font-size:13px;color:#6b7280;text-align:center;
+                  font-family:Arial,Helvetica,sans-serif;">
+          This invitation expires on:&nbsp;<strong style="color:#374151;">{expiry_str}</strong>
+        </p>
+
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td align="center" bgcolor="#f9fafb"
+          style="background-color:#f9fafb;padding:20px 32px;
+                 border-top:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;">
+        <p style="margin:0;color:#9ca3af;font-size:12px;">
+          &copy; 2026 {company_name}. All rights reserved.
+        </p>
+        <p style="margin:6px 0 0;color:#9ca3af;font-size:11px;">
+          This is a transactional email. If you did not expect it, please ignore it.
+        </p>
+      </td>
+    </tr>
+
+  </table>
+  <!-- Tracking pixel — no display:none (spam trigger); uses 1x1 transparent approach -->
+  {tracking_pixel}
+
+</td></tr>
+</table>
 </body>
-</html>
-"""
+</html>"""
 
-        part1 = MIMEText(text_content, 'plain')
-        part2 = MIMEText(html_content, 'html')
+        part1 = MIMEText(text_content, 'plain', 'utf-8')
+        part2 = MIMEText(html_content, 'html', 'utf-8')
         msg.attach(part1)
         msg.attach(part2)
 
@@ -974,7 +1197,9 @@ Best regards,
         logger.info(f"Sending assessment invitation to {to_email}")
 
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.ehlo()
             server.starttls()
+            server.ehlo()
             server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
 
@@ -2720,81 +2945,193 @@ Important Instructions:
 Good luck!"""
 
     try:
+        from email.utils import formatdate, make_msgid
+
         msg = MIMEMultipart('alternative')
         msg['Subject'] = f'AI Interview Invitation: {position}'
         msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
         msg['To'] = to_email
+        msg['Date'] = formatdate(localtime=False)
+        msg['Message-ID'] = make_msgid(domain=settings.SMTP_FROM_EMAIL.split('@')[-1] if '@' in settings.SMTP_FROM_EMAIL else 'talentflow.app')
+        msg['Return-Path'] = settings.SMTP_FROM_EMAIL
 
-        text_content = f"""
-Hi {candidate_name},
+        text_content = f"""Hi {candidate_name},
 
 {email_message}
 
-Click here to start your AI interview:
-{full_link}
+---
+Position: {position}
+Type: {interview_type} | Duration: {duration}
+Start your interview: {full_link}
+---
+
+If the link above does not work, copy and paste it into your browser.
 
 Best regards,
 {company_name} Recruitment Team
+
+This is a transactional email sent because you were invited to an interview.
+If you did not expect this, please ignore it.
 """
 
-        html_content = f"""
-<!DOCTYPE html>
-<html>
+        # Convert plain-text message to HTML-safe lines (Outlook strips white-space:pre-line)
+        email_message_html = ''.join(
+            f'<br>' if line.strip() == '' else f'{line}<br>'
+            for line in email_message.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').splitlines()
+        )
+
+        html_content = f"""<!DOCTYPE html>
+<html lang="en" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<!--[if mso]><noscript><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml></noscript><![endif]-->
+<style type="text/css">
+body, table, td, a {{ -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }}
+table, td {{ mso-table-lspace: 0pt; mso-table-rspace: 0pt; border-collapse: collapse; }}
+a[x-apple-data-detectors] {{ color: inherit !important; text-decoration: none !important; }}
+#MessageViewBody a {{ color: inherit; text-decoration: none; }}
+</style>
 </head>
-<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
-    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
-        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
-            <div style="background: linear-gradient(135deg, #374151 0%, #111827 100%); padding: 32px; text-align: center;">
-                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">AI Interview Invitation</h1>
-                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
-            </div>
-            <div style="padding: 40px 32px;">
-                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
-                    Hi <strong>{candidate_name}</strong>,
-                </p>
-                <div style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6; white-space: pre-line;">
-                    {email_message}
-                </div>
-                <div style="background: #F9FAFB; border: 2px solid #374151; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 24px;">
-                    <div style="font-size: 20px; font-weight: 700; color: #111827;">
-                        {position}
-                    </div>
-                    <div style="font-size: 14px; color: #6B7280; margin-top: 4px;">
-                        {interview_type} - {duration}
-                    </div>
-                </div>
-                <div style="text-align: center; margin-bottom: 24px;">
-                    <a href="{full_link}" style="display: inline-block; background: linear-gradient(135deg, #374151 0%, #111827 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
-                        Start AI Interview
-                    </a>
-                </div>
-            </div>
-            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2026 {company_name}. All rights reserved.
-                </p>
-                <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
-                    If you did not expect this email, please ignore it.
-                </p>
-            </div>
-        </div>
-    </div>
-</body>
-</html>
-"""
+<body style="margin:0;padding:0;background-color:#f4f6f9;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f6f9">
+<tr><td align="center" style="padding:40px 20px;">
 
-        part1 = MIMEText(text_content, 'plain')
-        part2 = MIMEText(html_content, 'html')
+  <!-- Wrapper -->
+  <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"
+         style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #d1d5db;">
+
+    <!-- Header -->
+    <tr>
+      <td align="center" bgcolor="#1f2937"
+          style="background-color:#1f2937;padding:32px 24px;text-align:center;">
+        <h1 style="margin:0;color:#ffffff;font-size:22px;font-weight:700;
+                   font-family:Arial,Helvetica,sans-serif;line-height:1.3;">
+          AI Interview Invitation
+        </h1>
+        <p style="margin:8px 0 0;color:#d1d5db;font-size:14px;
+                  font-family:Arial,Helvetica,sans-serif;">
+          {company_name}
+        </p>
+      </td>
+    </tr>
+
+    <!-- Body -->
+    <tr>
+      <td style="padding:36px 32px;font-family:Arial,Helvetica,sans-serif;color:#374151;">
+
+        <p style="margin:0 0 20px;font-size:16px;line-height:1.6;">
+          Hi <strong>{candidate_name}</strong>,
+        </p>
+
+        <p style="margin:0 0 24px;font-size:15px;line-height:1.8;color:#374151;">
+          {email_message_html}
+        </p>
+
+        <!-- Position / interview details box -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:28px;">
+          <tr>
+            <td align="center" bgcolor="#f9fafb"
+                style="background-color:#f9fafb;border:2px solid #374151;padding:18px 24px;">
+              <p style="margin:0 0 6px;font-size:17px;font-weight:700;color:#111827;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {position}
+              </p>
+              <p style="margin:0;font-size:13px;color:#6b7280;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {interview_type}&nbsp;&bull;&nbsp;{duration}
+              </p>
+            </td>
+          </tr>
+        </table>
+
+        <!-- CTA Button — VML for Outlook, <a> for all others -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:20px;">
+          <tr>
+            <td align="center">
+              <!--[if mso]>
+              <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml"
+                           xmlns:w="urn:schemas-microsoft-com:office:word"
+                           href="{full_link}"
+                           style="height:48px;v-text-anchor:middle;width:220px;"
+                           arcsize="8%" stroke="f" fillcolor="#1f2937">
+                <w:anchorlock/>
+                <center style="color:#ffffff;font-family:Arial,Helvetica,sans-serif;
+                               font-size:16px;font-weight:bold;">
+                  Start AI Interview
+                </center>
+              </v:roundrect>
+              <![endif]-->
+              <!--[if !mso]><!-->
+              <a href="{full_link}"
+                 style="display:inline-block;background-color:#1f2937;color:#ffffff;
+                        text-decoration:none;padding:14px 36px;font-size:16px;
+                        font-weight:700;font-family:Arial,Helvetica,sans-serif;
+                        border:2px solid #1f2937;mso-hide:all;">
+                Start AI Interview
+              </a>
+              <!--<![endif]-->
+            </td>
+          </tr>
+        </table>
+
+        <!-- Fallback plain link -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:20px;">
+          <tr>
+            <td align="center"
+                style="padding:12px 16px;background-color:#f9fafb;border:1px solid #e5e7eb;">
+              <p style="margin:0 0 6px;font-size:12px;color:#6b7280;
+                        font-family:Arial,Helvetica,sans-serif;">
+                Button not showing? Copy this link into your browser:
+              </p>
+              <a href="{full_link}"
+                 style="font-size:12px;color:#374151;word-break:break-all;
+                        font-family:Arial,Helvetica,sans-serif;">
+                {full_link}
+              </a>
+            </td>
+          </tr>
+        </table>
+
+      </td>
+    </tr>
+
+    <!-- Footer -->
+    <tr>
+      <td align="center" bgcolor="#f9fafb"
+          style="background-color:#f9fafb;padding:20px 32px;
+                 border-top:1px solid #e5e7eb;font-family:Arial,Helvetica,sans-serif;">
+        <p style="margin:0;color:#9ca3af;font-size:12px;">
+          &copy; 2026 {company_name}. All rights reserved.
+        </p>
+        <p style="margin:6px 0 0;color:#9ca3af;font-size:11px;">
+          This is a transactional email. If you did not expect it, please ignore it.
+        </p>
+      </td>
+    </tr>
+
+  </table>
+
+</td></tr>
+</table>
+</body>
+</html>"""
+
+        part1 = MIMEText(text_content, 'plain', 'utf-8')
+        part2 = MIMEText(html_content, 'html', 'utf-8')
         msg.attach(part1)
         msg.attach(part2)
 
         logger.info(f"Sending AI interview invitation to {to_email}")
 
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.ehlo()
             server.starttls()
+            server.ehlo()
             server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
 
