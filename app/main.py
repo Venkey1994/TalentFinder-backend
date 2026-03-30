@@ -255,7 +255,16 @@ async def lifespan(app: FastAPI):
     try:
         # Startup
         print("[STARTUP] Step 1: Initializing database...")
-        await init_db()
+        import asyncio
+        for _attempt in range(1, 11):
+            try:
+                await init_db()
+                break
+            except Exception as _e:
+                if _attempt == 10:
+                    raise
+                print(f"[STARTUP] DB not ready (attempt {_attempt}/10): {_e} — retrying in 3s...")
+                await asyncio.sleep(3)
         print("[STARTUP] Step 1 complete: Database initialized")
 
         # Create upload directory if it doesn't exist

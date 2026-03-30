@@ -8,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import logging
 
 from app.database import get_db
-from app.services.dispute import DisputeService
 from app.services.notification import NotificationService
+from app.services.unit_pool import UnitPoolService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.config import settings
@@ -92,25 +92,19 @@ async def receive_dispute_resolution(
         tenant_schema = f"tenant_{tenant_id.replace('-', '_')}"
         await db.execute(text(f"SET search_path TO {tenant_schema}"))
 
-        # 4. Update local dispute record
-        dispute_service = DisputeService(db)
-        result = await dispute_service.update_dispute_from_webhook(
-            control_plane_dispute_id=cp_dispute_id,
-            status=resolution.status,
-            units_restored=resolution.units_restored,
-            resolution_notes=resolution.resolution_notes,
-            resolved_by=resolution.resolved_by,
-            resolved_at=resolution.resolved_at,
-            refund_transaction_id=resolution.refund_transaction_id
-        )
-
-        if result["status"] == "not_found":
-            logger.warning(f"[WEBHOOK] Dispute not found locally: {cp_dispute_id}")
-            # Still return success - CP doesn't need to know
-            return {
-                "status": "success",
-                "message": "Processed (not found locally)"
-            }
+        # 4. Restore units locally if approved
+        if resolution.status == "APPROVED" and resolution.units_restored > 0:
+            from uuid import UUID as _UUID
+            unit_service = UnitPoolService(db)
+            await unit_service.refund_units(
+                tenant_id=_UUID(tenant_id),
+                unit_type=payload.data.unit_type,
+                units=resolution.units_restored,
+                user_id=_UUID(tenant_id),  # system actor
+                reason=f"Dispute approved: {cp_dispute_id}",
+                entity_type="dispute",
+            )
+            logger.info(f"[WEBHOOK] Restored {resolution.units_restored} units for tenant {tenant_id}")
 
         # 5. Send notification to tenant
         try:
@@ -151,7 +145,7 @@ async def receive_dispute_resolution(
         return {
             "status": "success",
             "message": "Webhook processed successfully",
-            "dispute_id": result.get("dispute_id"),
+            "dispute_id": cp_dispute_id,
             "resolution_status": resolution.status
         }
 

@@ -3,7 +3,7 @@ Dispute Service - Proxy to Control Plane (sole source of truth)
 All dispute data is stored and managed by the Control Plane Admin API.
 """
 from typing import Optional, Dict, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime
 from app.utils.tz import tz_now
 import httpx

@@ -569,27 +569,58 @@ class ReportService:
             print(f"[PDF GENERATION] ✓ Assessment found: {assessment.title}")
 
             # Fetch job description separately (avoid embedding column)
+            # Prefer the versioned snapshot (jd_versions) that matches the version stored on the
+            # assessment at creation time, so the PDF always reflects the JD the candidate was
+            # assessed against — not any edits made after the fact.
             jd_title = "N/A"
             jd_data = None
             if assessment.jd_id:
-                print(f"[PDF GENERATION] Fetching job description {assessment.jd_id}...")
+                print(f"[PDF GENERATION] Fetching job description {assessment.jd_id} (version {assessment.jd_version})...")
                 from sqlalchemy import text
-                jd_query = await self.db.execute(
-                    text("""
-                        SELECT id, title, description, department, location,
-                               must_have_skills, nice_to_have_skills,
-                               experience_min, experience_max, job_level,
-                               current_version, job_id
-                        FROM job_descriptions
-                        WHERE id = :jd_id
-                    """),
-                    {"jd_id": assessment.jd_id}
-                )
-                jd_row = jd_query.fetchone()
+
+                # Step 1: try the versioned snapshot first
+                jd_row = None
+                if assessment.jd_version:
+                    version_query = await self.db.execute(
+                        text("""
+                            SELECT jv.title, jv.description, jv.department, jv.location,
+                                   jv.must_have_skills, jv.nice_to_have_skills,
+                                   jv.experience_min, jv.experience_max, jv.job_level,
+                                   jv.version_number AS current_version,
+                                   jd.job_id
+                            FROM jd_versions jv
+                            JOIN job_descriptions jd ON jd.id = jv.jd_id
+                            WHERE jv.jd_id = :jd_id
+                              AND jv.version_number = :version_number
+                        """),
+                        {"jd_id": assessment.jd_id, "version_number": assessment.jd_version}
+                    )
+                    jd_row = version_query.fetchone()
+                    if jd_row:
+                        print(f"[PDF GENERATION] ✓ JD version snapshot loaded (v{assessment.jd_version}): {jd_row.title}")
+
+                # Step 2: fall back to current JD if snapshot not found
+                if not jd_row:
+                    print(f"[PDF GENERATION] Version snapshot not found, falling back to current JD")
+                    current_query = await self.db.execute(
+                        text("""
+                            SELECT id, title, description, department, location,
+                                   must_have_skills, nice_to_have_skills,
+                                   experience_min, experience_max, job_level,
+                                   current_version, job_id
+                            FROM job_descriptions
+                            WHERE id = :jd_id
+                        """),
+                        {"jd_id": assessment.jd_id}
+                    )
+                    jd_row = current_query.fetchone()
+                    if jd_row:
+                        print(f"[PDF GENERATION] ✓ Current JD loaded: {jd_row.title}")
+
                 if jd_row:
                     jd_title = jd_row.title
                     jd_data = {
-                        'id': jd_row.id,
+                        'id': assessment.jd_id,
                         'short_id': jd_row.job_id,  # e.g. "JD-001"
                         'title': jd_row.title,
                         'description': jd_row.description,
@@ -602,7 +633,6 @@ class ReportService:
                         'job_level': jd_row.job_level,
                         'current_version': jd_row.current_version,
                     }
-                    print(f"[PDF GENERATION] ✓ Job description loaded: {jd_row.title}")
 
         except Exception as e:
             print(f"[PDF GENERATION] ❌ Failed to fetch assessment: {e}")
@@ -734,14 +764,15 @@ class ReportService:
 
         # Convert to sections list and add scores
         for round_type, data in rounds_data.items():
-            # Use stored score from AssessmentResult, fall back to calculated from quiz answers
+            # Use stored score from AssessmentResult, fall back to calculated from quiz answers.
+            # Use `is not None` so a legitimate stored score of 0.0 is never discarded.
             section_score = 0
             if round_type == 'hr':
-                section_score = primary_result.hr_score or calculated_scores.get('hr', 0)
+                section_score = float(primary_result.hr_score) if primary_result.hr_score is not None else calculated_scores.get('hr', 0)
             elif round_type == 'technical':
-                section_score = primary_result.technical_score or calculated_scores.get('technical', 0)
+                section_score = float(primary_result.technical_score) if primary_result.technical_score is not None else calculated_scores.get('technical', 0)
             elif round_type == 'coding':
-                section_score = primary_result.coding_score or calculated_scores.get('coding', 0)
+                section_score = float(primary_result.coding_score) if primary_result.coding_score is not None else calculated_scores.get('coding', 0)
 
             detailed_sections.append({
                 'section_name': data['section_name'],
@@ -772,12 +803,30 @@ class ReportService:
                 if _q.get('improvements'):
                     all_improvements.extend(_q['improvements'])
 
-        # Use overall score from result, fallback to calculated weighted average
-        overall_score = float(primary_result.overall_score) if primary_result.overall_score else 0
-        if overall_score == 0 and calculated_scores:
-            total_calc = sum(calculated_scores.values())
-            if total_calc > 0:
-                overall_score = total_calc / len(calculated_scores)
+        # Use overall score from result, fallback to weighted average using section percentages.
+        # Use `is not None` so a legitimately stored 0.0 is never treated as missing.
+        overall_score = float(primary_result.overall_score) if primary_result.overall_score is not None else None
+        if overall_score is None and calculated_scores:
+            # Weight each section by the percentage stored on the assessment at creation time.
+            # This mirrors the backend scoring engine and avoids the mismatch caused by a
+            # simple average when sections have unequal weights.
+            hr_pct = float(assessment.hr_percentage or 0)
+            tech_pct = float(assessment.technical_percentage or 0)
+            coding_pct = float(assessment.coding_percentage or 0)
+            total_pct = hr_pct + tech_pct + coding_pct
+            if total_pct > 0:
+                overall_score = (
+                    calculated_scores.get('hr', 0) * hr_pct
+                    + calculated_scores.get('technical', 0) * tech_pct
+                    + calculated_scores.get('coding', 0) * coding_pct
+                ) / total_pct
+            elif calculated_scores:
+                # No percentages stored — equal-weight fallback (all sections present)
+                overall_score = sum(calculated_scores.values()) / len(calculated_scores)
+            else:
+                overall_score = 0
+        if overall_score is None:
+            overall_score = 0
 
         # Build comprehensive data structure for PDF
         assessment_data = {
@@ -830,12 +879,13 @@ class ReportService:
                 'proctoring_enabled': assessment.proctoring_enabled,
             },
 
-            # Summary Statistics (use stored scores, fall back to calculated from quiz answers)
+            # Summary Statistics (use stored scores, fall back to calculated from quiz answers).
+            # Use `is not None` so a legitimate stored score of 0.0 is never discarded.
             'summary_stats': {
                 'overall_score': overall_score,
-                'hr_score': float(primary_result.hr_score) if primary_result.hr_score else calculated_scores.get('hr', 0),
-                'technical_score': float(primary_result.technical_score) if primary_result.technical_score else calculated_scores.get('technical', 0),
-                'coding_score': float(primary_result.coding_score) if primary_result.coding_score else calculated_scores.get('coding', 0),
+                'hr_score': float(primary_result.hr_score) if primary_result.hr_score is not None else calculated_scores.get('hr', 0),
+                'technical_score': float(primary_result.technical_score) if primary_result.technical_score is not None else calculated_scores.get('technical', 0),
+                'coding_score': float(primary_result.coding_score) if primary_result.coding_score is not None else calculated_scores.get('coding', 0),
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 

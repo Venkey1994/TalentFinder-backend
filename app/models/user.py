@@ -172,7 +172,11 @@ class User(Base):
     can_view_support = Column(Boolean, default=True)    # Default enabled for all users
 
     # Teams
-    can_view_teams = Column(Boolean, default=False)  # View teams (recruiter can see their teams)
+    can_view_teams = Column(Boolean, default=False)
+    can_create_teams = Column(Boolean, default=False)
+    can_update_teams = Column(Boolean, default=False)
+    can_delete_teams = Column(Boolean, default=False)
+    can_view_team_usage = Column(Boolean, default=False)
 
     created_at = Column(DateTime, default=tz_now)
     updated_at = Column(DateTime, default=tz_now, onupdate=tz_now)
@@ -297,6 +301,10 @@ class User(Base):
 
             # Teams
             'can_view_teams': self.can_view_teams,
+            'can_create_teams': self.can_create_teams,
+            'can_update_teams': self.can_update_teams,
+            'can_delete_teams': self.can_delete_teams,
+            'can_view_team_usage': self.can_view_team_usage,
         }
 
     # Note: UserSession is on TenantBase — no ORM relationship across registries
@@ -425,6 +433,10 @@ class User(Base):
 
             # Teams
             self.can_view_teams = True
+            self.can_create_teams = True
+            self.can_update_teams = True
+            self.can_delete_teams = True
+            self.can_view_team_usage = True
 
         else:
             # All other roles (recruiter, viewer, billing_manager, standard_user):
@@ -552,6 +564,10 @@ class User(Base):
 
         # Teams - default False for non-admins (must be explicitly granted)
         self.can_view_teams = False
+        self.can_create_teams = False
+        self.can_update_teams = False
+        self.can_delete_teams = False
+        self.can_view_team_usage = False
 
         # ✅ GRANULAR PERMISSIONS: Set 4 default minimum permissions for any role
         self.can_view_jd = True          # View JD (minimum default)

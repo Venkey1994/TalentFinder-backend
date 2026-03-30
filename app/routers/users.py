@@ -45,6 +45,21 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 # ============================================
 # Permission Dependency Helper
 # ============================================
+# Module-level cache: all permission id↔code mappings, populated once per process
+_all_permissions_cache: Optional[dict] = None  # {code: id}
+
+
+async def _get_all_permissions_cached(db: AsyncSession) -> dict:
+    """Returns {code: id} for all permissions. Fetches from DB once then caches."""
+    global _all_permissions_cache
+    if _all_permissions_cache is None:
+        from sqlalchemy import text as _text
+        result = await db.execute(_text("SELECT id, code FROM permissions"))
+        _all_permissions_cache = {row[1]: row[0] for row in result.fetchall()}
+        print(f"[PERM CACHE] Cached {len(_all_permissions_cache)} permission code→id mappings")
+    return _all_permissions_cache
+
+
 async def apply_permission_dependencies(permission_ids: List[int], db: AsyncSession) -> List[int]:
     """
     Apply automatic permission dependencies based on business rules.
@@ -70,22 +85,13 @@ async def apply_permission_dependencies(permission_ids: List[int], db: AsyncSess
     perm_set = set(permission_ids)
 
     try:
-        # Fetch permission codes for the given IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": list(perm_set)}
-        )
-        id_to_code = {row[0]: row[1] for row in result.fetchall()}
-        code_to_id = {code: id for id, code in id_to_code.items()}
+        # Use cached permission mappings — avoids two DB queries per call
+        all_code_to_id = await _get_all_permissions_cached(db)
+        id_to_code = {v: k for k, v in all_code_to_id.items()}
+        code_to_id = {code: id for id, code in id_to_code.items() if id in perm_set}
 
-        # Get all available permission codes for dependency lookup
-        all_perms_result = await db.execute(
-            text("SELECT id, code FROM permissions")
-        )
-        all_code_to_id = {row[1]: row[0] for row in all_perms_result.fetchall()}
-
-        # Track which permissions were originally selected
-        selected_codes = set(id_to_code.values())
+        # Track which permissions were originally selected (only codes for selected IDs)
+        selected_codes = {id_to_code[id] for id in perm_set if id in id_to_code}
 
         # Rule 1: Resume Scoring → Resume Upload + Resume Database Access
         # Note: Resume scoring is handled via can_run_scoring boolean field
@@ -2296,7 +2302,9 @@ async def create_user(
                 request.can_delete_assessments = True
             elif perm_code in ('assessments:archive', 'assessments:edit_question'):
                 request.can_update_assessments = True
-            elif perm_code in ('assessments:invite', 'assessments:review', 'assessments:export', 'assessments:share'):
+            elif perm_code in ('assessments:invite', 'assessments:share'):
+                request.can_create_assessments = True
+            elif perm_code in ('assessments:review', 'assessments:export'):
                 request.can_view_assessments = True
             elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
@@ -2435,7 +2443,10 @@ async def create_user(
                 request.can_api_access = True
 
             # ========== Teams ==========
-            elif perm_code in ('teams:view', 'teams:read', 'teams:export'):
+            elif perm_code in ('teams:view', 'teams:read'):
+                request.can_view_teams = True
+            elif perm_code == 'teams:export':
+                request.can_export = True
                 request.can_view_teams = True
             elif perm_code == 'teams:create':
                 request.can_create_teams = True
@@ -2695,14 +2706,14 @@ async def create_user(
             extended_permission_ids = await apply_permission_dependencies(permission_ids_to_apply, db)
             print(f"[DEBUG] Permission dependencies applied: {len(request.permission_ids) if request.permission_ids else 0} → {len(extended_permission_ids)} permissions (with mandatory)")
 
-            for perm_id in extended_permission_ids:
+            if extended_permission_ids:
                 await db.execute(
                     text("""
                         INSERT INTO user_permissions (user_id, permission_id)
-                        VALUES (:user_id, :permission_id)
+                        SELECT :user_id, unnest(CAST(:perm_ids AS int[]))
                         ON CONFLICT DO NOTHING
                     """),
-                    {"user_id": str(user.get("id")), "permission_id": perm_id}
+                    {"user_id": str(user.get("id")), "perm_ids": list(extended_permission_ids)}
                 )
             await db.commit()
             print(f"[DEBUG] Created user_permissions: user={user.get('email')}, {len(extended_permission_ids)} permissions assigned")
@@ -3253,7 +3264,9 @@ async def update_user(
                 request.can_delete_assessments = True
             elif perm_code in ('assessments:archive', 'assessments:edit_question'):
                 request.can_update_assessments = True
-            elif perm_code in ('assessments:invite', 'assessments:review', 'assessments:export', 'assessments:share'):
+            elif perm_code in ('assessments:invite', 'assessments:share'):
+                request.can_create_assessments = True
+            elif perm_code in ('assessments:review', 'assessments:export'):
                 request.can_view_assessments = True
             elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
@@ -3392,7 +3405,10 @@ async def update_user(
                 request.can_api_access = True
 
             # ========== Teams ==========
-            elif perm_code in ('teams:view', 'teams:read', 'teams:export'):
+            elif perm_code in ('teams:view', 'teams:read'):
+                request.can_view_teams = True
+            elif perm_code == 'teams:export':
+                request.can_export = True
                 request.can_view_teams = True
             elif perm_code == 'teams:create':
                 request.can_create_teams = True
@@ -3574,16 +3590,17 @@ async def update_user(
             await db.commit()
             print(f"[DEBUG] Updated user_role assignment: user_id={user_id}, role_id={request.role_id}")
 
-            # ✅ AUTO-SYNC: Sync permissions to boolean columns immediately after role change
-            try:
-                from app.services.rbac import RBACService
-                await RBACService.sync_user_permissions_to_columns(db, user_id)
-                await db.commit()
-                print(f"[AUTO-SYNC] ✅ Synced permissions after role update for user: {user_id}")
-            except Exception as sync_err:
-                print(f"[AUTO-SYNC] ⚠️ Failed to sync permissions after role update: {sync_err}")
-                # Don't fail update if sync fails
-                await db.rollback()
+            # ✅ AUTO-SYNC: Only sync here if permission_ids are NOT also being updated.
+            # If permission_ids are provided, the sync will run after that block (avoid double sync).
+            if request.permission_ids is None:
+                try:
+                    from app.services.rbac import RBACService
+                    await RBACService.sync_user_permissions_to_columns(db, user_id)
+                    await db.commit()
+                    print(f"[AUTO-SYNC] ✅ Synced permissions after role update for user: {user_id}")
+                except Exception as sync_err:
+                    print(f"[AUTO-SYNC] ⚠️ Failed to sync permissions after role update: {sync_err}")
+                    await db.rollback()
         except Exception as e:
             print(f"[DEBUG] Failed to update user_role assignment: {e}")
             # Rollback to clear failed transaction state for existing tenants
@@ -3686,16 +3703,16 @@ async def update_user(
                 {"user_id": str(user_id)}
             )
 
-            # Insert new permission assignments
-            if extended_permission_ids:  # Only insert if there are permissions to assign
-                for perm_id in extended_permission_ids:
-                    await db.execute(
-                        text("""
-                            INSERT INTO user_permissions (user_id, permission_id)
-                            VALUES (:user_id, :permission_id)
-                        """),
-                        {"user_id": str(user_id), "permission_id": perm_id}
-                    )
+            # Insert new permission assignments — single bulk INSERT instead of N individual queries
+            if extended_permission_ids:
+                await db.execute(
+                    text("""
+                        INSERT INTO user_permissions (user_id, permission_id)
+                        SELECT :user_id, unnest(CAST(:perm_ids AS int[]))
+                        ON CONFLICT DO NOTHING
+                    """),
+                    {"user_id": str(user_id), "perm_ids": list(extended_permission_ids)}
+                )
 
             await db.commit()
             print(f"[DEBUG] Updated user_permissions: user_id={user_id}, {len(extended_permission_ids)} permissions assigned")
@@ -3880,6 +3897,17 @@ async def update_user(
                 print(f"[AUDIT] ✅ Failure audit created: permission_update error_origin=SYSTEM for user {user_id}")
             except Exception as _fail_audit_e:
                 print(f"[AUDIT] ⚠️ Failed to write failure audit for permission_update: {_fail_audit_e}")
+
+            # ✅ CRITICAL: Raise HTTP 500 so the frontend knows the permission update failed.
+            # Without this, the endpoint returns 200 OK even though permissions were NOT saved,
+            # causing the UI to silently "succeed" and show stale role-default permissions on next open.
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "PERMISSION_UPDATE_FAILED",
+                    "message": "Failed to save permissions. Please try again.",
+                },
+            )
 
     # Log to local audit trail (tenant database)
     try:

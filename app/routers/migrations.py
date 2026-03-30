@@ -2675,6 +2675,8 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('teams:read', 'Read Teams', 'List and view all teams', 'teams', 'read', TRUE),
 ('teams:update', 'Update Teams', 'Edit team details and member assignments', 'teams', 'update', TRUE),
 ('teams:delete', 'Delete Teams', 'Delete teams', 'teams', 'delete', TRUE),
+('teams:view_reports', 'View Team Reports', 'View usage and performance reports for teams', 'teams', 'view_reports', TRUE),
+('teams:export', 'Export Teams', 'Export team data', 'teams', 'export', TRUE),
 
 -- Team Usage
 ('team_usage:read', 'View Team Usage', 'View team usage statistics and reports', 'team_usage', 'read', TRUE)

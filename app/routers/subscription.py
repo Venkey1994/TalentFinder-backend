@@ -1428,6 +1428,7 @@ async def select_plan(
                         "auto_apply_date": plan_expiry_date.isoformat() if plan_expiry_date else None,
                         "source": "select_plan",
                     }
+                    _queued_audit_action = "subscription_downgrade" if queued_change_type == "downgrade" else "subscription_upgrade"
                     await audit_db.execute(
                         text("""
                             INSERT INTO audit_logs (
@@ -1435,7 +1436,7 @@ async def select_plan(
                                 details, units_consumed, unit_type, created_at
                             ) VALUES (
                                 CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                                'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                                CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
                                 CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
                             )
                         """),
@@ -1443,12 +1444,13 @@ async def select_plan(
                             "id": str(audit_uuid.uuid4()),
                             "tenant_id": str(current_user.tenant_id),
                             "user_id": str(current_user.id),
+                            "action": _queued_audit_action,
                             "entity_id": str(current_user.tenant_id),
                             "details": json.dumps(audit_details),
                         }
                     )
                     await audit_db.commit()
-                    print(f"[SELECT-PLAN] Logged queued upgrade audit to tenant DB")
+                    print(f"[SELECT-PLAN] Logged queued {queued_change_type} audit to tenant DB")
             except Exception as audit_err:
                 print(f"[SELECT-PLAN] Audit log to tenant DB failed (non-fatal): {audit_err}")
                 import traceback
@@ -1919,6 +1921,7 @@ async def select_plan(
                 }
                 _tenant_audit_end = tz_now()
                 _tenant_audit_duration = int((_tenant_audit_end - session_start).total_seconds())
+                _immediate_audit_action = "subscription_downgrade" if _change == "downgrade" else "subscription_upgrade"
                 await audit_db.execute(
                     text("""
                         INSERT INTO audit_logs (
@@ -1929,7 +1932,7 @@ async def select_plan(
                             total_session_duration, created_at
                         ) VALUES (
                             CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                            'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                            CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
                             CAST(:details AS jsonb), 0, NULL,
                             :actor_role, :module_type, :error_origin, :error_code,
                             :refund_flag, :session_start_time, :session_end_time,
@@ -1940,6 +1943,7 @@ async def select_plan(
                         "id": str(audit_uuid.uuid4()),
                         "tenant_id": str(current_user.tenant_id),
                         "user_id": str(current_user.id),
+                        "action": _immediate_audit_action,
                         "entity_id": str(current_user.tenant_id),
                         "details": json.dumps(audit_details),
                         "actor_role": current_user.role,
@@ -2588,6 +2592,7 @@ async def apply_queued_upgrade(
                 "admin_synced": admin_api_synced,
                 "source": "apply_queued_upgrade",
             }
+            _applied_audit_action = "subscription_downgrade" if applied_change_type == "downgraded" else "subscription_upgrade"
             await audit_db.execute(
                 text("""
                     INSERT INTO audit_logs (
@@ -2595,7 +2600,7 @@ async def apply_queued_upgrade(
                         details, units_consumed, unit_type, created_at
                     ) VALUES (
                         CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                        'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                        CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
                         CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
                     )
                 """),
@@ -2603,12 +2608,13 @@ async def apply_queued_upgrade(
                     "id": str(audit_uuid.uuid4()),
                     "tenant_id": str(current_user.tenant_id),
                     "user_id": str(current_user.id),
+                    "action": _applied_audit_action,
                     "entity_id": str(current_user.tenant_id),
                     "details": json.dumps(audit_details),
                 }
             )
             await audit_db.commit()
-            print(f"[APPLY-UPGRADE] Logged upgrade applied audit to tenant DB")
+            print(f"[APPLY-UPGRADE] Logged {applied_change_type} applied audit to tenant DB")
     except Exception as audit_err:
         print(f"[APPLY-UPGRADE] Audit log to tenant DB failed (non-fatal): {audit_err}")
         import traceback

@@ -22,6 +22,10 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 
 
+# Module-level cache for users table columns — queried once per process, never changes at runtime
+_users_table_columns_cache: Optional[Set[str]] = None
+
+
 class RBACService:
     """Service class for RBAC operations - all data stored in tenant database"""
 
@@ -292,15 +296,14 @@ class RBACService:
         # ✅ NEW: Validate mandatory permissions before updating
         if role_data.permission_ids is not None:
             from app.config.mandatory_permissions import validate_role_permissions
-            # Get permission codes from IDs
-            perm_codes = []
-            for perm_id in role_data.permission_ids:
-                perm_result = await db.execute(
-                    select(Permission.code).where(Permission.id == perm_id)
+            # Get permission codes in a single batch query instead of N individual queries
+            if role_data.permission_ids:
+                perm_codes_result = await db.execute(
+                    select(Permission.code).where(Permission.id.in_(role_data.permission_ids))
                 )
-                perm_code = perm_result.scalar_one_or_none()
-                if perm_code:
-                    perm_codes.append(perm_code)
+                perm_codes = [row[0] for row in perm_codes_result.fetchall()]
+            else:
+                perm_codes = []
 
             is_valid, error = validate_role_permissions(role.code, perm_codes)
             if not is_valid:
@@ -332,14 +335,17 @@ class RBACService:
                 delete(RolePermission).where(RolePermission.role_id == role_id)
             )
 
-            # Add new permissions
-            for perm_id in role_data.permission_ids:
-                role_perm = RolePermission(
-                    role_id=role_id,
-                    permission_id=perm_id,
-                    granted_by=updated_by,
+            # Add new permissions — bulk INSERT instead of N individual db.add calls
+            if role_data.permission_ids:
+                from sqlalchemy import text as _text
+                await db.execute(
+                    _text("""
+                        INSERT INTO role_permissions (role_id, permission_id, granted_by)
+                        SELECT :role_id, unnest(CAST(:perm_ids AS int[])), :granted_by
+                        ON CONFLICT DO NOTHING
+                    """),
+                    {"role_id": role_id, "perm_ids": list(role_data.permission_ids), "granted_by": str(updated_by)}
                 )
-                db.add(role_perm)
 
         role.updated_at = tz_now()
 
@@ -559,19 +565,19 @@ class RBACService:
                             new_permission_ids.add(rp.permission_id)
                         parent_id = parent.parent_role_id
 
-                # Rebuild user_permissions rows
+                # Rebuild user_permissions rows — single bulk INSERT instead of N individual queries
                 await db.execute(
                     text("DELETE FROM user_permissions WHERE user_id = :user_id"),
                     {"user_id": user_id}
                 )
-                for perm_id in new_permission_ids:
+                if new_permission_ids:
                     await db.execute(
                         text("""
                             INSERT INTO user_permissions (user_id, permission_id)
-                            VALUES (:user_id, :perm_id)
+                            SELECT :user_id, unnest(CAST(:perm_ids AS int[]))
                             ON CONFLICT DO NOTHING
                         """),
-                        {"user_id": user_id, "perm_id": perm_id}
+                        {"user_id": user_id, "perm_ids": list(new_permission_ids)}
                     )
                 await db.commit()
 
@@ -949,8 +955,8 @@ class RBACService:
             "assessments:archive": "can_bulk_operations",
             "assessments:export": "can_export",
             "assessments:invite": "can_create_assessments",
+            "assessments:share": "can_create_assessments",
             "assessments:review": "can_view_assessments",
-            "assessments:share": "can_view_assessments",
             "assessments:download_report": "can_export",
             "assessments:batch_download": "can_export",
             "assessments:add_question": "can_update_assessments",
@@ -1085,7 +1091,7 @@ class RBACService:
             "teams:create": "can_create_teams",
             "teams:update": "can_update_teams",
             "teams:delete": "can_delete_teams",
-            "teams:view_reports": "can_view_teams",
+            "teams:view_reports": "can_view_team_usage",
             "teams:export": "can_export",
 
             # Team Usage
@@ -1095,21 +1101,25 @@ class RBACService:
             "support:read": "can_view_support",
         }
 
-        # Get existing columns in users table to avoid SQL errors for missing columns
-        try:
-            schema_result = await db.execute(text("SELECT current_schema()"))
-            current_schema = schema_result.scalar() or "public"
-            col_result = await db.execute(
-                text("""
-                    SELECT column_name FROM information_schema.columns
-                    WHERE table_schema = :schema AND table_name = 'users'
-                """),
-                {"schema": current_schema}
-            )
-            existing_db_columns = {row[0] for row in col_result.fetchall()}
-        except Exception as col_err:
-            print(f"[SYNC] ⚠️  Could not fetch table columns: {col_err}, using all columns")
-            existing_db_columns = set(permission_mapping.values())  # fallback: try all
+        # Get existing columns in users table — cached after first call (schema never changes at runtime)
+        global _users_table_columns_cache
+        if _users_table_columns_cache is None:
+            try:
+                schema_result = await db.execute(text("SELECT current_schema()"))
+                current_schema = schema_result.scalar() or "public"
+                col_result = await db.execute(
+                    text("""
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_schema = :schema AND table_name = 'users'
+                    """),
+                    {"schema": current_schema}
+                )
+                _users_table_columns_cache = {row[0] for row in col_result.fetchall()}
+                print(f"[SYNC] ✅ Cached {len(_users_table_columns_cache)} users table columns")
+            except Exception as col_err:
+                print(f"[SYNC] ⚠️  Could not fetch table columns: {col_err}, using all columns")
+                _users_table_columns_cache = set(permission_mapping.values())  # fallback: try all
+        existing_db_columns = _users_table_columns_cache
 
         # Build SET clause to update all boolean columns — only for columns that exist
         # Use a set for columns_to_set_true to avoid duplicates when multiple codes map to
