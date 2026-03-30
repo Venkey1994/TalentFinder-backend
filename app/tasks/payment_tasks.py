@@ -102,10 +102,60 @@ def retry_payment_activation_task(
         db.commit()
         print(f"[PAYMENT-RETRY] Success! Billing {billing_txn_id} marked as paid")
 
+        # ── Audit: subscription/addon activation succeeded via retry ──────────
+        try:
+            import uuid as _uuid_mod
+            # Look up the admin user in the tenant schema
+            _audit_user_id = None
+            try:
+                _user_row = db.execute(
+                    text("SELECT id FROM users WHERE role IN ('tenant_admin', 'admin') ORDER BY created_at LIMIT 1")
+                ).fetchone()
+                if _user_row:
+                    _audit_user_id = _user_row[0]
+            except Exception:
+                pass
+
+            if activation_type == "subscription":
+                _audit_action = "subscription_activation"
+            else:
+                _audit_action = "addon_purchase"  # "addon" and "seats"
+
+            item_name_audit = addon_name or ("User Seats" if activation_type == "seats" else ("Plan" if activation_type == "subscription" else "Addon"))
+            db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action, entity_type, entity_id,
+                        details, actor_role, error_origin, refund_flag, created_at
+                    ) VALUES (
+                        uuid_generate_v4(), :tenant_id, :user_id, :action,
+                        :entity_type, :entity_id, :details::jsonb,
+                        'tenant_admin', 'NONE', 'NO', :now
+                    )
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "user_id": str(_audit_user_id) if _audit_user_id else None,
+                    "action": _audit_action,
+                    "entity_type": activation_type,
+                    "entity_id": billing_txn_id,
+                    "details": json.dumps({
+                        "billing_txn_id": billing_txn_id,
+                        "activation_type": activation_type,
+                        "item_name": item_name_audit,
+                        "company_name": company_name,
+                        "note": f"Activated via Celery retry (attempt {attempt}/{self.max_retries + 1})",
+                    }),
+                    "now": tz_now(),
+                },
+            )
+            db.commit()
+            print(f"[PAYMENT-RETRY] Audit log written for {activation_type} activation")
+        except Exception as _audit_err:
+            print(f"[PAYMENT-RETRY] Audit log failed (non-fatal): {_audit_err}")
+
         # Send user notification email
         try:
-            from app.services.email import send_activation_failure_alert  # noqa: reuse import
-            # Use a simple success notification pattern
             item_name = addon_name or ("User Seats" if activation_type == "seats" else "Credits")
             _send_activation_success_email(
                 user_email=user_email,

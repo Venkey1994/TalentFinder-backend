@@ -548,6 +548,8 @@ async def score_resume(
 
             # UN03 AC1 & AC4: Consume unit ONLY after successful scoring, and ONLY if this
             # request actually ran the LLM (not a race-condition cache hit).
+            from app.services.usage_tracking import get_plan_context
+            _plan_id, _plan_name = await get_plan_context(db)
             if was_freshly_scored:
                 unit_consumed, remaining_units = await consume_unit_on_success(
                     db=main_db,
@@ -563,6 +565,8 @@ async def score_resume(
                     scoring_status="SUCCESS",
                     score_id=score_id,
                     overall_score=score_overall_score,
+                    plan_id=_plan_id,
+                    plan_name=_plan_name,
                 )
                 if not unit_consumed:
                     # Local pool deduction failed — likely the local tenant_unit_pools table is
@@ -896,6 +900,7 @@ async def score_resume(
                 "overall_score": score_overall_score,
                 "candidate_name": mask_candidate_name(resume_candidate_name or ''),  # GDPR: Masked
                 "jd_title": jd_title,
+                "plan_name": _plan_name,
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
                 "balance_after": max(0, (available_units or 1) - 1) if unit_actually_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
             },
@@ -2264,6 +2269,8 @@ async def score_resume_enhanced(
             )
 
             # Consume unit on success
+            from app.services.usage_tracking import get_plan_context
+            _plan_id, _plan_name = await get_plan_context(db)
             remaining_units = await consume_unit_on_success(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -2274,7 +2281,9 @@ async def score_resume_enhanced(
                     "resume_id": str(request.resume_id),
                     "jd_id": str(request.jd_id),
                     "scoring_type": "enhanced_10_criteria"
-                }
+                },
+                plan_id=_plan_id,
+                plan_name=_plan_name,
             )
             unit_consumed = True
 
@@ -2305,6 +2314,7 @@ async def score_resume_enhanced(
                         "jd_id": str(request.jd_id),
                         "overall_score": float(score.overall_score) if score.overall_score else 0,
                         "scoring_type": "enhanced_10_criteria",
+                        "plan_name": _plan_name,
                         "balance_before": available_units if available_units is not None and available_units != -1 else None,
                         "balance_after": max(0, (available_units or 1) - 1) if available_units is not None and available_units != -1 else None,
                     },

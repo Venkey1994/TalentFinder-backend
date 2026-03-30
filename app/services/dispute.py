@@ -55,8 +55,11 @@ class DisputeService:
         if not ADMIN_API_URL:
             raise ValueError("ADMIN_API_URL not configured")
 
+        data_plane_dispute_id = str(uuid4())
         payload = {
+            "id": data_plane_dispute_id,
             "tenant_id": str(tenant_id),
+            "data_plane_dispute_id": data_plane_dispute_id,
             "consumption_log_id": consumption_log_id,
             "unit_type": unit_type,
             "units_to_refund": units_to_refund,

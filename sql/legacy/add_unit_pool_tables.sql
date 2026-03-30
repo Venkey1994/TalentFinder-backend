@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS unit_consumption_logs (
     user_agent VARCHAR(500),
     request_id VARCHAR(100),
     failure_reason TEXT,
+    plan_id INTEGER,
+    plan_name VARCHAR(100),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

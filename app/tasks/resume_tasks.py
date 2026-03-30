@@ -88,6 +88,8 @@ def process_resume_task(
     store_in_internal_db: bool = True,
     pre_consumed: bool = False,
     actor_role: str = None,
+    plan_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
 ):
     """
     Process a single resume file asynchronously.
@@ -858,14 +860,16 @@ def process_resume_task(
                         main_db_ur.execute(
                             text("""
                                 INSERT INTO usage_records
-                                (tenant_id, quota_type, amount, operation_type, resource_id, user_id, control_plane_consumption_id, created_at)
-                                VALUES (CAST(:tenant_id AS uuid), 'RU', 1, 'resume_upload', :resource_id, CAST(:user_id AS uuid), :consumption_id, CURRENT_TIMESTAMP)
+                                (tenant_id, quota_type, amount, operation_type, resource_id, user_id, control_plane_consumption_id, plan_id, plan_name, created_at)
+                                VALUES (CAST(:tenant_id AS uuid), 'RU', 1, 'resume_upload', :resource_id, CAST(:user_id AS uuid), :consumption_id, :plan_id, :plan_name, CURRENT_TIMESTAMP)
                             """),
                             {
                                 "tenant_id": tenant_id,
                                 "resource_id": str(resume_id),
                                 "user_id": user_id,
                                 "consumption_id": cp_consumption_id,
+                                "plan_id": plan_id,
+                                "plan_name": plan_name,
                             }
                         )
                         main_db_ur.commit()
@@ -889,6 +893,8 @@ def process_resume_task(
                     entity_type="resume",
                     entity_id=str(resume_id),
                     entity_name=file_name,
+                    plan_id=plan_id,
+                    plan_name=plan_name,
                 )
             except Exception as e:
                 print(f"[CELERY-RESUME] Usage tracking error: {e}")
@@ -1131,6 +1137,8 @@ def log_consumption_sync(
     entity_type: str = None,
     entity_id: str = None,
     entity_name: str = None,
+    plan_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
 ):
     """
     Synchronous consumption log insert for Celery tasks.
@@ -1146,7 +1154,8 @@ def log_consumption_sync(
             text("""
                 INSERT INTO unit_consumption_logs (
                     id, tenant_id, unit_type, units_consumed, status,
-                    user_id, entity_type, entity_id, entity_name, created_at
+                    user_id, entity_type, entity_id, entity_name,
+                    plan_id, plan_name, created_at
                 ) VALUES (
                     CAST(:id AS uuid),
                     CAST(:tenant_id AS uuid),
@@ -1157,6 +1166,8 @@ def log_consumption_sync(
                     :entity_type,
                     CAST(:entity_id AS uuid),
                     :entity_name,
+                    :plan_id,
+                    :plan_name,
                     CURRENT_TIMESTAMP
                 )
             """),
@@ -1170,6 +1181,8 @@ def log_consumption_sync(
                 "entity_type": entity_type,
                 "entity_id": entity_id,
                 "entity_name": entity_name,
+                "plan_id": plan_id,
+                "plan_name": plan_name,
             }
         )
         main_db.commit()

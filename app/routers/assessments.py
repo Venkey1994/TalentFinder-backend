@@ -4564,6 +4564,10 @@ async def complete_candidate_assessment(
         passed=result.passed,
     )
 
+    # Fetch plan context for local audit records
+    from app.services.usage_tracking import get_plan_context
+    _plan_id, _plan_name = await get_plan_context(db)
+
     # Track assessment usage (legacy local tracking)
     await track_assessment(
         db=db,
@@ -4571,6 +4575,8 @@ async def complete_candidate_assessment(
         assessment_id=str(attempt_id),
         assessment_type="online_assessment",
         candidate_id=str(getattr(attempt, 'candidate_email', 'unknown')),
+        plan_id=_plan_id,
+        plan_name=_plan_name,
     )
 
     # Track to Admin API
@@ -4628,6 +4634,7 @@ async def complete_candidate_assessment(
                 "units_consumed_actual": float(units_to_deduct),
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
                 "balance_after": remaining_units if remaining_units is not None and remaining_units != -1 else None,
+                "plan_name": _plan_name,
             },
             units_consumed=1 if units_to_deduct > 0 else 0,
             unit_type="AS",

@@ -160,6 +160,10 @@ class UnitConsumptionLog(Base):
     # Feature-Level Unit Deduction Recording: Link to audit log entry
     audit_log_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # Reference to audit_logs.id
 
+    # Plan context at time of consumption
+    plan_id = Column(Integer, nullable=True)
+    plan_name = Column(String(100), nullable=True)
+
     created_at = Column(DateTime, default=tz_now, index=True)
 
     __table_args__ = (

@@ -765,9 +765,9 @@ async def transcribe_practice_audio(token: str, audio: UploadFile = File(...)):
         ext = _ext_map.get(raw_content_type, "webm")
         filename = f"practice.{ext}"
 
-        # Pass as a (filename, bytes, content_type) tuple so the OpenAI SDK sends the
-        # correct Content-Type header instead of defaulting to application/octet-stream.
-        file_tuple = (filename, audio_content, raw_content_type)
+        # Pass as (filename, file_like, content_type) — OpenAI SDK requires a file-like
+        # object, not raw bytes. io.BytesIO wraps the bytes correctly.
+        file_tuple = (filename, io.BytesIO(audio_content), raw_content_type)
 
         asr_model = os.getenv("OPENAI_ASR_MODEL", "whisper-1")
         response = await asyncio.wait_for(

@@ -78,6 +78,31 @@ class AutonomousQuestionAgent:
             topics_str = json.dumps(tech_topics, indent=2)
             topics_joined = ', '.join(tech_topics)
             topic_count = len(tech_topics)
+
+            # Compute per-topic time budget so the AI knows how many questions to place per topic
+            _total_dur = context['assessment_config'].get('total_duration_minutes', 30)
+            tech_pct = tech_round.get('weightage_percent', 0) if isinstance(tech_round, dict) else 0
+            tech_time = max(1, round(tech_pct / 100 * _total_dur))
+            per_topic_time = max(1, round(tech_time / topic_count))
+
+            # Build per-topic budget table  (MCQ=1 min, text=3 min)
+            topic_budget_lines = []
+            for t in tech_topics:
+                # Suggest a realistic question mix that fills the time slot
+                mcq_only  = per_topic_time                        # e.g. 4 min → 4 MCQs
+                text_only = max(1, per_topic_time // 3)           # e.g. 4 min → 1 text
+                mixed_mcq = max(0, per_topic_time - 3)            # leave 3 min for 1 text
+                if per_topic_time >= 3:
+                    suggestion = f"{text_only} text-based (3 min each)"
+                    if mixed_mcq:
+                        suggestion += f" + {mixed_mcq} MCQ(s) (1 min each)"
+                else:
+                    suggestion = f"{mcq_only} MCQ(s) (1 min each)"
+                topic_budget_lines.append(
+                    f"    • {t}: ~{per_topic_time} min → {suggestion}"
+                )
+            topic_budget_str = "\n".join(topic_budget_lines)
+
             topic_warning = f"""
 \u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501
 STOP — READ THIS BEFORE ANYTHING ELSE
@@ -87,11 +112,26 @@ TECHNICAL ROUND — RECRUITER PROVIDED EXPLICIT TOPICS:
 
 {topics_str}
 
-MANDATORY:
-1. Generate questions ONLY from these {topic_count} topics: {topics_joined}
-2. IGNORE all JD skills NOT in this list.
-3. DO NOT add related or similar technologies.
-4. Every topic must appear in at least one question.
+MANDATORY RULES:
+1. EVERY topic listed above MUST have AT LEAST ONE dedicated question — no exceptions.
+2. Frame every question in the context of the JD role (title, responsibilities, domain).
+   e.g. for a "Java Developer" role with topics [CSS, HTML] — ask how CSS specificity
+   affects component styling in a Java-based web app, not generic "What is CSS?".
+3. After guaranteeing one question per topic, use remaining time for additional questions
+   derived from the JD skills, role context, and related technologies as needed.
+4. THESE TOPICS ARE FOR THE TECHNICAL ROUND ONLY — do NOT use them in the Coding Round.
+
+PER-TOPIC TIME BUDGET ({tech_time} min ÷ {topic_count} topics ≈ {per_topic_time} min each):
+{topic_budget_str}
+
+Distribute questions so every topic is covered. Remaining budget after covering all topics
+can be used for JD-context questions (role skills, domain knowledge, scenario-based).
+
+ROUND BOUNDARY — STRICTLY ENFORCED:
+  Technical Round → theory, concepts, scenarios, MCQs grounded in the JD role context.
+  Coding Round    → standalone algorithm/data-structure problems (arrays, trees, graphs,
+                    sorting, DP, etc.) solved via stdin/stdout. NEVER ask about the
+                    technical topics ({topics_joined}) inside the Coding Round.
 
 \u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501
 """
@@ -100,48 +140,78 @@ MANDATORY:
         exp_category = context['job_description'].get('experience_level_category', 'mid')
         context_json_str = json.dumps(context, indent=2)
 
-        # ── Build an explicit per-round skill-coverage plan to inject into the prompt ──
+        # ── Build an explicit per-round coverage plan to inject into the prompt ──
+        # Covers BOTH technical (topic/skill-level) and coding (question count + topics).
         coverage_plan_lines = []
         rounds_cfg = context['assessment_config'].get('rounds', [])
         req_skills = context['job_description'].get('required_skills', [])
         pref_skills = context['job_description'].get('preferred_skills', [])
         for r in rounds_cfg:
-            if isinstance(r, dict):
-                r_type = r.get('type') or r.get('round_type', '')
-                r_name = r_type.replace('_', ' ').title()
-                r_pct = r.get('weightage_percent') or r.get('percentage', 0)
-                r_time = round(r_pct / 100 * total_duration)
-                topics = r.get('suggested_topics') or r.get('topics') or []
-                # Gather skills for this round
-                r_skills = r.get('required_skills') or r.get('jd_skills') or []
-                if not r_skills and r_type == 'technical':
-                    r_skills = req_skills
-                if not r_skills and r_type == 'technical':
-                    r_skills = pref_skills
+            if not isinstance(r, dict):
+                continue
+            r_type = r.get('type') or r.get('round_type', '')
+            r_name = r_type.replace('_', ' ').title()
+            r_pct = r.get('weightage_percent') or r.get('percentage', 0)
+            r_time = round(r_pct / 100 * total_duration)
+            topics = r.get('suggested_topics') or r.get('topics') or []
 
-                if r_type in ('technical', 'must_have_skills', 'nice_to_have_skills') and (topics or r_skills):
+            if r_type in ('technical', 'must_have_skills', 'nice_to_have_skills'):
+                r_skills = r.get('required_skills') or r.get('jd_skills') or []
+                if not r_skills:
+                    r_skills = req_skills or pref_skills
+
+                if topics or r_skills:
                     coverage_plan_lines.append(f"  {r_name} ({r_pct}% = {r_time} min):")
                     if topics:
+                        n_topics = len(topics)
                         for t_idx, topic in enumerate(topics, 1):
-                            # Target at least 1-2 questions per topic
-                            topic_time = max(1, round(r_time / len(topics)))
-                            target_q = max(1, topic_time // 2)
-                            coverage_plan_lines.append(f"    {t_idx}. {topic} — minimum {target_q} question(s)")
+                            topic_time = max(1, round(r_time / n_topics))
+                            # Use question-type-aware target:
+                            # text-based = 3 min each, MCQ = 1 min each → floor to text units
+                            target_q = max(1, topic_time // 3) if topic_time >= 3 else topic_time
+                            time_hint = f"~{topic_time} min"
+                            coverage_plan_lines.append(
+                                f"    {t_idx}. {topic} — {time_hint} → minimum {target_q} question(s)"
+                                f" (can be MCQ/text, must be specifically about THIS topic)"
+                            )
                     elif r_skills:
-                        for s_idx, skill in enumerate(r_skills[:20], 1):
+                        n_skills = min(len(r_skills), 20)
+                        for s_idx, skill in enumerate(r_skills[:n_skills], 1):
                             skill_name = skill if isinstance(skill, str) else skill.get('name', str(skill))
-                            skill_time = max(1, round(r_time / len(r_skills[:20])))
-                            target_q = max(1, skill_time // 2)
-                            coverage_plan_lines.append(f"    {s_idx}. {skill_name} — minimum {target_q} question(s)")
+                            skill_time = max(1, round(r_time / n_skills))
+                            target_q = max(1, skill_time // 3) if skill_time >= 3 else skill_time
+                            coverage_plan_lines.append(
+                                f"    {s_idx}. {skill_name} — ~{skill_time} min → minimum {target_q} question(s)"
+                            )
+
+            elif r_type == 'coding':
+                # Coding round: every question is a coding problem (5 min minimum each)
+                n_coding_q = max(1, r_time // 5)
+                langs = r.get('suggested_languages', [])
+                langs_str = ', '.join(langs) if langs else 'any supported language'
+                coverage_plan_lines.append(
+                    f"  Coding ({r_pct}% = {r_time} min): exactly {n_coding_q} coding question(s)"
+                    f" @ 5 min each — languages: {langs_str}"
+                )
+                if topics:
+                    for t_idx, topic in enumerate(topics[:n_coding_q], 1):
+                        coverage_plan_lines.append(
+                            f"    {t_idx}. Coding problem on: {topic}"
+                        )
+                else:
+                    coverage_plan_lines.append(
+                        f"    Generate {n_coding_q} algorithm/data-structure problem(s) relevant to the JD."
+                    )
 
         coverage_plan_section = ""
         if coverage_plan_lines:
             coverage_plan_section = (
-                "\nMANDATORY SKILL/CLUSTER COVERAGE PLAN:\n"
-                "Every entry below MUST appear in at least one question. "
-                "This is non-negotiable — an assessment with uncovered skills is INCOMPLETE.\n"
+                "\nMANDATORY COVERAGE PLAN — TECHNICAL TOPICS + CODING ROUND:\n"
+                "Every entry below MUST be covered. Uncovered topics or wrong coding question "
+                "counts mean the assessment is INCOMPLETE.\n"
                 + "\n".join(coverage_plan_lines)
-                + "\nVerify coverage in your autonomous_reasoning before outputting the final JSON.\n"
+                + "\nBefore finalising: audit every topic/skill above against your questions. "
+                "Add extra questions for any gap. Do NOT submit until all entries are covered.\n"
             )
 
         return f"""{topic_warning}
@@ -192,7 +262,11 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 | Senior (7-10 yrs)  | 0%                 | 100%                      | Complex multi-stakeholder scenarios, architecture decisions|
 | Expert (10+ yrs)   | 0%                 | 100%                      | Enterprise-level scenarios, system design, leadership      |
 
-Coding Round: ALL questions are coding type (5 min each). Number of coding questions = coding round time / 5.
+Coding Round: ALL questions are coding type (5 min each minimum).
+  Number of coding questions = floor(coding_round_time_minutes / 5).
+  Example: 10 min coding → 2 coding problems. 15 min → 3 coding problems.
+  Use the MANDATORY COVERAGE PLAN above for the exact count and topic targets.
+  Every coding question MUST be a real algorithm/data-structure problem — not a theory question.
 
 SKILL-BASED DEPTH ADJUSTMENT:
 - More skills (8+) = spread questions across more topics, ~2-3 min per skill area.
@@ -212,11 +286,24 @@ QUALITY RULES
 8. MANDATORY COVERAGE: Before finalising, cross-check every skill/cluster in the MANDATORY COVERAGE PLAN against your generated questions. Every entry must map to at least one question. Add extra questions if any skill/cluster is missing — do NOT submit an incomplete assessment.
 
 TECHNICAL TOPICS
-- If suggested_topics has specific technologies (React, AWS, Python, etc.) — use ONLY those; every topic in at least one question.
+- If suggested_topics has specific technologies (React, AWS, Python, etc.) — use ONLY those.
+  Every topic MUST have at least one question. Distribute questions proportionally across all topics
+  using the per-topic time budgets from the MANDATORY COVERAGE PLAN above.
 - If suggested_topics is empty or generic — derive from JD required_skills / preferred_skills.
+- Each question must be directly and specifically about its assigned topic — not just "related" to it.
+- Technical topics apply to the Technical Round ONLY. They must NEVER appear as a coding problem.
 
 CODING ROUND
-Include coding only if JD requires hands-on development. If skipped, redistribute time to other rounds.
+- Include coding round if and only if it appears in CONTEXT_JSON rounds with enabled=true.
+- Use the exact coding question count from the MANDATORY COVERAGE PLAN (= floor(coding_time / 5)).
+- Every coding question MUST be a standalone algorithm/data-structure problem (arrays, strings,
+  trees, graphs, sorting, searching, dynamic programming, etc.) solved via stdin/stdout.
+- STRICT PROHIBITION: Coding questions must NEVER be about the technical round topics.
+  If technical topics are Python, React, AWS — do NOT ask "write Python code about React" or
+  "implement an AWS S3 uploader". Ask a pure algorithmic problem instead.
+- The coding round's suggested_topics field contains algorithm categories (e.g. "Arrays & Strings",
+  "Trees & Graphs") — use those, not the technical round topics.
+- Do NOT mix coding questions into the technical round — keep rounds strictly separate.
 
 **CRITICAL: Standard library ONLY. NO third-party packages/libraries allowed.**
 Generate questions that can be solved using ONLY these standard libraries:
@@ -257,10 +344,12 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
     "experience_level": "{exp_category}",
     "difficulty_applied": "<how difficulty was scaled for this level>",
     "time_allocation": "<how {total_duration} min was split across rounds using per-question-type timing: MCQ=1min, Text=3min, Coding=5min>",
-    "question_count_plan": "<Technical: N (Xmin), Coding: N (Xmin) — breakdown by question type>",
+    "question_count_plan": "<Technical: N questions (X min) broken down per topic; Coding: N questions (X min) @ 5 min each>",
     "skill_based_adjustment": "<how skills count and depth affected question distribution>",
-    "topics_used": "<explicit topics or JD-derived skills>",
-    "coverage_audit": "<list every skill/cluster from the MANDATORY COVERAGE PLAN and confirm which question covers it — e.g. React→Q3, TypeScript→Q5. Flag any gaps.>",
+    "topics_used": "<list each explicit topic used; or JD-derived skills if no explicit topics>",
+    "topic_distribution": "<for each technical topic: topic name → question numbers that cover it, time used>",
+    "coding_plan": "<coding round: N questions, topics/focus areas, languages, time budget>",
+    "coverage_audit": "<for every entry in MANDATORY COVERAGE PLAN confirm coverage: topic→Q#. For coding: confirm exact question count matches plan. Flag any gaps — they must be fixed before submission.>",
     "uniqueness_approach": "<what makes these questions different from any previous run>"
   }},
   "rounds": [
@@ -1031,22 +1120,18 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
 
         print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages: {languages_with_compilers}")
 
-        # Use provided topics OR generate generic coding topics
+        # Use provided topics OR generate purely algorithmic coding topics.
+        # NEVER derive coding topics from language names — that causes the AI to treat
+        # "Python Programming" as the same as a technical topic called "Python".
         coding_topics = assessment_model.coding_topics
         if not coding_topics:
-            # Generate coding topics based on languages
-            if languages_with_compilers:
-                # Use language-specific topics
-                coding_topics = [f"{lang.title()} Programming" for lang in languages_with_compilers[:3]]
-                coding_topics.extend(["Data Structures", "Algorithms"])
-            else:
-                # Generic coding topics
-                coding_topics = [
-                    "Data Structures",
-                    "Algorithms",
-                    "Problem Solving",
-                    "Code Optimization"
-                ]
+            coding_topics = [
+                "Arrays & Strings",
+                "Trees & Graphs",
+                "Sorting & Searching",
+                "Hash Maps & Sets",
+                "Dynamic Programming",
+            ]
 
         # Standard library constraints per language
         stdlib_map = {
@@ -1080,9 +1165,13 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "enabled": True,
             "weightage_percent": assessment_model.coding_percentage,
             "suggested_topics": coding_topics,
+            "topic_scope": "algorithm_and_data_structures_ONLY — NOT the same as technical round topics",
             "suggested_languages": list(set(languages_with_compilers)),
             "allowed_libraries": allowed_libs,
-            "constraint": "Standard library ONLY. NO third-party packages. Questions must be solvable with stdin/stdout.",
+            "constraint": (
+                "Standard library ONLY. NO third-party packages. Questions must be solvable with stdin/stdout. "
+                "Questions must be algorithm/data-structure problems — NEVER questions about the technical round topics."
+            ),
         })
         print(f"[COMPILER-CHECK] Coding round added: {assessment_model.coding_percentage}% weight, languages: {languages_with_compilers}")
 

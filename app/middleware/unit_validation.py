@@ -159,6 +159,8 @@ async def validate_and_consume_units(
     request_id: Optional[str] = None,
     team_id: Optional[UUID] = None,
     team_name: Optional[str] = None,
+    plan_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
 ) -> tuple[bool, int]:
     """
     UN02: Atomic validation and consumption
@@ -191,6 +193,8 @@ async def validate_and_consume_units(
         ip_address=ip_address,
         user_agent=user_agent,
         request_id=request_id,
+        plan_id=plan_id,
+        plan_name=plan_name,
     )
 
     if not success:
@@ -238,6 +242,8 @@ async def consume_unit_on_success(
     overall_score: Optional[float] = None,
     team_id: Optional[UUID] = None,
     team_name: Optional[str] = None,
+    plan_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
 ) -> tuple[bool, int]:
     """
     UN03: Consume units ONLY on successful operation completion
@@ -293,6 +299,8 @@ async def consume_unit_on_success(
             entity_name=entity_name,
             job_description_id=job_description_id,
             candidate_id=candidate_id,
+            plan_id=plan_id,
+            plan_name=plan_name,
         )
 
         if not success:

@@ -102,6 +102,7 @@ class InterviewSession:
     round_budgets: List[Dict] = field(default_factory=list)
     _warned_round_2min: bool = False
     _all_rounds_completed: bool = False
+    _over_budget_nudged: bool = False   # one-time urgency nudge when q-budget exhausted mid-rounds
 
     # Evaluation scores (populated after interview ends)
     evaluations: List[Dict[str, Any]] = field(default_factory=list)
@@ -481,6 +482,30 @@ class InterviewSession:
                     f"in {current['display_name']}"
                 )
             return self._transition_to_next_round()
+
+        # If overall question budget is exhausted but this round isn't done yet,
+        # inject a one-time urgency nudge so Linda rapidly wraps the current round
+        # and transitions to remaining sections before closing.
+        if (
+            self.max_questions > 0
+            and self.question_count >= self.max_questions
+            and not self._all_rounds_completed
+            and not self._over_budget_nudged
+        ):
+            self._over_budget_nudged = True
+            remaining_rounds = [
+                b for b in self.round_budgets
+                if not b["completed"] and b["round_index"] >= self.current_round_index
+            ]
+            remaining_names = ", ".join(b["display_name"] for b in remaining_rounds)
+            nudge = (
+                f"[SYSTEM — URGENT] The question budget is now exhausted. "
+                f"You MUST finish the remaining section(s) ({remaining_names}) as quickly as possible. "
+                f"Ask ONE brief, essential question per remaining section, then transition immediately. "
+                f"Do NOT skip any section — complete them all before wrapping up."
+            )
+            print(f"[Rounds] Over-budget nudge injected. Remaining: {remaining_names}")
+            return nudge
 
         # Check 2-minute warning (skip for flexible mode — no time cap)
         if not is_flexible and round_remaining <= 2 and not self._warned_round_2min:
@@ -1021,6 +1046,11 @@ class InterviewSession:
 
         # Hard question limit
         if self.question_count >= self.max_questions:
+            # In timed/rounds mode: only close when ALL rounds are also complete.
+            # If rounds are still in progress, let check_round_milestones() drive
+            # the transitions; closing will fire on the next turn once _all_rounds_completed.
+            if self.has_rounds() and not self._all_rounds_completed:
+                return None
             return f"max_questions: {self.max_questions}"
 
         # Hard time limit (skip for flexible mode — no time restriction)

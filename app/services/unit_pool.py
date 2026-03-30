@@ -1401,6 +1401,8 @@ class UnitPoolService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
         request_id: Optional[str] = None,
+        plan_id: Optional[int] = None,
+        plan_name: Optional[str] = None,
     ) -> Tuple[bool, float, Optional[str]]:
         """
         Consume units from tenant's shared pool.
@@ -1445,6 +1447,8 @@ class UnitPoolService:
                 user_agent=user_agent,
                 request_id=request_id,
                 failure_reason="Tenant is suspended",
+                plan_id=plan_id,
+                plan_name=plan_name,
             )
             return False, 0, "Your organization's account is suspended. Please contact support."
 
@@ -1468,6 +1472,8 @@ class UnitPoolService:
                 user_agent=user_agent,
                 request_id=request_id,
                 failure_reason="Tenant subscription expired",
+                plan_id=plan_id,
+                plan_name=plan_name,
             )
             return False, 0, "Your organization's subscription has expired. Please renew to continue."
 
@@ -1516,6 +1522,8 @@ class UnitPoolService:
                 user_agent=user_agent,
                 request_id=request_id,
                 failure_reason=f"Insufficient units. Available: {pool.available_units}, Required: {units}",
+                plan_id=plan_id,
+                plan_name=plan_name,
             )
 
             unit_names = {
@@ -1553,6 +1561,8 @@ class UnitPoolService:
             ip_address=ip_address,
             user_agent=user_agent,
             request_id=request_id,
+            plan_id=plan_id,
+            plan_name=plan_name,
         )
 
         await self.db.commit()
@@ -2193,6 +2203,8 @@ class UnitPoolService:
         request_id: Optional[str] = None,
         failure_reason: Optional[str] = None,
         audit_log_id: Optional[UUID] = None,  # Feature-Level Unit Deduction Recording
+        plan_id: Optional[int] = None,
+        plan_name: Optional[str] = None,
     ) -> UUID:
         """Log a consumption event with team info for team-level usage visibility.
 
@@ -2220,6 +2232,8 @@ class UnitPoolService:
             request_id=request_id,
             failure_reason=failure_reason,
             audit_log_id=audit_log_id,  # Feature-Level Unit Deduction Recording
+            plan_id=plan_id,
+            plan_name=plan_name,
         )
         self.db.add(log)
         await self.db.flush()

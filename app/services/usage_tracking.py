@@ -27,6 +27,21 @@ from app.config import settings
 ADMIN_API_URL = settings.ADMIN_API_URL
 
 
+async def get_plan_context(db) -> tuple:
+    """Fetch current plan_id and plan_name from company_settings for audit context."""
+    try:
+        from sqlalchemy import text as _text
+        result = await db.execute(_text(
+            "SELECT current_plan_id, current_plan_name FROM company_settings LIMIT 1"
+        ))
+        row = result.fetchone()
+        if row:
+            return row[0], row[1]
+    except Exception:
+        pass
+    return None, None
+
+
 class QuotaType(str, Enum):
     """Supported quota type codes"""
     RESUME_UPLOAD = "RU"        # Resume Upload
@@ -219,6 +234,8 @@ class UsageTrackingService:
         user_id: Optional[UUID] = None,
         metadata: Optional[Dict[str, Any]] = None,
         consumption_id: Optional[str] = None,
+        plan_id: Optional[int] = None,
+        plan_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Record usage for a tenant. Deducts from their quota.
@@ -249,6 +266,8 @@ class UsageTrackingService:
                             user_id UUID,
                             metadata JSONB,
                             control_plane_consumption_id VARCHAR(255),
+                            plan_id INTEGER,
+                            plan_name VARCHAR(100),
                             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                         )
                     """))
@@ -271,6 +290,8 @@ class UsageTrackingService:
                 "resource_id": resource_id,
                 "user_id": user_id,
                 "metadata": metadata_json,
+                "plan_id": plan_id,
+                "plan_name": plan_name,
                 "created_at": tz_now()
             }
 
@@ -278,8 +299,8 @@ class UsageTrackingService:
                 await self.db.execute(
                     text("""
                         INSERT INTO usage_records
-                        (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, created_at)
-                        VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :created_at)
+                        (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, plan_id, plan_name, created_at)
+                        VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :plan_id, :plan_name, :created_at)
                     """),
                     {**base_params, "consumption_id": consumption_id}
                 )
@@ -291,8 +312,8 @@ class UsageTrackingService:
                     await self.db.execute(
                         text("""
                             INSERT INTO usage_records
-                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
-                            VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, plan_id, plan_name, created_at)
+                            VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :plan_id, :plan_name, :created_at)
                         """),
                         base_params
                     )
@@ -555,6 +576,8 @@ async def track_assessment(
     assessment_type: Optional[str] = None,
     candidate_id: Optional[str] = None,
     user_id: Optional[UUID] = None,
+    plan_id: Optional[int] = None,
+    plan_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Track assessment usage (AS quota)"""
     service = UsageTrackingService(db)
@@ -572,6 +595,8 @@ async def track_assessment(
         resource_id=assessment_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
+        plan_id=plan_id,
+        plan_name=plan_name,
     )
 
 

@@ -1657,12 +1657,24 @@ async def process_signup_payment(
                         try:
                             from app.services.audit import log_audit as _log_audit
                             from app.models.audit import AuditAction as _AuditAction
+                            # Look up real admin user (created during complete-registration)
+                            _audit_user_id = tenant_uuid  # fallback
+                            try:
+                                _admin_row = await _pc_db.execute(
+                                    text("SELECT id FROM users WHERE role IN ('tenant_admin', 'admin') ORDER BY created_at LIMIT 1")
+                                )
+                                _admin_result = _admin_row.fetchone()
+                                if _admin_result:
+                                    _audit_user_id = _admin_result[0]
+                            except Exception:
+                                pass
                             await _log_audit(
                                 db=_pc_db,
                                 tenant_id=tenant_uuid,
-                                user_id=tenant_uuid,  # user not yet created at signup
+                                user_id=_audit_user_id,
                                 action=_AuditAction.PAYMENT_CONFIRMED,
                                 entity_type="signup",
+                                entity_id=invoice_number,
                                 details={
                                     "razorpay_order_id": razorpay_order_id,
                                     "razorpay_payment_id": razorpay_payment_id,
@@ -1677,7 +1689,7 @@ async def process_signup_payment(
                                 ip_address=client_ip,
                                 user_agent=user_agent,
                                 auto_commit=True,
-                                actor_role="admin",
+                                actor_role="tenant_admin",
                             )
                         except Exception as _audit_err:
                             print(f"[SIGNUP-PAYMENT] payment_confirmed audit failed (non-fatal): {_audit_err}")

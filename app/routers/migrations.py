@@ -1037,6 +1037,8 @@ MIGRATION_TABLES = {
             resource_id VARCHAR(255),
             user_id UUID,
             metadata JSONB,
+            plan_id INTEGER,
+            plan_name VARCHAR(100),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
@@ -2182,6 +2184,12 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+}
+
+# ALTER TABLE migrations — column additions for existing tenants (applied during catch-up)
+MIGRATION_ALTER_TABLES = {
+    "add_plan_info_to_usage_records": "ALTER TABLE usage_records ADD COLUMN IF NOT EXISTS plan_id INTEGER, ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100)",
+    "add_plan_info_to_unit_consumption_logs": "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_id INTEGER, ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100)",
 }
 
 # Index definitions
@@ -3598,6 +3606,14 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE;
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMP;
                         CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_display_id ON ai_interview_sessions(display_id);
+
+                        -- ── usage_records plan context ────────────────────────────────────────
+                        ALTER TABLE IF EXISTS usage_records ADD COLUMN IF NOT EXISTS plan_id INTEGER;
+                        ALTER TABLE IF EXISTS usage_records ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100);
+
+                        -- ── unit_consumption_logs plan context ────────────────────────────────
+                        ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_id INTEGER;
+                        ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100);
 
                         -- ── timestamp timezone fix ────────────────────────────────────────────
                         ALTER TABLE IF EXISTS audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';

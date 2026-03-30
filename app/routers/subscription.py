@@ -44,6 +44,45 @@ from app.utils.quota_helpers import sanitize_quota_value, parse_quota_limit, is_
 
 router = APIRouter()
 
+# Tier ordering — matches frontend comparePlanTiers()
+_TIER_ORDER = {"starter": 1, "professional": 2, "enterprise": 3}
+
+
+def _detect_change_type(
+    new_tier: str, new_interval: str,
+    current_tier: str, current_interval: str,
+    new_price: int, current_price: int,
+) -> str:
+    """
+    Detect plan change direction using tier → billing interval → price (in priority order).
+    Returns: 'upgrade' | 'downgrade' | 'same'
+    """
+    new_level = _TIER_ORDER.get((new_tier or "").lower(), 0)
+    cur_level = _TIER_ORDER.get((current_tier or "").lower(), 0)
+
+    if new_level > cur_level:
+        return "upgrade"
+    if new_level < cur_level:
+        return "downgrade"
+
+    # Same tier — check billing interval (ANNUAL → MONTHLY = downgrade)
+    if current_interval and new_interval:
+        cur = current_interval.upper()
+        tgt = new_interval.upper()
+        if cur == "ANNUAL" and tgt == "MONTHLY":
+            return "downgrade"
+        if cur == "MONTHLY" and tgt == "ANNUAL":
+            return "upgrade"
+
+    # Fallback to price comparison
+    if current_price is not None and new_price is not None:
+        if new_price > current_price:
+            return "upgrade"
+        if new_price < current_price:
+            return "downgrade"
+
+    return "same"
+
 
 # ============================================================
 # PUBLIC ENDPOINTS (No authentication required)
@@ -825,7 +864,9 @@ async def select_plan(
 
         # Get plan details from Admin API only - no fallback
         plan_data = None
-        current_plan_price = None  # Will be looked up from API for upgrade/downgrade comparison
+        current_plan_price = None
+        current_plan_tier = None
+        current_plan_billing_period = None
 
         if not ADMIN_API_URL:
             raise HTTPException(
@@ -894,6 +935,8 @@ async def select_plan(
                             for variant in [bo.get("monthly"), bo.get("annual"), gp]:
                                 if variant and isinstance(variant, dict) and variant.get("id") == current_plan_id:
                                     current_plan_price = int(variant.get("base_price") or variant.get("monthly_price") or 0)
+                                    current_plan_tier = variant.get("plan_tier") or gp.get("plan_tier", "")
+                                    current_plan_billing_period = variant.get("billing_period", "")
                                     print(f"[SELECT-PLAN] Current plan price: {current_plan_price} (ID: {current_plan_id})")
                                     break
                             if current_plan_price is not None:
@@ -1312,6 +1355,20 @@ async def select_plan(
 
             # Send notification for queued upgrade purchase
             try:
+                new_plan_price_queued = int(plan_data.get("base_price") or 0)
+                _queued_direction = _detect_change_type(
+                    new_tier=plan_data.get("plan_tier", ""),
+                    new_interval=request.billing_interval or "",
+                    current_tier=current_plan_tier or "",
+                    current_interval=current_plan_billing_period or "",
+                    new_price=new_plan_price_queued,
+                    current_price=current_plan_price,
+                )
+                queued_change_type = "downgrade" if _queued_direction == "downgrade" else "upgrade"
+                queued_notif_message = (
+                    f"Your {queued_change_type} to {plan_data['plan_name']} ({request.billing_interval}) has been purchased and queued. "
+                    f"It will activate when your current {current_plan_name} plan expires."
+                )
                 from app.tenant_db import TenantDatabaseManager as _TDB
                 async with _TDB.get_tenant_session_with_schema(
                     current_user.database_name,
@@ -1324,8 +1381,8 @@ async def select_plan(
                     notif_id = await notif_service.create_notification(
                         tenant_id=UUID(tenant_id),
                         user_id=current_user.id,
-                        title="Plan Upgrade Purchased",
-                        message=f"Your upgrade to {plan_data['plan_name']} ({request.billing_interval}) has been purchased and queued. It will activate when your current {current_plan_name} plan expires.",
+                        title="Plan Purchase Queued",
+                        message=queued_notif_message,
                         type="success",
                         category="billing",
                         action_label="View Subscription",
@@ -1335,8 +1392,8 @@ async def select_plan(
                     user_id=str(current_user.id),
                     notification_data={
                         "id": str(notif_id),
-                        "title": "Plan Upgrade Purchased",
-                        "message": f"Your upgrade to {plan_data['plan_name']} ({request.billing_interval}) has been purchased and queued.",
+                        "title": "Plan Purchase Queued",
+                        "message": f"Your {queued_change_type} to {plan_data['plan_name']} ({request.billing_interval}) has been purchased and queued.",
                         "type": "success",
                         "category": "billing",
                     }
@@ -1622,28 +1679,34 @@ async def select_plan(
             notif_message = f"Your {new_plan_name} plan is now active. Welcome to TalentFlow!"
         elif not has_active_paid_plan and not request.force_immediate:
             # Trial or expired user selecting a paid plan - always an upgrade
-            notif_title = "Plan Upgraded"
+            notif_title = "Plan Upgraded successfully!"
             notif_message = f"Successfully upgraded to {new_plan_name}. Enjoy your new plan features!"
-        elif current_plan_id == request.plan_id:
-            # Renewing the exact same plan
+        elif current_plan_id == request.plan_id and (request.billing_interval or "").upper() == (current_plan_billing_period or "").upper():
+            # Renewing the exact same plan and billing interval
             notif_title = "Subscription Renewed"
             notif_message = f"Your {new_plan_name} plan has been successfully renewed."
-        elif current_plan_price is not None and new_plan_price > current_plan_price:
-            # New plan costs more = Upgrade
-            notif_title = "Plan Upgraded"
-            notif_message = f"Successfully upgraded from {current_plan_name} to {new_plan_name}. Enjoy your enhanced features!"
-        elif current_plan_price is not None and new_plan_price < current_plan_price:
-            # New plan costs less = Downgrade
-            notif_title = "Plan Downgraded"
-            notif_message = (
-                f"Your plan has been downgraded from {current_plan_name} to {new_plan_name}. "
-                f"Some features may enter read-only mode based on your new plan limits, "
-                f"as per the terms accepted during the downgrade."
-            )
         else:
-            # Same price different plan, or price unavailable - generic change
-            notif_title = "Plan Changed"
-            notif_message = f"Your plan has been changed from {current_plan_name} to {new_plan_name}."
+            _change = _detect_change_type(
+                new_tier=plan_data.get("plan_tier", ""),
+                new_interval=request.billing_interval or "",
+                current_tier=current_plan_tier or "",
+                current_interval=current_plan_billing_period or "",
+                new_price=new_plan_price,
+                current_price=current_plan_price,
+            )
+            if _change == "upgrade":
+                notif_title = "Plan Upgraded successfully!"
+                notif_message = f"Successfully upgraded from {current_plan_name} to {new_plan_name}. Enjoy your enhanced features!"
+            elif _change == "downgrade":
+                notif_title = "Plan Downgraded successfully!"
+                notif_message = (
+                    f"Your plan has been downgraded from {current_plan_name} to {new_plan_name}. "
+                    f"Some features may enter read-only mode based on your new plan limits, "
+                    f"as per the terms accepted during the downgrade."
+                )
+            else:
+                notif_title = "Plan Changed"
+                notif_message = f"Your plan has been changed from {current_plan_name} to {new_plan_name}."
 
         print(f"[SELECT-PLAN] Creating notification '{notif_title}' for tenant {tenant_id}...")
         try:
@@ -2254,6 +2317,12 @@ async def apply_queued_upgrade(
     # STEP 2: Get plan quotas from plans API
     plan_quotas = {}
     billing_interval = "ANNUAL"  # Default
+    new_plan_price_applied = None
+    from_plan_price_applied = None
+    new_plan_tier_applied = ""
+    from_plan_tier_applied = ""
+    new_plan_interval_applied = ""
+    from_plan_interval_applied = ""
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             plans_response = await client.get(f"{ADMIN_API_URL}/public/plans")
@@ -2266,25 +2335,38 @@ async def apply_queued_upgrade(
                 for grouped_plan in plans_list:
                     if not isinstance(grouped_plan, dict):
                         continue
-                    # Check billing_options for monthly/annual variants
                     billing_options = grouped_plan.get("billing_options", {})
                     monthly_plan = billing_options.get("monthly")
                     annual_plan = billing_options.get("annual")
 
-                    matched_plan = None
-                    if monthly_plan and monthly_plan.get("id") == new_plan_id:
-                        matched_plan = monthly_plan
-                    elif annual_plan and annual_plan.get("id") == new_plan_id:
-                        matched_plan = annual_plan
-                    elif grouped_plan.get("id") == new_plan_id:
-                        matched_plan = grouped_plan
-
-                    if matched_plan:
-                        plan_quotas = matched_plan.get("quotas", {})
-                        billing_interval = matched_plan.get("billing_period", "ANNUAL")
-                        break
+                    for variant in [monthly_plan, annual_plan, grouped_plan]:
+                        if not variant or not isinstance(variant, dict):
+                            continue
+                        price = int(variant.get("base_price") or variant.get("monthly_price") or 0)
+                        tier = variant.get("plan_tier") or grouped_plan.get("plan_tier", "")
+                        interval = variant.get("billing_period", "")
+                        if variant.get("id") == new_plan_id:
+                            plan_quotas = variant.get("quotas", {})
+                            billing_interval = interval or "ANNUAL"
+                            new_plan_price_applied = price
+                            new_plan_tier_applied = tier
+                            new_plan_interval_applied = interval
+                        if variant.get("id") == from_plan_id:
+                            from_plan_price_applied = price
+                            from_plan_tier_applied = tier
+                            from_plan_interval_applied = interval
     except Exception as e:
         print(f"[APPLY-UPGRADE] Warning: Could not fetch plan quotas: {e}")
+
+    _applied_direction = _detect_change_type(
+        new_tier=new_plan_tier_applied,
+        new_interval=new_plan_interval_applied,
+        current_tier=from_plan_tier_applied,
+        current_interval=from_plan_interval_applied,
+        new_price=new_plan_price_applied,
+        current_price=from_plan_price_applied,
+    )
+    applied_change_type = "downgraded" if _applied_direction == "downgrade" else "upgraded"
 
     # Calculate plan end date
     if billing_interval == "ANNUAL":
@@ -2455,11 +2537,12 @@ async def apply_queued_upgrade(
             current_user.isolation_type or "DATABASE",
         ) as notif_db:
             notif_service = NotificationService(notif_db)
+            applied_notif_title = f"Plan {'Upgraded' if applied_change_type == 'upgraded' else 'Downgraded'} successfully!"
             notif_id = await notif_service.create_notification(
                 tenant_id=UUID(tenant_id),
                 user_id=current_user.id,
-                title="Plan Upgrade Applied",
-                message=f"Your {new_plan_name} plan is now active. All new features and quotas are available immediately.",
+                title=applied_notif_title,
+                message=f"Your plan has been {applied_change_type} to {new_plan_name}. All new features and quotas are available immediately.",
                 type="success",
                 category="billing",
                 action_label="View Subscription",
@@ -2469,8 +2552,8 @@ async def apply_queued_upgrade(
             user_id=str(current_user.id),
             notification_data={
                 "id": str(notif_id),
-                "title": "Plan Upgrade Applied",
-                "message": f"Your {new_plan_name} plan is now active.",
+                "title": applied_notif_title,
+                "message": f"Your plan has been {applied_change_type} to {new_plan_name}.",
                 "type": "success",
                 "category": "billing",
             }

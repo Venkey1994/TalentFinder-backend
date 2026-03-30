@@ -1263,52 +1263,177 @@ class MessageHandler:
                         return v
                 return {}
 
-            cluster_insights: list = []
-            for round_cfg in (session.round_budgets or []):
-                round_type = round_cfg.get("type", "")
-                if round_type == "must_have_skills":
-                    category = "mth"
-                elif round_type == "nice_to_have_skills":
-                    category = "nth"
+            # ── NEW SCORING ALGORITHM ──
+            # Skills (0-10) → Cluster score (avg of asked skills only)
+            # → Section score (priority-weighted clusters) → Final score (0-100)
+
+            # Step 1: Build skill → score (0-10) from per-turn evaluator results.
+            # Evaluator uses 1-5 scale; convert: (score - 1) / 4 * 10
+            _topic_buckets: dict[str, list] = {}
+            for er in (session.evaluator_results or []):
+                _t = er.get("topic", "").strip().lower()
+                _s15 = er.get("score")
+                if not _t or not isinstance(_s15, (int, float)):
+                    continue
+                _topic_buckets.setdefault(_t, []).append(
+                    max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10))
+                )
+            # Average multiple mentions of the same topic
+            _skill_score_010: dict[str, float] = {
+                t: round(sum(v) / len(v), 3) for t, v in _topic_buckets.items()
+            }
+
+            def _lookup_skill_010(skill: str):
+                """Return 0-10 score or None if skill was never evaluated."""
+                sl = skill.lower().strip()
+                if sl in _skill_score_010:
+                    return _skill_score_010[sl]
+                for kl, v in _skill_score_010.items():
+                    if sl in kl or kl in sl:
+                        return v
+                return None
+
+            def _to_band(s010: float) -> str:
+                return _band_from_score(s010 * 10)
+
+            # Step 2: Parse cluster configs from special_instructions.
+            # Clusters: [{id, name, priority (1-5), skills}]
+            _si_parsed: dict = {}
+            try:
+                _si_parsed = json.loads(session.special_instructions or "{}")
+            except Exception:
+                pass
+            _mth_clusters_cfg = _si_parsed.get("mth_clusters") or []
+            _nth_clusters_cfg = _si_parsed.get("nth_clusters") or []
+
+            def _score_round_clusters(clusters_cfg: list, fallback_skills: list) -> tuple:
+                """
+                Score a section using its cluster configs.
+                Returns (section_score_0_10 or None, cluster_entries list).
+                Each entry: {cluster_name, priority, weight (%), band_score (0-100),
+                             band, skill_scores, evaluated, total, _c_score (0-10)}
+                """
+                if clusters_cfg:
+                    entries = []
+                    for c in clusters_cfg:
+                        c_skills = c.get("skills") or []
+                        rows = []
+                        for sk in c_skills:
+                            sc = _lookup_skill_010(sk)  # 0-10 or None
+                            rows.append({
+                                "skill": sk,
+                                # store 0-100 for display; None = not evaluated (skip from avg)
+                                "score": round(sc * 10, 1) if sc is not None else None,
+                                "band": _to_band(sc) if sc is not None else "Not Evaluated",
+                            })
+                        asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
+                        c_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
+                        entries.append({
+                            "cluster_name": c.get("name", ""),
+                            "priority": int(c.get("priority", 1)),
+                            "band_score": round(c_score * 10, 1) if c_score is not None else None,
+                            "band": _to_band(c_score) if c_score is not None else "Not Covered",
+                            "skill_scores": rows,
+                            "evaluated": len(asked_010),
+                            "total": len(c_skills),
+                            "_c_score": c_score,
+                        })
+                    # Weight = priority / sum(priorities) — evaluated clusters only
+                    evaluated = [e for e in entries if e["_c_score"] is not None]
+                    p_sum = sum(e["priority"] for e in evaluated) or 1
+                    for e in entries:
+                        e["weight"] = round(e["priority"] / p_sum * 100, 1) if e["_c_score"] is not None else 0.0
+                    # Section score = weighted sum of cluster scores (0-10)
+                    sec_score = (
+                        round(sum(e["_c_score"] * (e["weight"] / 100) for e in evaluated), 3)
+                        if evaluated else None
+                    )
                 else:
-                    category = "hr"
-                all_skills = list(dict.fromkeys(
+                    # No clusters configured — flat average of all section skills
+                    rows = []
+                    for sk in fallback_skills:
+                        sc = _lookup_skill_010(sk)
+                        rows.append({
+                            "skill": sk,
+                            "score": round(sc * 10, 1) if sc is not None else None,
+                            "band": _to_band(sc) if sc is not None else "Not Evaluated",
+                        })
+                    asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
+                    sec_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
+                    entries = [{
+                        "cluster_name": "All Skills",
+                        "priority": 1,
+                        "weight": 100.0,
+                        "band_score": round(sec_score * 10, 1) if sec_score is not None else None,
+                        "band": _to_band(sec_score) if sec_score is not None else "Not Covered",
+                        "skill_scores": rows,
+                        "evaluated": len(asked_010),
+                        "total": len(fallback_skills),
+                        "_c_score": sec_score,
+                    }]
+                return sec_score, entries
+
+            # Step 3: Compute section scores; flatten into cluster_insights list
+            cluster_insights: list = []
+            _section_results: dict[str, dict] = {}
+
+            for round_cfg in (session.round_budgets or []):
+                rtype = round_cfg.get("type", "")
+                pct = round_cfg.get("percentage", 0)
+                display = round_cfg.get("display_name") or rtype.replace("_", " ").title()
+                fallback = list(dict.fromkeys(
                     (round_cfg.get("jd_skills") or []) + (round_cfg.get("custom_skills") or [])
                 ))
-                skill_scores = []
-                for skill in all_skills:
-                    topic_data = _find_topic_data(skill)
-                    avg_raw = topic_data.get("avg_score", 0)  # 1-5 scale
-                    covered = topic_data.get("coverage", "not_covered") != "not_covered"
-                    if covered and avg_raw > 0:
-                        score_100 = round(max(0.0, min(100.0, (avg_raw - 1) / 4 * 100)), 1)
-                        skill_scores.append({
-                            "skill": skill,
-                            "score": score_100,
-                            "band": _band_from_score(score_100),
-                        })
-                    else:
-                        skill_scores.append({"skill": skill, "score": None, "band": "Not Covered"})
-                covered_scores = [s["score"] for s in skill_scores if s["score"] is not None]
-                band_score = round(sum(covered_scores) / len(covered_scores), 1) if covered_scores else 0.0
-                cluster_insights.append({
-                    "cluster_name": round_cfg.get("display_name") or round_type.replace("_", " ").title(),
-                    "category": category,
-                    "band": _band_from_score(band_score) if band_score > 0 else "Not Covered",
-                    "band_score": band_score,
-                    "skill_scores": skill_scores,
-                })
-            # Weighted capability score: MTH=70%, NTH=20%, HR=10%
-            _weights = {"mth": 0.70, "nth": 0.20, "hr": 0.10}
-            _wsum = 0.0
-            _wtot = 0.0
-            for ci in cluster_insights:
-                bs = ci["band_score"]
-                if bs > 0:
-                    w = _weights.get(ci["category"], 0)
-                    _wsum += bs * w
-                    _wtot += w
-            capability_score = round(_wsum / _wtot, 1) if _wtot > 0 else 0.0
+                if rtype == "must_have_skills":
+                    cat = "mth"
+                    sec_score, entries = _score_round_clusters(_mth_clusters_cfg, fallback)
+                elif rtype == "nice_to_have_skills":
+                    cat = "nth"
+                    sec_score, entries = _score_round_clusters(_nth_clusters_cfg, fallback)
+                else:
+                    cat = "hr"
+                    hr_topics = round_cfg.get("topics") or []
+                    sec_score, entries = _score_round_clusters([], hr_topics)
+
+                _section_results[cat] = {"score_010": sec_score, "pct": pct, "name": display}
+                for e in entries:
+                    cluster_insights.append({
+                        k: v for k, v in {
+                            **e,
+                            "category": cat,
+                            "section_name": display,
+                            "section_pct": pct,
+                        }.items() if k != "_c_score"
+                    })
+
+            # Step 4: Final capability score (0-100)
+            # = (sum of section_score * section_pct) / covered_pct * 10
+            _num = sum(
+                res["score_010"] * res["pct"]
+                for res in _section_results.values()
+                if res["score_010"] is not None and res["pct"] > 0
+            )
+            _denom = sum(
+                res["pct"]
+                for res in _section_results.values()
+                if res["score_010"] is not None and res["pct"] > 0
+            )
+            capability_score = round(_num / _denom * 10, 1) if _denom > 0 else 0.0
+
+            # Section-level summary stored in ai_evaluation for the report
+            section_scores_summary = {
+                cat: {
+                    "score": round(res["score_010"] * 10, 1) if res["score_010"] is not None else None,
+                    "band": _to_band(res["score_010"]) if res["score_010"] is not None else "Not Covered",
+                    "section_pct": res["pct"],
+                    "section_name": res["name"],
+                }
+                for cat, res in _section_results.items()
+            }
+
+            # Use capability_score as main score when round_scores are unavailable
+            if capability_score > 0 and avg_score == 0:
+                avg_score = capability_score
 
             # ── Back-fill question history with scores from evaluator (Req 17) ──
             for qh in session.question_history:
@@ -1334,6 +1459,7 @@ class MessageHandler:
                 "skill_priority_map": session.skill_priority_map or None,
                 "cluster_evaluations": cluster_evaluations if cluster_evaluations else None,
                 "cluster_insights": cluster_insights if cluster_insights else None,
+                "section_scores": section_scores_summary if section_scores_summary else None,
                 "capability_score": capability_score if capability_score > 0 else None,
                 "question_history": session.question_history if session.question_history else None,
                 "proctoring_summary": {

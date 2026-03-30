@@ -1242,6 +1242,10 @@ async def upload_single_resume(
             detail={"error": "UPLOAD_FAILED", "message": str(_upload_err)}
         )
 
+    # Fetch plan context for local audit records
+    from app.services.usage_tracking import get_plan_context
+    _plan_id, _plan_name = await get_plan_context(db)
+
     # Track local usage record (skip_external=True — unit already deducted above)
     await track_resume_upload(
         db=main_db,
@@ -1280,6 +1284,8 @@ async def upload_single_resume(
             balance_before=_balance_before,
             balance_after=_balance_after,
             ip_address=get_client_ip(request),
+            plan_id=_plan_id,
+            plan_name=_plan_name,
         )
     except Exception as consumption_err:
         print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
@@ -1301,6 +1307,7 @@ async def upload_single_resume(
             details={
                 "status": "completed",
                 "file_size_kb": len(file_content) // 1024,
+                "plan_name": _plan_name,
             },
             ip_address=get_client_ip(request),
             units_consumed=0,
@@ -1521,6 +1528,10 @@ async def upload_bulk_resumes(
             _files_to_process = valid_files[:remaining]
             _quota_exceeded_files = valid_files[remaining:]
 
+        # Fetch plan context for local audit records in bulk upload tasks
+        from app.services.usage_tracking import get_plan_context
+        _bulk_plan_id, _bulk_plan_name = await get_plan_context(db)
+
         # Pre-consume units only for files that will actually be processed (atomically under the advisory lock).
         # Celery tasks will refund units for files that do not create a new unique resume
         # (duplicates, versioned holds, parse errors).
@@ -1688,6 +1699,8 @@ async def upload_bulk_resumes(
                 store_in_internal_db=True,
                 pre_consumed=_bulk_pre_consumed,
                 actor_role=current_user.role,
+                plan_id=_bulk_plan_id,
+                plan_name=_bulk_plan_name,
             ))
 
             print(f"[BULK-UPLOAD] Staged: {file.filename}")
@@ -1753,6 +1766,7 @@ async def upload_bulk_resumes(
                     "actor_user_display_id": current_user.user_display_id,
                     # PII compliance: no candidate names, file content, or emails stored
                     "pii_compliant": True,
+                    "plan_name": _bulk_plan_name,
                 },
                 ip_address=get_client_ip(request),
                 units_consumed=0,

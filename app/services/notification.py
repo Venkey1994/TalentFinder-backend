@@ -798,8 +798,8 @@ async def notify_plan_downgrade(
         await service.create_notification(
             tenant_id=tenant_id,
             user_id=user_id,
-            title="Plan downgraded",
-            message=f"Your plan has been changed from {previous_plan} to {new_plan}.",
+            title="Plan downgraded successfully!",
+            message=f"Your plan has been downgraded from {previous_plan} to {new_plan}.",
             type="info",
             category="system",
             action_label="View Details",
