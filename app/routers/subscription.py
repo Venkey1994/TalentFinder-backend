@@ -1436,7 +1436,7 @@ async def select_plan(
                                 details, units_consumed, unit_type, created_at
                             ) VALUES (
                                 CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                                CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
+                                :action, 'subscription', CAST(:entity_id AS uuid),
                                 CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
                             )
                         """),
@@ -1932,7 +1932,7 @@ async def select_plan(
                             total_session_duration, created_at
                         ) VALUES (
                             CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                            CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
+                            :action, 'subscription', CAST(:entity_id AS uuid),
                             CAST(:details AS jsonb), 0, NULL,
                             :actor_role, :module_type, :error_origin, :error_code,
                             :refund_flag, :session_start_time, :session_end_time,
@@ -2600,7 +2600,7 @@ async def apply_queued_upgrade(
                         details, units_consumed, unit_type, created_at
                     ) VALUES (
                         CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
-                        CAST(:action AS auditaction), 'subscription', CAST(:entity_id AS uuid),
+                        :action, 'subscription', CAST(:entity_id AS uuid),
                         CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
                     )
                 """),

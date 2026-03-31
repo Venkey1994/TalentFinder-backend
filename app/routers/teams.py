@@ -6,8 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, text
 from typing import List, Optional, Dict
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime
+import json
 
 from app.dependencies import get_current_user, CurrentUser, get_tenant_db, get_client_ip
 from app.services.audit import log_audit
@@ -15,6 +16,51 @@ from app.models.audit import AuditAction
 from pydantic import BaseModel, Field
 
 router = APIRouter()
+
+
+# ============================================
+# Helpers
+# ============================================
+
+async def log_team_history(
+    db: AsyncSession,
+    tenant_id,
+    team_id,
+    team_name: str,
+    event_type: str,
+    actor_id=None,
+    actor_name: str = None,
+    target_user_id=None,
+    target_user_name: str = None,
+    details: dict = None,
+):
+    """Insert a record into team_history table."""
+    try:
+        async with db.begin_nested():  # SAVEPOINT — failure only rolls back this block
+            await db.execute(
+                text("""
+                    INSERT INTO team_history
+                        (id, tenant_id, team_id, team_name, event_type, actor_id, actor_name,
+                         target_user_id, target_user_name, details, event_at)
+                    VALUES
+                        (:id, :tenant_id, :team_id, :team_name, :event_type, :actor_id, :actor_name,
+                         :target_user_id, :target_user_name, CAST(:details AS jsonb), NOW())
+                """),
+                {
+                    "id": str(uuid4()),
+                    "tenant_id": str(tenant_id) if tenant_id else None,
+                    "team_id": str(team_id) if team_id else None,
+                    "team_name": team_name,
+                    "event_type": event_type,
+                    "actor_id": str(actor_id) if actor_id else None,
+                    "actor_name": actor_name,
+                    "target_user_id": str(target_user_id) if target_user_id else None,
+                    "target_user_name": target_user_name,
+                    "details": json.dumps(details) if details else None,
+                }
+            )
+    except Exception as e:
+        print(f"[TEAM HISTORY] Warning: could not log history: {e}")
 
 
 # ============================================
@@ -391,6 +437,76 @@ async def get_teams(
         )
 
 
+class TeamHistoryEntry(BaseModel):
+    id: str
+    team_id: str
+    team_name: str
+    event_type: str
+    actor_id: Optional[str] = None
+    actor_name: Optional[str] = None
+    target_user_id: Optional[str] = None
+    target_user_name: Optional[str] = None
+    details: Optional[dict] = None
+    event_at: datetime
+
+
+@router.get("/history")
+async def get_teams_history(
+    limit: int = 20,
+    offset: int = 0,
+    event_type: Optional[str] = None,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get all team activity history with pagination — tenant admin only."""
+    if not current_user.is_tenant_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+    try:
+        where = "WHERE tenant_id = :tenant_id"
+        params: dict = {"tenant_id": current_user.tenant_id}
+        if event_type and event_type != "ALL":
+            where += " AND event_type = :event_type"
+            params["event_type"] = event_type
+
+        count_result = await db.execute(
+            text(f"SELECT COUNT(*) FROM team_history {where}"), params
+        )
+        total = count_result.scalar() or 0
+
+        params["limit"] = limit
+        params["offset"] = offset
+        result = await db.execute(
+            text(f"""
+                SELECT id, team_id, team_name, event_type, actor_id, actor_name,
+                       target_user_id, target_user_name, details, event_at
+                FROM team_history {where}
+                ORDER BY event_at DESC
+                LIMIT :limit OFFSET :offset
+            """),
+            params,
+        )
+        rows = result.fetchall()
+        items = [
+            TeamHistoryEntry(
+                id=str(r[0]),
+                team_id=str(r[1]),
+                team_name=r[2],
+                event_type=r[3],
+                actor_id=str(r[4]) if r[4] else None,
+                actor_name=r[5],
+                target_user_id=str(r[6]) if r[6] else None,
+                target_user_name=r[7],
+                details=r[8],
+                event_at=r[9],
+            )
+            for r in rows
+        ]
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+    except Exception as e:
+        print(f"[TEAMS] Error fetching history: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
+
+
 @router.get("/{team_id}", response_model=TeamResponse)
 async def get_team(
     team_id: UUID,
@@ -463,11 +579,11 @@ async def create_team(
 ):
     """Create a new team (tenant admin only)"""
     try:
-        # Check if user is tenant admin
-        if not current_user.is_tenant_admin:
+        # Check if user can create teams
+        if not current_user.is_tenant_admin and not getattr(current_user, 'can_create_teams', False):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Only tenant administrators can create teams"
+                detail="You do not have permission to create teams"
             )
 
         # Validate team lead is in member list if provided
@@ -476,6 +592,26 @@ async def create_team(
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Team lead must be a member of the team"
+                )
+
+        # Check no member is already in another team
+        if request.member_ids:
+            conflict_result = await db.execute(
+                text("""
+                    SELECT tm.user_id, u.full_name, t.name AS team_name
+                    FROM team_members tm
+                    JOIN users u ON u.id = tm.user_id
+                    JOIN teams t ON t.id = tm.team_id
+                    WHERE tm.user_id = ANY(:user_ids) AND t.is_active = true
+                    LIMIT 1
+                """),
+                {"user_ids": [UUID(m) for m in request.member_ids]}
+            )
+            conflict = conflict_result.fetchone()
+            if conflict:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{conflict[1] or conflict[0]} is already a member of team '{conflict[2]}'. A user can only belong to one team."
                 )
 
         # Create team
@@ -527,6 +663,24 @@ async def create_team(
             actor_role=current_user.role,
         )
 
+        # Log team history
+        await log_team_history(db, current_user.tenant_id, team_id, request.name,
+                               "TEAM_CREATED", current_user.id, current_user.name,
+                               details={"member_count": len(request.member_ids) if request.member_ids else 0})
+        if request.member_ids:
+            # Fetch member names for history
+            member_rows = await db.execute(
+                text("SELECT id, full_name FROM users WHERE id = ANY(:ids)"),
+                {"ids": [UUID(m) for m in request.member_ids]}
+            )
+            member_names = {str(r[0]): r[1] for r in member_rows.fetchall()}
+            for mid in request.member_ids:
+                await log_team_history(db, current_user.tenant_id, team_id, request.name,
+                                       "MEMBER_ADDED", current_user.id, current_user.name,
+                                       target_user_id=UUID(mid),
+                                       target_user_name=member_names.get(mid, mid))
+        await db.commit()
+
         # Return formatted team
         team_dict = {
             'id': row[0],
@@ -562,8 +716,8 @@ async def update_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Update a team"""
-    if not current_user.is_tenant_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify teams")
+    if not current_user.is_tenant_admin and not getattr(current_user, 'can_update_teams', False):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission to edit teams")
     try:
         # Check team exists
         result = await db.execute(
@@ -607,6 +761,26 @@ async def update_team(
 
         # Update members if provided
         if request.member_ids is not None:
+            # Check none of the new members are already in a DIFFERENT team
+            if request.member_ids:
+                conflict_result = await db.execute(
+                    text("""
+                        SELECT tm.user_id, u.full_name, t.name AS team_name
+                        FROM team_members tm
+                        JOIN users u ON u.id = tm.user_id
+                        JOIN teams t ON t.id = tm.team_id
+                        WHERE tm.user_id = ANY(:user_ids) AND tm.team_id != :team_id AND t.is_active = true
+                        LIMIT 1
+                    """),
+                    {"user_ids": [UUID(m) for m in request.member_ids], "team_id": team_id}
+                )
+                conflict = conflict_result.fetchone()
+                if conflict:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"{conflict[1] or conflict[0]} is already a member of team '{conflict[2]}'. A user can only belong to one team."
+                    )
+
             # Remove existing members
             await db.execute(
                 text("DELETE FROM team_members WHERE team_id = :team_id"),
@@ -639,6 +813,23 @@ async def update_team(
             auto_commit=True,
             actor_role=current_user.role,
         )
+
+        # Log team history
+        team_name_now = request.name or row[2]
+        await log_team_history(db, current_user.tenant_id, team_id, team_name_now,
+                               "TEAM_UPDATED", current_user.id, current_user.name)
+        if request.member_ids is not None:
+            member_rows = await db.execute(
+                text("SELECT id, full_name FROM users WHERE id = ANY(:ids)"),
+                {"ids": [UUID(m) for m in request.member_ids]}
+            )
+            member_names = {str(r[0]): r[1] for r in member_rows.fetchall()}
+            for mid in request.member_ids:
+                await log_team_history(db, current_user.tenant_id, team_id, team_name_now,
+                                       "MEMBER_ADDED", current_user.id, current_user.name,
+                                       target_user_id=UUID(mid),
+                                       target_user_name=member_names.get(mid, mid))
+        await db.commit()
 
         # Fetch updated team
         result = await db.execute(
@@ -683,8 +874,8 @@ async def delete_team(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Soft delete a team"""
-    if not current_user.is_tenant_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can delete teams")
+    if not current_user.is_tenant_admin and not getattr(current_user, 'can_delete_teams', False):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission to delete teams")
     try:
         # Check team exists
         result = await db.execute(
@@ -701,9 +892,13 @@ async def delete_team(
 
         team_name = row[0]
 
-        # Soft delete
+        # Soft delete and remove members so they can be assigned elsewhere
         await db.execute(
             text("UPDATE teams SET is_active = false, updated_at = NOW() WHERE id = :team_id"),
+            {"team_id": team_id}
+        )
+        await db.execute(
+            text("DELETE FROM team_members WHERE team_id = :team_id"),
             {"team_id": team_id}
         )
 
@@ -723,6 +918,11 @@ async def delete_team(
             auto_commit=True,
             actor_role=current_user.role,
         )
+
+        # Log team history
+        await log_team_history(db, current_user.tenant_id, team_id, team_name,
+                               "TEAM_DELETED", current_user.id, current_user.name)
+        await db.commit()
 
         return None
     except HTTPException:
@@ -747,8 +947,8 @@ async def add_team_members(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Add members to a team"""
-    if not current_user.is_tenant_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify team members")
+    if not current_user.is_tenant_admin and not getattr(current_user, 'can_update_teams', False):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission to modify team members")
     try:
         # Check team exists
         result = await db.execute(
@@ -770,13 +970,36 @@ async def add_team_members(
 
         # Add members
         for member_id in request.member_ids:
-            # Check if already exists
+            # Check if already in this team
             check_result = await db.execute(
                 text("SELECT 1 FROM team_members WHERE team_id = :team_id AND user_id = :user_id"),
                 {"team_id": team_id, "user_id": UUID(member_id)}
             )
             if check_result.fetchone():
-                continue  # Skip if already a member
+                continue  # Skip if already a member of THIS team
+
+            # Check if already in another active team
+            other_team_result = await db.execute(
+                text("""
+                    SELECT t.name FROM team_members tm
+                    JOIN teams t ON t.id = tm.team_id
+                    WHERE tm.user_id = :user_id AND tm.team_id != :team_id AND t.is_active = true
+                    LIMIT 1
+                """),
+                {"user_id": UUID(member_id), "team_id": team_id}
+            )
+            other_team = other_team_result.fetchone()
+            if other_team:
+                user_info = await db.execute(
+                    text("SELECT full_name FROM users WHERE id = :uid"),
+                    {"uid": UUID(member_id)}
+                )
+                urow = user_info.fetchone()
+                uname = urow[0] if urow else member_id
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{uname} is already a member of team '{other_team[0]}'. A user can only belong to one team."
+                )
 
             await db.execute(
                 text("""
@@ -811,6 +1034,19 @@ async def add_team_members(
             auto_commit=True,
             actor_role=current_user.role,
         )
+
+        # Log team history
+        member_rows = await db.execute(
+            text("SELECT id, full_name FROM users WHERE id = ANY(:ids)"),
+            {"ids": [UUID(m) for m in request.member_ids]}
+        )
+        member_names = {str(r[0]): r[1] for r in member_rows.fetchall()}
+        for mid in request.member_ids:
+            await log_team_history(db, current_user.tenant_id, team_id, row[2],
+                                   "MEMBER_ADDED", current_user.id, current_user.name,
+                                   target_user_id=UUID(mid),
+                                   target_user_name=member_names.get(mid, mid))
+        await db.commit()
 
         # Fetch updated team
         result = await db.execute(
@@ -856,8 +1092,8 @@ async def remove_team_member(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Remove a member from a team"""
-    if not current_user.is_tenant_admin:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only tenant administrators can modify team members")
+    if not current_user.is_tenant_admin and not getattr(current_user, 'can_update_teams', False):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission to modify team members")
     try:
         # Check team exists
         result = await db.execute(
@@ -910,6 +1146,16 @@ async def remove_team_member(
             actor_role=current_user.role,
         )
 
+        # Log team history — fetch removed member name
+        removed_user = await db.execute(
+            text("SELECT full_name FROM users WHERE id = :id"), {"id": member_id}
+        )
+        removed_name = (removed_user.fetchone() or [str(member_id)])[0]
+        await log_team_history(db, current_user.tenant_id, team_id, team_name,
+                               "MEMBER_REMOVED", current_user.id, current_user.name,
+                               target_user_id=member_id, target_user_name=removed_name)
+        await db.commit()
+
         return None
     except HTTPException:
         raise
@@ -922,3 +1168,9 @@ async def remove_team_member(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e)
         )
+
+
+# ============================================
+# Teams History (Tenant Admin only)
+# ============================================
+

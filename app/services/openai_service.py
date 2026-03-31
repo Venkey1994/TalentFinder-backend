@@ -1678,9 +1678,15 @@ In Industry if no matching industry means you should return "others", and strict
 
             # === SALARY SANITIZATION ===
             # Ensure salary values are None when the JD text doesn't mention salary
-            # This prevents the AI from hallucinating salary values when none are mentioned
-            salary_keywords = r'(?:salary|sal|lpa|lakhs?|lakh|per\s*annum|compensation|ctc|package)'
-            jd_has_salary = bool(re.search(r'\d', jd_text)) and bool(re.search(salary_keywords, jd_text, re.IGNORECASE))
+            # This prevents the AI from hallucinating salary values when none are mentioned.
+            # Require salary keywords to be ADJACENT to actual numbers — generic phrases like
+            # "competitive salary", "## Compensation", "attractive package" must NOT trigger this.
+            salary_with_number_pattern = (
+                r'(?:\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|ctc|package|k\b))'   # number then unit: "5 LPA", "50000 ctc"
+                r'|(?:(?:salary|sal|compensation|ctc|package)\s*(?:is|of|from|:|\s)\s*\d)'  # keyword then number: "salary: 50000"
+                r'|(?:\d[\d,.\s]*\s*(?:to|-)\s*\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|ctc|package|k\b))'  # range: "3 to 5 LPA"
+            )
+            jd_has_salary = bool(re.search(salary_with_number_pattern, jd_text, re.IGNORECASE))
             ai_has_salary = result.get('salary_min') is not None or result.get('salary_max') is not None
 
             if not jd_has_salary and ai_has_salary:

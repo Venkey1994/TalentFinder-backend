@@ -70,7 +70,7 @@ def get_languages_with_compilers() -> List[str]:
         "java",
         "typescript", "ts",
         "cpp", "c++", "c",
-        "csharp", "cs",
+        "csharp", "cs", "c#",
         "go",
         "rust",
         "ruby",
@@ -5206,6 +5206,7 @@ LANGUAGE_VERSIONS = {
     "php": {"language": "php", "version": "8.2.3"},
     "csharp": {"language": "csharp", "version": "6.12.0"},
     "cs": {"language": "csharp", "version": "6.12.0"},
+    "c#": {"language": "csharp", "version": "6.12.0"},
     # Added missing languages
     "kotlin": {"language": "kotlin", "version": "1.8.20"},
     "swift": {"language": "swift", "version": "5.3.3"},

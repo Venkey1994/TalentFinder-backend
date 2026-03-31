@@ -1177,10 +1177,33 @@ class TenantDatabaseManager:
         try:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
+            # ── Phase 1: ALTER TABLE (ADD COLUMN) ───────────────────────────────────
+            # Run each statement in its own autocommit transaction so that
+            # AccessExclusiveLock on each table is released immediately after the
+            # statement completes.  Holding all these locks inside a single long
+            # transaction (alongside data-migration UPDATEs) would block concurrent
+            # app queries (e.g. SELECT on assessment_invitations) for 10–30 s.
+            success_count = 0
+            async with engine.connect() as _ac:
+                await _ac.execute(text("SET lock_timeout = '3s'"))
+                for stmt in ALTER_STATEMENTS:
+                    try:
+                        await _ac.execute(text(stmt))
+                        await _ac.commit()
+                        success_count += 1
+                    except Exception:
+                        try:
+                            await _ac.rollback()
+                        except Exception:
+                            pass
+                        # reset lock_timeout after rollback clears session state
+                        try:
+                            await _ac.execute(text("SET lock_timeout = '3s'"))
+                        except Exception:
+                            pass
+
             async with engine.begin() as conn:
-                # Set lock_timeout to prevent indefinite waits on ALTER TABLE / CREATE INDEX
-                # If a lock can't be acquired within 10 seconds, the statement fails gracefully
-                # instead of blocking all subsequent queries on the same table
+                # Set lock_timeout to prevent indefinite waits on CREATE TABLE / CREATE INDEX
                 await conn.execute(text("SET lock_timeout = '10s'"))
 
                 # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
@@ -1214,16 +1237,6 @@ class TenantDatabaseManager:
                             await conn.execute(text(idx_stmt))
                     except Exception:
                         pass
-
-                # Run ALTER TABLE statements
-                success_count = 0
-                for stmt in ALTER_STATEMENTS:
-                    try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(stmt))
-                        success_count += 1
-                    except Exception:
-                        pass  # Column may already exist or table doesn't exist
 
                 # Run FIX statements (fix column types)
                 for stmt in FIX_STATEMENTS:
@@ -1474,18 +1487,32 @@ class TenantDatabaseManager:
                     ("scoring_batches", "scoring_batches_tenant_id_fkey"),
                     ("scoring_batches", "scoring_batches_created_by_fkey"),
                 ]
-                fk_dropped = 0
+                print(f"[AUTO-MIGRATION] Applied {success_count} column updates in {database_name}")
+
+            # ── Phase 3: FK drops (each in its own autocommit transaction) ─────────
+            # Like ADD COLUMN, DROP CONSTRAINT holds AccessExclusiveLock.  Running
+            # these inside the main data-migration transaction would keep that lock
+            # for the entire duration of the UPDATEs above.
+            fk_dropped = 0
+            async with engine.connect() as _fk_conn:
+                await _fk_conn.execute(text("SET lock_timeout = '3s'"))
                 for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
                     try:
-                        async with conn.begin_nested():
-                            await conn.execute(text(
-                                f'ALTER TABLE IF EXISTS {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
-                            ))
+                        await _fk_conn.execute(text(
+                            f'ALTER TABLE IF EXISTS {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                        ))
+                        await _fk_conn.commit()
                         fk_dropped += 1
                     except Exception:
-                        pass  # Constraint may not exist
-
-                print(f"[AUTO-MIGRATION] Applied {success_count} column updates, dropped {fk_dropped} FK constraints in {database_name}")
+                        try:
+                            await _fk_conn.rollback()
+                        except Exception:
+                            pass
+                        try:
+                            await _fk_conn.execute(text("SET lock_timeout = '3s'"))
+                        except Exception:
+                            pass
+            print(f"[AUTO-MIGRATION] Dropped {fk_dropped} FK constraints in {database_name}")
 
             # AUTO-SYNC: Automatically sync any new columns from SQLAlchemy models
             # This eliminates the need to manually add ALTER TABLE statements

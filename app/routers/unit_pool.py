@@ -2361,7 +2361,9 @@ async def get_team_usage_summary(
 @router.get("/teams/usage", tags=["Unit Pool - Team Usage"])
 async def get_all_teams_usage_summary(
     request: Request,
-    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize (ignored if start_date/end_date provided)"),
+    start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
@@ -2406,14 +2408,19 @@ async def get_all_teams_usage_summary(
         )
 
     # Get all teams usage
-    end_date = tz_now()
-    start_date = end_date - timedelta(days=days)
+    if start_date and end_date:
+        from datetime import datetime as _dt
+        end_dt = _dt.combine(end_date, _dt.max.time()).replace(tzinfo=tz_now().tzinfo)
+        start_dt = _dt.combine(start_date, _dt.min.time()).replace(tzinfo=tz_now().tzinfo)
+    else:
+        end_dt = tz_now()
+        start_dt = end_dt - timedelta(days=days)
 
     summaries = await get_all_teams_consumption_summary(
         db=db,
         tenant_id=UUID(tenant_id),
-        start_date=start_date,
-        end_date=end_date,
+        start_date=start_dt,
+        end_date=end_dt,
         tenant_db=tenant_db,
     )
 
@@ -2425,7 +2432,7 @@ async def get_all_teams_usage_summary(
         user_role=current_user.role,
         data_scope="all_teams_usage",
         endpoint="/teams/usage",
-        filters_applied={"days": days},
+        filters_applied={"days": days, "start_date": str(start_date), "end_date": str(end_date)},
     )
     await tenant_db.commit()
 
@@ -2433,8 +2440,8 @@ async def get_all_teams_usage_summary(
         "tenant_id": tenant_id,
         "reporting_scope": "all_teams",
         "period": {
-            "start": start_date.isoformat(),
-            "end": end_date.isoformat(),
+            "start": start_dt.isoformat(),
+            "end": end_dt.isoformat(),
         },
         "teams": summaries,
         "total_teams": len(summaries),
@@ -2444,7 +2451,9 @@ async def get_all_teams_usage_summary(
 @router.get("/my-teams/usage", tags=["Unit Pool - Team Usage"])
 async def get_my_teams_usage_summary(
     request: Request,
-    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize (ignored if start_date/end_date provided)"),
+    start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
@@ -2510,8 +2519,13 @@ async def get_my_teams_usage_summary(
         }
 
     # Get usage for each team
-    end_date = tz_now()
-    start_date = end_date - timedelta(days=days)
+    if start_date and end_date:
+        from datetime import datetime as _dt
+        end_dt = _dt.combine(end_date, _dt.max.time()).replace(tzinfo=tz_now().tzinfo)
+        start_dt = _dt.combine(start_date, _dt.min.time()).replace(tzinfo=tz_now().tzinfo)
+    else:
+        end_dt = tz_now()
+        start_dt = end_dt - timedelta(days=days)
 
     summaries = []
     for team in user_teams:
@@ -2519,8 +2533,8 @@ async def get_my_teams_usage_summary(
             db=db,
             tenant_id=UUID(tenant_id),
             team_id=team["team_id"],
-            start_date=start_date,
-            end_date=end_date,
+            start_date=start_dt,
+            end_date=end_dt,
             include_team_name=False,
             tenant_db=tenant_db,  # Must forward so member_ids can be fetched from tenant schema
         )
@@ -2535,7 +2549,7 @@ async def get_my_teams_usage_summary(
         user_role=current_user.role,
         data_scope="my_teams_usage",
         endpoint="/my-teams/usage",
-        filters_applied={"days": days},
+        filters_applied={"days": days, "start_date": str(start_date), "end_date": str(end_date)},
     )
     await tenant_db.commit()
 
@@ -2543,8 +2557,8 @@ async def get_my_teams_usage_summary(
         "tenant_id": tenant_id,
         "reporting_scope": "my_teams",
         "period": {
-            "start": start_date.isoformat(),
-            "end": end_date.isoformat(),
+            "start": start_dt.isoformat(),
+            "end": end_dt.isoformat(),
         },
         "teams": summaries,
         "total_teams": len(summaries),
@@ -2555,7 +2569,9 @@ async def get_my_teams_usage_summary(
 async def get_team_members_usage(
     team_id: str,
     request: Request,
-    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize (ignored if start_date/end_date provided)"),
+    start_date: Optional[date] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[date] = Query(None, description="End date (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
@@ -2604,22 +2620,56 @@ async def get_team_members_usage(
         )
 
     # Get team member usage from consumption logs
-    end_date = tz_now()
-    start_date = end_date - timedelta(days=days)
+    if start_date and end_date:
+        from datetime import datetime as _dt
+        end_dt = _dt.combine(end_date, _dt.max.time()).replace(tzinfo=tz_now().tzinfo)
+        start_dt = _dt.combine(start_date, _dt.min.time()).replace(tzinfo=tz_now().tzinfo)
+    else:
+        end_dt = tz_now()
+        start_dt = end_dt - timedelta(days=days)
 
     from sqlalchemy import text
 
-    # Step 1: Get team members from tenant DB (teams/users are in tenant schema)
-    team_members_result = await tenant_db.execute(
+    # Step 1: Get team members — AC6: use historical membership from team_history for accurate
+    # period reporting. Falls back to current team_members if no history exists.
+    hist_result = await tenant_db.execute(
         text("""
-            SELECT DISTINCT tm.user_id, u.email as user_email, u.full_name as user_name
-            FROM team_members tm
-            JOIN users u ON tm.user_id = u.id
-            WHERE tm.team_id = :team_id
+            SELECT DISTINCT
+                th.target_user_id AS user_id,
+                u.email AS user_email,
+                u.full_name AS user_name
+            FROM team_history th
+            JOIN users u ON u.id = th.target_user_id
+            WHERE th.team_id = :team_id
+              AND th.event_type = 'MEMBER_ADDED'
+              AND th.event_at <= :end_date
+              AND NOT EXISTS (
+                SELECT 1 FROM team_history tr
+                WHERE tr.team_id = :team_id
+                  AND tr.target_user_id = th.target_user_id
+                  AND tr.event_type = 'MEMBER_REMOVED'
+                  AND tr.event_at < :start_date
+              )
         """),
-        {"team_id": UUID(team_id)},
+        {"team_id": UUID(team_id), "start_date": start_dt, "end_date": end_dt},
     )
-    team_member_rows = team_members_result.fetchall()
+    hist_rows = hist_result.fetchall()
+
+    if hist_rows:
+        team_member_rows = hist_rows
+        print(f"[TEAM-MEMBERS-USAGE] team={team_id} → {len(team_member_rows)} historical members (AC6)")
+    else:
+        fallback_result = await tenant_db.execute(
+            text("""
+                SELECT DISTINCT tm.user_id, u.email as user_email, u.full_name as user_name
+                FROM team_members tm
+                JOIN users u ON tm.user_id = u.id
+                WHERE tm.team_id = :team_id
+            """),
+            {"team_id": UUID(team_id)},
+        )
+        team_member_rows = fallback_result.fetchall()
+        print(f"[TEAM-MEMBERS-USAGE] team={team_id} → {len(team_member_rows)} members (fallback)")
 
     # Step 2: Get consumption data from tenant DB (audit_logs) for these members
     member_ids = [row[0] for row in team_member_rows]
@@ -2638,12 +2688,12 @@ async def get_team_members_usage(
             "a.action NOT IN ('quota_exhausted', 'user_limit_exceeded')",
         ]
         audit_params: dict = {"member_ids": member_id_strs}
-        if start_date:
+        if start_dt:
             where_parts.append("a.created_at >= :start_date")
-            audit_params["start_date"] = start_date
-        if end_date:
+            audit_params["start_date"] = start_dt
+        if end_dt:
             where_parts.append("a.created_at <= :end_date")
-            audit_params["end_date"] = end_date
+            audit_params["end_date"] = end_dt
         audit_query = text(
             "SELECT a.user_id::text, a.unit_type,"
             " COUNT(a.id) AS consumption_count,"
@@ -2717,8 +2767,8 @@ async def get_team_members_usage(
             ).where(
                 sqland2(
                     JobDescription.created_by.in_(member_ids),
-                    JobDescription.created_at >= start_date,
-                    JobDescription.created_at <= end_date,
+                    JobDescription.created_at >= start_dt,
+                    JobDescription.created_at <= end_dt,
                 )
             ).group_by(JobDescription.created_by)
             jd_rows = await tenant_db.execute(jd_query)
@@ -2734,8 +2784,8 @@ async def get_team_members_usage(
             ).where(
                 sqland2(
                     AssessmentModel.created_by.in_(member_ids),
-                    AssessmentModel.created_at >= start_date,
-                    AssessmentModel.created_at <= end_date,
+                    AssessmentModel.created_at >= start_dt,
+                    AssessmentModel.created_at <= end_dt,
                 )
             ).group_by(AssessmentModel.created_by)
             as_rows = await tenant_db.execute(as_query)
@@ -2766,7 +2816,7 @@ async def get_team_members_usage(
         user_role=current_user.role,
         data_scope="team_members_usage",
         endpoint=f"/teams/{team_id}/members/usage",
-        filters_applied={"days": days, "team_id": team_id},
+        filters_applied={"days": days, "team_id": team_id, "start_date": str(start_date), "end_date": str(end_date)},
     )
     await tenant_db.commit()
 
@@ -2775,8 +2825,8 @@ async def get_team_members_usage(
         "team_name": team_name,
         "reporting_scope": "team_members",
         "period": {
-            "start": start_date.isoformat(),
-            "end": end_date.isoformat(),
+            "start": start_dt.isoformat(),
+            "end": end_dt.isoformat(),
         },
         "members": list(members_usage.values()),
         "total_members": len(members_usage),

@@ -1336,6 +1336,22 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "team_history": """
+        CREATE TABLE IF NOT EXISTS team_history (
+            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            tenant_id UUID NOT NULL,
+            team_id UUID NOT NULL,
+            team_name VARCHAR(255) NOT NULL,
+            event_type VARCHAR(50) NOT NULL,
+            actor_id UUID,
+            actor_name VARCHAR(255),
+            target_user_id UUID,
+            target_user_name VARCHAR(255),
+            details JSONB,
+            event_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
+
     "scoring_batches": """
         CREATE TABLE IF NOT EXISTS scoring_batches (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2248,6 +2264,9 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_team_membership_history_tenant ON team_membership_history(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_team_membership_history_team ON team_membership_history(team_id)",
     "CREATE INDEX IF NOT EXISTS idx_team_membership_history_user ON team_membership_history(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_history_tenant ON team_history(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_history_team ON team_history(team_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_history_event_at ON team_history(event_at DESC)",
     # Scoring batch indexes
     "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant ON scoring_batches(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd ON scoring_batches(jd_id)",
@@ -3439,6 +3458,11 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 if schema_name:
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
+                # Short lock_timeout so DDL fails fast rather than blocking app
+                # traffic for 30 s.  The catch-up block is idempotent, so a
+                # failed run can simply be retried at a quieter moment.
+                await conn.execute(text("SET lock_timeout = '5s'"))
+
                 catchup_sql = """
                     DO $$
                     BEGIN
@@ -3450,6 +3474,11 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_dashboard BOOLEAN DEFAULT TRUE;
                         ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_support BOOLEAN DEFAULT TRUE;
                         ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_download_assessment_pdf BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_teams BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_create_teams BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_update_teams BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_delete_teams BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS can_view_team_usage BOOLEAN DEFAULT FALSE;
                         CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
 
                         -- ── resumes ────────────────────────────────────────────────────────────
@@ -3624,6 +3653,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     END $$;
                 """
                 await conn.execute(text(catchup_sql))
+                await conn.execute(text("RESET lock_timeout"))
 
             results.append(TableInfo(
                 name="catchup_columns",

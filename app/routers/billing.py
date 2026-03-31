@@ -63,7 +63,7 @@ async def get_refund_invoices(
 
     try:
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            url = f"{ADMIN_API_URL}/external/invoices/refunds?tenant_id={current_user.tenant_id}"
+            url = f"{ADMIN_API_URL}/external/invoices/refund?tenant_id={current_user.tenant_id}"
             print(f"[BILLING-PROXY] Fetching refund invoices: {url}")
             response = await client.get(url)
 

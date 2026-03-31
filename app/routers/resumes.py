@@ -1310,7 +1310,7 @@ async def upload_single_resume(
                 "plan_name": _plan_name,
             },
             ip_address=get_client_ip(request),
-            units_consumed=0,
+            units_consumed=1,
             unit_type="RU",
             auto_commit=True,
             actor_role=current_user.role,

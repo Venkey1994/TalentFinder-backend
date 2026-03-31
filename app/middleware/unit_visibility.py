@@ -42,10 +42,9 @@ def get_visibility_level(user_role: str) -> str:
     if role_lower in ["tenant_admin", "admin", "owner"]:
         return VisibilityLevel.FULL
 
-    # JD02B: Recruiter - Full visibility to units (needed for scoring/assessment workflows)
-    # Recruiters need to see available units to perform their work effectively
+    # JD02B: Recruiter - Own+team visibility (AC2/AC5: recruiters see own team usage, not all teams)
     if role_lower in ["recruiter"]:
-        return VisibilityLevel.FULL
+        return VisibilityLevel.OWN_AND_TEAM
 
     # Billing Manager: Billing summaries only
     if role_lower in ["billing_manager", "finance"]:
@@ -583,13 +582,43 @@ async def get_team_consumption_summary(
     creation_session = tenant_db or db
 
     # Step 1: Get team member IDs (isolated try-except — must not corrupt session state)
+    # AC6: Use historical membership from team_history when date range is provided.
+    # Falls back to current team_members if no history exists (pre-tracking teams).
     try:
-        member_ids_query = select(team_members.c.user_id).where(
-            team_members.c.team_id == team_id
-        )
-        member_ids_result = await creation_session.execute(member_ids_query)
-        member_ids = [row[0] for row in member_ids_result.all()]
-        print(f"[TEAM-USAGE] team={team_id} → {len(member_ids)} members")
+        if start_date and end_date:
+            from sqlalchemy import text as _hist_text
+            hist_result = await creation_session.execute(_hist_text("""
+                SELECT DISTINCT th.target_user_id AS user_id
+                FROM team_history th
+                WHERE th.team_id = :team_id
+                  AND th.event_type = 'MEMBER_ADDED'
+                  AND th.event_at <= :end_date
+                  AND NOT EXISTS (
+                    SELECT 1 FROM team_history tr
+                    WHERE tr.team_id = :team_id
+                      AND tr.target_user_id = th.target_user_id
+                      AND tr.event_type = 'MEMBER_REMOVED'
+                      AND tr.event_at < :start_date
+                  )
+            """), {"team_id": team_id, "start_date": start_date, "end_date": end_date})
+            hist_rows = hist_result.all()
+            if hist_rows:
+                member_ids = [row[0] for row in hist_rows]
+                print(f"[TEAM-USAGE] team={team_id} → {len(member_ids)} historical members (AC6)")
+            else:
+                member_ids_query = select(team_members.c.user_id).where(
+                    team_members.c.team_id == team_id
+                )
+                member_ids_result = await creation_session.execute(member_ids_query)
+                member_ids = [row[0] for row in member_ids_result.all()]
+                print(f"[TEAM-USAGE] team={team_id} → {len(member_ids)} members (fallback, no history)")
+        else:
+            member_ids_query = select(team_members.c.user_id).where(
+                team_members.c.team_id == team_id
+            )
+            member_ids_result = await creation_session.execute(member_ids_query)
+            member_ids = [row[0] for row in member_ids_result.all()]
+            print(f"[TEAM-USAGE] team={team_id} → {len(member_ids)} members")
     except Exception as e:
         print(f"[TEAM-USAGE] ERROR: Failed to get member IDs for team {team_id}: {e}")
         try:

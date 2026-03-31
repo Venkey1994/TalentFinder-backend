@@ -61,6 +61,38 @@ def _process_schema(conn, schema: str) -> None:
         print(f"[MIGRATION] No permissions table in {schema}, skipping")
         return
 
+    # Add teams boolean columns to users table if missing.
+    # Use a short lock_timeout so ALTER TABLE fails fast if the table is busy
+    # (rather than blocking app traffic for up to 30 s).  Each ADD COLUMN with
+    # a constant DEFAULT is instant in PG 11+, so lock contention only arises
+    # when the app is actively running queries against this table.
+    team_columns = [
+        ("can_view_teams",      "BOOLEAN DEFAULT FALSE"),
+        ("can_create_teams",    "BOOLEAN DEFAULT FALSE"),
+        ("can_update_teams",    "BOOLEAN DEFAULT FALSE"),
+        ("can_delete_teams",    "BOOLEAN DEFAULT FALSE"),
+        ("can_view_team_usage", "BOOLEAN DEFAULT FALSE"),
+    ]
+    import time as _time
+    conn.execute(text("SET lock_timeout = '3s'"))
+    for col_name, col_def in team_columns:
+        for attempt in range(5):
+            try:
+                conn.execute(text(
+                    f'ALTER TABLE "{schema}".users ADD COLUMN IF NOT EXISTS {col_name} {col_def}'
+                ))
+                print(f"[MIGRATION] Ensured column {col_name} in {schema}.users")
+                break
+            except Exception as e:
+                if attempt < 4 and "lock timeout" in str(e).lower():
+                    print(f"[MIGRATION] Lock timeout adding {col_name} to {schema}.users (attempt {attempt+1}/5), retrying…")
+                    _time.sleep(2 ** attempt)  # 1 s, 2 s, 4 s, 8 s
+                    conn.execute(text("SET lock_timeout = '3s'"))
+                else:
+                    print(f"[MIGRATION] Warning: could not add {col_name} to {schema}.users: {e}")
+                    break
+    conn.execute(text("RESET lock_timeout"))
+
     has_roles = conn.execute(text(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables "
         "WHERE table_schema = :s AND table_name = 'roles')"

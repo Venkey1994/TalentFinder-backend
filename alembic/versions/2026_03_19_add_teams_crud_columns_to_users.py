@@ -49,14 +49,27 @@ ROLE_GRANTS = {
 
 def _process_schema(conn, schema: str) -> None:
     # 1. Add columns (idempotent)
+    # Use a short lock_timeout so each ALTER TABLE fails fast if the table is
+    # busy, rather than blocking app auth queries for up to 30 s per schema.
+    import time as _time
+    conn.execute(text("SET lock_timeout = '3s'"))
     for col in NEW_COLUMNS:
-        try:
-            conn.execute(text(
-                f'ALTER TABLE "{schema}".users '
-                f'ADD COLUMN IF NOT EXISTS {col} BOOLEAN NOT NULL DEFAULT FALSE'
-            ))
-        except Exception as e:
-            print(f"[MIGRATION] Warning adding {col} to {schema}: {e}")
+        for attempt in range(5):
+            try:
+                conn.execute(text(
+                    f'ALTER TABLE "{schema}".users '
+                    f'ADD COLUMN IF NOT EXISTS {col} BOOLEAN NOT NULL DEFAULT FALSE'
+                ))
+                break
+            except Exception as e:
+                if attempt < 4 and "lock timeout" in str(e).lower():
+                    print(f"[MIGRATION] Lock timeout adding {col} to {schema} (attempt {attempt+1}/5), retrying…")
+                    _time.sleep(2 ** attempt)
+                    conn.execute(text("SET lock_timeout = '3s'"))
+                else:
+                    print(f"[MIGRATION] Warning adding {col} to {schema}: {e}")
+                    break
+    conn.execute(text("RESET lock_timeout"))
 
     # Check if role column exists (landlord DBs don't have it)
     has_role = conn.execute(text(
