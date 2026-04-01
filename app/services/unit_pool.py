@@ -1956,7 +1956,51 @@ class UnitPoolService:
         result = await self.db.execute(query)
         logs = result.scalars().all()
 
+        await self._hydrate_missing_consumption_user_info(logs)
         return [self._consumption_to_dict(log) for log in logs]
+
+    async def _hydrate_missing_consumption_user_info(self, logs: List[UnitConsumptionLog]) -> None:
+        """
+        Backfill missing denormalized user identity on historical consumption logs.
+
+        Some older logs, especially from AI interview flows, were written without
+        user_name/user_email populated. For history views we enrich those rows from
+        the current tenant users table so the UI does not show "Unknown".
+        """
+        missing_user_ids = {
+            log.user_id
+            for log in logs
+            if log.user_id and (not log.user_name or not log.user_email)
+        }
+
+        if not missing_user_ids:
+            return
+
+        try:
+            from app.models.tenant_user import TenantUser
+
+            result = await self.db.execute(
+                select(TenantUser.id, TenantUser.email, TenantUser.full_name).where(
+                    TenantUser.id.in_(missing_user_ids)
+                )
+            )
+            user_rows = {
+                row[0]: {"email": row[1], "name": row[2]}
+                for row in result.fetchall()
+            }
+
+            for log in logs:
+                if not log.user_id:
+                    continue
+                user_info = user_rows.get(log.user_id)
+                if not user_info:
+                    continue
+                if not log.user_email and user_info["email"]:
+                    log.user_email = user_info["email"]
+                if not log.user_name and user_info["name"]:
+                    log.user_name = user_info["name"]
+        except Exception as e:
+            print(f"[UNIT-POOL] Warning: failed to hydrate missing user info: {e}")
 
     async def get_usage_transparency_data(
         self,

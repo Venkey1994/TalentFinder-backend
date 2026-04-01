@@ -1180,7 +1180,7 @@ async def get_assessment(
 async def create_assessment(
     request: AssessmentCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1350,7 +1350,7 @@ async def create_assessment(
 async def update_assessment(
     assessment_id: UUID,
     request: AssessmentUpdate,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1457,7 +1457,7 @@ async def update_assessment(
 @router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
 async def publish_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:add_question")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1562,7 +1562,7 @@ async def publish_assessment(
 @router.post("/regenerate-questions")
 async def regenerate_questions(
     request: dict,  # {jd_id, experience_level, skills, question_distribution}
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1617,7 +1617,7 @@ async def regenerate_questions(
 @router.post("/{assessment_id}/close", response_model=AssessmentResponse)
 async def close_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:archive")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1716,7 +1716,7 @@ async def close_assessment(
 @router.post("/{assessment_id}/archive", response_model=AssessmentResponse)
 async def archive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:archive")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1813,7 +1813,7 @@ async def archive_assessment(
 @router.post("/{assessment_id}/unarchive", response_model=AssessmentResponse)
 async def unarchive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1910,7 +1910,7 @@ async def unarchive_assessment(
 @router.post("/{assessment_id}/move-to-draft", response_model=AssessmentResponse)
 async def move_to_draft(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:delete")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2007,7 +2007,7 @@ async def move_to_draft(
 @router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2067,7 +2067,7 @@ async def invite_candidate(
     assessment_id: UUID,
     request: InvitationCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2217,7 +2217,7 @@ async def bulk_invite_candidates(
     assessment_id: UUID,
     request: BulkInvitationCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:delete")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2933,51 +2933,76 @@ async def list_assessment_results(
             elif attempt.completed_at:
                 attempt_status = "completed"
 
-                # STEP 1: Calculate section scores from actual questions (CORRECT METHOD)
-                question_scores = await calculate_scores_from_questions(db, attempt.id, assessment)
-                hr_score_value = question_scores['hr_score']
-                technical_score_value = question_scores['technical_score']
-                coding_score_value = question_scores['coding_score']
+                # Source of truth: use stored AssessmentResult whenever available.
+                if assessment_result:
+                    hr_score_value = float(assessment_result.hr_score) if assessment_result.hr_score is not None else None
+                    technical_score_value = float(assessment_result.technical_score) if assessment_result.technical_score is not None else None
+                    coding_score_value = float(assessment_result.coding_score) if assessment_result.coding_score is not None else None
+                    overall_score_value = float(assessment_result.overall_score) if assessment_result.overall_score is not None else None
 
-                # Extract marks data
-                hr_marks_earned_value = question_scores.get('hr_marks_earned')
-                hr_total_marks_value = question_scores.get('hr_total_marks')
-                technical_marks_earned_value = question_scores.get('technical_marks_earned')
-                technical_total_marks_value = question_scores.get('technical_total_marks')
-                coding_marks_earned_value = question_scores.get('coding_marks_earned')
-                coding_total_marks_value = question_scores.get('coding_total_marks')
-                total_marks_earned_value = question_scores.get('total_marks_earned')
-                total_possible_marks_value = question_scores.get('total_possible_marks')
+                    stored_round_scores = assessment_result.round_scores if isinstance(assessment_result.round_scores, list) else []
+                    round_score_map = {
+                        rs.get("round_type"): rs for rs in stored_round_scores if isinstance(rs, dict) and rs.get("round_type")
+                    }
 
-                # STEP 2: Calculate overall score from section scores
-                if technical_score_value is not None or coding_score_value is not None or hr_score_value is not None:
-                    section_contribution = 0.0
-                    total_weightage = 0.0
+                    hr_marks_earned_value = round_score_map.get("hr", {}).get("questions_correct")
+                    hr_total_marks_value = round_score_map.get("hr", {}).get("questions_total")
+                    technical_marks_earned_value = round_score_map.get("technical", {}).get("questions_correct")
+                    technical_total_marks_value = round_score_map.get("technical", {}).get("questions_total")
+                    coding_marks_earned_value = round_score_map.get("coding", {}).get("questions_correct")
+                    coding_total_marks_value = round_score_map.get("coding", {}).get("questions_total")
 
-                    if assessment.hr_enabled and assessment.hr_percentage and hr_score_value is not None:
-                        hr_pct = float(assessment.hr_percentage)
-                        contribution = (hr_score_value * hr_pct) / 100
-                        section_contribution += contribution
-                        total_weightage += hr_pct
-                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} HR contribution: {hr_score_value}% * {hr_pct}% = {contribution}")
+                    available_rounds = [
+                        ("hr", hr_marks_earned_value, hr_total_marks_value),
+                        ("technical", technical_marks_earned_value, technical_total_marks_value),
+                        ("coding", coding_marks_earned_value, coding_total_marks_value),
+                    ]
+                    total_marks_earned_value = sum(float(earned or 0) for _, earned, _ in available_rounds)
+                    total_possible_marks_value = sum(float(total or 0) for _, _, total in available_rounds)
+                else:
+                    # Fallback for older attempts that do not yet have a persisted AssessmentResult.
+                    question_scores = await calculate_scores_from_questions(db, attempt.id, assessment)
+                    hr_score_value = question_scores['hr_score']
+                    technical_score_value = question_scores['technical_score']
+                    coding_score_value = question_scores['coding_score']
 
-                    if assessment.technical_enabled and assessment.technical_percentage and technical_score_value is not None:
-                        tech_pct = float(assessment.technical_percentage)
-                        contribution = (technical_score_value * tech_pct) / 100
-                        section_contribution += contribution
-                        total_weightage += tech_pct
-                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Tech contribution: {technical_score_value}% * {tech_pct}% = {contribution}")
+                    hr_marks_earned_value = question_scores.get('hr_marks_earned')
+                    hr_total_marks_value = question_scores.get('hr_total_marks')
+                    technical_marks_earned_value = question_scores.get('technical_marks_earned')
+                    technical_total_marks_value = question_scores.get('technical_total_marks')
+                    coding_marks_earned_value = question_scores.get('coding_marks_earned')
+                    coding_total_marks_value = question_scores.get('coding_total_marks')
+                    total_marks_earned_value = question_scores.get('total_marks_earned')
+                    total_possible_marks_value = question_scores.get('total_possible_marks')
 
-                    if assessment.coding_enabled and assessment.coding_percentage and coding_score_value is not None:
-                        coding_pct = float(assessment.coding_percentage)
-                        contribution = (coding_score_value * coding_pct) / 100
-                        section_contribution += contribution
-                        total_weightage += coding_pct
-                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Coding contribution: {coding_score_value}% * {coding_pct}% = {contribution}")
+                    if technical_score_value is not None or coding_score_value is not None or hr_score_value is not None:
+                        section_contribution = 0.0
+                        total_weightage = 0.0
 
-                    if total_weightage > 0:
-                        overall_score_value = section_contribution
-                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Overall score: {overall_score_value} (total weightage: {total_weightage})")
+                        if assessment.hr_enabled and assessment.hr_percentage and hr_score_value is not None:
+                            hr_pct = float(assessment.hr_percentage)
+                            contribution = (hr_score_value * hr_pct) / 100
+                            section_contribution += contribution
+                            total_weightage += hr_pct
+                            logger.info(f"[OVERALL_CALC] Attempt {attempt.id} HR contribution: {hr_score_value}% * {hr_pct}% = {contribution}")
+
+                        if assessment.technical_enabled and assessment.technical_percentage and technical_score_value is not None:
+                            tech_pct = float(assessment.technical_percentage)
+                            contribution = (technical_score_value * tech_pct) / 100
+                            section_contribution += contribution
+                            total_weightage += tech_pct
+                            logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Tech contribution: {technical_score_value}% * {tech_pct}% = {contribution}")
+
+                        if assessment.coding_enabled and assessment.coding_percentage and coding_score_value is not None:
+                            coding_pct = float(assessment.coding_percentage)
+                            contribution = (coding_score_value * coding_pct) / 100
+                            section_contribution += contribution
+                            total_weightage += coding_pct
+                            logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Coding contribution: {coding_score_value}% * {coding_pct}% = {contribution}")
+
+                        if total_weightage > 0:
+                            overall_score_value = section_contribution
+                            logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Overall score: {overall_score_value} (total weightage: {total_weightage})")
 
                 # STEP 3: Determine passed status
                 # Priority: 1) AssessmentResult.pass_status, 2) attempt.passed, 3) Calculate from score
@@ -3317,7 +3342,7 @@ async def get_result_details(
     # Get the assessment result (scoring data)
     assessment_result_query = await db.execute(
         select(AssessmentResult)
-        .where(AssessmentResult.attempt_id == result_id)
+        .where(AssessmentResult.attempt_id == attempt.id)
     )
     assessment_result = assessment_result_query.scalar_one_or_none()
 
@@ -3335,7 +3360,7 @@ async def get_result_details(
     # Get all questions and answers for this attempt
     questions_result = await db.execute(
         select(AssessmentQuizAns)
-        .where(AssessmentQuizAns.attempt_id == result_id)
+        .where(AssessmentQuizAns.attempt_id == attempt.id)
         .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
     )
     questions = questions_result.scalars().all()
@@ -3487,6 +3512,10 @@ async def get_result_details(
             "candidate_answer_text": q.candidate_answer_text,
             "candidate_selected_options": q.candidate_selected_options,
             "candidate_code_submission": q.candidate_code_submission,
+            "candidate_code_input": q.candidate_code_input,
+            "candidate_code_execution_status": q.candidate_code_execution_status,
+            "candidate_code_execution_output": q.candidate_code_execution_output,
+            "candidate_code_execution_error": q.candidate_code_execution_error,
             "options": q.options,
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
@@ -3499,59 +3528,71 @@ async def get_result_details(
             "question_status": q.status or "pending",  # pending | answered | skipped | scored
         })
 
-    # Build round scores
+    # Build round scores from the stored AssessmentResult only.
     round_scores = []
-    if assessment:
-        if assessment.hr_enabled:
-            hr_questions = [q for q in questions if q.round_type == "hr"]
-            # Only show round if it has questions
-            if len(hr_questions) > 0:
-                hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
-                hr_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in hr_questions)
-                hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
-                hr_weightage = float(assessment.hr_percentage) if assessment.hr_percentage else 0.0
-                hr_weighted_score = (hr_raw_score * hr_weightage) / 100
+    enabled_rounds = {
+        "hr": bool(assessment and assessment.hr_enabled),
+        "technical": bool(assessment and assessment.technical_enabled),
+        "coding": bool(assessment and assessment.coding_enabled),
+    }
+    question_counts_by_round = {}
+    for q in questions:
+        question_counts_by_round[q.round_type] = question_counts_by_round.get(q.round_type, 0) + 1
+
+    if assessment_result:
+        stored_round_scores = assessment_result.round_scores or []
+        if isinstance(stored_round_scores, list):
+            for stored_round in stored_round_scores:
+                if not isinstance(stored_round, dict):
+                    continue
+                round_type = stored_round.get("round_type")
+                if not round_type or not enabled_rounds.get(round_type):
+                    continue
                 round_scores.append({
-                    "round_type": "hr",
-                    "questions_total": len(hr_questions),
-                    "questions_correct": sum(1 for q in hr_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
-                    "raw_score": hr_raw_score,
-                    "weighted_score": hr_weighted_score,
-                    "weightage_percent": hr_weightage,
+                    "round_type": round_type,
+                    "questions_total": int(stored_round.get("questions_total") or question_counts_by_round.get(round_type, 0) or 0),
+                    "questions_correct": int(stored_round.get("questions_correct") or stored_round.get("coding_tests_passed") or 0),
+                    "raw_score": float(stored_round.get("raw_score") or 0.0),
+                    "weighted_score": float(stored_round.get("weighted_score") or 0.0),
+                    "weightage_percent": float(stored_round.get("weightage_percent") or 0.0),
                 })
-        if assessment.technical_enabled:
-            tech_questions = [q for q in questions if q.round_type == "technical"]
-            # Only show round if it has questions
-            if len(tech_questions) > 0:
-                tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
-                tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_questions)
-                tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
-                tech_weightage = float(assessment.technical_percentage) if assessment.technical_percentage else 0.0
-                tech_weighted_score = (tech_raw_score * tech_weightage) / 100
+
+        if not round_scores:
+            stored_round_field_map = {
+                "hr": {
+                    "score": assessment_result.hr_score,
+                    "weightage": assessment_result.hr_weightage,
+                    "questions_total": assessment_result.hr_questions_total,
+                    "questions_correct": assessment_result.hr_questions_correct,
+                },
+                "technical": {
+                    "score": assessment_result.technical_score,
+                    "weightage": assessment_result.technical_weightage,
+                    "questions_total": assessment_result.technical_questions_total,
+                    "questions_correct": assessment_result.technical_questions_correct,
+                },
+                "coding": {
+                    "score": assessment_result.coding_score,
+                    "weightage": assessment_result.coding_weightage,
+                    "questions_total": assessment_result.coding_questions_total,
+                    "questions_correct": assessment_result.coding_tests_passed,
+                },
+            }
+            for round_type in ["hr", "technical", "coding"]:
+                if not enabled_rounds.get(round_type):
+                    continue
+                stored_round = stored_round_field_map[round_type]
+                if stored_round["score"] is None and stored_round["questions_total"] is None:
+                    continue
+                raw_score = float(stored_round["score"]) if stored_round["score"] is not None else 0.0
+                weightage_percent = float(stored_round["weightage"]) if stored_round["weightage"] is not None else 0.0
                 round_scores.append({
-                    "round_type": "technical",
-                    "questions_total": len(tech_questions),
-                    "questions_correct": sum(1 for q in tech_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
-                    "raw_score": tech_raw_score,
-                    "weighted_score": tech_weighted_score,
-                    "weightage_percent": tech_weightage,
-                })
-        if assessment.coding_enabled:
-            coding_questions = [q for q in questions if q.round_type == "coding"]
-            # Only show round if it has questions
-            if len(coding_questions) > 0:
-                coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
-                coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_questions)
-                coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
-                coding_weightage = float(assessment.coding_percentage) if assessment.coding_percentage else 0.0
-                coding_weighted_score = (coding_raw_score * coding_weightage) / 100
-                round_scores.append({
-                    "round_type": "coding",
-                    "questions_total": len(coding_questions),
-                    "questions_correct": sum(1 for q in coding_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
-                    "raw_score": coding_raw_score,
-                    "weighted_score": coding_weighted_score,
-                    "weightage_percent": coding_weightage,
+                    "round_type": round_type,
+                    "questions_total": int(stored_round["questions_total"] or question_counts_by_round.get(round_type, 0) or 0),
+                    "questions_correct": int(stored_round["questions_correct"] or 0),
+                    "raw_score": raw_score,
+                    "weighted_score": (raw_score * weightage_percent) / 100,
+                    "weightage_percent": weightage_percent,
                 })
 
     # Get proctoring violation stats
@@ -3614,7 +3655,7 @@ async def get_result_details(
                 func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
             )
-            .where(ProctoringEvent.attempt_id == result_id)
+            .where(ProctoringEvent.attempt_id == attempt.id)
         )
         v_counts = violation_counts.one()
 
@@ -3669,24 +3710,12 @@ async def get_result_details(
         # Use attempt-level counts as fallback
         proctoring_stats["total_violations"] = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
 
-    # Calculate overall_score from weighted section scores for consistency
-    # This ensures the overall score matches the sum of weighted scores displayed in frontend
-    calculated_overall_score = sum(round_score.get("weighted_score", 0) for round_score in round_scores)
-
-    # ALWAYS use calculated score (even if 0, which is valid!)
-    # Only fallback to stored scores if calculation data is missing (e.g., no round_scores available)
-    if round_scores:
-        # We have round scores - use the calculated value (can be 0, which is valid)
-        final_overall_score = calculated_overall_score
-    else:
-        # No round scores available - fallback to stored scores
-        final_overall_score = (
-            float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None
-            else (float(attempt.overall_score) if attempt.overall_score else 0)
-        )
+    final_overall_score = (
+        float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None
+        else (float(attempt.overall_score) if attempt.overall_score is not None else 0.0)
+    )
 
     print(f"[DEBUG-RESULTS] Overall Score Calculation:")
-    print(f"[DEBUG-RESULTS]   - Calculated from weighted scores: {calculated_overall_score}")
     print(f"[DEBUG-RESULTS]   - Stored in assessment_result: {assessment_result.overall_score if assessment_result else None}")
     print(f"[DEBUG-RESULTS]   - Stored in attempt: {attempt.overall_score}")
     print(f"[DEBUG-RESULTS]   - Final used: {final_overall_score}")
@@ -3725,7 +3754,7 @@ async def get_result_details(
 async def delete_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:review")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3859,7 +3888,7 @@ async def delete_assessment_result(
 async def rescore_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:review")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

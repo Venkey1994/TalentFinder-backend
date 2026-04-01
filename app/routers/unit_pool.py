@@ -457,13 +457,13 @@ async def get_consumption_history(
                     where_parts.append(f"a.user_id = ${param_idx}::uuid")
                     query_params.append(user_id)
                     param_idx += 1
-                if start_date:
+                if start_dt:
                     where_parts.append(f"a.created_at >= ${param_idx}")
-                    query_params.append(start_date)
+                    query_params.append(start_dt)
                     param_idx += 1
-                if end_date:
+                if end_dt:
                     where_parts.append(f"a.created_at <= ${param_idx}")
-                    query_params.append(end_date)
+                    query_params.append(end_dt)
                     param_idx += 1
                 if status and status.upper() == "SUCCESS":
                     where_parts.append("a.action NOT LIKE '%_failed'")

@@ -49,7 +49,6 @@ from app.dependencies import (
     enforce_read_only_check,
     block_billing_manager_operational,
     block_viewer_operation,
-    block_viewer_download
 )
 from app.database import get_db as get_main_db
 from app.services.plan_downgrade import ReadOnlyModeException
@@ -3116,13 +3115,92 @@ async def download_resume_options(resume_id: UUID):
     )
 
 
+@router.get("/{resume_id}/versions/{version_id}/download")
+async def download_resume_version(
+    resume_id: UUID,
+    version_id: UUID,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Download a specific resume version after verifying it belongs to the same version chain.
+    """
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
+    import os
+
+    resume_service = ResumeService(db)
+
+    versions = await resume_service.get_resume_versions(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+    allowed_version_ids = {version.id for version in versions}
+    if version_id not in allowed_version_ids:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume version not found",
+        )
+
+    file_path = await resume_service.get_resume_file_path(
+        resume_id=version_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume file not found",
+        )
+
+    resume = await resume_service.get_resume_by_id(version_id, current_user.tenant_id)
+    filename = resume.file_name if resume and resume.file_name else os.path.basename(file_path)
+
+    ext = os.path.splitext(filename)[1].lower()
+    content_type_map = {
+        '.pdf': 'application/pdf',
+        '.doc': 'application/msword',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.rtf': 'application/rtf',
+        '.txt': 'text/plain',
+    }
+    content_type = content_type_map.get(ext, 'application/octet-stream')
+
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type=content_type,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            }
+        )
+
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{filename}\"",
+            "Content-Type": content_type,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+        }
+    )
+
+
 @router.get("/{resume_id}/download")
 async def download_resume(
     resume_id: UUID,
     token: Optional[str] = Query(None, description="Auth token for iframe/embed preview"),
     db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
-    _viewer: CurrentUser = Depends(block_viewer_download("PDF/Document")),  # RBAC05
 ):
     """
     Download/preview the resume file.

@@ -124,6 +124,11 @@ MIGRATION_TABLES = {
             can_view_assessments BOOLEAN DEFAULT FALSE,
             can_update_assessments BOOLEAN DEFAULT FALSE,
             can_delete_assessments BOOLEAN DEFAULT FALSE,
+            can_download_assessment_pdf BOOLEAN DEFAULT FALSE,
+            can_view_hr_question_bank BOOLEAN DEFAULT FALSE,
+            can_create_hr_question_bank BOOLEAN DEFAULT FALSE,
+            can_update_hr_question_bank BOOLEAN DEFAULT FALSE,
+            can_delete_hr_question_bank BOOLEAN DEFAULT FALSE,
 
             -- Analytics
             can_view_analytics_granular BOOLEAN DEFAULT FALSE,
@@ -166,6 +171,14 @@ MIGRATION_TABLES = {
             can_run_scoring BOOLEAN DEFAULT FALSE,
             can_view_ai_match BOOLEAN DEFAULT FALSE,
             can_run_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_view_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_create_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_update_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_share_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_invite_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_publish_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_archive_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_delete_ai_interviews BOOLEAN DEFAULT FALSE,
             can_run_ai_match BOOLEAN DEFAULT FALSE,
             can_bulk_operations BOOLEAN DEFAULT FALSE,
             can_export BOOLEAN DEFAULT FALSE,
@@ -209,8 +222,7 @@ MIGRATION_TABLES = {
             must_reset_password BOOLEAN DEFAULT FALSE,
             user_display_id VARCHAR(20),
             can_view_dashboard BOOLEAN DEFAULT TRUE,
-            can_view_support BOOLEAN DEFAULT TRUE,
-            can_download_assessment_pdf BOOLEAN DEFAULT FALSE
+            can_view_support BOOLEAN DEFAULT TRUE
         )
     """,
 
@@ -626,6 +638,10 @@ MIGRATION_TABLES = {
             candidate_selected_options JSONB,
             candidate_code_submission TEXT,
             candidate_code_language VARCHAR(30),
+            candidate_code_input TEXT,
+            candidate_code_execution_status VARCHAR(30),
+            candidate_code_execution_output TEXT,
+            candidate_code_execution_error TEXT,
             candidate_test_results JSONB,
             time_taken_seconds INTEGER,
             answered_at TIMESTAMP,
@@ -1488,7 +1504,7 @@ MIGRATION_TABLES = {
             remote_type VARCHAR(50),
             must_have_skills JSONB DEFAULT '[]',
             nice_to_have_skills JSONB DEFAULT '[]',
-            education_requirements JSONB DEFAULT '{}',
+            education_requirements JSONB DEFAULT jsonb_build_object(),
             certifications JSONB DEFAULT '[]',
             experience_min INTEGER,
             experience_max INTEGER,
@@ -2188,7 +2204,7 @@ MIGRATION_TABLES = {
 
     "hr_question_bank": """
         CREATE TABLE IF NOT EXISTS hr_question_bank (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            id UUID PRIMARY KEY,
             tenant_id UUID NOT NULL,
             question_text TEXT NOT NULL,
             answer_type VARCHAR(10) NOT NULL DEFAULT 'text',
@@ -2507,6 +2523,29 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('assessments:review', 'Review Assessments', 'Review and evaluate submissions', 'assessments', 'review', TRUE),
 ('assessments:export', 'Export Assessment Results', 'Export assessment data', 'assessments', 'export', TRUE),
 ('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
+('assessments:share', 'Share Assessments', 'Share assessment links', 'assessments', 'share', TRUE),
+('assessments:download_report', 'Download Assessment Report', 'Download individual assessment reports', 'assessments', 'download_report', TRUE),
+('assessments:batch_download', 'Batch Download Assessment Reports', 'Batch download assessment reports', 'assessments', 'batch_download', TRUE),
+('assessments:add_question', 'Add Assessment Question', 'Add question to assessment', 'assessments', 'add_question', TRUE),
+('assessments:edit_question', 'Edit Assessment Question', 'Edit question in assessment', 'assessments', 'edit_question', TRUE),
+('assessments:delete_question', 'Delete Assessment Question', 'Delete question from assessment', 'assessments', 'delete_question', TRUE),
+
+-- HR Question Bank
+('hr_question_bank:read', 'View HR Question Bank', 'View HR question bank', 'hr_question_bank', 'read', TRUE),
+('hr_question_bank:create', 'Create HR Question', 'Create HR question bank entries', 'hr_question_bank', 'create', TRUE),
+('hr_question_bank:update', 'Update HR Question', 'Update HR question bank entries', 'hr_question_bank', 'update', TRUE),
+('hr_question_bank:delete', 'Delete HR Question', 'Delete HR question bank entries', 'hr_question_bank', 'delete', TRUE),
+
+-- AI Interview
+('ai_interviews:run', 'Run AI Interviews', 'Legacy AI interview feature access', 'ai_interview', 'run', TRUE),
+('ai_interview:read', 'View AI Interviews', 'View AI interview configurations and details', 'ai_interview', 'read', TRUE),
+('ai_interview:create', 'Create AI Interviews', 'Create AI interview configurations', 'ai_interview', 'create', TRUE),
+('ai_interview:update', 'Update AI Interviews', 'Edit AI interview configurations', 'ai_interview', 'update', TRUE),
+('ai_interview:share', 'Share AI Interviews', 'Share AI interview links', 'ai_interview', 'share', TRUE),
+('ai_interview:invite', 'Invite to AI Interviews', 'Invite candidates to AI interviews', 'ai_interview', 'invite', TRUE),
+('ai_interview:publish', 'Publish AI Interviews', 'Publish AI interview configurations', 'ai_interview', 'publish', TRUE),
+('ai_interview:archive', 'Archive AI Interviews', 'Archive AI interview configurations', 'ai_interview', 'archive', TRUE),
+('ai_interview:delete', 'Delete AI Interviews', 'Delete AI interview configurations', 'ai_interview', 'delete', TRUE),
 
 -- Candidates
 ('candidates:create', 'Add Candidates', 'Add new candidate profiles', 'candidates', 'create', TRUE),
@@ -2734,10 +2773,10 @@ RBAC_SEED_ROLE_PERMISSIONS = [
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB, Scoring, AI Match, My Resumes permissions
+    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB, Scoring, AI Match, My Resumes, HR Question Bank, AI Interview permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match')
+       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match', 'hr_question_bank', 'ai_interview')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # Recruiter gets users:read so they can view the user list (e.g. for assignment/team visibility)
     """INSERT INTO role_permissions (role_id, permission_id)
@@ -2754,11 +2793,11 @@ RBAC_SEED_ROLE_PERMISSIONS = [
        SELECT r.id, p.id FROM roles r, permissions p
        WHERE r.code = 'billing_manager' AND p.action IN ('read', 'view') AND p.module IN ('billing', 'invoices', 'usage', 'billing_history', 'refund_history', 'dispute_history', 'current_plan')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # Viewer gets read-only permissions for JD, Resumes, Analytics
-    # Viewer gets read-only permissions for JD, Resumes, Analytics, Scoring, AI Match
+    # Viewer gets read-only permissions for JD, Resumes, Analytics, Scoring, AI Match,
+    # Assessments, HR Question Bank, and AI Interview
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics', 'scoring', 'ai_match', 'resume_scoring', 'ai_talent_match')
+       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics', 'scoring', 'ai_match', 'resume_scoring', 'ai_talent_match', 'assessments', 'hr_question_bank', 'ai_interview')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
 ]
 
@@ -3978,27 +4017,7 @@ async def copy_tenant_admin_to_users(
 
                 # Create users table if not exists in schema
                 # This is needed because the table may not have been created during provisioning
-                await conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS users (
-                        id UUID PRIMARY KEY,
-                        email VARCHAR(255) NOT NULL UNIQUE,
-                        password VARCHAR(255),
-                        password_hash VARCHAR(255),
-                        full_name VARCHAR(255) NOT NULL,
-                        avatar_url TEXT,
-                        phone VARCHAR(50),
-                        job_title VARCHAR(255),
-                        department VARCHAR(255),
-                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
-                        permissions JSONB DEFAULT '{}',
-                        is_active BOOLEAN DEFAULT TRUE,
-                        is_verified BOOLEAN DEFAULT FALSE,
-                        verification_token VARCHAR(255),
-                        last_login TIMESTAMP,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """))
+                await conn.execute(text(MIGRATION_TABLES["users"]))
 
             # Generate US-001 for tenant_admin via the sequence counter so that
             # the next user created via the API gets US-002, not another US-001.
@@ -6957,27 +6976,7 @@ async def fix_all_missing_admin_users(
 
                         # Create users table if not exists in schema
                         # Note: Using UUID PRIMARY KEY without default - UUID generated in Python
-                        await conn.execute(text("""
-                            CREATE TABLE IF NOT EXISTS users (
-                                id UUID PRIMARY KEY,
-                                email VARCHAR(255) NOT NULL UNIQUE,
-                                password VARCHAR(255),
-                                password_hash VARCHAR(255),
-                                full_name VARCHAR(255) NOT NULL,
-                                avatar_url TEXT,
-                                phone VARCHAR(50),
-                                job_title VARCHAR(255),
-                                department VARCHAR(255),
-                                role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
-                                permissions JSONB DEFAULT '{}',
-                                is_active BOOLEAN DEFAULT TRUE,
-                                is_verified BOOLEAN DEFAULT FALSE,
-                                verification_token VARCHAR(255),
-                                last_login TIMESTAMP,
-                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                            )
-                        """))
+                        await conn.execute(text(MIGRATION_TABLES["users"]))
 
                     # Check if user exists
                     existing = await conn.execute(
@@ -7094,27 +7093,7 @@ async def fix_missing_admin_user(
 
                 # Create users table if not exists in schema
                 # Note: Using UUID PRIMARY KEY without default - UUID generated in Python
-                await conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS users (
-                        id UUID PRIMARY KEY,
-                        email VARCHAR(255) NOT NULL UNIQUE,
-                        password VARCHAR(255),
-                        password_hash VARCHAR(255),
-                        full_name VARCHAR(255) NOT NULL,
-                        avatar_url TEXT,
-                        phone VARCHAR(50),
-                        job_title VARCHAR(255),
-                        department VARCHAR(255),
-                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
-                        permissions JSONB DEFAULT '{}',
-                        is_active BOOLEAN DEFAULT TRUE,
-                        is_verified BOOLEAN DEFAULT FALSE,
-                        verification_token VARCHAR(255),
-                        last_login TIMESTAMP,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """))
+                await conn.execute(text(MIGRATION_TABLES["users"]))
 
             # Check if user already exists
             existing = await conn.execute(

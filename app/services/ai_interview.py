@@ -1276,6 +1276,7 @@ class AIInterviewService:
                 "nice_to_have_skills": jd.nice_to_have_skills or [],
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
+                "domain_keywords": jd.domain_keywords or [],
                 "education_requirements": getattr(jd, 'education_requirements', None) or {},
                 "description": jd.description or "",
                 "coding_required": getattr(jd, 'coding_required', False) or False,

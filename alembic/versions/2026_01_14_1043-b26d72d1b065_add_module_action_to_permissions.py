@@ -22,6 +22,17 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _column_length(conn, schema: str, column_name: str) -> int | None:
+    row = conn.execute(sa.text("""
+        SELECT character_maximum_length
+        FROM information_schema.columns
+        WHERE table_schema = :schema
+          AND table_name = 'permissions'
+          AND column_name = :column_name
+    """), {"schema": schema, "column_name": column_name}).fetchone()
+    return row[0] if row else None
+
+
 def _process(conn, schema: str) -> None:
     if not table_exists(conn, schema, "permissions"):
         return
@@ -44,6 +55,13 @@ def _process(conn, schema: str) -> None:
             END IF;
         END $$;
     """))
+    # Some legacy tenants were created with narrower permission columns. Widen before backfill.
+    module_len = _column_length(conn, schema, "module")
+    if module_len is not None and module_len < 100:
+        conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions ALTER COLUMN module TYPE VARCHAR(100)'))
+    action_len = _column_length(conn, schema, "action")
+    if action_len is not None and action_len < 100:
+        conn.execute(sa.text(f'ALTER TABLE "{schema}".permissions ALTER COLUMN action TYPE VARCHAR(100)'))
     conn.execute(sa.text(f"""
         UPDATE "{schema}".permissions SET
             module = CASE WHEN code LIKE '%:%' THEN split_part(code, ':', 1) ELSE 'general' END,

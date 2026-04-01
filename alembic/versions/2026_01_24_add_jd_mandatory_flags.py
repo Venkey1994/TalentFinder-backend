@@ -21,7 +21,13 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     """Add mandatory flag columns to job_descriptions table."""
     conn = op.get_bind()
-    if not conn.execute(sa.text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'job_descriptions')")).scalar():
+    current_schema = conn.execute(sa.text("SELECT current_schema()")).scalar() or "public"
+    if not conn.execute(sa.text(
+        "SELECT EXISTS ("
+        " SELECT 1 FROM information_schema.tables"
+        " WHERE table_schema = :schema AND table_name = 'job_descriptions'"
+        ")"
+    ), {"schema": current_schema}).scalar():
         return
 
     # Add experience_mandatory column
@@ -39,7 +45,17 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Remove mandatory flag columns from job_descriptions table."""
-    op.drop_column('job_descriptions', 'location_mandatory')
-    op.drop_column('job_descriptions', 'industry_mandatory')
-    op.drop_column('job_descriptions', 'education_mandatory')
-    op.drop_column('job_descriptions', 'experience_mandatory')
+    conn = op.get_bind()
+    current_schema = conn.execute(sa.text("SELECT current_schema()")).scalar() or "public"
+    if not conn.execute(sa.text(
+        "SELECT EXISTS ("
+        " SELECT 1 FROM information_schema.tables"
+        " WHERE table_schema = :schema AND table_name = 'job_descriptions'"
+        ")"
+    ), {"schema": current_schema}).scalar():
+        return
+
+    op.execute("ALTER TABLE job_descriptions DROP COLUMN IF EXISTS location_mandatory")
+    op.execute("ALTER TABLE job_descriptions DROP COLUMN IF EXISTS industry_mandatory")
+    op.execute("ALTER TABLE job_descriptions DROP COLUMN IF EXISTS education_mandatory")
+    op.execute("ALTER TABLE job_descriptions DROP COLUMN IF EXISTS experience_mandatory")

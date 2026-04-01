@@ -18,6 +18,7 @@ class UserCreate(BaseModel):
     # RBAC integration: Accept role_id and permission_ids from frontend
     role_id: Optional[int] = None  # RBAC role ID
     permission_ids: Optional[List[int]] = None  # List of RBAC permission IDs
+    permission_codes: Optional[List[str]] = None  # List of RBAC permission codes
     # Legacy boolean permissions (will be auto-populated from RBAC if role_id/permission_ids provided)
     can_create_jd: bool = False
     can_manage_jd: bool = False
@@ -36,6 +37,14 @@ class UserCreate(BaseModel):
     can_view_scoring: bool = False  # View scoring results
     can_run_scoring: bool = False
     can_run_ai_interviews: bool = False
+    can_view_ai_interviews: bool = False
+    can_create_ai_interviews: bool = False
+    can_update_ai_interviews: bool = False
+    can_share_ai_interviews: bool = False
+    can_invite_ai_interviews: bool = False
+    can_publish_ai_interviews: bool = False
+    can_archive_ai_interviews: bool = False
+    can_delete_ai_interviews: bool = False
     can_view_ai_match: bool = False  # View AI match results
     can_run_ai_match: bool = False
     can_bulk_operations: bool = False
@@ -56,6 +65,10 @@ class UserCreate(BaseModel):
     can_view_assessments: bool = False
     can_update_assessments: bool = False
     can_delete_assessments: bool = False
+    can_view_hr_question_bank: bool = False
+    can_create_hr_question_bank: bool = False
+    can_update_hr_question_bank: bool = False
+    can_delete_hr_question_bank: bool = False
     can_view_analytics_granular: bool = False
     can_export_analytics: bool = False
     can_view_settings: bool = False
@@ -159,6 +172,7 @@ class UserUpdate(BaseModel):
     # RBAC integration: Accept role_id and permission_ids from frontend
     role_id: Optional[int] = None  # RBAC role ID
     permission_ids: Optional[List[int]] = None  # List of RBAC permission IDs
+    permission_codes: Optional[List[str]] = None  # List of RBAC permission codes
     # Legacy boolean permissions (will be auto-populated from RBAC if role_id/permission_ids provided)
     can_create_jd: Optional[bool] = None
     can_manage_jd: Optional[bool] = None
@@ -177,6 +191,14 @@ class UserUpdate(BaseModel):
     can_view_scoring: Optional[bool] = None  # View scoring results
     can_run_scoring: Optional[bool] = None
     can_run_ai_interviews: Optional[bool] = None
+    can_view_ai_interviews: Optional[bool] = None
+    can_create_ai_interviews: Optional[bool] = None
+    can_update_ai_interviews: Optional[bool] = None
+    can_share_ai_interviews: Optional[bool] = None
+    can_invite_ai_interviews: Optional[bool] = None
+    can_publish_ai_interviews: Optional[bool] = None
+    can_archive_ai_interviews: Optional[bool] = None
+    can_delete_ai_interviews: Optional[bool] = None
     can_view_ai_match: Optional[bool] = None  # View AI match results
     can_run_ai_match: Optional[bool] = None
     can_bulk_operations: Optional[bool] = None
@@ -197,6 +219,10 @@ class UserUpdate(BaseModel):
     can_view_assessments: Optional[bool] = None
     can_update_assessments: Optional[bool] = None
     can_delete_assessments: Optional[bool] = None
+    can_view_hr_question_bank: Optional[bool] = None
+    can_create_hr_question_bank: Optional[bool] = None
+    can_update_hr_question_bank: Optional[bool] = None
+    can_delete_hr_question_bank: Optional[bool] = None
     can_view_analytics_granular: Optional[bool] = None
     can_export_analytics: Optional[bool] = None
     can_view_settings: Optional[bool] = None

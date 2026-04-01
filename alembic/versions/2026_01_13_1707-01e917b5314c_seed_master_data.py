@@ -25,15 +25,54 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _table_exists(conn, table_name: str) -> bool:
+    current_schema = conn.execute(text("SELECT current_schema()")).scalar() or "public"
+    return bool(conn.execute(text("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = :schema
+              AND table_name = :table_name
+        )
+    """), {"schema": current_schema, "table_name": table_name}).scalar())
+
+
+def _upsert_master_industry_types(conn) -> None:
+    rows = [
+        ("technology", "Information Technology", 1),
+        ("finance", "Finance & Banking", 2),
+        ("healthcare", "Healthcare & Medical", 3),
+        ("manufacturing", "Manufacturing", 4),
+        ("retail", "Retail & E-commerce", 5),
+        ("education", "Education", 6),
+        ("consulting", "Consulting", 7),
+        ("others", "Other", 99),
+    ]
+    for code, label, sort_order in rows:
+        conn.execute(text("""
+            UPDATE master_industry_types
+            SET label = :label,
+                sort_order = :sort_order,
+                is_active = true
+            WHERE code = :code
+        """), {"code": code, "label": label, "sort_order": sort_order})
+        conn.execute(text("""
+            INSERT INTO master_industry_types (code, label, sort_order, is_active)
+            SELECT :code, :label, :sort_order, true
+            WHERE NOT EXISTS (
+                SELECT 1 FROM master_industry_types WHERE code = :code
+            )
+            ON CONFLICT DO NOTHING
+        """), {"code": code, "label": label, "sort_order": sort_order})
+
+
 def upgrade() -> None:
     """Seed master data tables"""
 
     conn = op.get_bind()
 
     # Check if master tables exist; if not, skip seeding
-    if not conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'master_experience_levels')"
-    )).scalar():
+    if not _table_exists(conn, 'master_experience_levels'):
         print("[MIGRATION] Master tables do not exist yet, skipping seed")
         return
 
@@ -79,21 +118,7 @@ def upgrade() -> None:
 
     # 3. Industry Types
     print("[MIGRATION] Seeding master_industry_types...")
-    conn.execute(text("""
-        INSERT INTO master_industry_types (code, label, sort_order, is_active) VALUES
-        ('technology', 'Information Technology', 1, true),
-        ('finance', 'Finance & Banking', 2, true),
-        ('healthcare', 'Healthcare & Medical', 3, true),
-        ('manufacturing', 'Manufacturing', 4, true),
-        ('retail', 'Retail & E-commerce', 5, true),
-        ('education', 'Education', 6, true),
-        ('consulting', 'Consulting', 7, true),
-        ('others', 'Other', 99, true)
-        ON CONFLICT (code) DO UPDATE SET
-            label = EXCLUDED.label,
-            sort_order = EXCLUDED.sort_order,
-            is_active = EXCLUDED.is_active
-    """))
+    _upsert_master_industry_types(conn)
     print("[MIGRATION] Seeded 8 industry types")
 
     print("[MIGRATION] Master data seeding complete!")

@@ -91,6 +91,10 @@ class User(Base):
     can_update_assessments = Column(Boolean, default=False)
     can_delete_assessments = Column(Boolean, default=False)
     can_download_assessment_pdf = Column(Boolean, default=False)
+    can_view_hr_question_bank = Column(Boolean, default=False)
+    can_create_hr_question_bank = Column(Boolean, default=False)
+    can_update_hr_question_bank = Column(Boolean, default=False)
+    can_delete_hr_question_bank = Column(Boolean, default=False)
 
     # Analytics
     can_view_analytics_granular = Column(Boolean, default=False)  # Separate from legacy
@@ -159,6 +163,14 @@ class User(Base):
     can_view_scoring = Column(Boolean, default=False)  # View resume scoring page/results
     can_run_scoring = Column(Boolean, default=False)   # Run scoring operations
     can_run_ai_interviews = Column(Boolean, default=False)
+    can_view_ai_interviews = Column(Boolean, default=False)
+    can_create_ai_interviews = Column(Boolean, default=False)
+    can_update_ai_interviews = Column(Boolean, default=False)
+    can_share_ai_interviews = Column(Boolean, default=False)
+    can_invite_ai_interviews = Column(Boolean, default=False)
+    can_publish_ai_interviews = Column(Boolean, default=False)
+    can_archive_ai_interviews = Column(Boolean, default=False)
+    can_delete_ai_interviews = Column(Boolean, default=False)
     can_view_ai_match = Column(Boolean, default=False)  # View AI talent match page/results
     can_run_ai_match = Column(Boolean, default=False)   # Run AI match operations
     can_bulk_operations = Column(Boolean, default=False)
@@ -223,6 +235,10 @@ class User(Base):
             'can_update_assessments': self.can_update_assessments,
             'can_delete_assessments': self.can_delete_assessments,
             'can_download_assessment_pdf': self.can_download_assessment_pdf,
+            'can_view_hr_question_bank': self.can_view_hr_question_bank,
+            'can_create_hr_question_bank': self.can_create_hr_question_bank,
+            'can_update_hr_question_bank': self.can_update_hr_question_bank,
+            'can_delete_hr_question_bank': self.can_delete_hr_question_bank,
 
             # Analytics
             'can_view_analytics_granular': self.can_view_analytics_granular,
@@ -289,6 +305,14 @@ class User(Base):
             'can_view_scoring': self.can_view_scoring,
             'can_run_scoring': self.can_run_scoring,
             'can_run_ai_interviews': self.can_run_ai_interviews,
+            'can_view_ai_interviews': self.can_view_ai_interviews,
+            'can_create_ai_interviews': self.can_create_ai_interviews,
+            'can_update_ai_interviews': self.can_update_ai_interviews,
+            'can_share_ai_interviews': self.can_share_ai_interviews,
+            'can_invite_ai_interviews': self.can_invite_ai_interviews,
+            'can_publish_ai_interviews': self.can_publish_ai_interviews,
+            'can_archive_ai_interviews': self.can_archive_ai_interviews,
+            'can_delete_ai_interviews': self.can_delete_ai_interviews,
             'can_view_ai_match': self.can_view_ai_match,
             'can_run_ai_match': self.can_run_ai_match,
             'can_bulk_operations': self.can_bulk_operations,
@@ -362,6 +386,10 @@ class User(Base):
             self.can_update_assessments = True
             self.can_delete_assessments = True
             self.can_download_assessment_pdf = True
+            self.can_view_hr_question_bank = True
+            self.can_create_hr_question_bank = True
+            self.can_update_hr_question_bank = True
+            self.can_delete_hr_question_bank = True
             # Analytics
             self.can_view_analytics_granular = True
             self.can_export_analytics = True
@@ -421,6 +449,14 @@ class User(Base):
             self.can_view_scoring = True
             self.can_run_scoring = True
             self.can_run_ai_interviews = True
+            self.can_view_ai_interviews = True
+            self.can_create_ai_interviews = True
+            self.can_update_ai_interviews = True
+            self.can_share_ai_interviews = True
+            self.can_invite_ai_interviews = True
+            self.can_publish_ai_interviews = True
+            self.can_archive_ai_interviews = True
+            self.can_delete_ai_interviews = True
             self.can_view_ai_match = True
             self.can_run_ai_match = True
             self.can_bulk_operations = True
@@ -486,6 +522,10 @@ class User(Base):
         self.can_update_assessments = False
         self.can_delete_assessments = False
         self.can_download_assessment_pdf = False
+        self.can_view_hr_question_bank = False
+        self.can_create_hr_question_bank = False
+        self.can_update_hr_question_bank = False
+        self.can_delete_hr_question_bank = False
 
         # Analytics
         self.can_view_analytics_granular = False
@@ -552,6 +592,14 @@ class User(Base):
         self.can_view_scoring = False
         self.can_run_scoring = False
         self.can_run_ai_interviews = False
+        self.can_view_ai_interviews = False
+        self.can_create_ai_interviews = False
+        self.can_update_ai_interviews = False
+        self.can_share_ai_interviews = False
+        self.can_invite_ai_interviews = False
+        self.can_publish_ai_interviews = False
+        self.can_archive_ai_interviews = False
+        self.can_delete_ai_interviews = False
         self.can_view_ai_match = False
         self.can_run_ai_match = False
         self.can_bulk_operations = False

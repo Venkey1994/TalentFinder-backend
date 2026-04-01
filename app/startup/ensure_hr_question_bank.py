@@ -11,7 +11,7 @@ from app.config import settings
 
 CREATE_SQL = """
     CREATE TABLE IF NOT EXISTS hr_question_bank (
-        id              UUID            NOT NULL DEFAULT gen_random_uuid(),
+        id              UUID            NOT NULL{ID_DEFAULT},
         tenant_id       UUID            NOT NULL,
         question_text   TEXT            NOT NULL,
         answer_type     VARCHAR(10)     NOT NULL DEFAULT 'text',
@@ -24,6 +24,44 @@ CREATE_SQL = """
         PRIMARY KEY (id)
     )
 """
+
+
+async def _resolve_uuid_default(conn) -> str:
+    has_gen_random = await conn.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'gen_random_uuid')"
+    ))
+    if has_gen_random:
+        return " DEFAULT gen_random_uuid()"
+
+    try:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
+    except Exception:
+        pass
+
+    has_gen_random = await conn.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'gen_random_uuid')"
+    ))
+    if has_gen_random:
+        return " DEFAULT gen_random_uuid()"
+
+    has_uuid_v4 = await conn.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid_generate_v4')"
+    ))
+    if has_uuid_v4:
+        return " DEFAULT uuid_generate_v4()"
+
+    try:
+        await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+    except Exception:
+        pass
+
+    has_uuid_v4 = await conn.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid_generate_v4')"
+    ))
+    if has_uuid_v4:
+        return " DEFAULT uuid_generate_v4()"
+
+    return ""
 
 
 async def ensure_hr_question_bank_for_tenant(
@@ -54,7 +92,8 @@ async def ensure_hr_question_bank_for_tenant(
             if schema_name:
                 await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
-            await conn.execute(text(CREATE_SQL))
+            create_sql = CREATE_SQL.replace("{ID_DEFAULT}", await _resolve_uuid_default(conn))
+            await conn.execute(text(create_sql))
 
             # Index
             idx = f"ix_{schema_q.replace('-', '_').replace('.', '_')[:40]}_hr_qb_tenant_id"

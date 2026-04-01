@@ -9,43 +9,70 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 from app.utils.tz import tz_now
+from sqlalchemy import select
 from app.utils.privacy import mask_candidate_name
+from app.config import settings
 
 from app.database import get_db
 from app.services.reports import ReportService
 from app.dependencies import get_current_user, require_permission, get_tenant_db, get_client_ip
 from app.models.user import User
+from app.models.assessment import AssessmentAttempt, AssessmentInvitation
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 
 router = APIRouter()
 
 
+def _secure_download_headers(filename: str) -> dict:
+    return {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "private, no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "X-Download-Options": "noopen",
+        "X-Robots-Tag": "noindex, nofollow, noarchive",
+        "Cross-Origin-Resource-Policy": "same-origin",
+    }
+
+
+async def _get_report_privacy_settings() -> dict:
+    return {
+        # Conservative export policy: do not expose direct PII in generated reports.
+        "show_email": False,
+        "show_phone": False,
+        "mask_name": True,
+    }
+
+
 @router.get("/test-pdf/{assessment_id}")
 async def test_pdf_generation(
     assessment_id: str,
+    current_user: User = Depends(require_permission("can_download_assessment_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    TEST ENDPOINT - No auth required
-    Test PDF generation with hardcoded tenant ID
+    Test PDF generation for authorized report users only.
     """
+    if not settings.DEBUG:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
     from uuid import UUID as UUIDClass
     from app.tenant_db import TenantDatabaseManager
     from sqlalchemy import text
 
-    # Hardcoded tenant ID for testing
-    tenant_id = UUIDClass("5159ef6b-61b5-4aec-ab9d-eb1e0549b8de")
+    tenant_id = current_user.tenant_id
     assessment_uuid = UUIDClass(assessment_id)
 
     # Get tenant database session
-    shared_db_name = "talentflow_trail"
     schema_name = f"tenant_{str(tenant_id).replace('-', '_')}"
 
     async with TenantDatabaseManager.get_tenant_session_with_schema(
-        database_name=shared_db_name,
-        schema_name=schema_name,
-        isolation_type="SCHEMA"
+        database_name=current_user.database_name,
+        schema_name=current_user.schema_name or schema_name,
+        isolation_type=current_user.isolation_type or "SCHEMA"
     ) as session:
         try:
             # Test 1: Check if we can query assessments
@@ -70,7 +97,7 @@ async def test_pdf_generation(
             pdf_result = await report_service.export_assessment_report(
                 assessment_id=assessment_uuid,
                 tenant_id=tenant_id,
-                user_id=tenant_id,  # Use tenant_id as dummy user_id
+                user_id=current_user.id,
                 format="pdf"
             )
 
@@ -213,7 +240,7 @@ async def export_assessment_report(
     request: Request,
     format: str = Query("pdf", description="pdf or excel"),
     attempt_id: Optional[UUID] = Query(None, description="Optional attempt ID for per-candidate PDF"),
-    current_user: User = Depends(require_permission("assessments:download_pdf")),
+    current_user: User = Depends(require_permission("can_download_assessment_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -226,16 +253,27 @@ async def export_assessment_report(
     **Blocked Roles**: Viewer, Billing Manager, Standard User, Candidates (not authenticated)
     """
     report_service = ReportService(db)
+    privacy_settings = await _get_report_privacy_settings()
 
     # If attempt_id provided, look up the corresponding result_id
     result_id = None
     if attempt_id:
-        from sqlalchemy import select
         from app.models.assessment import AssessmentResult
         result_query = await db.execute(
-            select(AssessmentResult.id).where(AssessmentResult.attempt_id == attempt_id)
+            select(AssessmentResult.id)
+            .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+            .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+            .where(
+                AssessmentResult.attempt_id == attempt_id,
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
         )
         result_id = result_query.scalar_one_or_none()
+        if not result_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Assessment result not found for this tenant or assessment",
+            )
 
     # Fetch owner name (admin_name) from landlord DB
     tenant_name = None
@@ -260,6 +298,7 @@ async def export_assessment_report(
             format=format,
             result_id=result_id,
             tenant_name=tenant_name,
+            privacy_settings=privacy_settings,
         )
 
         if not pdf_result or not pdf_result.get("pdf_bytes"):
@@ -282,6 +321,7 @@ async def export_assessment_report(
             details={
                 "candidate_name": mask_candidate_name(pdf_result.get("candidate_name") or ''),  # GDPR: Masked
                 "candidate_id": pdf_result.get("candidate_id"),
+                "candidate_display_id": pdf_result.get("candidate_display_id"),
                 "assessment_id": str(assessment_id),
                 "jd_title": pdf_result.get("jd_title"),
                 "jd_id": pdf_result.get("jd_id"),
@@ -300,9 +340,7 @@ async def export_assessment_report(
         return StreamingResponse(
             BytesIO(pdf_bytes),
             media_type="application/pdf",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"'
-            }
+            headers=_secure_download_headers(filename),
         )
 
     except ValueError as e:
@@ -323,7 +361,7 @@ async def export_assessment_results_bulk(
     assessment_id: UUID,
     result_ids: List[UUID],  # Actually attempt IDs from frontend
     request: Request,
-    current_user: User = Depends(require_permission("assessments:download_pdf")),
+    current_user: User = Depends(require_permission("can_export")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -349,6 +387,7 @@ async def export_assessment_results_bulk(
 
     # Generate one PDF per selected result
     report_service = ReportService(db)
+    privacy_settings = await _get_report_privacy_settings()
 
     # Fetch owner name (admin_name) from landlord DB
     tenant_name = None
@@ -367,14 +406,19 @@ async def export_assessment_results_bulk(
     try:
         import io
         import zipfile
-        from sqlalchemy import select
         from app.models.assessment import AssessmentResult
 
         # STEP 1: Look up actual result IDs from attempt IDs
         # Frontend passes attempt IDs, but we need result IDs for PDF generation
         attempt_to_result_map = {}
         result_query = await db.execute(
-            select(AssessmentResult).where(AssessmentResult.attempt_id.in_(result_ids))
+            select(AssessmentResult)
+            .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+            .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+            .where(
+                AssessmentResult.attempt_id.in_(result_ids),
+                AssessmentInvitation.assessment_id == assessment_id,
+            )
         )
         results_found = result_query.scalars().all()
 
@@ -410,6 +454,7 @@ async def export_assessment_results_bulk(
                         format="pdf",
                         result_id=actual_result_id,  # Use the actual result ID
                         tenant_name=tenant_name,
+                        privacy_settings=privacy_settings,
                     )
 
                     if pdf_result and pdf_result.get("pdf_bytes"):
@@ -419,8 +464,8 @@ async def export_assessment_results_bulk(
                         if zip_jd_title is None:
                             zip_jd_title = pdf_result.get("jd_title")
                             zip_jd_id = pdf_result.get("jd_id")
-                        if pdf_result.get("candidate_name"):
-                            candidate_names_generated.append(pdf_result["candidate_name"])
+                        if pdf_result.get("candidate_display_id"):
+                            candidate_names_generated.append(pdf_result["candidate_display_id"])
                         print(f"[BULK PDF] ✓ Generated PDF for attempt {attempt_id} (result {actual_result_id}): {filename}")
                     else:
                         failed_results.append(str(attempt_id))
@@ -455,7 +500,7 @@ async def export_assessment_results_bulk(
                 "candidates_requested": len(result_ids),
                 "pdfs_generated": successful_pdfs,
                 "failed_count": len(failed_results),
-                "candidate_names": ", ".join(candidate_names_generated) if candidate_names_generated else None,
+                "candidate_identifiers": ", ".join(candidate_names_generated) if candidate_names_generated else None,
                 "generated_by": current_user.email,
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
@@ -473,9 +518,7 @@ async def export_assessment_results_bulk(
         return StreamingResponse(
             BytesIO(zip_bytes),
             media_type="application/zip",
-            headers={
-                "Content-Disposition": f'attachment; filename="{zip_filename}"'
-            }
+            headers=_secure_download_headers(zip_filename),
         )
 
     except ValueError as e:
@@ -495,7 +538,7 @@ async def export_assessment_results_bulk(
 async def export_assessments_bulk(
     assessment_ids: List[UUID],
     request: Request,
-    current_user: User = Depends(require_permission("assessments:download_pdf")),
+    current_user: User = Depends(require_permission("can_export")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -518,6 +561,7 @@ async def export_assessments_bulk(
         )
 
     report_service = ReportService(db)
+    privacy_settings = await _get_report_privacy_settings()
 
     # Fetch owner name (admin_name) from landlord DB
     tenant_name = None
@@ -539,6 +583,7 @@ async def export_assessments_bulk(
             assessment_ids=assessment_ids,
             user_id=current_user.id,
             tenant_name=tenant_name,
+            privacy_settings=privacy_settings,
         )
 
         if not zip_bytes:
@@ -572,9 +617,7 @@ async def export_assessments_bulk(
         return StreamingResponse(
             BytesIO(zip_bytes),
             media_type="application/zip",
-            headers={
-                "Content-Disposition": f"attachment; filename=Assessment_Reports_{tz_now().strftime('%Y%m%d_%H%M%S')}.zip"
-            }
+            headers=_secure_download_headers(f"Assessment_Reports_{tz_now().strftime('%Y%m%d_%H%M%S')}.zip"),
         )
 
     except Exception as e:

@@ -147,6 +147,30 @@ ROLE_ASSIGNMENTS = {
 }
 
 
+def _ensure_permission_column_sizes(conn, schema: str) -> None:
+    lengths = conn.execute(text("""
+        SELECT column_name, character_maximum_length
+        FROM information_schema.columns
+        WHERE table_schema = :schema
+          AND table_name = 'permissions'
+          AND column_name IN ('code', 'name', 'module', 'action')
+    """), {"schema": schema}).fetchall()
+    current = {row[0]: row[1] for row in lengths}
+    targets = {
+        "code": 255,
+        "name": 255,
+        "module": 100,
+        "action": 100,
+    }
+    for column, target_length in targets.items():
+        current_length = current.get(column)
+        if current_length is not None and current_length < target_length:
+            conn.execute(text(
+                f'ALTER TABLE "{schema}".permissions '
+                f'ALTER COLUMN {column} TYPE VARCHAR({target_length})'
+            ))
+
+
 def _process_schema(conn, schema: str) -> None:
     # Verify permissions table exists in this schema
     has_perms = conn.execute(text(
@@ -156,6 +180,7 @@ def _process_schema(conn, schema: str) -> None:
     if not has_perms:
         print(f"[MIGRATION] No permissions table in {schema}, skipping")
         return
+    _ensure_permission_column_sizes(conn, schema)
 
     has_roles = conn.execute(text(
         "SELECT EXISTS(SELECT 1 FROM information_schema.tables "

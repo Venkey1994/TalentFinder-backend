@@ -73,7 +73,7 @@ def _enrich_config(config, user_names: dict) -> dict:
 
 @router.get("/stats", response_model=AIInterviewStatsResponse)
 async def get_stats(
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -87,7 +87,7 @@ async def get_stats(
 
 @router.get("/settings", response_model=AIInterviewSettingsResponse)
 async def get_settings(
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     service = AIInterviewService(db)
@@ -100,7 +100,7 @@ async def get_settings(
 @router.put("/settings", response_model=AIInterviewSettingsResponse)
 async def save_settings(
     data: AIInterviewSettingsUpdate,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -118,7 +118,7 @@ async def save_settings(
 @router.post("/suggest-topics", response_model=TopicSuggestionResponse)
 async def suggest_topics(
     data: TopicSuggestionRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -135,7 +135,7 @@ async def suggest_topics(
 @router.post("/generate-clusters")
 async def generate_clusters(
     data: dict,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
 ):
     """AI-powered clustering of skills into related groups with priority assignment.
     Accepts: { mth_skills: string[], nth_skills: string[], jd_title?: string }
@@ -147,6 +147,8 @@ async def generate_clusters(
     jd_description = data.get("jd_description", "")
     mth_time_min = data.get("mth_time_min", 20)
     nth_time_min = data.get("nth_time_min", 7)
+    mth_max_clusters = data.get("mth_max_clusters", 3)
+    nth_max_clusters = data.get("nth_max_clusters", 2)
 
     if not mth_skills and not nth_skills:
         raise HTTPException(status_code=400, detail="No skills provided for clustering")
@@ -157,7 +159,7 @@ async def generate_clusters(
 
         openai_svc = OpenAIService()
         if not openai_svc.is_available():
-            return _fallback_clustering(mth_skills, nth_skills)
+            return _fallback_clustering(mth_skills, nth_skills, mth_max_clusters, nth_max_clusters)
 
         job_desc_text = jd_description if jd_description else f"Role: {jd_title}" if jd_title else "Not provided"
 
@@ -186,11 +188,15 @@ async def generate_clusters(
             f"Nice-To-Have has {nth_time_min} minutes total. "
             "Time is distributed proportionally by priority weight across topics in each category. "
             "Assign priorities so that the most important topics get proportionally more time.\n"
+            f"4a. MAX TOPICS: Must-To-Have may have at most {mth_max_clusters} topics. "
+            f"Nice-To-Have may have at most {nth_max_clusters} topics.\n"
             "5. Must-To-Have (MTH) topics should have higher priorities (4-5).\n"
             "6. Nice-To-Have (NTH) topics should have moderate-lower priorities (2-3) unless highly relevant.\n"
             "7. Every skill provided MUST be assigned to a topic — do not leave any skill unassigned.\n"
             "8. Each skill belongs to only one topic.\n"
-            "9. If a category has NO skills (empty or 'None'), do NOT generate any topics for that category.\n\n"
+            "9. If a category has NO skills (empty or 'None'), do NOT generate any topics for that category.\n"
+            "10. NEVER generate an empty topic/cluster. Every topic MUST contain at least one skill.\n"
+            "11. Do NOT return placeholder topics, catch-all topics, or headings with an empty skills array.\n\n"
             "Return ONLY valid JSON. No markdown, no extra text.\n\n"
             "Required Output Format:\n"
             '{\n'
@@ -236,25 +242,41 @@ async def generate_clusters(
         parsed = _json.loads(raw)
         topics = parsed.get("topics", [])
 
-        # Separate into MTH and NTH topics, validate skills
-        mth_set = {s.lower() for s in mth_skills}
-        nth_set = {s.lower() for s in nth_skills}
+        # Separate into MTH and NTH topics, validate skills.
+        # Build case-insensitive lookup maps so LLM skill names are normalized
+        # back to the original casing supplied by the recruiter.
+        mth_canonical = {s.lower(): s for s in mth_skills}
+        nth_canonical = {s.lower(): s for s in nth_skills}
+        mth_set = set(mth_canonical)
+        nth_set = set(nth_canonical)
         mth_clusters = []
         nth_clusters = []
 
         for t in topics:
             category = (t.get("category", "MTH") or "MTH").upper()
-            raw_skills = t.get("skills") or []
+            # Normalize skill names back to original casing; discard skills the LLM invented
+            raw_skills_llm = [s for s in (t.get("skills") or []) if isinstance(s, str) and s.strip()]
+            canonical_map = mth_canonical if category != "NTH" else nth_canonical
+            allowed_set   = mth_set       if category != "NTH" else nth_set
+            raw_skills = [
+                canonical_map.get(s.lower(), s)   # restore original casing
+                for s in raw_skills_llm
+                if s.lower() in allowed_set        # only keep skills that were provided
+            ]
             priority = t.get("priority", 3)
             if isinstance(priority, str):
                 priority = int(priority) if priority.isdigit() else 3
             priority = max(1, min(5, priority))
 
+            # Guardrail: never return empty clusters to the frontend
+            if not raw_skills:
+                continue
+
             topic_entry = {
                 "id": uid(),
                 "name": t.get("topic_name", "Unnamed Topic"),
                 "priority": priority,
-                "skills": raw_skills,  # Keep all skills as-is (topics are primary, not skills)
+                "skills": raw_skills,  # original-casing skills only
                 "reason": t.get("topic_details", ""),
             }
 
@@ -268,6 +290,34 @@ async def generate_clusters(
         # Sort by priority descending (highest priority first)
         mth_clusters.sort(key=lambda x: x["priority"], reverse=True)
         nth_clusters.sort(key=lambda x: x["priority"], reverse=True)
+        # Enforce max cluster limits.
+        # max=0 means the category is disabled — explicitly return empty list.
+        if isinstance(mth_max_clusters, int):
+            if mth_max_clusters == 0:
+                mth_clusters = []
+            elif mth_max_clusters > 0:
+                mth_clusters = mth_clusters[:mth_max_clusters]
+        if isinstance(nth_max_clusters, int):
+            if nth_max_clusters == 0:
+                nth_clusters = []
+            elif nth_max_clusters > 0:
+                nth_clusters = nth_clusters[:nth_max_clusters]
+
+        # Ensure every provided skill is assigned — append any LLM-missed skills
+        # to the highest-priority cluster so the frontend never shows "unassigned" warnings.
+        def _absorb_missed(skills_input: list, clusters: list) -> list:
+            if not clusters or not skills_input:
+                return clusters
+            assigned = {s.lower() for c in clusters for s in c.get("skills", [])}
+            missed = [s for s in skills_input if s.lower() not in assigned]
+            if missed:
+                clusters[0]["skills"] = clusters[0].get("skills", []) + missed
+            return clusters
+
+        if mth_clusters:
+            mth_clusters = _absorb_missed(mth_skills, mth_clusters)
+        if nth_clusters:
+            nth_clusters = _absorb_missed(nth_skills, nth_clusters)
 
         return {
             "mth_clusters": mth_clusters,
@@ -277,15 +327,15 @@ async def generate_clusters(
     except Exception as e:
         logger.error(f"[AI Interview] generate_clusters error: {e}", exc_info=True)
         # Fallback on any error
-        return _fallback_clustering(mth_skills, nth_skills)
+        return _fallback_clustering(mth_skills, nth_skills, mth_max_clusters, nth_max_clusters)
 
 
-def _fallback_clustering(mth_skills: list, nth_skills: list) -> dict:
+def _fallback_clustering(mth_skills: list, nth_skills: list, mth_max_clusters: int = 3, nth_max_clusters: int = 2) -> dict:
     """Simple fallback clustering when AI is unavailable."""
-    def chunk(skills: list, category_prefix: str):
-        if not skills:
+    def chunk(skills: list, category_prefix: str, max_clusters: int):
+        if not skills or max_clusters == 0:
             return []
-        n = min(3, max(1, len(skills) // 2))
+        n = min(max_clusters if max_clusters > 0 else 1, max(1, len(skills) // 2 or 1))
         size = max(1, len(skills) // n)
         clusters = []
         priorities = [5, 3, 1]
@@ -303,8 +353,8 @@ def _fallback_clustering(mth_skills: list, nth_skills: list) -> dict:
         return clusters
 
     return {
-        "mth_clusters": chunk(mth_skills, "MTH"),
-        "nth_clusters": chunk(nth_skills, "NTH"),
+        "mth_clusters": chunk(mth_skills, "MTH", mth_max_clusters),
+        "nth_clusters": chunk(nth_skills, "NTH", nth_max_clusters),
     }
 
 
@@ -315,7 +365,7 @@ def uid():
 
 @router.get("/jds-for-interview")
 async def list_published_jds(
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -333,7 +383,7 @@ async def list_configs(
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """List AI interview configs (parent records, not candidate sessions)."""
@@ -364,7 +414,7 @@ async def list_configs(
 
 @router.get("/configs/stats", response_model=AIInterviewStatsResponse)
 async def get_config_stats(
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get stats for AI interview configs and their invitations."""
@@ -384,7 +434,7 @@ async def get_combined_audit_trail(
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get combined audit trail for AI interviews."""
@@ -414,7 +464,7 @@ async def list_interviews(
     search: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -441,7 +491,7 @@ async def list_interviews(
 @router.post("/", response_model=AIInterviewResponse, status_code=status.HTTP_201_CREATED)
 async def create_interview(
     data: AIInterviewCreate,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -480,7 +530,7 @@ ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".ogg", ".m
 @router.post("/upload-intro-video")
 async def upload_intro_video(
     file: UploadFile = File(...),
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
 ):
     """Upload an introduction video for an AI interview config.
     Returns the relative file path to store in introduction_video_url."""
@@ -538,7 +588,7 @@ async def upload_intro_video(
 @router.get("/intro-video/{file_path:path}")
 async def serve_intro_video(
     file_path: str,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
 ):
     """Serve an introduction video file."""
     from app.config import settings
@@ -562,7 +612,7 @@ async def serve_intro_video(
 @router.get("/{interview_id}", response_model=AIInterviewResponse)
 async def get_interview(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     service = AIInterviewService(db)
@@ -576,7 +626,7 @@ async def get_interview(
 @router.get("/{interview_id}/recording")
 async def get_interview_recording(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Stream the interview recording (WebM video)."""
@@ -634,7 +684,7 @@ async def get_interview_recording(
 async def update_interview(
     interview_id: UUID,
     data: AIInterviewUpdate,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     service = AIInterviewService(db)
@@ -661,7 +711,7 @@ async def update_interview(
 @router.delete("/{interview_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_interview(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:delete")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     service = AIInterviewService(db)
@@ -687,7 +737,7 @@ async def delete_interview(
 @router.post("/{interview_id}/publish", response_model=AIInterviewResponse)
 async def publish_config(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:publish")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Publish an AI interview config so candidates can be invited."""
@@ -720,7 +770,7 @@ async def publish_config(
 async def invite_candidate_from_config(
     interview_id: UUID,
     data: AIInterviewInviteRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Create a candidate interview session from a published config and send invite."""
@@ -772,7 +822,7 @@ async def invite_candidate_from_config(
 @router.post("/{interview_id}/archive", response_model=AIInterviewResponse)
 async def archive_config(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:archive")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Archive an AI interview config."""
@@ -800,7 +850,7 @@ async def archive_config(
 @router.post("/{interview_id}/unarchive", response_model=AIInterviewResponse)
 async def unarchive_config(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:archive")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Unarchive an AI interview config (restore to draft)."""
@@ -828,7 +878,7 @@ async def unarchive_config(
 @router.get("/{interview_id}/version-history", response_model=AIInterviewVersionHistoryListResponse)
 async def get_version_history(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get version history for an AI interview config."""
@@ -849,7 +899,7 @@ async def get_version_history(
 @router.post("/{interview_id}/clone", response_model=AIInterviewCloneResponse)
 async def clone_config(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Duplicate an AI interview config as a new draft."""
@@ -886,7 +936,7 @@ async def clone_config(
 @router.get("/{interview_id}/invitations")
 async def get_config_invitations(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Get all candidate sessions linked to a config."""
@@ -906,7 +956,7 @@ async def get_config_invitations(
 async def send_invite(
     interview_id: UUID,
     data: SendInviteRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -957,7 +1007,7 @@ async def send_invite(
 async def record_consent(
     interview_id: UUID,
     data: ConsentRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -978,7 +1028,7 @@ async def record_consent(
 async def record_system_check(
     interview_id: UUID,
     data: SystemCheckRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -998,7 +1048,7 @@ async def record_system_check(
 @router.post("/{interview_id}/start", response_model=AIInterviewResponse)
 async def start_interview(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -1018,7 +1068,7 @@ async def start_interview(
 async def complete_interview(
     interview_id: UUID,
     data: CompleteInterviewRequest,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:
@@ -1064,7 +1114,7 @@ async def complete_interview(
 @router.post("/{interview_id}/cancel", response_model=AIInterviewResponse)
 async def cancel_interview(
     interview_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     try:

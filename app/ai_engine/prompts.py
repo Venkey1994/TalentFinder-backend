@@ -642,7 +642,7 @@ def compute_timed_q_distribution(enabled_types: list) -> dict:
 
     Explicit allocations:
       3 sections (MHS + NHS + HR) : 8 + 4 + 3
-      2 sections MHS + NHS        : 9 + 6
+      2 sections MHS + NHS        : 10 + 5
       2 sections MHS + HR         : 10 + 5
       2 sections NHS + HR         : 9 + 6
       1 section  (any)            : 15
@@ -656,7 +656,7 @@ def compute_timed_q_distribution(enabled_types: list) -> dict:
 
     # Two-section combos
     if enabled_set == {"must_have_skills", "nice_to_have_skills"}:
-        return {"must_have_skills": 9, "nice_to_have_skills": 6}
+        return {"must_have_skills": 10, "nice_to_have_skills": 5}
     if enabled_set == {"must_have_skills", "hr"}:
         return {"must_have_skills": 10, "hr": 5}
     if enabled_set == {"nice_to_have_skills", "hr"}:

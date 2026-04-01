@@ -11,7 +11,7 @@ from typing import Optional, List
 import uuid
 import logging
 
-from app.dependencies import get_current_user, get_tenant_db, CurrentUser
+from app.dependencies import get_tenant_db, CurrentUser, require_rbac_permission
 from app.models.hr_question_bank import HRQuestionBank
 from app.utils.tz import tz_now
 
@@ -108,7 +108,7 @@ async def _seed_default_questions(db: AsyncSession, tenant_id: UUID) -> List[HRQ
 
 @router.get("", response_model=List[HRQuestionResponse])
 async def list_hr_questions(
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("hr_question_bank:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -140,14 +140,18 @@ async def list_hr_questions(
 @router.post("", response_model=HRQuestionResponse, status_code=status.HTTP_201_CREATED)
 async def create_hr_question(
     payload: HRQuestionCreate,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("hr_question_bank:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Add a new HR question for the current tenant."""
+    question_text = (payload.question_text or "").strip()
+    if not question_text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Question text cannot be empty")
+
     question = HRQuestionBank(
         id=uuid.uuid4(),
         tenant_id=current_user.tenant_id,
-        question_text=payload.question_text,
+        question_text=question_text,
         answer_type=payload.answer_type,
         correct_answer=payload.correct_answer,
         is_default=False,
@@ -164,7 +168,7 @@ async def create_hr_question(
 async def update_hr_question(
     question_id: UUID,
     payload: HRQuestionUpdate,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("hr_question_bank:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Update an existing HR question."""
@@ -190,7 +194,7 @@ async def update_hr_question(
 @router.delete("/{question_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_hr_question(
     question_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("hr_question_bank:delete")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Delete an HR question. Only non-default questions can be deleted."""

@@ -14,6 +14,7 @@ from app.models.resume import Resume
 from app.models.resume_score import ResumeScore
 from app.models.assessment import Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentResult
 from app.models.audit import AuditLog
+from app.utils.privacy import mask_candidate_name, mask_email, mask_phone
 
 
 class ReportService:
@@ -534,7 +535,14 @@ class ReportService:
         return b""
 
     async def export_assessment_report(
-        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf", result_id: Optional[UUID] = None, tenant_name: Optional[str] = None
+        self,
+        tenant_id: UUID,
+        assessment_id: UUID,
+        user_id: UUID,
+        format: str = "pdf",
+        result_id: Optional[UUID] = None,
+        tenant_name: Optional[str] = None,
+        privacy_settings: Optional[Dict[str, bool]] = None,
     ) -> Dict[str, Any]:
         """
         Export comprehensive assessment report with all results.
@@ -698,8 +706,23 @@ class ReportService:
             else:
                 time_taken = f"{seconds}s"
 
-        # Fetch detailed section results and questions using AssessmentQuizAns
+        # Fetch detailed section results and questions using AssessmentQuizAns.
+        # The PDF must respect the stored scored result first, and only fall back to
+        # assessment config when the result does not contain round metadata.
         detailed_sections = []
+        stored_round_scores = primary_result.round_scores if isinstance(primary_result.round_scores, list) else []
+        allowed_rounds_ordered = [
+            rs.get("round_type") for rs in stored_round_scores
+            if isinstance(rs, dict) and rs.get("round_type")
+        ]
+        if not allowed_rounds_ordered:
+            if assessment.hr_enabled:
+                allowed_rounds_ordered.append("hr")
+            if assessment.technical_enabled:
+                allowed_rounds_ordered.append("technical")
+            if assessment.coding_enabled:
+                allowed_rounds_ordered.append("coding")
+        allowed_rounds = set(allowed_rounds_ordered)
 
         # Fetch all quiz answers for this attempt
         quiz_query = await self.db.execute(
@@ -713,6 +736,8 @@ class ReportService:
         rounds_data = {}
         for quiz in quiz_answers:
             round_type = quiz.round_type.lower() if quiz.round_type else 'unknown'
+            if round_type not in allowed_rounds:
+                continue
 
             if round_type not in rounds_data:
                 rounds_data[round_type] = {
@@ -728,7 +753,7 @@ class ReportService:
             elif quiz.candidate_selected_options:
                 candidate_answer = ', '.join(quiz.candidate_selected_options)
             elif quiz.candidate_code_submission:
-                candidate_answer = f"[Code submitted in {quiz.candidate_code_language or 'unknown'}]"
+                candidate_answer = quiz.candidate_code_submission
 
             # Get correct answer
             correct_answer = 'N/A'
@@ -742,6 +767,11 @@ class ReportService:
                 'question_text': quiz.question_text or 'Question not available',
                 'question_type': quiz.question_type or 'unknown',
                 'candidate_answer': candidate_answer,
+                'candidate_code_language': quiz.candidate_code_language,
+                'candidate_code_input': quiz.candidate_code_input,
+                'candidate_code_execution_status': quiz.candidate_code_execution_status,
+                'candidate_code_execution_output': quiz.candidate_code_execution_output,
+                'candidate_code_execution_error': quiz.candidate_code_execution_error,
                 'correct_answer': correct_answer,
                 'is_correct': quiz.is_correct if quiz.is_correct is not None else False,
                 'score': float(quiz.score) if quiz.score else 0,  # Percentage score (0-100) for internal use
@@ -752,27 +782,25 @@ class ReportService:
                 'improvements': quiz.improvements if quiz.improvements else [],
             })
 
-        # Calculate scores from quiz answers as fallback
-        calculated_scores = {}
-        for round_type, data in rounds_data.items():
-            total_points = sum(q['points_possible'] for q in data['questions'])
-            total_earned = sum(q['points_earned'] for q in data['questions'])
-            if total_points > 0:
-                calculated_scores[round_type] = (total_earned / total_points) * 100
-            else:
-                calculated_scores[round_type] = 0
+        # Convert to sections list in stored round order using stored AssessmentResult values only.
+        round_field_score_map = {
+            'hr': float(primary_result.hr_score) if primary_result.hr_score is not None else 0.0,
+            'technical': float(primary_result.technical_score) if primary_result.technical_score is not None else 0.0,
+            'coding': float(primary_result.coding_score) if primary_result.coding_score is not None else 0.0,
+        }
+        stored_round_map = {
+            rs.get("round_type"): rs for rs in stored_round_scores
+            if isinstance(rs, dict) and rs.get("round_type")
+        }
 
-        # Convert to sections list and add scores
-        for round_type, data in rounds_data.items():
-            # Use stored score from AssessmentResult, fall back to calculated from quiz answers.
-            # Use `is not None` so a legitimate stored score of 0.0 is never discarded.
-            section_score = 0
-            if round_type == 'hr':
-                section_score = float(primary_result.hr_score) if primary_result.hr_score is not None else calculated_scores.get('hr', 0)
-            elif round_type == 'technical':
-                section_score = float(primary_result.technical_score) if primary_result.technical_score is not None else calculated_scores.get('technical', 0)
-            elif round_type == 'coding':
-                section_score = float(primary_result.coding_score) if primary_result.coding_score is not None else calculated_scores.get('coding', 0)
+        for round_type in allowed_rounds_ordered:
+            if round_type not in rounds_data:
+                continue
+            data = rounds_data[round_type]
+            stored_round = stored_round_map.get(round_type, {})
+            section_score = stored_round.get('raw_score')
+            if section_score is None:
+                section_score = round_field_score_map.get(round_type, 0.0)
 
             detailed_sections.append({
                 'section_name': data['section_name'],
@@ -803,30 +831,25 @@ class ReportService:
                 if _q.get('improvements'):
                     all_improvements.extend(_q['improvements'])
 
-        # Use overall score from result, fallback to weighted average using section percentages.
-        # Use `is not None` so a legitimately stored 0.0 is never treated as missing.
-        overall_score = float(primary_result.overall_score) if primary_result.overall_score is not None else None
-        if overall_score is None and calculated_scores:
-            # Weight each section by the percentage stored on the assessment at creation time.
-            # This mirrors the backend scoring engine and avoids the mismatch caused by a
-            # simple average when sections have unequal weights.
-            hr_pct = float(assessment.hr_percentage or 0)
-            tech_pct = float(assessment.technical_percentage or 0)
-            coding_pct = float(assessment.coding_percentage or 0)
-            total_pct = hr_pct + tech_pct + coding_pct
-            if total_pct > 0:
-                overall_score = (
-                    calculated_scores.get('hr', 0) * hr_pct
-                    + calculated_scores.get('technical', 0) * tech_pct
-                    + calculated_scores.get('coding', 0) * coding_pct
-                ) / total_pct
-            elif calculated_scores:
-                # No percentages stored — equal-weight fallback (all sections present)
-                overall_score = sum(calculated_scores.values()) / len(calculated_scores)
-            else:
-                overall_score = 0
-        if overall_score is None:
-            overall_score = 0
+        # Use stored overall score only; do not recalculate visible report scores during export.
+        overall_score = float(primary_result.overall_score) if primary_result.overall_score is not None else 0
+
+        show_email = bool((privacy_settings or {}).get("show_email", False))
+        show_phone = bool((privacy_settings or {}).get("show_phone", False))
+        mask_name = bool((privacy_settings or {}).get("mask_name", True))
+        candidate_display_id = invitation.candidate_display_id or f"CID-{str(primary_result.attempt.id)[:8].upper()}"
+        candidate_name_for_pdf = invitation.candidate_name or "Candidate"
+        candidate_email_for_pdf = invitation.candidate_email or "N/A"
+        candidate_phone_for_pdf = invitation.candidate_phone or "N/A"
+
+        if mask_name and invitation.candidate_name:
+            candidate_name_for_pdf = mask_candidate_name(invitation.candidate_name)
+
+        if not show_email and invitation.candidate_email:
+            candidate_email_for_pdf = mask_email(invitation.candidate_email)
+
+        if not show_phone and invitation.candidate_phone:
+            candidate_phone_for_pdf = mask_phone(invitation.candidate_phone)
 
         # Build comprehensive data structure for PDF
         assessment_data = {
@@ -845,9 +868,10 @@ class ReportService:
 
             # Candidate Information
             'candidate': {
-                'name': invitation.candidate_name,
-                'email': invitation.candidate_email,
-                'phone': invitation.candidate_phone or 'N/A',
+                'id': candidate_display_id,
+                'name': candidate_name_for_pdf,
+                'email': candidate_email_for_pdf,
+                'phone': candidate_phone_for_pdf,
                 'invited_at': format_ist(invitation.sent_at or invitation.created_at),
                 'started_at': format_ist(primary_result.attempt.started_at),
                 'completed_at': format_ist(primary_result.attempt.completed_at),
@@ -883,9 +907,9 @@ class ReportService:
             # Use `is not None` so a legitimate stored score of 0.0 is never discarded.
             'summary_stats': {
                 'overall_score': overall_score,
-                'hr_score': float(primary_result.hr_score) if primary_result.hr_score is not None else calculated_scores.get('hr', 0),
-                'technical_score': float(primary_result.technical_score) if primary_result.technical_score is not None else calculated_scores.get('technical', 0),
-                'coding_score': float(primary_result.coding_score) if primary_result.coding_score is not None else calculated_scores.get('coding', 0),
+                'hr_score': float(primary_result.hr_score) if primary_result.hr_score is not None else 0,
+                'technical_score': float(primary_result.technical_score) if primary_result.technical_score is not None else 0,
+                'coding_score': float(primary_result.coding_score) if primary_result.coding_score is not None else 0,
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 
@@ -941,16 +965,16 @@ class ReportService:
 
         # Generate enhanced filename: {Candidate}_{JD}_{Timestamp}.pdf
         # Include result ID suffix when generating per-candidate PDFs for uniqueness
-        candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
+        candidate_identifier = candidate_display_id.replace(' ', '_').replace('/', '_')
         jd_title_safe = (jd_title if jd_title != 'N/A' else 'Assessment').replace(' ', '_').replace('/', '_')
         timestamp = tz_now().strftime('%Y%m%d_%H%M%S')
 
         # Add result ID suffix for bulk exports to ensure unique filenames
         if result_id:
             result_suffix = f"_{str(primary_result.id)[:8]}"
-            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}{result_suffix}.pdf"
+            filename = f"{candidate_identifier}_{jd_title_safe}_{timestamp}{result_suffix}.pdf"
         else:
-            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}.pdf"
+            filename = f"{candidate_identifier}_{jd_title_safe}_{timestamp}.pdf"
 
         # Sanitize filename
         import re
@@ -959,14 +983,20 @@ class ReportService:
         return {
             'pdf_bytes': pdf_bytes,
             'filename': filename,
-            'candidate_name': invitation.candidate_name,
+            'candidate_name': mask_candidate_name(invitation.candidate_name),
+            'candidate_display_id': candidate_display_id,
             'candidate_id': str(primary_result.attempt.id),
             'jd_title': jd_title,
             'jd_id': str(assessment.jd_id) if assessment.jd_id else None,
         }
 
     async def export_assessment_reports_bulk(
-        self, tenant_id: UUID, assessment_ids: List[UUID], user_id: UUID, tenant_name: Optional[str] = None
+        self,
+        tenant_id: UUID,
+        assessment_ids: List[UUID],
+        user_id: UUID,
+        tenant_name: Optional[str] = None,
+        privacy_settings: Optional[Dict[str, bool]] = None,
     ) -> bytes:
         """Export multiple assessment reports as a ZIP file - AS-26 Implementation"""
         import zipfile
@@ -985,6 +1015,7 @@ class ReportService:
                         user_id=user_id,
                         format="pdf",
                         tenant_name=tenant_name,
+                        privacy_settings=privacy_settings,
                     )
 
                     pdf_bytes = pdf_result["pdf_bytes"]

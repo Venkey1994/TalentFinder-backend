@@ -29,6 +29,30 @@ _users_table_columns_cache: Optional[Set[str]] = None
 class RBACService:
     """Service class for RBAC operations - all data stored in tenant database"""
 
+    @staticmethod
+    async def ensure_user_permissions_table(db: AsyncSession) -> None:
+        """Create user_permissions lazily for older tenant schemas that missed the migration."""
+        from sqlalchemy import text
+
+        await db.execute(text("""
+            CREATE TABLE IF NOT EXISTS user_permissions (
+                user_id UUID NOT NULL,
+                permission_id INTEGER NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                PRIMARY KEY (user_id, permission_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+            )
+        """))
+        await db.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_user_permissions_user_id
+            ON user_permissions(user_id)
+        """))
+        await db.execute(text("""
+            CREATE INDEX IF NOT EXISTS idx_user_permissions_permission_id
+            ON user_permissions(permission_id)
+        """))
+
     # ============================================
     # Permission Operations
     # ============================================
@@ -842,6 +866,8 @@ class RBACService:
         """
         from sqlalchemy import text
 
+        await RBACService.ensure_user_permissions_table(db)
+
         # Get user's roles
         user_roles = await RBACService.get_user_roles(db, user_id)
 
@@ -962,6 +988,10 @@ class RBACService:
             "assessments:add_question": "can_update_assessments",
             "assessments:edit_question": "can_update_assessments",
             "assessments:delete_question": "can_delete_assessments",
+            "hr_question_bank:read": "can_view_hr_question_bank",
+            "hr_question_bank:create": "can_create_hr_question_bank",
+            "hr_question_bank:update": "can_update_hr_question_bank",
+            "hr_question_bank:delete": "can_delete_hr_question_bank",
 
             # Analytics - GRANULAR column only
             "analytics:read": "can_view_analytics_granular",  # ✅ Granular, not legacy
@@ -1061,10 +1091,14 @@ class RBACService:
             "scoring:delete": "can_view_scoring",
             "scoring:invite": "can_view_scoring",
             "ai_interviews:run": "can_run_ai_interviews",
-            "ai_interview:read": "can_run_ai_interviews",
-            "ai_interview:create": "can_run_ai_interviews",
-            "ai_interview:update": "can_run_ai_interviews",
-            "ai_interview:share": "can_run_ai_interviews",
+            "ai_interview:read": "can_view_ai_interviews",
+            "ai_interview:create": "can_create_ai_interviews",
+            "ai_interview:update": "can_update_ai_interviews",
+            "ai_interview:share": "can_share_ai_interviews",
+            "ai_interview:invite": "can_invite_ai_interviews",
+            "ai_interview:publish": "can_publish_ai_interviews",
+            "ai_interview:archive": "can_archive_ai_interviews",
+            "ai_interview:delete": "can_delete_ai_interviews",
             "ai_match:read": "can_view_ai_match",
             "ai_match:run": "can_run_ai_match",
             "ai_match:score": "can_run_ai_match",

@@ -8,16 +8,34 @@ PERMISSION_DEPENDENCIES = {
 
     # Resume Scoring requires JD and Resume access
     "scoring:score": ["jd:read", "resumes:read"],
+    "scoring:run": ["jd:read", "resumes:read"],
     "scoring:export": ["scoring:read"],
 
     # AI Interviews require Resume access
     "ai_interviews:run": ["resumes:read"],
+    "ai_interview:read": ["resumes:read"],
+    "ai_interview:create": ["resumes:read"],
+    "ai_interview:update": ["resumes:read"],
+    "ai_interview:share": ["resumes:read"],
+    "ai_interview:invite": ["resumes:read"],
+    "ai_interview:publish": ["resumes:read"],
+    "ai_interview:archive": ["resumes:read"],
+    "ai_interview:delete": ["resumes:read"],
 
     # ===== Assessments =====
     # Assessments require JD access to create/update
     "assessments:create": ["jd:read"],
     "assessments:update": ["assessments:read", "jd:read"],
     "assessments:delete": ["assessments:read"],
+    "assessments:add_question": ["assessments:update"],
+    "assessments:archive": ["assessments:read"],
+    "assessments:review": ["assessments:read"],
+
+    # HR Question Bank follows assessment access
+    "hr_question_bank:read": ["assessments:read"],
+    "hr_question_bank:create": ["hr_question_bank:read"],
+    "hr_question_bank:update": ["hr_question_bank:read"],
+    "hr_question_bank:delete": ["hr_question_bank:read"],
 
     # ===== CRUD Hierarchy (Delete requires Read) =====
     "jd:delete": ["jd:read"],
@@ -58,8 +76,42 @@ ERROR_MESSAGES = {
         "jd:read": "Resume Scoring requires Job Description access. Contact your admin to grant 'View Job Descriptions' permission.",
         "resumes:read": "Resume Scoring requires Resume access. Contact your admin to grant 'View Resumes' permission.",
     },
+    "scoring:run": {
+        "jd:read": "Resume Scoring requires Job Description access. Contact your admin to grant 'View Job Descriptions' permission.",
+        "resumes:read": "Resume Scoring requires Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interviews:run": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:read": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:create": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:update": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:share": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:invite": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:publish": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:archive": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
+    "ai_interview:delete": {
+        "resumes:read": "AI Interviews require Resume access. Contact your admin to grant 'View Resumes' permission.",
+    },
     "assessments:create": {
         "jd:read": "Creating Assessments requires Job Description access. Contact your admin to grant 'View Job Descriptions' permission.",
+    },
+    "hr_question_bank:read": {
+        "assessments:read": "HR Question Bank requires Assessment access. Contact your admin to grant 'View Assessments' permission.",
     },
 }
 

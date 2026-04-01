@@ -119,6 +119,10 @@ class CurrentUser:
     can_view_assessments: bool = False
     can_update_assessments: bool = False
     can_delete_assessments: bool = False
+    can_view_hr_question_bank: bool = False
+    can_create_hr_question_bank: bool = False
+    can_update_hr_question_bank: bool = False
+    can_delete_hr_question_bank: bool = False
     # Granular permissions - Analytics
     can_view_analytics_granular: bool = False
     can_export_analytics: bool = False
@@ -151,6 +155,14 @@ class CurrentUser:
     # Feature flags permissions - GRANULAR (VIEW + RUN)
     can_view_scoring: bool = False  # NEW: View resume scoring page/results
     can_run_scoring: bool = False   # Run scoring operations
+    can_view_ai_interviews: bool = False
+    can_create_ai_interviews: bool = False
+    can_update_ai_interviews: bool = False
+    can_share_ai_interviews: bool = False
+    can_invite_ai_interviews: bool = False
+    can_publish_ai_interviews: bool = False
+    can_archive_ai_interviews: bool = False
+    can_delete_ai_interviews: bool = False
     can_run_ai_interviews: bool = False
     can_view_ai_match: bool = False  # NEW: View AI talent match page/results
     can_run_ai_match: bool = False   # Run AI match operations
@@ -778,6 +790,10 @@ async def get_current_user(
             can_view_assessments=True,
             can_update_assessments=True,
             can_delete_assessments=True,
+            can_view_hr_question_bank=True,
+            can_create_hr_question_bank=True,
+            can_update_hr_question_bank=True,
+            can_delete_hr_question_bank=True,
             # Granular permissions - Analytics
             can_view_analytics_granular=True,
             can_export_analytics=True,
@@ -810,6 +826,14 @@ async def get_current_user(
             # Feature flags - GRANULAR (VIEW + RUN)
             can_view_scoring=True,  # NEW: View resume scoring
             can_run_scoring=True,
+            can_view_ai_interviews=True,
+            can_create_ai_interviews=True,
+            can_update_ai_interviews=True,
+            can_share_ai_interviews=True,
+            can_invite_ai_interviews=True,
+            can_publish_ai_interviews=True,
+            can_archive_ai_interviews=True,
+            can_delete_ai_interviews=True,
             can_run_ai_interviews=True,
             can_view_ai_match=True,  # NEW: View AI talent match
             can_run_ai_match=True,
@@ -945,12 +969,52 @@ async def get_current_user(
         # Determine if user is tenant_admin (gets full access); 'admin' is a legacy alias
         is_tenant_admin = role_str in ("tenant_admin", "admin")
 
+        user_permission_codes: set[str] = set()
+        if not is_tenant_admin:
+            try:
+                from app.services.rbac import RBACService
+                await RBACService.ensure_user_permissions_table(db)
+                perm_result = await db.execute(
+                    text("""
+                        SELECT p.code
+                        FROM user_permissions up
+                        JOIN permissions p ON up.permission_id = p.id
+                        WHERE up.user_id = :user_id
+                    """),
+                    {"user_id": str(tenant_user.id)},
+                )
+                user_permission_codes = {row[0] for row in perm_result.fetchall()}
+            except Exception as perm_err:
+                print(f"[AUTH] Could not load user_permissions fallback for {tenant_user.id}: {perm_err}")
+
+        permission_code_fallbacks: dict[str, tuple[str, ...]] = {
+            "can_view_hr_question_bank": ("hr_question_bank:read",),
+            "can_create_hr_question_bank": ("hr_question_bank:create",),
+            "can_update_hr_question_bank": ("hr_question_bank:update",),
+            "can_delete_hr_question_bank": ("hr_question_bank:delete",),
+            "can_view_ai_interviews": ("ai_interview:read",),
+            "can_create_ai_interviews": ("ai_interview:create",),
+            "can_update_ai_interviews": ("ai_interview:update",),
+            "can_share_ai_interviews": ("ai_interview:share",),
+            "can_invite_ai_interviews": ("ai_interview:invite",),
+            "can_publish_ai_interviews": ("ai_interview:publish",),
+            "can_archive_ai_interviews": ("ai_interview:archive",),
+            "can_delete_ai_interviews": ("ai_interview:delete",),
+            "can_run_ai_interviews": ("ai_interviews:run",),
+        }
+
         # For tenant_admin: ALL permissions = True (bypass RBAC)
-        # For other roles: Read permissions from database columns (RBAC-controlled)
+        # For other roles: read synced DB columns first, then fall back to user_permissions
         def get_permission(attr_name: str, default: bool = False) -> bool:
             if is_tenant_admin:
                 return True  # tenant_admin has ALL permissions
-            return getattr(tenant_user, attr_name, default)
+            column_value = getattr(tenant_user, attr_name, default)
+            if column_value:
+                return True
+            fallback_codes = permission_code_fallbacks.get(attr_name)
+            if fallback_codes and user_permission_codes:
+                return any(code in user_permission_codes for code in fallback_codes)
+            return bool(column_value)
 
         # Read permissions directly from database columns (not from JSON)
         # Use getattr with default False for safety
@@ -996,6 +1060,10 @@ async def get_current_user(
             can_view_assessments=get_permission('can_view_assessments'),
             can_update_assessments=get_permission('can_update_assessments'),
             can_delete_assessments=get_permission('can_delete_assessments'),
+            can_view_hr_question_bank=get_permission('can_view_hr_question_bank'),
+            can_create_hr_question_bank=get_permission('can_create_hr_question_bank'),
+            can_update_hr_question_bank=get_permission('can_update_hr_question_bank'),
+            can_delete_hr_question_bank=get_permission('can_delete_hr_question_bank'),
             # Granular permissions - Analytics - tenant_admin gets ALL
             can_view_analytics_granular=get_permission('can_view_analytics_granular'),
             can_export_analytics=get_permission('can_export_analytics'),
@@ -1028,6 +1096,14 @@ async def get_current_user(
             # Feature flags permissions - tenant_admin gets ALL - GRANULAR (VIEW + RUN)
             can_view_scoring=get_permission('can_view_scoring'),  # NEW: View resume scoring
             can_run_scoring=get_permission('can_run_scoring'),
+            can_view_ai_interviews=get_permission('can_view_ai_interviews'),
+            can_create_ai_interviews=get_permission('can_create_ai_interviews'),
+            can_update_ai_interviews=get_permission('can_update_ai_interviews'),
+            can_share_ai_interviews=get_permission('can_share_ai_interviews'),
+            can_invite_ai_interviews=get_permission('can_invite_ai_interviews'),
+            can_publish_ai_interviews=get_permission('can_publish_ai_interviews'),
+            can_archive_ai_interviews=get_permission('can_archive_ai_interviews'),
+            can_delete_ai_interviews=get_permission('can_delete_ai_interviews'),
             can_run_ai_interviews=get_permission('can_run_ai_interviews'),
             can_view_ai_match=get_permission('can_view_ai_match'),  # NEW: View AI talent match
             can_run_ai_match=get_permission('can_run_ai_match'),
@@ -1212,6 +1288,46 @@ async def log_permission_denied_audit(
             pass
 
 
+async def _query_user_permission_columns(
+    current_user: CurrentUser,
+    permissions: list[str],
+) -> bool:
+    """
+    Query the latest boolean permission columns from the tenant users table.
+    Uses schema-aware tenant sessions so checks work for both DATABASE and SCHEMA isolation.
+    Returns True if any requested permission column is truthy.
+    """
+    if not current_user.database_name or not permissions:
+        return False
+
+    table_name = f'"{current_user.schema_name}".users' if current_user.schema_name else "users"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            for permission in permissions:
+                try:
+                    result = await tenant_db.execute(
+                        text(f"SELECT {permission} FROM {table_name} WHERE id = :user_id"),
+                        {"user_id": current_user.id}
+                    )
+                    row = result.fetchone()
+                    if row and row[0]:
+                        return True
+                except Exception:
+                    # Column might not exist yet on older tenant schemas.
+                    continue
+    except Exception:
+        return False
+
+    return False
+
+
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory to require a specific permission.
@@ -1233,29 +1349,9 @@ def require_permission(permission: str) -> Callable:
 
         # ✅ NEW: Query DATABASE for latest permission value (not JWT)
         # This ensures we check the GRANULAR column that was synced by RBAC
-        permission_value = False
-        if current_user.database_name:
-            try:
-                async with TenantDatabaseManager.get_tenant_session(
-                    current_user.database_name,
-                    current_user.database_host,
-                    current_user.database_port
-                ) as tenant_db:
-                    # Query the users table for the CURRENT permission value
-                    result = await tenant_db.execute(
-                        text(f"SELECT {permission} FROM users WHERE id = :user_id"),
-                        {"user_id": current_user.id}
-                    )
-                    row = result.fetchone()
-                    if row:
-                        permission_value = row[0] or False
-                        print(f"[PERMISSION CHECK] {permission} = {permission_value} (from DATABASE)")
-            except Exception as e:
-                print(f"[PERMISSION CHECK] Error querying database, falling back to JWT: {e}")
-                # Fall back to JWT if database query fails
-                permission_value = getattr(current_user, permission, False)
-        else:
-            # No database name, use JWT value
+        permission_value = await _query_user_permission_columns(current_user, [permission])
+        if not permission_value:
+            # Fall back to current request user snapshot if DB lookup fails or schema is old.
             permission_value = getattr(current_user, permission, False)
 
         if not permission_value:
@@ -1877,25 +1973,7 @@ def require_rbac_permission(permission_code: str) -> Callable:
             if permission_list and current_user.database_name:
                 # Query database for current permission value (not cached in JWT)
                 # Check ALL permissions in the list (granular first, then legacy)
-                async with TenantDatabaseManager.get_tenant_session(
-                    current_user.database_name,
-                    current_user.database_host,
-                    current_user.database_port
-                ) as tenant_db:
-                    from sqlalchemy import text
-                    for perm in permission_list:
-                        try:
-                            result = await tenant_db.execute(
-                                text(f"SELECT {perm} FROM users WHERE id = :user_id"),
-                                {"user_id": current_user.id}
-                            )
-                            row = result.fetchone()
-                            if row and row[0]:  # If ANY permission is True, grant access
-                                permission_value = True
-                                break
-                        except Exception:
-                            # Column might not exist, try next permission
-                            continue
+                permission_value = await _query_user_permission_columns(current_user, permission_list)
             elif permission_list:
                 # Fallback to JWT token value if no database connection
                 # Check ALL permissions in the list
@@ -1963,6 +2041,13 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
         "assessments:read": ["can_view_assessments", "can_create_assessments"],
         "assessments:update": ["can_update_assessments", "can_create_assessments"],
         "assessments:delete": ["can_delete_assessments", "can_create_assessments"],
+        "assessments:add_question": ["can_update_assessments", "can_create_assessments"],
+        "assessments:review": ["can_view_assessments", "can_create_assessments"],
+        "assessments:archive": ["can_update_assessments", "can_create_assessments"],
+        "hr_question_bank:read": ["can_view_hr_question_bank", "can_view_assessments", "can_create_assessments"],
+        "hr_question_bank:create": ["can_create_hr_question_bank", "can_update_assessments", "can_create_assessments"],
+        "hr_question_bank:update": ["can_update_hr_question_bank", "can_update_assessments", "can_create_assessments"],
+        "hr_question_bank:delete": ["can_delete_hr_question_bank", "can_delete_assessments", "can_create_assessments"],
         # Analytics - Check granular first, then legacy
         "analytics:read": ["can_view_analytics_granular", "can_view_analytics"],
         "analytics:export": ["can_export_analytics", "can_view_analytics"],
@@ -1994,10 +2079,22 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
         "usage:manage": ["can_manage_usage", "can_view_usage"],
         # AI Interviews
         "ai_interviews:run": ["can_run_ai_interviews"],
+        "ai_interview:read": ["can_view_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:create": ["can_create_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:update": ["can_update_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:share": ["can_share_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:invite": ["can_invite_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:publish": ["can_publish_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:archive": ["can_archive_ai_interviews", "can_run_ai_interviews"],
+        "ai_interview:delete": ["can_delete_ai_interviews", "can_run_ai_interviews"],
         # Scoring
+        "scoring:read": ["can_view_scoring", "can_run_scoring"],
         "scoring:run": ["can_run_scoring"],
+        "scoring:score": ["can_run_scoring"],
         # AI Talent Match
+        "ai_match:read": ["can_view_ai_match", "can_run_ai_match"],
         "ai_match:run": ["can_run_ai_match"],
+        "ai_match:score": ["can_run_ai_match"],
     }
     return mapping.get(permission_code)
 

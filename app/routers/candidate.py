@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """
 Candidate Assessment Router
 
@@ -6,7 +8,7 @@ Authentication is token-based (invitation_token), not JWT.
 """
 from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks, status
 from pydantic import BaseModel, EmailStr, field_validator
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
@@ -257,6 +259,7 @@ class PreviousAnswer(BaseModel):
     selected_options: Optional[List[str]] = None
     code_submission: Optional[str] = None
     language: Optional[str] = None  # Coding language used (python, java, etc.)
+    code_input: Optional[str] = None
     is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
@@ -332,6 +335,7 @@ class AnswerSubmitRequest(BaseModel):
     code_submission: Optional[str] = None
     codeSubmission: Optional[str] = None  # Frontend alternate field name (camelCase)
     code: Optional[str] = None  # Another possible frontend field name
+    code_input: Optional[str] = None
     code_language: Optional[str] = None
     language: Optional[str] = None  # Frontend alternate field name
     time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
@@ -3260,6 +3264,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     selected_options=question.candidate_selected_options,
                     code_submission=question.candidate_code_submission,
                     language=question.candidate_code_language,
+                    code_input=question.candidate_code_input,
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
@@ -3409,6 +3414,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 question.candidate_selected_options = answer.selected_options
                 question.candidate_code_submission = answer.get_code_submission()  # Use getter to support multiple field names
                 question.candidate_code_language = answer.get_code_language()
+                question.candidate_code_input = answer.code_input
                 question.time_taken_seconds = answer.time_taken_seconds or 0
                 question.answered_at = tz_now()
                 question.status = "answered"
@@ -3430,49 +3436,89 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                 points_total = 0
                                 syntax_valid = True
                                 has_runtime_error = False
+                                has_timeout = False
                                 details = []
 
                                 async with httpx.AsyncClient(timeout=30.0) as client:
-                                    for idx, tc in enumerate(test_cases, 1):
-                                        if not isinstance(tc, dict):
-                                            continue
-                                        tc_points = tc.get("points", 10)
-                                        points_total += tc_points
-                                        tc_input = tc.get("input", "")
-                                        tc_expected = tc.get("expected_output", "").strip()
-                                        is_hidden = tc.get("is_hidden", False)
+                                    syntax_valid, syntax_error = await validate_code_syntax(
+                                        client,
+                                        piston_url,
+                                        lang_info,
+                                        code_sub,
+                                    )
 
-                                        try:
-                                            resp = await client.post(piston_url, json={
-                                                "language": lang_info["language"],
-                                                "source": code_sub,
-                                                "stdin": tc_input,
+                                    if not syntax_valid:
+                                        for idx, tc in enumerate(test_cases, 1):
+                                            if not isinstance(tc, dict):
+                                                continue
+                                            tc_points = tc.get("points", 10)
+                                            points_total += tc_points
+                                            is_hidden = tc.get("is_hidden", False)
+                                            details.append({
+                                                "test_number": idx,
+                                                "passed": False,
+                                                "is_hidden": is_hidden,
+                                                "points": tc_points,
+                                                "points_earned": 0,
+                                                "status": "syntax_error",
+                                                "error": "Hidden test failed due to invalid syntax" if is_hidden else f"Syntax error: {(syntax_error or 'Invalid code syntax')[:200]}",
                                             })
-                                            if resp.status_code == 200:
-                                                r = resp.json()
-                                                stdout = (r.get("stdout", "") or "").strip()
-                                                stderr = (r.get("stderr", "") or "")
-                                                ran = r.get("ran", False)
 
-                                                if not ran:
-                                                    syntax_valid = False
-                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "syntax_error", "error": f"Syntax error: {stderr[:200]}"})
-                                                elif stderr:
-                                                    has_runtime_error = True
-                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "runtime_error", "error": f"Runtime error: {stderr[:200]}"})
+                                    else:
+                                        for idx, tc in enumerate(test_cases, 1):
+                                            if not isinstance(tc, dict):
+                                                continue
+                                            tc_points = tc.get("points", 10)
+                                            points_total += tc_points
+                                            tc_input = tc.get("input", "")
+                                            tc_expected = normalize_code_output(tc.get("expected_output", ""))
+                                            is_hidden = tc.get("is_hidden", False)
+
+                                            try:
+                                                resp = await client.post(piston_url, json={
+                                                    "language": lang_info["language"],
+                                                    "source": code_sub,
+                                                    "stdin": tc_input,
+                                                })
+                                                if resp.status_code == 200:
+                                                    r = resp.json()
+                                                    stdout = normalize_code_output(r.get("stdout", "") or "")
+                                                    stderr = (r.get("stderr", "") or "")
+                                                    ran = r.get("ran", False)
+
+                                                    if not ran:
+                                                        syntax_valid = False
+                                                        details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "syntax_error", "error": "Hidden test failed due to invalid syntax" if is_hidden else f"Syntax error: {stderr[:200]}"})
+                                                    elif stderr:
+                                                        has_runtime_error = True
+                                                        details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "runtime_error", "error": "Hidden test runtime error" if is_hidden else f"Runtime error: {stderr[:200]}"})
+                                                    else:
+                                                        passed = (stdout == tc_expected)
+                                                        earned = tc_points if passed else 0
+                                                        if passed:
+                                                            tests_passed += 1
+                                                            points_earned += tc_points
+                                                        details.append({"test_number": idx, "passed": passed, "is_hidden": is_hidden, "points": tc_points, "points_earned": earned, "status": "passed" if passed else "failed", "error": None if passed else ("Hidden test failed" if is_hidden else "Output mismatch")})
                                                 else:
-                                                    passed = (stdout == tc_expected)
-                                                    earned = tc_points if passed else 0
-                                                    if passed:
-                                                        tests_passed += 1
-                                                        points_earned += tc_points
-                                                    details.append({"test_number": idx, "passed": passed, "is_hidden": is_hidden, "points": tc_points, "points_earned": earned, "status": "passed" if passed else "failed", "error": None if passed else "Output mismatch"})
-                                            else:
-                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Execution service error"})
-                                        except Exception as tc_err:
-                                            details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": str(tc_err)[:200]})
+                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Hidden test failed" if is_hidden else "Execution service error"})
+                                            except httpx.TimeoutException:
+                                                has_timeout = True
+                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "timeout", "error": "Hidden test timed out" if is_hidden else "Execution timeout - possible infinite loop"})
+                                            except Exception as tc_err:
+                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Hidden test failed" if is_hidden else str(tc_err)[:200]})
 
-                                score_pct = (points_earned / points_total * 100) if points_total > 0 else 0.0
+                                execution_status = derive_execution_status(
+                                    syntax_valid=syntax_valid,
+                                    has_runtime_error=has_runtime_error,
+                                    has_timeout=has_timeout,
+                                )
+                                score_pct = calculate_coding_score_percentage(
+                                    syntax_valid=syntax_valid,
+                                    execution_status=execution_status,
+                                    tests_passed=tests_passed,
+                                    points_earned=points_earned,
+                                    points_total=points_total,
+                                )
                                 question.candidate_test_results = {
                                     "passed": tests_passed,
                                     "failed": len(test_cases) - tests_passed,
@@ -3481,9 +3527,14 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                     "points_total": points_total,
                                     "score_percentage": round(score_pct, 2),
                                     "syntax_valid": syntax_valid,
-                                    "execution_status": "syntax_error" if not syntax_valid else ("runtime_error" if has_runtime_error else "success"),
+                                    "execution_status": execution_status,
                                     "details": details
                                 }
+                                question.candidate_code_execution_status = execution_status
+                                question.candidate_code_execution_error = None if execution_status == "success" else next(
+                                    (detail.get("error") for detail in details if detail.get("error")),
+                                    None,
+                                )
                                 print(f"[CANDIDATE] Auto-evaluated coding Q{question.id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_pct, 1)}%)")
                         except Exception as eval_err:
                             print(f"[CANDIDATE] Error auto-evaluating coding question: {eval_err}")
@@ -5174,6 +5225,8 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
 
 class CodeExecutionRequest(BaseModel):
     """Request to execute code"""
+    attempt_id: Optional[str] = None
+    question_id: Optional[str] = None
     language: str
     code: str
     stdin: Optional[str] = ""
@@ -5186,6 +5239,204 @@ class CodeExecutionResponse(BaseModel):
     error: Optional[str] = None
     compile_error: Optional[str] = None
     exit_code: int = 0
+
+
+async def validate_code_syntax(
+    client: Any,
+    piston_url: str,
+    lang_info: Dict[str, str],
+    source_code: str,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validate syntax/compilation once before actual execution.
+
+    Invalid code must be flagged here so later execution paths can stop before
+    running the candidate's code against stdin or hidden test cases.
+    """
+    import httpx
+
+    payload = {
+        "language": lang_info["language"],
+        "source": source_code,
+        "stdin": "",
+    }
+
+    try:
+        response = await client.post(piston_url, json=payload)
+    except httpx.TimeoutException:
+        return False, "Syntax validation timed out before execution"
+
+    if response.status_code != 200:
+        return False, f"Syntax validation service error: {response.status_code}"
+
+    result = response.json()
+    stderr = (result.get("stderr") or "").strip()
+    ran = result.get("ran", False)
+
+    if not ran:
+        return False, stderr or "Syntax/compile error detected"
+
+    return True, None
+
+
+def normalize_code_output(output: Any) -> str:
+    """
+    Normalize program output for fair correctness checks.
+
+    This keeps the comparison strict on actual content while ignoring line-ending
+    differences and insignificant trailing spaces on each line.
+    """
+    if output is None:
+        return ""
+
+    text = str(output).replace("\r\n", "\n").replace("\r", "\n")
+    normalized_lines = [line.rstrip() for line in text.split("\n")]
+    return "\n".join(normalized_lines).strip()
+
+
+def build_test_case_result(
+    *,
+    test_number: int,
+    passed: bool,
+    is_hidden: bool,
+    points: int,
+    points_earned: int,
+    status: str,
+    input_value: Optional[str] = None,
+    expected_output: Optional[str] = None,
+    actual_output: Optional[str] = None,
+    error: Optional[str] = None,
+) -> TestCaseResult:
+    """Build a candidate-safe test result, stripping hidden test details."""
+    if is_hidden:
+        generic_error = error
+        if status == "runtime_error":
+            generic_error = "Hidden test runtime error"
+        elif status == "timeout":
+            generic_error = "Hidden test timed out"
+        elif status == "syntax_error":
+            generic_error = "Hidden test failed due to invalid syntax"
+        elif status == "failed":
+            generic_error = "Hidden test failed"
+
+        return TestCaseResult(
+            test_number=test_number,
+            passed=passed,
+            input=None,
+            expected_output=None,
+            actual_output=None,
+            error=generic_error,
+            is_hidden=True,
+            points=points,
+            points_earned=points_earned,
+            status=status,
+        )
+
+    return TestCaseResult(
+        test_number=test_number,
+        passed=passed,
+        input=input_value,
+        expected_output=expected_output,
+        actual_output=actual_output,
+        error=error,
+        is_hidden=False,
+        points=points,
+        points_earned=points_earned,
+        status=status,
+    )
+
+
+def derive_execution_status(
+    *,
+    syntax_valid: bool,
+    has_runtime_error: bool,
+    has_timeout: bool,
+) -> str:
+    if not syntax_valid:
+        return "syntax_error"
+    if has_runtime_error:
+        return "runtime_error"
+    if has_timeout:
+        return "timeout"
+    return "success"
+
+
+def calculate_coding_score_percentage(
+    *,
+    syntax_valid: bool,
+    execution_status: str,
+    tests_passed: int,
+    points_earned: float,
+    points_total: float,
+) -> float:
+    """
+    Match the coding rubric used by the scoring agent:
+    - Syntax: 3 marks
+    - Execution: 3 marks (or 1 mark for runtime_error if some tests passed)
+    - Output correctness: 4 marks proportional to output match
+    """
+    syntax_marks = 3 if syntax_valid else 0
+
+    if execution_status == "success":
+        execution_marks = 3
+    elif execution_status == "runtime_error":
+        execution_marks = 1 if tests_passed > 0 else 0
+    else:
+        execution_marks = 0
+
+    if points_total > 0:
+        output_rate = points_earned / points_total
+    else:
+        output_rate = 0.0
+
+    output_marks = round(output_rate * 4, 2)
+    total_marks = syntax_marks + execution_marks + output_marks
+    return round((total_marks / 10) * 100, 2)
+
+
+async def persist_latest_code_run_state(
+    db_manager: TenantDatabaseManager,
+    *,
+    attempt_id: Optional[str],
+    question_id: Optional[str],
+    code: Optional[str],
+    language: Optional[str],
+    code_input: Optional[str],
+    execution_status: Optional[str],
+    execution_output: Optional[str],
+    execution_error: Optional[str],
+) -> None:
+    """Persist the latest coding editor run state on the same question record."""
+    if not attempt_id or not question_id:
+        return
+
+    try:
+        attempt_uuid = UUID(attempt_id)
+        question_uuid = UUID(question_id)
+    except Exception:
+        return
+
+    try:
+        async with db_manager.get_session() as db:
+            attempt = await db.get(AssessmentAttempt, attempt_uuid)
+            if not attempt:
+                return
+            tenant_id = str(attempt.tenant_id)
+
+        async with db_manager.get_tenant_session(tenant_id) as tenant_db:
+            question = await tenant_db.get(AssessmentQuizAns, question_uuid)
+            if not question or question.attempt_id != attempt_uuid:
+                return
+
+            question.candidate_code_submission = code
+            question.candidate_code_language = language
+            question.candidate_code_input = code_input
+            question.candidate_code_execution_status = execution_status
+            question.candidate_code_execution_output = execution_output
+            question.candidate_code_execution_error = execution_error
+            await tenant_db.commit()
+    except Exception as e:
+        print(f"[CODE_EXEC] Failed to persist latest code run state: {e}")
 
 
 # Language mapping for Piston API
@@ -5384,7 +5635,10 @@ async def get_available_languages_for_attempt(attempt_id: str, request: Request)
 
 
 @router.post("/code/run")
-async def execute_code(code_request: CodeExecutionRequest):
+async def execute_code(
+    code_request: CodeExecutionRequest,
+    db_manager: TenantDatabaseManager = Depends()
+):
     """
     Execute code using Piston API (free code execution engine).
     Returns actual output or errors from the code execution.
@@ -5396,6 +5650,17 @@ async def execute_code(code_request: CodeExecutionRequest):
     lang_info = LANGUAGE_VERSIONS.get(lang_lower)
 
     if not lang_info:
+        await persist_latest_code_run_state(
+            db_manager,
+            attempt_id=code_request.attempt_id,
+            question_id=code_request.question_id,
+            code=code_request.code,
+            language=code_request.language,
+            code_input=code_request.stdin or "",
+            execution_status="failed",
+            execution_output=None,
+            execution_error=f"Unsupported language: {code_request.language}",
+        )
         return CodeExecutionResponse(
             success=False,
             error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
@@ -5412,9 +5677,45 @@ async def execute_code(code_request: CodeExecutionRequest):
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
+            syntax_valid, syntax_error = await validate_code_syntax(
+                client,
+                piston_url,
+                lang_info,
+                code_request.code,
+            )
+
+            if not syntax_valid:
+                await persist_latest_code_run_state(
+                    db_manager,
+                    attempt_id=code_request.attempt_id,
+                    question_id=code_request.question_id,
+                    code=code_request.code,
+                    language=code_request.language,
+                    code_input=code_request.stdin or "",
+                    execution_status="syntax_error",
+                    execution_output=None,
+                    execution_error=syntax_error or "Syntax/compile error detected",
+                )
+                return CodeExecutionResponse(
+                    success=False,
+                    compile_error=syntax_error or "Syntax/compile error detected",
+                    exit_code=1
+                )
+
             response = await client.post(piston_url, json=payload)
 
             if response.status_code != 200:
+                await persist_latest_code_run_state(
+                    db_manager,
+                    attempt_id=code_request.attempt_id,
+                    question_id=code_request.question_id,
+                    code=code_request.code,
+                    language=code_request.language,
+                    code_input=code_request.stdin or "",
+                    execution_status="failed",
+                    execution_output=None,
+                    execution_error=f"Code execution service error: {response.status_code}",
+                )
                 return CodeExecutionResponse(
                     success=False,
                     error=f"Code execution service error: {response.status_code}"
@@ -5427,6 +5728,17 @@ async def execute_code(code_request: CodeExecutionRequest):
             ran = result.get("ran", False)
 
             if not ran:
+                await persist_latest_code_run_state(
+                    db_manager,
+                    attempt_id=code_request.attempt_id,
+                    question_id=code_request.question_id,
+                    code=code_request.code,
+                    language=code_request.language,
+                    code_input=code_request.stdin or "",
+                    execution_status="syntax_error",
+                    execution_output=None,
+                    execution_error=stderr or "Code could not be executed",
+                )
                 return CodeExecutionResponse(
                     success=False,
                     compile_error=stderr or "Code could not be executed",
@@ -5435,6 +5747,17 @@ async def execute_code(code_request: CodeExecutionRequest):
 
             # If there's stderr, it's a runtime/compile error
             if stderr:
+                await persist_latest_code_run_state(
+                    db_manager,
+                    attempt_id=code_request.attempt_id,
+                    question_id=code_request.question_id,
+                    code=code_request.code,
+                    language=code_request.language,
+                    code_input=code_request.stdin or "",
+                    execution_status="runtime_error",
+                    execution_output=stdout if stdout else None,
+                    execution_error=stderr,
+                )
                 return CodeExecutionResponse(
                     success=False,
                     output=stdout if stdout else None,
@@ -5443,6 +5766,17 @@ async def execute_code(code_request: CodeExecutionRequest):
                 )
 
             # Success case
+            await persist_latest_code_run_state(
+                db_manager,
+                attempt_id=code_request.attempt_id,
+                question_id=code_request.question_id,
+                code=code_request.code,
+                language=code_request.language,
+                code_input=code_request.stdin or "",
+                execution_status="success",
+                execution_output=stdout,
+                execution_error=None,
+            )
             return CodeExecutionResponse(
                 success=True,
                 output=stdout,
@@ -5450,12 +5784,34 @@ async def execute_code(code_request: CodeExecutionRequest):
             )
 
     except httpx.TimeoutException:
+        await persist_latest_code_run_state(
+            db_manager,
+            attempt_id=code_request.attempt_id,
+            question_id=code_request.question_id,
+            code=code_request.code,
+            language=code_request.language,
+            code_input=code_request.stdin or "",
+            execution_status="timeout",
+            execution_output=None,
+            execution_error="Code execution timed out. Please check for infinite loops.",
+        )
         return CodeExecutionResponse(
             success=False,
             error="Code execution timed out. Please check for infinite loops."
         )
     except Exception as e:
         print(f"[CODE_EXEC] Error: {e}")
+        await persist_latest_code_run_state(
+            db_manager,
+            attempt_id=code_request.attempt_id,
+            question_id=code_request.question_id,
+            code=code_request.code,
+            language=code_request.language,
+            code_input=code_request.stdin or "",
+            execution_status="failed",
+            execution_output=None,
+            execution_error=f"Failed to execute code: {str(e)}",
+        )
         return CodeExecutionResponse(
             success=False,
             error=f"Failed to execute code: {str(e)}"
@@ -5470,6 +5826,7 @@ class CodeSubmissionRequest(BaseModel):
     question_id: str
     language: str
     code: str
+    code_input: Optional[str] = None
 
 
 class TestCaseResult(BaseModel):
@@ -5605,6 +5962,7 @@ async def submit_code_solution(
             points_total = 0
             syntax_valid = True
             has_runtime_error = False
+            has_timeout = False
 
             # Map language to Piston API format
             lang_lower = submission.language.lower().strip()
@@ -5624,6 +5982,93 @@ async def submit_code_solution(
             piston_url = "https://emkc.org/api/v1/piston/execute"
 
             async with httpx.AsyncClient(timeout=30.0) as client:
+                syntax_valid, syntax_error = await validate_code_syntax(
+                    client,
+                    piston_url,
+                    lang_info,
+                    submission.code,
+                )
+
+                if not syntax_valid:
+                    test_results = []
+                    for idx, test_case in enumerate(test_cases, 1):
+                        if not isinstance(test_case, dict):
+                            continue
+
+                        is_hidden = test_case.get("is_hidden", False)
+                        tc_points = test_case.get("points", 10)
+                        points_total += tc_points
+
+                        test_results.append(build_test_case_result(
+                            test_number=idx,
+                            passed=False,
+                            is_hidden=is_hidden,
+                            points=tc_points,
+                            points_earned=0,
+                            status="syntax_error",
+                            input_value=test_case.get("input", ""),
+                            expected_output=test_case.get("expected_output", ""),
+                            actual_output=None,
+                            error=f"Syntax/Compile error: {(syntax_error or 'Invalid code syntax')[:200]}",
+                        ))
+
+                    execution_status = "syntax_error"
+                    score_percentage = 0.0
+
+                    try:
+                        question.candidate_code_submission = submission.code
+                        question.candidate_code_language = submission.language
+                        question.candidate_code_input = submission.code_input
+                        question.candidate_code_execution_status = execution_status
+                        question.candidate_code_execution_error = syntax_error or "Syntax/compile error detected"
+                        question.candidate_test_results = {
+                            "passed": 0,
+                            "failed": len(test_results),
+                            "total": len(test_results),
+                            "points_earned": 0,
+                            "points_total": points_total,
+                            "score_percentage": 0.0,
+                            "syntax_valid": False,
+                            "execution_status": execution_status,
+                            "details": [
+                                {
+                                    "test_number": tr.test_number,
+                                    "passed": tr.passed,
+                                    "is_hidden": tr.is_hidden,
+                                    "points": tr.points,
+                                    "points_earned": tr.points_earned,
+                                    "status": tr.status,
+                                    "error": tr.error,
+                                }
+                                for tr in test_results
+                            ]
+                        }
+                        # Keep invalid syntax submissions editable so candidates can fix
+                        # them; do not finalize/lock the coding question on a failed precheck.
+                        question.status = "pending"
+                        question.is_locked = False
+                        question.answered_at = None
+                        await tenant_db.commit()
+                    except Exception as e:
+                        print(f"[CODE_SUBMIT] Error saving syntax-invalid submission: {e}")
+                        import traceback
+                        traceback.print_exc()
+                        await tenant_db.rollback()
+
+                    return CodeSubmissionResponse(
+                        success=False,
+                        tests_passed=0,
+                        tests_total=len(test_results),
+                        points_earned=0,
+                        points_total=points_total,
+                        test_results=test_results,
+                        score_percentage=score_percentage,
+                        syntax_valid=False,
+                        execution_status=execution_status,
+                        message="Syntax error detected. Code was not executed.",
+                        error=syntax_error or "Syntax/compile error detected"
+                    )
+
                 for idx, test_case in enumerate(test_cases, 1):
                     if not isinstance(test_case, dict):
                         continue
@@ -5645,52 +6090,61 @@ async def submit_code_solution(
                         response = await client.post(piston_url, json=payload)
 
                         if response.status_code != 200:
-                            test_results.append(TestCaseResult(
-                                test_number=idx, passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
+                            test_results.append(build_test_case_result(
+                                test_number=idx,
+                                passed=False,
+                                is_hidden=is_hidden,
+                                points=tc_points,
+                                points_earned=0,
+                                status="failed",
+                                input_value=test_input,
+                                expected_output=expected_output,
                                 actual_output=None,
                                 error="Code execution service error",
-                                is_hidden=is_hidden,
-                                points=tc_points, points_earned=0, status="failed"
                             ))
                             continue
 
                         result = response.json()
-                        stdout = (result.get("stdout", "") or "").strip()
+                        stdout = normalize_code_output(result.get("stdout", "") or "")
                         stderr = (result.get("stderr", "") or "")
                         ran = result.get("ran", False)
 
                         # 2. Syntax validation - code didn't compile/parse
                         if not ran:
                             syntax_valid = False
-                            test_results.append(TestCaseResult(
-                                test_number=idx, passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
+                            test_results.append(build_test_case_result(
+                                test_number=idx,
+                                passed=False,
+                                is_hidden=is_hidden,
+                                points=tc_points,
+                                points_earned=0,
+                                status="syntax_error",
+                                input_value=test_input,
+                                expected_output=expected_output,
                                 actual_output=None,
                                 error=f"Syntax/Compile error: {stderr[:200]}",
-                                is_hidden=is_hidden,
-                                points=tc_points, points_earned=0, status="syntax_error"
                             ))
                             continue
 
                         # 3. Execution result - runtime error
                         if stderr:
                             has_runtime_error = True
-                            test_results.append(TestCaseResult(
-                                test_number=idx, passed=False,
-                                input=None if is_hidden else test_input,
-                                expected_output=None if is_hidden else expected_output,
+                            test_results.append(build_test_case_result(
+                                test_number=idx,
+                                passed=False,
+                                is_hidden=is_hidden,
+                                points=tc_points,
+                                points_earned=0,
+                                status="runtime_error",
+                                input_value=test_input,
+                                expected_output=expected_output,
                                 actual_output=stdout if stdout else None,
                                 error=f"Runtime error: {stderr[:200]}",
-                                is_hidden=is_hidden,
-                                points=tc_points, points_earned=0, status="runtime_error"
                             ))
                             continue
 
                         # 1. Output correctness - compare actual vs expected
-                        expected = expected_output.strip()
+                        expected = normalize_code_output(expected_output)
                         actual = stdout
                         passed = (actual == expected)
                         earned = tc_points if passed else 0
@@ -5699,54 +6153,75 @@ async def submit_code_solution(
                             tests_passed += 1
                             points_earned += tc_points
 
-                        test_results.append(TestCaseResult(
-                            test_number=idx, passed=passed,
-                            input=None if is_hidden else test_input,
-                            expected_output=None if is_hidden else expected_output,
-                            actual_output=actual if not is_hidden or not passed else None,
-                            error=None if passed else "Output mismatch",
+                        test_results.append(build_test_case_result(
+                            test_number=idx,
+                            passed=passed,
                             is_hidden=is_hidden,
-                            points=tc_points, points_earned=earned,
-                            status="passed" if passed else "failed"
+                            points=tc_points,
+                            points_earned=earned,
+                            status="passed" if passed else "failed",
+                            input_value=test_input,
+                            expected_output=expected_output,
+                            actual_output=actual if actual else None,
+                            error=None if passed else "Output mismatch",
                         ))
 
                     except httpx.TimeoutException:
-                        test_results.append(TestCaseResult(
-                            test_number=idx, passed=False,
-                            input=None if is_hidden else test_input,
-                            expected_output=None if is_hidden else expected_output,
+                        has_timeout = True
+                        test_results.append(build_test_case_result(
+                            test_number=idx,
+                            passed=False,
+                            is_hidden=is_hidden,
+                            points=tc_points,
+                            points_earned=0,
+                            status="timeout",
+                            input_value=test_input,
+                            expected_output=expected_output,
                             actual_output=None,
                             error="Execution timeout - possible infinite loop",
-                            is_hidden=is_hidden,
-                            points=tc_points, points_earned=0, status="timeout"
                         ))
                     except Exception as e:
                         print(f"[CODE_SUBMIT] Test case {idx} error: {e}")
-                        test_results.append(TestCaseResult(
-                            test_number=idx, passed=False,
-                            input=None if is_hidden else test_input,
-                            expected_output=None if is_hidden else expected_output,
+                        test_results.append(build_test_case_result(
+                            test_number=idx,
+                            passed=False,
+                            is_hidden=is_hidden,
+                            points=tc_points,
+                            points_earned=0,
+                            status="failed",
+                            input_value=test_input,
+                            expected_output=expected_output,
                             actual_output=None,
                             error=f"Execution error: {str(e)[:200]}",
-                            is_hidden=is_hidden,
-                            points=tc_points, points_earned=0, status="failed"
                         ))
 
-            # Calculate score using weighted points
-            score_percentage = (points_earned / points_total * 100) if points_total > 0 else 0.0
-
             # Determine execution status
-            if not syntax_valid:
-                execution_status = "syntax_error"
-            elif has_runtime_error:
-                execution_status = "runtime_error"
-            else:
-                execution_status = "success"
+            execution_status = derive_execution_status(
+                syntax_valid=syntax_valid,
+                has_runtime_error=has_runtime_error,
+                has_timeout=has_timeout,
+            )
+
+            # Calculate score using the coding rubric so syntax-valid code gets
+            # partial credit even when output is not fully correct.
+            score_percentage = calculate_coding_score_percentage(
+                syntax_valid=syntax_valid,
+                execution_status=execution_status,
+                tests_passed=tests_passed,
+                points_earned=points_earned,
+                points_total=points_total,
+            )
 
             # Save submission to database
             try:
                 question.candidate_code_submission = submission.code
                 question.candidate_code_language = submission.language
+                question.candidate_code_input = submission.code_input
+                question.candidate_code_execution_status = execution_status
+                question.candidate_code_execution_error = None if execution_status == "success" else next(
+                    (tr.error for tr in test_results if tr.error),
+                    None,
+                )
                 question.candidate_test_results = {
                     "passed": tests_passed,
                     "failed": len(test_cases) - tests_passed,

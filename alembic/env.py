@@ -85,6 +85,43 @@ def get_schema_name() -> str | None:
     return os.environ.get("TENANT_SCHEMA")
 
 
+def _ensure_version_table_capacity(connection: Connection, schema_name: str | None) -> None:
+    """Ensure Alembic version table can store long revision IDs."""
+    version_schema = schema_name or "public"
+
+    exists = connection.execute(text("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = :schema_name
+              AND table_name = :table_name
+        )
+    """), {"schema_name": version_schema, "table_name": VERSION_TABLE}).scalar()
+
+    if not exists:
+        connection.execute(text(
+            f'CREATE TABLE "{version_schema}"."{VERSION_TABLE}" ('
+            f'    version_num VARCHAR(255) NOT NULL,'
+            f'    PRIMARY KEY (version_num)'
+            f')'
+        ))
+        return
+
+    current_length = connection.execute(text("""
+        SELECT character_maximum_length
+        FROM information_schema.columns
+        WHERE table_schema = :schema_name
+          AND table_name = :table_name
+          AND column_name = 'version_num'
+    """), {"schema_name": version_schema, "table_name": VERSION_TABLE}).scalar()
+
+    if current_length is not None and current_length < 255:
+        connection.execute(text(
+            f'ALTER TABLE "{version_schema}"."{VERSION_TABLE}" '
+            f'ALTER COLUMN version_num TYPE VARCHAR(255)'
+        ))
+
+
 def run_migrations_offline() -> None:
     """
     Run migrations in 'offline' mode.
@@ -115,6 +152,13 @@ def do_run_migrations(connection: Connection) -> None:
     """Run migrations within a connection context."""
     schema_name = get_schema_name()
 
+    if schema_name:
+        connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+        connection.execute(text(f'SET search_path TO "{schema_name}"'))
+        print(f"[ALEMBIC] Running migrations in schema: {schema_name}")
+
+    _ensure_version_table_capacity(connection, schema_name)
+
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -126,11 +170,6 @@ def do_run_migrations(connection: Connection) -> None:
     )
 
     with context.begin_transaction():
-        if schema_name:
-            # Create schema if not exists and set search_path
-            connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
-            connection.execute(text(f'SET search_path TO "{schema_name}"'))
-            print(f"[ALEMBIC] Running migrations in schema: {schema_name}")
         context.run_migrations()
 
 

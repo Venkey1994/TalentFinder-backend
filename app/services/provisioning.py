@@ -908,7 +908,7 @@ class ProvisioningService:
                         skills JSONB DEFAULT '[]',
                         must_have_skills JSONB DEFAULT '[]',
                         nice_to_have_skills JSONB DEFAULT '[]',
-                        education_requirements JSONB DEFAULT '{}',
+                        education_requirements JSONB DEFAULT jsonb_build_object(),
                         certifications JSONB DEFAULT '[]',
                         domain_keywords JSONB DEFAULT '[]',
                         boolean_string TEXT,

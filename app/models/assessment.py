@@ -499,6 +499,10 @@ class AssessmentQuizAns(Base):
     candidate_selected_options = Column(JSONB)  # MCQ: ["a"] or ["a", "c"]
     candidate_code_submission = Column(Text)  # Code submission
     candidate_code_language = Column(String(30))  # Language used (python, java, etc.)
+    candidate_code_input = Column(Text)  # Latest candidate-provided stdin/custom input
+    candidate_code_execution_status = Column(String(30))  # Latest run/submit status
+    candidate_code_execution_output = Column(Text)  # Latest run stdout/output
+    candidate_code_execution_error = Column(Text)  # Latest run/submit execution or compile error
     candidate_test_results = Column(JSONB)  # {"passed": 5, "failed": 1, "total": 6, "details": [...]}
     time_taken_seconds = Column(Integer)  # How long candidate took
     answered_at = Column(DateTime)  # When answered

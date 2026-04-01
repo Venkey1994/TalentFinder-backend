@@ -82,6 +82,11 @@ class TenantUser(TenantBase):
     can_view_assessments = Column(Boolean, default=False)
     can_update_assessments = Column(Boolean, default=False)
     can_delete_assessments = Column(Boolean, default=False)
+    can_download_assessment_pdf = Column(Boolean, default=False)
+    can_view_hr_question_bank = Column(Boolean, default=False)
+    can_create_hr_question_bank = Column(Boolean, default=False)
+    can_update_hr_question_bank = Column(Boolean, default=False)
+    can_delete_hr_question_bank = Column(Boolean, default=False)
 
     # Granular permissions - Analytics
     can_view_analytics_granular = Column(Boolean, default=False)
@@ -132,6 +137,14 @@ class TenantUser(TenantBase):
     can_view_scoring = Column(Boolean, default=False)  # View resume scoring page/results
     can_run_scoring = Column(Boolean, default=False)   # Run scoring operations
     can_run_ai_interviews = Column(Boolean, default=False)
+    can_view_ai_interviews = Column(Boolean, default=False)
+    can_create_ai_interviews = Column(Boolean, default=False)
+    can_update_ai_interviews = Column(Boolean, default=False)
+    can_share_ai_interviews = Column(Boolean, default=False)
+    can_invite_ai_interviews = Column(Boolean, default=False)
+    can_publish_ai_interviews = Column(Boolean, default=False)
+    can_archive_ai_interviews = Column(Boolean, default=False)
+    can_delete_ai_interviews = Column(Boolean, default=False)
     can_view_ai_match = Column(Boolean, default=False)  # View AI talent match page/results
     can_run_ai_match = Column(Boolean, default=False)   # Run AI match operations
     can_bulk_operations = Column(Boolean, default=False)

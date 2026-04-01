@@ -89,6 +89,10 @@ class PermissionsResponse(BaseModel):
     can_view_assessments: Optional[bool] = False
     can_update_assessments: Optional[bool] = False
     can_delete_assessments: Optional[bool] = False
+    can_view_hr_question_bank: Optional[bool] = False
+    can_create_hr_question_bank: Optional[bool] = False
+    can_update_hr_question_bank: Optional[bool] = False
+    can_delete_hr_question_bank: Optional[bool] = False
 
     # Granular permissions - Analytics
     can_view_analytics_granular: Optional[bool] = False
@@ -130,6 +134,14 @@ class PermissionsResponse(BaseModel):
     can_view_scoring: Optional[bool] = False  # View scoring results
     can_run_scoring: Optional[bool] = False
     can_run_ai_interviews: Optional[bool] = False
+    can_view_ai_interviews: Optional[bool] = False
+    can_create_ai_interviews: Optional[bool] = False
+    can_update_ai_interviews: Optional[bool] = False
+    can_share_ai_interviews: Optional[bool] = False
+    can_invite_ai_interviews: Optional[bool] = False
+    can_publish_ai_interviews: Optional[bool] = False
+    can_archive_ai_interviews: Optional[bool] = False
+    can_delete_ai_interviews: Optional[bool] = False
     can_view_ai_match: Optional[bool] = False  # View AI match results
     can_run_ai_match: Optional[bool] = False
     can_bulk_operations: Optional[bool] = False
@@ -254,6 +266,14 @@ class UserUpdate(BaseModel):
     can_view_scoring: Optional[bool] = None
     can_run_scoring: Optional[bool] = None
     can_run_ai_interviews: Optional[bool] = None
+    can_view_ai_interviews: Optional[bool] = None
+    can_create_ai_interviews: Optional[bool] = None
+    can_update_ai_interviews: Optional[bool] = None
+    can_share_ai_interviews: Optional[bool] = None
+    can_invite_ai_interviews: Optional[bool] = None
+    can_publish_ai_interviews: Optional[bool] = None
+    can_archive_ai_interviews: Optional[bool] = None
+    can_delete_ai_interviews: Optional[bool] = None
     can_view_ai_match: Optional[bool] = None
     can_run_ai_match: Optional[bool] = None
     can_bulk_operations: Optional[bool] = None

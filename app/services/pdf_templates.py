@@ -418,6 +418,26 @@ class AssessmentPDFTemplate:
             parts.append(Paragraph(f"<b>Answer:</b> {ans} ({status})", self.s_body))
             if not is_correct:
                 parts.append(Paragraph(f"<b>Correct Answer:</b> {correct}", self.s_body))
+        elif qtype == 'coding':
+            code_lang = q.get('candidate_code_language') or 'unknown'
+            code_answer = q.get('candidate_answer', '-') or '-'
+            code_display = str(code_answer)[:1200] + ('...' if len(str(code_answer)) > 1200 else '')
+            parts.append(Paragraph(f"<b>Language:</b> {code_lang}", self.s_body))
+            parts.append(Paragraph(f"<b>Code:</b> <br/><font name='Courier'>{code_display}</font>", self.s_body))
+
+            code_input = q.get('candidate_code_input')
+            if code_input:
+                input_display = str(code_input)[:500] + ('...' if len(str(code_input)) > 500 else '')
+                parts.append(Paragraph(f"<b>Input:</b> <br/><font name='Courier'>{input_display}</font>", self.s_body))
+
+            exec_status = q.get('candidate_code_execution_status')
+            if exec_status:
+                parts.append(Paragraph(f"<b>Execution Status:</b> {str(exec_status).replace('_', ' ')}", self.s_body))
+
+            exec_logs = q.get('candidate_code_execution_error') or q.get('candidate_code_execution_output')
+            if exec_logs:
+                logs_display = str(exec_logs)[:800] + ('...' if len(str(exec_logs)) > 800 else '')
+                parts.append(Paragraph(f"<b>Execution Logs:</b> <br/><font name='Courier'>{logs_display}</font>", self.s_body))
         else:
             ans = q.get('candidate_answer', '-')
             display = str(ans)[:400] + ('...' if len(str(ans)) > 400 else '')

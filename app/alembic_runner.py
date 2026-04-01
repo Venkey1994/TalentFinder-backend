@@ -117,39 +117,44 @@ async def run_all_tenant_migrations() -> dict:
 
     try:
         async with AsyncSessionLocal() as db:
-            # Get all active tenants with database configuration
             result = await db.execute(
                 select(Tenant).where(
                     Tenant.status == "ACTIVE",
                     Tenant.database_name.isnot(None)
                 )
             )
-            tenants = result.scalars().all()
+            tenants = [
+                {
+                    "subdomain": tenant.subdomain,
+                    "database_name": tenant.database_name,
+                    "schema_name": tenant.schema_name,
+                }
+                for tenant in result.scalars().all()
+            ]
 
-            results["total"] = len(tenants)
-            print(f"[ALEMBIC-STARTUP] Found {len(tenants)} active tenants")
+        results["total"] = len(tenants)
+        print(f"[ALEMBIC-STARTUP] Found {len(tenants)} active tenants")
 
-            for tenant in tenants:
-                try:
-                    database_name = tenant.database_name
-                    schema_name = tenant.schema_name
+        for tenant in tenants:
+            try:
+                database_name = tenant["database_name"]
+                schema_name = tenant["schema_name"]
 
-                    if database_name and schema_name:
-                        # Run migrations in a thread pool to avoid blocking
-                        await asyncio.get_event_loop().run_in_executor(
-                            None,
-                            run_tenant_migrations,
-                            database_name,
-                            schema_name
-                        )
-                        results["success"] += 1
-                        print(f"[ALEMBIC-STARTUP] Migrated: {tenant.subdomain}")
+                if database_name and schema_name:
+                    await asyncio.get_event_loop().run_in_executor(
+                        None,
+                        run_tenant_migrations,
+                        database_name,
+                        schema_name
+                    )
+                    results["success"] += 1
+                    print(f"[ALEMBIC-STARTUP] Migrated: {tenant['subdomain']}")
 
-                except Exception as e:
-                    results["failed"] += 1
-                    error_msg = f"{tenant.subdomain}: {str(e)[:100]}"
-                    results["errors"].append(error_msg)
-                    print(f"[ALEMBIC-STARTUP] Failed: {error_msg}")
+            except Exception as e:
+                results["failed"] += 1
+                error_msg = f"{tenant['subdomain']}: {str(e)[:100]}"
+                results["errors"].append(error_msg)
+                print(f"[ALEMBIC-STARTUP] Failed: {error_msg}")
 
     except Exception as e:
         print(f"[ALEMBIC-STARTUP] Error: {e}")
@@ -189,23 +194,30 @@ async def stamp_all_existing_tenants() -> dict:
                     Tenant.schema_name.isnot(None)
                 )
             )
-            tenants = result.scalars().all()
+            tenants = [
+                {
+                    "subdomain": tenant.subdomain,
+                    "database_name": tenant.database_name,
+                    "schema_name": tenant.schema_name,
+                }
+                for tenant in result.scalars().all()
+            ]
 
-            results["total"] = len(tenants)
+        results["total"] = len(tenants)
 
-            for tenant in tenants:
-                try:
-                    await asyncio.get_event_loop().run_in_executor(
-                        None,
-                        stamp_tenant_schema,
-                        tenant.database_name,
-                        tenant.schema_name
-                    )
-                    results["stamped"] += 1
+        for tenant in tenants:
+            try:
+                await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    stamp_tenant_schema,
+                    tenant["database_name"],
+                    tenant["schema_name"]
+                )
+                results["stamped"] += 1
 
-                except Exception as e:
-                    results["failed"] += 1
-                    results["errors"].append(f"{tenant.subdomain}: {str(e)[:50]}")
+            except Exception as e:
+                results["failed"] += 1
+                results["errors"].append(f"{tenant['subdomain']}: {str(e)[:50]}")
 
     except Exception as e:
         results["errors"].append(str(e))

@@ -48,6 +48,87 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 # Module-level cache: all permission id↔code mappings, populated once per process
 _all_permissions_cache: Optional[dict] = None  # {code: id}
 
+_KNOWN_PERMISSION_DEFINITIONS: Dict[str, Dict[str, str]] = {
+    "hr_question_bank:read": {
+        "name": "View HR Question Bank",
+        "description": "View HR question bank",
+        "module": "hr_question_bank",
+        "action": "read",
+    },
+    "hr_question_bank:create": {
+        "name": "Create HR Question",
+        "description": "Create HR question bank entries",
+        "module": "hr_question_bank",
+        "action": "create",
+    },
+    "hr_question_bank:update": {
+        "name": "Update HR Question",
+        "description": "Update HR question bank entries",
+        "module": "hr_question_bank",
+        "action": "update",
+    },
+    "hr_question_bank:delete": {
+        "name": "Delete HR Question",
+        "description": "Delete HR question bank entries",
+        "module": "hr_question_bank",
+        "action": "delete",
+    },
+    "ai_interviews:run": {
+        "name": "Run AI Interviews",
+        "description": "Legacy AI interview feature access",
+        "module": "ai_interview",
+        "action": "run",
+    },
+    "ai_interview:read": {
+        "name": "View AI Interviews",
+        "description": "View AI interview configurations and details",
+        "module": "ai_interview",
+        "action": "read",
+    },
+    "ai_interview:create": {
+        "name": "Create AI Interviews",
+        "description": "Create AI interview configurations",
+        "module": "ai_interview",
+        "action": "create",
+    },
+    "ai_interview:update": {
+        "name": "Update AI Interviews",
+        "description": "Edit AI interview configurations",
+        "module": "ai_interview",
+        "action": "update",
+    },
+    "ai_interview:share": {
+        "name": "Share AI Interviews",
+        "description": "Share AI interview links",
+        "module": "ai_interview",
+        "action": "share",
+    },
+    "ai_interview:invite": {
+        "name": "Invite to AI Interviews",
+        "description": "Invite candidates to AI interviews",
+        "module": "ai_interview",
+        "action": "invite",
+    },
+    "ai_interview:publish": {
+        "name": "Publish AI Interviews",
+        "description": "Publish AI interview configurations",
+        "module": "ai_interview",
+        "action": "publish",
+    },
+    "ai_interview:archive": {
+        "name": "Archive AI Interviews",
+        "description": "Archive AI interview configurations",
+        "module": "ai_interview",
+        "action": "archive",
+    },
+    "ai_interview:delete": {
+        "name": "Delete AI Interviews",
+        "description": "Delete AI interview configurations",
+        "module": "ai_interview",
+        "action": "delete",
+    },
+}
+
 
 async def _get_all_permissions_cached(db: AsyncSession) -> dict:
     """Returns {code: id} for all permissions. Fetches from DB once then caches."""
@@ -58,6 +139,65 @@ async def _get_all_permissions_cached(db: AsyncSession) -> dict:
         _all_permissions_cache = {row[1]: row[0] for row in result.fetchall()}
         print(f"[PERM CACHE] Cached {len(_all_permissions_cache)} permission code→id mappings")
     return _all_permissions_cache
+
+
+async def _ensure_known_permissions_exist(db: AsyncSession, permission_codes: List[str]) -> None:
+    """Backfill newer RBAC permission rows for tenants that missed a seed/migration."""
+    global _all_permissions_cache
+
+    requested_known = [code for code in permission_codes if code in _KNOWN_PERMISSION_DEFINITIONS]
+    if not requested_known:
+        return
+
+    existing_result = await db.execute(
+        text("SELECT code FROM permissions WHERE code = ANY(:codes)"),
+        {"codes": requested_known}
+    )
+    existing_codes = {row[0] for row in existing_result.fetchall()}
+    missing_codes = [code for code in requested_known if code not in existing_codes]
+    if not missing_codes:
+        return
+
+    print(f"[PERMISSION BACKFILL] Missing known permissions detected: {missing_codes}")
+    for code in missing_codes:
+        meta = _KNOWN_PERMISSION_DEFINITIONS[code]
+        await db.execute(
+            text("""
+                INSERT INTO permissions (code, name, description, module, action, is_system)
+                SELECT :insert_code, :insert_name, :insert_description, :insert_module, :insert_action, TRUE
+                WHERE NOT EXISTS (SELECT 1 FROM permissions WHERE code = :exists_code)
+            """),
+            {
+                "insert_code": code,
+                "insert_name": meta["name"],
+                "insert_description": meta["description"],
+                "insert_module": meta["module"],
+                "insert_action": meta["action"],
+                "exists_code": code,
+            }
+        )
+
+    await db.commit()
+    _all_permissions_cache = None
+    print(f"[PERMISSION BACKFILL] Inserted missing permissions: {missing_codes}")
+
+
+async def _resolve_permission_ids_from_codes(db: AsyncSession, permission_codes: List[str]) -> List[int]:
+    """Resolve permission codes to IDs, backfilling known newer codes when needed."""
+    if not permission_codes:
+        return []
+
+    deduped_codes = list(dict.fromkeys(permission_codes))
+    await _ensure_known_permissions_exist(db, deduped_codes)
+    result = await db.execute(
+        text("SELECT id, code FROM permissions WHERE code = ANY(:codes)"),
+        {"codes": deduped_codes}
+    )
+    id_by_code = {row[1]: row[0] for row in result.fetchall()}
+    missing_codes = [code for code in deduped_codes if code not in id_by_code]
+    if missing_codes:
+        print(f"[PERMISSION RESOLVE] Unresolved permission codes: {missing_codes}")
+    return [id_by_code[code] for code in deduped_codes if code in id_by_code]
 
 
 async def apply_permission_dependencies(permission_ids: List[int], db: AsyncSession) -> List[int]:
@@ -709,6 +849,10 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_update_assessments": get_bool('can_update_assessments'),
             "can_delete_assessments": get_bool('can_delete_assessments'),
             "can_download_assessment_pdf": get_bool('can_download_assessment_pdf'),
+            "can_view_hr_question_bank": get_bool('can_view_hr_question_bank'),
+            "can_create_hr_question_bank": get_bool('can_create_hr_question_bank'),
+            "can_update_hr_question_bank": get_bool('can_update_hr_question_bank'),
+            "can_delete_hr_question_bank": get_bool('can_delete_hr_question_bank'),
 
             # Roles permissions - from boolean columns
             "can_create_roles": get_bool('can_create_roles'),
@@ -764,6 +908,14 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             "can_view_scoring": get_bool('can_view_scoring'),
             "can_run_scoring": get_bool('can_run_scoring'),
             "can_run_ai_interviews": get_bool('can_run_ai_interviews'),
+            "can_view_ai_interviews": get_bool('can_view_ai_interviews'),
+            "can_create_ai_interviews": get_bool('can_create_ai_interviews'),
+            "can_update_ai_interviews": get_bool('can_update_ai_interviews'),
+            "can_share_ai_interviews": get_bool('can_share_ai_interviews'),
+            "can_invite_ai_interviews": get_bool('can_invite_ai_interviews'),
+            "can_publish_ai_interviews": get_bool('can_publish_ai_interviews'),
+            "can_archive_ai_interviews": get_bool('can_archive_ai_interviews'),
+            "can_delete_ai_interviews": get_bool('can_delete_ai_interviews'),
             "can_view_ai_match": get_bool('can_view_ai_match'),
             "can_run_ai_match": get_bool('can_run_ai_match'),
             "can_bulk_operations": get_bool('can_bulk_operations'),
@@ -1560,6 +1712,10 @@ async def list_users(
         "assessments:update": "can_update_assessments",
         "assessments:delete": "can_delete_assessments",
         "assessments:download_pdf": "can_download_assessment_pdf",
+        "hr_question_bank:read": "can_view_hr_question_bank",
+        "hr_question_bank:create": "can_create_hr_question_bank",
+        "hr_question_bank:update": "can_update_hr_question_bank",
+        "hr_question_bank:delete": "can_delete_hr_question_bank",
         "analytics:read": "can_view_analytics_granular",
         "analytics:export": "can_export_analytics",
         "settings:read": "can_view_settings",
@@ -1585,6 +1741,14 @@ async def list_users(
         "scoring:read": "can_view_scoring",
         "scoring:score": "can_run_scoring",
         "ai_interviews:run": "can_run_ai_interviews",
+        "ai_interview:read": "can_view_ai_interviews",
+        "ai_interview:create": "can_create_ai_interviews",
+        "ai_interview:update": "can_update_ai_interviews",
+        "ai_interview:share": "can_share_ai_interviews",
+        "ai_interview:invite": "can_invite_ai_interviews",
+        "ai_interview:publish": "can_publish_ai_interviews",
+        "ai_interview:archive": "can_archive_ai_interviews",
+        "ai_interview:delete": "can_delete_ai_interviews",
         "ai_match:read": "can_view_ai_match",
         "ai_match:run": "can_run_ai_match",
         "bulk_operations:execute": "can_bulk_operations",
@@ -1788,7 +1952,11 @@ async def get_user(
                 "assessments:read": "can_view_assessments",
                 "assessments:update": "can_update_assessments",
                 "assessments:delete": "can_delete_assessments",
-                "assessments:download_pdf": "can_download_assessment_pdf",
+                "assessments:download_report": "can_download_assessment_pdf",
+                "hr_question_bank:read": "can_view_hr_question_bank",
+                "hr_question_bank:create": "can_create_hr_question_bank",
+                "hr_question_bank:update": "can_update_hr_question_bank",
+                "hr_question_bank:delete": "can_delete_hr_question_bank",
                 "analytics:read": "can_view_analytics_granular",
                 "analytics:export": "can_export_analytics",
                 "settings:read": "can_view_settings",
@@ -1807,6 +1975,14 @@ async def get_user(
                 "scoring:read": "can_view_scoring",
                 "scoring:score": "can_run_scoring",
                 "ai_interviews:run": "can_run_ai_interviews",
+                "ai_interview:read": "can_view_ai_interviews",
+                "ai_interview:create": "can_create_ai_interviews",
+                "ai_interview:update": "can_update_ai_interviews",
+                "ai_interview:share": "can_share_ai_interviews",
+                "ai_interview:invite": "can_invite_ai_interviews",
+                "ai_interview:publish": "can_publish_ai_interviews",
+                "ai_interview:archive": "can_archive_ai_interviews",
+                "ai_interview:delete": "can_delete_ai_interviews",
                 "ai_match:read": "can_view_ai_match",
                 "ai_match:run": "can_run_ai_match",
                 "bulk_operations:execute": "can_bulk_operations",
@@ -1886,6 +2062,13 @@ async def create_user(
                     # Reconstruct as username@domain
                     request.email = f"{parts[0]}@{tenant_domain}"
                     print(f"[DEBUG] Reconstructed email from multiple @ symbols: {request.email}")
+
+    # Resolve permission codes from the newer grouped permissions UI.
+    # This also backfills missing known permission rows for older tenants.
+    if request.permission_codes is not None:
+        resolved_ids = await _resolve_permission_ids_from_codes(db, request.permission_codes)
+        request.permission_ids = resolved_ids
+        print(f"[CREATE USER] Resolved {len(request.permission_codes)} permission codes → {len(resolved_ids)} permission IDs")
 
     # RBAC01: Check user limit before creating
     user_limits_info = await check_user_limit(
@@ -2308,6 +2491,14 @@ async def create_user(
                 request.can_view_assessments = True
             elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
+            elif perm_code == 'hr_question_bank:read':
+                request.can_view_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:create':
+                request.can_create_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:update':
+                request.can_update_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:delete':
+                request.can_delete_hr_question_bank = True
             elif perm_code == 'assessments:add_question':
                 request.can_create_assessments = True
             elif perm_code == 'assessments:delete_question':
@@ -2431,8 +2622,24 @@ async def create_user(
                 request.can_run_ai_match = True
 
             # ========== AI Interviews ==========
-            elif perm_code in ('ai_interviews:run', 'ai_interview:read', 'ai_interview:create', 'ai_interview:update', 'ai_interview:share'):
+            elif perm_code == 'ai_interviews:run':
                 request.can_run_ai_interviews = True
+            elif perm_code == 'ai_interview:read':
+                request.can_view_ai_interviews = True
+            elif perm_code == 'ai_interview:create':
+                request.can_create_ai_interviews = True
+            elif perm_code == 'ai_interview:update':
+                request.can_update_ai_interviews = True
+            elif perm_code == 'ai_interview:share':
+                request.can_share_ai_interviews = True
+            elif perm_code == 'ai_interview:invite':
+                request.can_invite_ai_interviews = True
+            elif perm_code == 'ai_interview:publish':
+                request.can_publish_ai_interviews = True
+            elif perm_code == 'ai_interview:archive':
+                request.can_archive_ai_interviews = True
+            elif perm_code == 'ai_interview:delete':
+                request.can_delete_ai_interviews = True
 
             # ========== Other Features ==========
             elif perm_code == 'bulk_operations:execute':
@@ -2667,6 +2874,9 @@ async def create_user(
     if request.permission_ids:
         from sqlalchemy import text
         try:
+            from app.services.rbac import RBACService
+            await RBACService.ensure_user_permissions_table(db)
+
             # Special Rule: If can_run_scoring is enabled, auto-add Resume Upload + Resume Database Access
             permission_ids_to_apply = list(request.permission_ids)
             if hasattr(request, 'can_run_scoring') and request.can_run_scoring:
@@ -2900,6 +3110,13 @@ async def update_user(
     print(f"   User Role: {existing_user.get('role')}")
     print(f"   User Active: {existing_user.get('is_active')}")
     print(f"{'='*80}\n")
+
+    # Resolve permission codes from the newer grouped permissions UI.
+    # This also backfills missing known permission rows for older tenants.
+    if request.permission_codes is not None:
+        resolved_ids = await _resolve_permission_ids_from_codes(db, request.permission_codes)
+        request.permission_ids = resolved_ids
+        print(f"[UPDATE USER] Resolved {len(request.permission_codes)} permission codes → {len(resolved_ids)} permission IDs")
 
     # Determine if role is being changed
     is_role_changing = False
@@ -3270,6 +3487,14 @@ async def update_user(
                 request.can_view_assessments = True
             elif perm_code in ('assessments:download_report', 'assessments:batch_download', 'assessments:download_pdf'):
                 request.can_download_assessment_pdf = True
+            elif perm_code == 'hr_question_bank:read':
+                request.can_view_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:create':
+                request.can_create_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:update':
+                request.can_update_hr_question_bank = True
+            elif perm_code == 'hr_question_bank:delete':
+                request.can_delete_hr_question_bank = True
             elif perm_code == 'assessments:add_question':
                 request.can_create_assessments = True
             elif perm_code == 'assessments:delete_question':
@@ -3393,8 +3618,24 @@ async def update_user(
                 request.can_run_ai_match = True
 
             # ========== AI Interviews ==========
-            elif perm_code in ('ai_interviews:run', 'ai_interview:read', 'ai_interview:create', 'ai_interview:update', 'ai_interview:share'):
+            elif perm_code == 'ai_interviews:run':
                 request.can_run_ai_interviews = True
+            elif perm_code == 'ai_interview:read':
+                request.can_view_ai_interviews = True
+            elif perm_code == 'ai_interview:create':
+                request.can_create_ai_interviews = True
+            elif perm_code == 'ai_interview:update':
+                request.can_update_ai_interviews = True
+            elif perm_code == 'ai_interview:share':
+                request.can_share_ai_interviews = True
+            elif perm_code == 'ai_interview:invite':
+                request.can_invite_ai_interviews = True
+            elif perm_code == 'ai_interview:publish':
+                request.can_publish_ai_interviews = True
+            elif perm_code == 'ai_interview:archive':
+                request.can_archive_ai_interviews = True
+            elif perm_code == 'ai_interview:delete':
+                request.can_delete_ai_interviews = True
 
             # ========== Other Features ==========
             elif perm_code == 'bulk_operations:execute':
@@ -3514,6 +3755,7 @@ async def update_user(
             'can_access_internal_db', 'can_view_internal_db', 'can_create_internal_db',
             'can_update_internal_db', 'can_delete_internal_db',
             'can_create_assessments', 'can_view_assessments', 'can_update_assessments', 'can_delete_assessments',
+            'can_view_hr_question_bank', 'can_create_hr_question_bank', 'can_update_hr_question_bank', 'can_delete_hr_question_bank',
             'can_view_analytics', 'can_view_analytics_granular', 'can_export_analytics',
             'can_manage_settings', 'can_view_settings', 'can_update_settings', 'can_delete_settings',
             'can_manage_users', 'can_view_users', 'can_create_users', 'can_update_users', 'can_delete_users',
@@ -3523,6 +3765,9 @@ async def update_user(
             'can_update_invoices', 'can_delete_invoices',
             'can_view_usage', 'can_view_usage_granular', 'can_manage_usage',
             'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
+            'can_view_ai_interviews', 'can_create_ai_interviews', 'can_update_ai_interviews',
+            'can_share_ai_interviews', 'can_invite_ai_interviews', 'can_publish_ai_interviews',
+            'can_archive_ai_interviews', 'can_delete_ai_interviews',
             'can_view_ai_match', 'can_run_ai_match',
             'can_bulk_operations', 'can_export', 'can_api_access',
             'can_view_teams', 'can_create_teams', 'can_update_teams', 'can_delete_teams', 'can_view_team_usage',
@@ -3624,6 +3869,9 @@ async def update_user(
 
         _perm_update_start = _tz_now()
         try:
+            from app.services.rbac import RBACService
+            await RBACService.ensure_user_permissions_table(db)
+
             # Special Rule: If can_run_scoring is enabled, auto-add Resume Upload + Resume Database Access
             permission_ids_to_apply = list(request.permission_ids)
             if hasattr(request, 'can_run_scoring') and request.can_run_scoring:

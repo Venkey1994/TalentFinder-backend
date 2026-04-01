@@ -28,15 +28,20 @@ async def test_bulk_pdf():
         isolation_type="SCHEMA"
     ) as session:
         try:
-            # First, get all result IDs for this assessment
-            # Results are linked to attempts, attempts have candidate info
+            # First, get all result IDs for this assessment.
+            # Candidate identity is stored on invitations, not attempts.
             result = await session.execute(
                 text("""
-                    SELECT ar.id, aa.candidate_name, aa.candidate_email
+                    SELECT
+                        ar.id,
+                        ai.candidate_name,
+                        ai.candidate_email,
+                        aa.id AS attempt_id
                     FROM assessment_results ar
                     JOIN assessment_attempts aa ON ar.attempt_id = aa.id
-                    WHERE aa.assessment_id = :assessment_id
-                    ORDER BY aa.created_at DESC
+                    JOIN assessment_invitations ai ON aa.invitation_id = ai.id
+                    WHERE ai.assessment_id = :assessment_id
+                    ORDER BY aa.created_at DESC NULLS LAST
                 """),
                 {"assessment_id": assessment_id}
             )
