@@ -19,7 +19,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import httpx
 
-from app.dependencies import get_current_user, CurrentUser, block_billing_manager_write
+from app.dependencies import get_current_user, CurrentUser, block_billing_manager_write, get_client_ip
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -1480,11 +1480,15 @@ async def select_plan(
                         text("""
                             INSERT INTO audit_logs (
                                 id, tenant_id, user_id, action, entity_type, entity_id,
-                                details, units_consumed, unit_type, created_at
+                                details, units_consumed, unit_type,
+                                actor_role, module_type, error_origin, refund_flag,
+                                ip_address, created_at
                             ) VALUES (
                                 CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
                                 :action, 'subscription', CAST(:entity_id AS uuid),
-                                CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                                CAST(:details AS jsonb), 0, NULL,
+                                :actor_role, :module_type, :error_origin, :refund_flag,
+                                :ip_address, CURRENT_TIMESTAMP
                             )
                         """),
                         {
@@ -1494,6 +1498,11 @@ async def select_plan(
                             "action": _queued_audit_action,
                             "entity_id": str(current_user.tenant_id),
                             "details": json.dumps(audit_details),
+                            "actor_role": current_user.role,
+                            "module_type": "BILLING",
+                            "error_origin": "NONE",
+                            "refund_flag": "NO",
+                            "ip_address": get_client_ip(http_request),
                         }
                     )
                     await audit_db.commit()
@@ -1976,14 +1985,14 @@ async def select_plan(
                             details, units_consumed, unit_type,
                             actor_role, module_type, error_origin, error_code,
                             refund_flag, session_start_time, session_end_time,
-                            total_session_duration, created_at
+                            total_session_duration, ip_address, created_at
                         ) VALUES (
                             CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
                             :action, 'subscription', CAST(:entity_id AS uuid),
                             CAST(:details AS jsonb), 0, NULL,
                             :actor_role, :module_type, :error_origin, :error_code,
                             :refund_flag, :session_start_time, :session_end_time,
-                            :total_session_duration, CURRENT_TIMESTAMP
+                            :total_session_duration, :ip_address, CURRENT_TIMESTAMP
                         )
                     """),
                     {
@@ -2001,6 +2010,7 @@ async def select_plan(
                         "session_start_time": session_start,
                         "session_end_time": _tenant_audit_end,
                         "total_session_duration": _tenant_audit_duration,
+                        "ip_address": get_client_ip(http_request),
                     }
                 )
                 await audit_db.commit()
@@ -2292,6 +2302,7 @@ async def list_queued_upgrades(
 async def apply_queued_upgrade(
     upgrade_id: str,
     request: ApplyQueuedUpgradeRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
@@ -2658,11 +2669,15 @@ async def apply_queued_upgrade(
                 text("""
                     INSERT INTO audit_logs (
                         id, tenant_id, user_id, action, entity_type, entity_id,
-                        details, units_consumed, unit_type, created_at
+                        details, units_consumed, unit_type,
+                        actor_role, module_type, error_origin, refund_flag,
+                        ip_address, created_at
                     ) VALUES (
                         CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
                         :action, 'subscription', CAST(:entity_id AS uuid),
-                        CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                        CAST(:details AS jsonb), 0, NULL,
+                        :actor_role, :module_type, :error_origin, :refund_flag,
+                        :ip_address, CURRENT_TIMESTAMP
                     )
                 """),
                 {
@@ -2672,6 +2687,11 @@ async def apply_queued_upgrade(
                     "action": _applied_audit_action,
                     "entity_id": str(current_user.tenant_id),
                     "details": json.dumps(audit_details),
+                    "actor_role": current_user.role,
+                    "module_type": "BILLING",
+                    "error_origin": "NONE",
+                    "refund_flag": "NO",
+                    "ip_address": get_client_ip(http_request),
                 }
             )
             await audit_db.commit()

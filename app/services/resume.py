@@ -379,6 +379,7 @@ class ResumeService:
         parsed_data: Optional[Any] = None,  # Pre-parsed data to avoid double parsing
         tenant_name: Optional[str] = None,
         actor_role: Optional[str] = None,
+        ip_address: Optional[str] = None,
     ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload and process a resume file with duplicate detection.
@@ -584,7 +585,7 @@ class ResumeService:
                                 "model_name": "bge-small-en-v1.5",
                                 "dimension": len(embedding),
                             },
-                            ip_address=None,
+                            ip_address=ip_address,
                             auto_commit=False,  # Will commit with main transaction
                             actor_role=actor_role,
                         )
@@ -596,6 +597,7 @@ class ResumeService:
                     from app.models.audit import AuditAction
                     from app.services.audit import log_audit
                     try:
+                        from app.utils.privacy import mask_candidate_name as _mask_name_fail
                         await log_audit(
                             db=self.db,
                             tenant_id=tenant_id,
@@ -604,11 +606,12 @@ class ResumeService:
                             entity_type="resume",
                             entity_id=stored_resume_id,
                             details={
-                                "candidate_name": resume.candidate_name or "Unknown",
+                                "candidate_name": _mask_name_fail(resume.candidate_name or ''),
                                 "embedding_type": "resume",
                                 "status": "Failed",
                                 "error_reason": "Embedding generation returned None",
                             },
+                            ip_address=None,
                             auto_commit=False,  # Will commit with main transaction
                             actor_role=actor_role,
                             error_origin="SYSTEM",
@@ -625,6 +628,7 @@ class ResumeService:
                 from app.models.audit import AuditAction
                 from app.services.audit import log_audit
                 try:
+                    from app.utils.privacy import mask_candidate_name as _mask_name_exc
                     await log_audit(
                         db=self.db,
                         tenant_id=tenant_id,
@@ -633,11 +637,12 @@ class ResumeService:
                         entity_type="resume",
                         entity_id=stored_resume_id,
                         details={
-                            "candidate_name": resume.candidate_name or "Unknown",
+                            "candidate_name": _mask_name_exc(resume.candidate_name or ''),
                             "embedding_type": "resume",
                             "status": "Failed",
                             "error_reason": str(e)[:500],
                         },
+                        ip_address=None,
                         auto_commit=False,  # Will commit with main transaction
                         actor_role=actor_role,
                         error_origin="SYSTEM",

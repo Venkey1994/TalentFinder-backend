@@ -833,7 +833,8 @@ class AssessmentService:
         return assessment
 
     async def delete_assessment(
-        self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None
+        self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None,
+        actor_role: Optional[str] = None, ip_address: Optional[str] = None,
     ) -> bool:
         """Delete an assessment and all related data."""
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
@@ -852,7 +853,12 @@ class AssessmentService:
                 action=AuditAction.ASSESSMENT_DELETE,
                 entity_type="assessment",
                 entity_id=assessment_id,
-                details={"title": assessment.title, "status": str(assessment.status)},
+                details={
+                    "title": assessment.title,
+                    "status": assessment.status.value if hasattr(assessment.status, 'value') else str(assessment.status),
+                },
+                actor_role=actor_role,
+                ip_address=ip_address,
                 auto_commit=False,
             )
             print(f"[ASSESSMENT] Logged ASSESSMENT_DELETE audit for assessment {assessment_id}")

@@ -1167,6 +1167,7 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
             tenant_name=_single_company_name,
             actor_role=current_user.role,
+            ip_address=get_client_ip(request),
         )
     except ValueError as _val_err:
         error_msg = str(_val_err)

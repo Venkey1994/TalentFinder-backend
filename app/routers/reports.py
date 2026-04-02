@@ -311,6 +311,26 @@ async def export_assessment_report(
         filename = pdf_result.get("filename", f"Assessment_Report_{assessment_id}.pdf")
 
         # AS-27: Log audit trail for individual PDF generation
+        # Resolve display IDs for audit
+        _assess_display_id = None
+        _jd_display_id = pdf_result.get("jd_id")
+        try:
+            from app.models.assessment import Assessment as _Assessment
+            from app.models.job_description import JobDescription as _JD
+            _assess_row = await db.execute(
+                select(_Assessment.sequence_number).where(_Assessment.id == assessment_id)
+            )
+            _seq = _assess_row.scalar_one_or_none()
+            _assess_display_id = f"AS-{_seq:03d}" if _seq else str(assessment_id)
+            _raw_jd_id = pdf_result.get("jd_id")
+            if _raw_jd_id:
+                from uuid import UUID as _UUID
+                _jd_row = await db.execute(
+                    select(_JD.job_id).where(_JD.id == _UUID(_raw_jd_id))
+                )
+                _jd_display_id = _jd_row.scalar_one_or_none() or _raw_jd_id
+        except Exception:
+            _assess_display_id = _assess_display_id or str(assessment_id)
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -320,13 +340,12 @@ async def export_assessment_report(
             entity_id=assessment_id,
             details={
                 "candidate_name": mask_candidate_name(pdf_result.get("candidate_name") or ''),  # GDPR: Masked
-                "candidate_id": pdf_result.get("candidate_id"),
-                "candidate_display_id": pdf_result.get("candidate_display_id"),
-                "assessment_id": str(assessment_id),
+                "candidate_id": pdf_result.get("candidate_display_id") or pdf_result.get("candidate_id"),
+                "assessment_id": _assess_display_id or str(assessment_id),
                 "jd_title": pdf_result.get("jd_title"),
-                "jd_id": pdf_result.get("jd_id"),
+                "jd_id": _jd_display_id,
                 "export_type": "individual",
-                "generated_by": current_user.email,
+                "generated_by": current_user.user_display_id or current_user.email,
                 "filename": filename,
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },

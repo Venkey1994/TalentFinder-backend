@@ -4046,32 +4046,18 @@ async def update_user(
                     entity_type="USER_ROLE_ASSIGNMENT",
                     entity_id=str(user_id),
                     details={
-                        "action_type": "ASSIGN",
+                        "update_result": "success",
                         "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                         "target_role": user_role_code,
-                        # Net diff (direct + inherited)
                         "permissions_added": _perms_added,
                         "permissions_removed": _perms_removed,
                         "total_permissions_after": len(extended_permission_ids),
-                        # Inheritance Layer 1: cascade rules (parent→child, dependency enforcement)
-                        "cascade_warnings": _cascade_warnings,
-                        # Inheritance Layer 2: business rule dependencies auto-resolved
                         "dependency_auto_added": _dep_auto_added,
-                        # Inheritance Layer 3: mandatory baseline permissions enforced by role
+                        "cascade_warnings": _cascade_warnings,
                         "mandatory_permissions_enforced": sorted(mandatory_perms),
-                        "update_result": "success",
-                        # Billing impact — permission assignment never consumes units
-                        "units_deducted": 0,
-                        # Access cache refresh status
-                        "access_cache_refresh": {
-                            "db_columns_synced": _db_cache_synced,
-                            "db_sync_error": _db_cache_sync_error,
-                            "websocket_push_sent": _ws_push_sent,
-                            "websocket_push_error": _ws_push_error,
-                            "cache_refresh_status": "success" if (_db_cache_synced and _ws_push_sent) else (
-                                "partial" if (_db_cache_synced or _ws_push_sent) else "failed"
-                            ),
-                        },
+                        "cache_refresh_status": "success" if (_db_cache_synced and _ws_push_sent) else (
+                            "partial" if (_db_cache_synced or _ws_push_sent) else "failed"
+                        ),
                     },
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),

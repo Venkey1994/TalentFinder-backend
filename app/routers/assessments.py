@@ -2013,6 +2013,7 @@ async def move_to_draft(
 @router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assessment(
     assessment_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2023,6 +2024,9 @@ async def delete_assessment(
     success = await assessment_service.delete_assessment(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
+        deleted_by=current_user.id,
+        actor_role=current_user.role,
+        ip_address=get_client_ip(http_request),
     )
 
     if not success:
@@ -2030,24 +2034,6 @@ async def delete_assessment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Assessment not found",
         )
-
-    # Log to audit trail
-    try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.ASSESSMENT_DELETE,
-            entity_type="assessment",
-            entity_id=assessment_id,
-            details={
-                "assessment_id": str(assessment_id),
-            },
-            auto_commit=True,
-            actor_role=current_user.role,
-        )
-    except Exception as e:
-        print(f"[AUDIT] Failed to log assessment delete: {e}")
 
 
 # ==================== INVITATION ENDPOINTS ====================
@@ -2168,6 +2154,13 @@ async def invite_candidate(
     # AS-27: Log audit trail for invitation
     # GDPR/DPDP Compliance: Mask candidate PII in audit logs
     try:
+        # Resolve display IDs for audit
+        _assess_display_id = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else str(assessment_id)
+        _jd_display_id = None
+        if assessment.jd_id:
+            from app.models.job_description import JobDescription as _JD
+            _jd_row = await db.execute(select(_JD.job_id).where(_JD.id == assessment.jd_id))
+            _jd_display_id = _jd_row.scalar_one_or_none() or str(assessment.jd_id)
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -2176,13 +2169,13 @@ async def invite_candidate(
             entity_type="assessment_invitation",
             entity_id=invitation.id,
             details={
-                "assessment_id": str(assessment_id),
-                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
+                "assessment_id": _assess_display_id,
+                "jd_id": _jd_display_id,
                 "assessment_title": assessment.title,
                 "candidate_email": mask_email(invitation.candidate_email),  # GDPR: Masked
                 "candidate_name": mask_candidate_name(invitation.candidate_name),  # GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
-                "invited_by": str(current_user.id),
+                "invited_by": current_user.user_display_id or str(current_user.id),
                 "invited_by_email": current_user.email,
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },

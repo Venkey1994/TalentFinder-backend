@@ -1,14 +1,14 @@
 """
 Folder Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from uuid import UUID
 
 from app.schemas.resume import FolderCreate, FolderUpdate, FolderResponse
 from app.services.folder import FolderService
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 import logging
@@ -241,6 +241,7 @@ async def update_folder(
 @router.delete("/{folder_id}", status_code=status.HTTP_200_OK)
 async def delete_folder(
     folder_id: UUID,
+    req: Request,
     move_resumes_to: Optional[UUID] = Query(None),
     delete_subfolders: bool = Query(False),
     delete_resumes: bool = Query(False),
@@ -287,6 +288,7 @@ async def delete_folder(
                 details={"folder_name": folder_name, "error": "Folder not found"},
                 auto_commit=True,
                 actor_role=current_user.role,
+                ip_address=get_client_ip(req),
             )
         except Exception:
             pass
@@ -309,10 +311,13 @@ async def delete_folder(
                 "move_resumes_to": str(move_resumes_to) if move_resumes_to else None,
                 "delete_subfolders": delete_subfolders,
                 "delete_resumes": delete_resumes,
-                "result": result,
+                "folders_deleted": result.get("deleted_folders", 0) if isinstance(result, dict) else 0,
+                "resumes_moved": result.get("moved_resumes", 0) if isinstance(result, dict) else 0,
+                "resumes_deleted": result.get("deleted_resumes", 0) if isinstance(result, dict) else 0,
             },
             auto_commit=True,
             actor_role=current_user.role,
+            ip_address=get_client_ip(req),
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log folder delete: {audit_err}")

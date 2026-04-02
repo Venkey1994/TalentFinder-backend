@@ -162,6 +162,7 @@ def score_resume_task(
     This task runs in Celery worker and updates the batch item status.
     """
     db = None
+    jd = None
     try:
         db = get_sync_session(database_name, schema_name)
 
@@ -361,7 +362,7 @@ def score_resume_task(
                     entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
-                        "jd_id": jd_id,
+                        "jd_id": jd.job_id or jd_id,
                         "scoring_type": "bulk_async",
                         "batch_id": batch_id,
                     },
@@ -417,7 +418,7 @@ def score_resume_task(
                     entity_id=batch_id,
                     details={
                         "resume_id": resume_id,
-                        "jd_id": jd_id,
+                        "jd_id": (jd.job_id if jd else None) or jd_id,
                         "batch_id": batch_id,
                         "scoring_type": "bulk_async",
                         "retry_attempt": self.request.retries,

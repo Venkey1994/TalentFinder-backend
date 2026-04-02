@@ -773,7 +773,6 @@ def process_resume_task(
                                 "model_name": "bge-small-en-v1.5",
                                 "dimension": len(embedding),
                             },
-                            ip_address=None,
                             actor_role=actor_role,
                         )
                     except Exception as _log_err:
