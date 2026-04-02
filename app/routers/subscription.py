@@ -48,6 +48,53 @@ router = APIRouter()
 _TIER_ORDER = {"starter": 1, "professional": 2, "enterprise": 3}
 
 
+async def _reconcile_ru_on_plan_change(
+    tenant_id: str,
+    database_name: str,
+    schema_name: str,
+    isolation_type: str,
+    database_host: str,
+    database_port: int,
+    reason: str = "plan_change_sync",
+) -> None:
+    """
+    Called after a plan change is applied (both immediate and queued).
+    Fetches actual resume count from tenant DB and sends it to CP's reconcile
+    endpoint so CP's ru_used reflects reality rather than drifting.
+    Non-fatal — any failure is logged and ignored.
+    CP endpoint: POST /external/usage/reconcile
+    """
+    if not ADMIN_API_URL:
+        return
+    try:
+        from app.tenant_db import TenantDatabaseManager
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name, schema_name, database_host, database_port,
+            isolation_type or "DATABASE",
+        ) as tenant_db:
+            row = await tenant_db.execute(
+                text("SELECT COUNT(*) FROM resumes WHERE is_active = true AND is_archived = false")
+            )
+            actual_count = row.scalar() or 0
+
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            resp = await client.post(
+                f"{ADMIN_API_URL}/external/usage/reconcile",
+                json={
+                    "tenant_id": tenant_id,
+                    "quota_type": "RU",
+                    "actual_count": actual_count,
+                    "reason": reason,
+                },
+            )
+            if resp.status_code == 200:
+                print(f"[RU-RECONCILE] tenant={tenant_id} actual={actual_count} synced to CP")
+            else:
+                print(f"[RU-RECONCILE] CP returned {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        print(f"[RU-RECONCILE] Non-fatal error for tenant={tenant_id}: {e}")
+
+
 def _detect_change_type(
     new_tier: str, new_interval: str,
     current_tier: str, current_interval: str,
@@ -2031,6 +2078,20 @@ async def select_plan(
             # Don't fail the subscription activation if unit pool init fails
             # This can be retried manually by super admin
 
+        # Sync actual resume count to CP so ru_used reflects reality after plan change
+        try:
+            await _reconcile_ru_on_plan_change(
+                tenant_id=tenant_id,
+                database_name=current_user.database_name,
+                schema_name=current_user.schema_name,
+                isolation_type=current_user.isolation_type,
+                database_host=current_user.database_host,
+                database_port=current_user.database_port,
+                reason="plan_change_sync",
+            )
+        except Exception:
+            pass
+
         # Return response with Razorpay details
         return {
             "status": "success",
@@ -2637,6 +2698,19 @@ async def apply_queued_upgrade(
                 "message": f"Plan upgraded locally to {new_plan_name}, but admin system sync failed. Please contact support if issues persist.",
             }
         }
+
+    try:
+        await _reconcile_ru_on_plan_change(
+            tenant_id=tenant_id,
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            isolation_type=current_user.isolation_type,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            reason="queued_plan_apply_sync",
+        )
+    except Exception:
+        pass
 
     return {
         "status": "success",

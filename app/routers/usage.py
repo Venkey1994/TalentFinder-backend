@@ -619,13 +619,17 @@ async def get_quota_status(
                         ) as tenant_db:
                             # First, ensure addon columns exist (for existing databases)
                             # PostgreSQL requires separate ALTER TABLE statements for each column.
-                            # Do NOT commit here — committing releases the connection to the pool and
-                            # loses the tenant search_path. All DDL and queries run in one transaction.
+                            # Use savepoints so a failed ALTER doesn't abort the whole transaction.
                             for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
                                 try:
+                                    await tenant_db.execute(text(f"SAVEPOINT sp_alter_{col}"))
                                     await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
+                                    await tenant_db.execute(text(f"RELEASE SAVEPOINT sp_alter_{col}"))
                                 except Exception:
-                                    pass  # Column may already exist
+                                    try:
+                                        await tenant_db.execute(text(f"ROLLBACK TO SAVEPOINT sp_alter_{col}"))
+                                    except Exception:
+                                        pass
 
                             # Query plan dates and trial dates from company_settings for billing period display
                             cs_row = None

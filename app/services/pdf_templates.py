@@ -3,6 +3,7 @@ Assessment PDF Report Template Service
 AS-25: Template-driven, extensible PDF generation
 """
 import json
+import html
 from io import BytesIO
 from datetime import datetime
 from app.utils.tz import tz_now
@@ -86,6 +87,18 @@ def _format_recommendation(val):
     return mapping.get(str(val).lower().strip(), str(val))
 
 
+def _escape_text(val: Any) -> str:
+    """Escape arbitrary text for safe use inside ReportLab paragraph markup."""
+    if val is None:
+        return ""
+    return html.escape(str(val), quote=False)
+
+
+def _escape_text_with_breaks(val: Any) -> str:
+    """Escape text and preserve line breaks for code/log style blocks."""
+    return _escape_text(val).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+
+
 class AssessmentPDFTemplate:
     """Clean, corporate PDF report generator. Blue-only, consistent typography."""
 
@@ -117,7 +130,7 @@ class AssessmentPDFTemplate:
 
     def _section_header(self, title):
         """Returns a blue underlined section header. Uses keepWithNext to prevent orphaning."""
-        p = Paragraph(f"<b>{title}</b>", self.s_heading)
+        p = Paragraph(f"<b>{_escape_text(title)}</b>", self.s_heading)
         p.keepWithNext = True
         hr = HRFlowable(width="100%", thickness=1.5, color=BLUE, spaceAfter=4, spaceBefore=1)
         hr.keepWithNext = True
@@ -128,8 +141,8 @@ class AssessmentPDFTemplate:
         data = []
         for k, v in items:
             data.append([
-                Paragraph(f"<b>{k}</b>", self.s_label),
-                Paragraph(str(v), self.s_body),
+                Paragraph(f"<b>{_escape_text(k)}</b>", self.s_label),
+                Paragraph(_escape_text(v), self.s_body),
             ])
         t = Table(data, colWidths=[label_w, self.pw - label_w])
         t.setStyle(TableStyle([
@@ -210,22 +223,22 @@ class AssessmentPDFTemplate:
         rows = []
         # Tenant name at the top of the banner
         if tenant_name and tenant_name != 'Unknown Organization':
-            rows.append([Paragraph(tenant_name, ParagraphStyle(
+            rows.append([Paragraph(_escape_text(tenant_name), ParagraphStyle(
                 'HdrTenant', parent=self.s_body, fontSize=9, textColor=colors.HexColor('#a0b4cc'),
                 fontName='Helvetica-Bold', alignment=TA_CENTER))])
         rows.append([Paragraph("<b>ASSESSMENT REPORT</b>", ParagraphStyle(
             'HdrTitle', parent=self.s_body, fontSize=14, textColor=WHITE,
             fontName='Helvetica-Bold', alignment=TA_CENTER, leading=18))])
         if name:
-            rows.append([Paragraph(name, ParagraphStyle(
+            rows.append([Paragraph(_escape_text(name), ParagraphStyle(
                 'HdrName', parent=self.s_body, fontSize=10, textColor=colors.HexColor('#c5d5e8'),
                 alignment=TA_CENTER))])
         if jd:
-            rows.append([Paragraph(f"{jd}  |  {title}", ParagraphStyle(
+            rows.append([Paragraph(f"{_escape_text(jd)}  |  {_escape_text(title)}", ParagraphStyle(
                 'HdrSub', parent=self.s_body, fontSize=8.5, textColor=colors.HexColor('#a0b4cc'),
                 alignment=TA_CENTER))])
         if assessment_id:
-            rows.append([Paragraph(f"Assessment ID: {assessment_id}", ParagraphStyle(
+            rows.append([Paragraph(f"Assessment ID: {_escape_text(assessment_id)}", ParagraphStyle(
                 'HdrId', parent=self.s_body, fontSize=7, textColor=colors.HexColor('#8aa8c8'),
                 alignment=TA_CENTER))])
 
@@ -246,7 +259,7 @@ class AssessmentPDFTemplate:
         tenant_id = data.get('tenant_id', '')
         meta_text = f"Generated: {ts}"
         if tenant_id:
-            meta_text += f"  |  Tenant ID: {tenant_id}"
+            meta_text += f"  |  Tenant ID: {_escape_text(tenant_id)}"
         meta = Paragraph(meta_text, ParagraphStyle(
             'Meta', parent=self.s_muted, alignment=TA_RIGHT))
 
@@ -370,7 +383,7 @@ class AssessmentPDFTemplate:
             if len(desc_text) > 300:
                 desc_text = desc_text[:300] + '...'
             el.append(Spacer(1, 3))
-            el.append(Paragraph(f"<b>Description:</b> {desc_text}", self.s_body_sm))
+            el.append(Paragraph(f"<b>Description:</b> {_escape_text(desc_text)}", self.s_body_sm))
 
         # Key Skills
         must_have = jd.get('must_have_skills', [])
@@ -379,10 +392,10 @@ class AssessmentPDFTemplate:
             el.append(Spacer(1, 3))
             if must_have:
                 skills_list = must_have if isinstance(must_have, list) else [must_have]
-                el.append(Paragraph(f"<b>Must-Have Skills:</b> {', '.join(str(s) for s in skills_list)}", self.s_body_sm))
+                el.append(Paragraph(f"<b>Must-Have Skills:</b> {_escape_text(', '.join(str(s) for s in skills_list))}", self.s_body_sm))
             if nice_to_have:
                 skills_list = nice_to_have if isinstance(nice_to_have, list) else [nice_to_have]
-                el.append(Paragraph(f"<b>Nice-to-Have Skills:</b> {', '.join(str(s) for s in skills_list)}", self.s_body_sm))
+                el.append(Paragraph(f"<b>Nice-to-Have Skills:</b> {_escape_text(', '.join(str(s) for s in skills_list))}", self.s_body_sm))
 
         return el
 
@@ -406,7 +419,7 @@ class AssessmentPDFTemplate:
 
         qt = q.get('question_text', 'N/A')
         parts.append(Paragraph(
-            f"<b>Q{qi}.</b> {qt} <font color='#3b6fa0'>[{pe:.1f}/{pp:.1f}]</font>",
+            f"<b>Q{qi}.</b> {_escape_text(qt)} <font color='#3b6fa0'>[{pe:.1f}/{pp:.1f}]</font>",
             self.s_bold))
 
         qtype = q.get('question_type', '')
@@ -415,37 +428,37 @@ class AssessmentPDFTemplate:
             correct = q.get('correct_answer', '-')
             is_correct = q.get('is_correct', False)
             status = "Correct" if is_correct else "Incorrect"
-            parts.append(Paragraph(f"<b>Answer:</b> {ans} ({status})", self.s_body))
+            parts.append(Paragraph(f"<b>Answer:</b> {_escape_text(ans)} ({status})", self.s_body))
             if not is_correct:
-                parts.append(Paragraph(f"<b>Correct Answer:</b> {correct}", self.s_body))
+                parts.append(Paragraph(f"<b>Correct Answer:</b> {_escape_text(correct)}", self.s_body))
         elif qtype == 'coding':
             code_lang = q.get('candidate_code_language') or 'unknown'
             code_answer = q.get('candidate_answer', '-') or '-'
             code_display = str(code_answer)[:1200] + ('...' if len(str(code_answer)) > 1200 else '')
-            parts.append(Paragraph(f"<b>Language:</b> {code_lang}", self.s_body))
-            parts.append(Paragraph(f"<b>Code:</b> <br/><font name='Courier'>{code_display}</font>", self.s_body))
+            parts.append(Paragraph(f"<b>Language:</b> {_escape_text(code_lang)}", self.s_body))
+            parts.append(Paragraph(f"<b>Code:</b> <br/><font name='Courier'>{_escape_text_with_breaks(code_display)}</font>", self.s_body))
 
             code_input = q.get('candidate_code_input')
             if code_input:
                 input_display = str(code_input)[:500] + ('...' if len(str(code_input)) > 500 else '')
-                parts.append(Paragraph(f"<b>Input:</b> <br/><font name='Courier'>{input_display}</font>", self.s_body))
+                parts.append(Paragraph(f"<b>Input:</b> <br/><font name='Courier'>{_escape_text_with_breaks(input_display)}</font>", self.s_body))
 
             exec_status = q.get('candidate_code_execution_status')
             if exec_status:
-                parts.append(Paragraph(f"<b>Execution Status:</b> {str(exec_status).replace('_', ' ')}", self.s_body))
+                parts.append(Paragraph(f"<b>Execution Status:</b> {_escape_text(str(exec_status).replace('_', ' '))}", self.s_body))
 
             exec_logs = q.get('candidate_code_execution_error') or q.get('candidate_code_execution_output')
             if exec_logs:
                 logs_display = str(exec_logs)[:800] + ('...' if len(str(exec_logs)) > 800 else '')
-                parts.append(Paragraph(f"<b>Execution Logs:</b> <br/><font name='Courier'>{logs_display}</font>", self.s_body))
+                parts.append(Paragraph(f"<b>Execution Logs:</b> <br/><font name='Courier'>{_escape_text_with_breaks(logs_display)}</font>", self.s_body))
         else:
             ans = q.get('candidate_answer', '-')
             display = str(ans)[:400] + ('...' if len(str(ans)) > 400 else '')
-            parts.append(Paragraph(f"<b>Answer:</b> {display}", self.s_body))
+            parts.append(Paragraph(f"<b>Answer:</b> {_escape_text(display)}", self.s_body))
 
         fb = _parse_feedback(q.get('ai_feedback'))
         if fb:
-            parts.append(Paragraph(f"<i>Feedback: {fb}</i>", self.s_body_sm))
+            parts.append(Paragraph(f"<i>Feedback: {_escape_text(fb)}</i>", self.s_body_sm))
 
         parts.append(Spacer(1, 2))
         return KeepTogether(parts)
@@ -500,31 +513,31 @@ class AssessmentPDFTemplate:
         el = list(hdr)
 
         if summary:
-            el.append(Paragraph(f"<b>Summary:</b> {summary}", self.s_body))
+            el.append(Paragraph(f"<b>Summary:</b> {_escape_text(summary)}", self.s_body))
             el.append(Spacer(1, 3))
 
         if strengths:
             items = strengths if isinstance(strengths, list) else [strengths]
-            bullet_text = ''.join(f'<br/>&bull; {s}' for s in items)
+            bullet_text = ''.join(f'<br/>&bull; {_escape_text(s)}' for s in items)
             el.append(Paragraph(f"<b>Strengths:</b>{bullet_text}", self.s_body))
             el.append(Spacer(1, 3))
 
         if weaknesses:
             items = weaknesses if isinstance(weaknesses, list) else [weaknesses]
-            bullet_text = ''.join(f'<br/>&bull; {s}' for s in items)
+            bullet_text = ''.join(f'<br/>&bull; {_escape_text(s)}' for s in items)
             el.append(Paragraph(f"<b>Areas for Improvement:</b>{bullet_text}", self.s_body))
             el.append(Spacer(1, 3))
 
         if skill_assessment and isinstance(skill_assessment, dict):
-            skill_parts = [f"{k}: {v}" for k, v in skill_assessment.items()]
+            skill_parts = [f"{_escape_text(k)}: {_escape_text(v)}" for k, v in skill_assessment.items()]
             el.append(Paragraph(f"<b>Skill Assessment:</b> {', '.join(skill_parts)}", self.s_body))
             el.append(Spacer(1, 3))
 
         if recommendation and recommendation != 'N/A':
-            rec_text = _format_recommendation(recommendation)
+            rec_text = _escape_text(_format_recommendation(recommendation))
             el.append(Paragraph(f"<b>Hiring Recommendation:</b> {rec_text}", self.s_body))
             if reason:
-                el.append(Paragraph(f"<i>{reason}</i>", self.s_body_sm))
+                el.append(Paragraph(f"<i>{_escape_text(reason)}</i>", self.s_body_sm))
             el.append(Spacer(1, 3))
 
         return el

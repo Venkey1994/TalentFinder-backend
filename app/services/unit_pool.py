@@ -2002,6 +2002,43 @@ class UnitPoolService:
         except Exception as e:
             print(f"[UNIT-POOL] Warning: failed to hydrate missing user info: {e}")
 
+    async def get_existing_users_for_usage(self) -> List[Dict]:
+        """
+        Return tenant users for user-wise usage views.
+
+        Usage History should be user-first: show all existing users, then overlay
+        consumption records on top of them. We keep this list lightweight and
+        ordered by creation time for deterministic UI behavior.
+        """
+        try:
+            from app.models.tenant_user import TenantUser
+
+            result = await self.db.execute(
+                select(
+                    TenantUser.id,
+                    TenantUser.email,
+                    TenantUser.full_name,
+                    TenantUser.is_active,
+                    TenantUser.last_login,
+                    TenantUser.created_at,
+                ).order_by(TenantUser.created_at.asc(), TenantUser.email.asc())
+            )
+
+            return [
+                {
+                    "id": str(row[0]),
+                    "email": row[1],
+                    "name": row[2],
+                    "is_active": bool(row[3]),
+                    "last_login": row[4].isoformat() if row[4] else None,
+                    "created_at": row[5].isoformat() if row[5] else None,
+                }
+                for row in result.fetchall()
+            ]
+        except Exception as e:
+            print(f"[UNIT-POOL] Warning: failed to load existing users for usage: {e}")
+            return []
+
     async def get_usage_transparency_data(
         self,
         tenant_id: UUID,

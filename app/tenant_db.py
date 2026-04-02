@@ -241,7 +241,7 @@ class TenantDatabaseManager:
                 remote_type VARCHAR(50),
                 must_have_skills JSONB DEFAULT '[]',
                 nice_to_have_skills JSONB DEFAULT '[]',
-                education_requirements JSONB DEFAULT jsonb_build_object()
+                education_requirements JSONB DEFAULT jsonb_build_object(),
                 certifications JSONB DEFAULT '[]',
                 experience_min INTEGER,
                 experience_max INTEGER,

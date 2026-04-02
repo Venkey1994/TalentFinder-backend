@@ -267,9 +267,6 @@ def generate_create_table_sql(
             if not column.primary_key:
                 default = get_column_default(column)
                 if default is not None:
-                    # Escape curly braces for JSONB defaults in f-strings
-                    if '{}' in str(default):
-                        default = default.replace('{}', '{{}}')
                     col_def += f" DEFAULT {default}"
                 elif col_type == 'TIMESTAMP' and col_name in ('created_at', 'updated_at'):
                     col_def += " DEFAULT CURRENT_TIMESTAMP"

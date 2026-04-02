@@ -280,8 +280,11 @@ class UsageTrackingService:
             # Serialize metadata to JSON string for JSONB column
             metadata_json = json.dumps(metadata) if metadata else None
 
-            # Insert usage record - try with control_plane_consumption_id first,
-            # fall back without it if the column doesn't exist yet (migration not run)
+            # Insert usage record with legacy-schema fallbacks.
+            # Some tenants are missing:
+            # - control_plane_consumption_id
+            # - plan_id / plan_name
+            # We progressively retry with a smaller column set instead of failing the request.
             base_params = {
                 "tenant_id": tenant_id,
                 "quota_type": quota_code,
@@ -295,30 +298,68 @@ class UsageTrackingService:
                 "created_at": tz_now()
             }
 
-            try:
-                await self.db.execute(
-                    text("""
+            insert_variants = [
+                (
+                    """
                         INSERT INTO usage_records
                         (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, plan_id, plan_name, created_at)
                         VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :plan_id, :plan_name, :created_at)
-                    """),
-                    {**base_params, "consumption_id": consumption_id}
-                )
-            except Exception as insert_err:
-                if "control_plane_consumption_id" in str(insert_err):
-                    # Column doesn't exist yet (migration not run) - rollback and retry without it
-                    print(f"[USAGE] control_plane_consumption_id column not found, inserting without it")
+                    """,
+                    {**base_params, "consumption_id": consumption_id},
+                    "full"
+                ),
+                (
+                    """
+                        INSERT INTO usage_records
+                        (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, plan_id, plan_name, created_at)
+                        VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :plan_id, :plan_name, :created_at)
+                    """,
+                    base_params,
+                    "without_control_plane_consumption_id"
+                ),
+                (
+                    """
+                        INSERT INTO usage_records
+                        (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
+                        VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                    """,
+                    base_params,
+                    "legacy_minimal"
+                ),
+            ]
+
+            last_insert_err = None
+            for insert_sql, insert_params, variant_name in insert_variants:
+                try:
+                    await self.db.execute(text(insert_sql), insert_params)
+                    if variant_name == "without_control_plane_consumption_id":
+                        print("[USAGE] control_plane_consumption_id column not found, inserted without it")
+                    elif variant_name == "legacy_minimal":
+                        print("[USAGE] usage_records missing plan columns, inserted with legacy minimal schema")
+                    last_insert_err = None
+                    break
+                except Exception as insert_err:
+                    last_insert_err = insert_err
                     await self.db.rollback()
-                    await self.db.execute(
-                        text("""
-                            INSERT INTO usage_records
-                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, plan_id, plan_name, created_at)
-                            VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :plan_id, :plan_name, :created_at)
-                        """),
-                        base_params
-                    )
-                else:
-                    raise
+                    if variant_name == "full" and "control_plane_consumption_id" in str(insert_err):
+                        continue
+                    if variant_name in {"full", "without_control_plane_consumption_id"} and (
+                        "plan_id" in str(insert_err) or "plan_name" in str(insert_err)
+                    ):
+                        continue
+                    if variant_name == "full" and (
+                        "plan_id" in str(insert_err) or "plan_name" in str(insert_err)
+                    ):
+                        continue
+                    if variant_name == "without_control_plane_consumption_id" and (
+                        "plan_id" in str(insert_err) or "plan_name" in str(insert_err)
+                    ):
+                        continue
+                    if variant_name == "legacy_minimal":
+                        raise
+
+            if last_insert_err:
+                raise last_insert_err
 
             await self.db.commit()
 

@@ -220,8 +220,8 @@ class AIUsageTracker:
                 logger.info("[AI-USAGE] Sent batch of %d records to CP", len(records))
             else:
                 logger.warning("[AI-USAGE] CP returned %s for batch: %s", resp.status_code, resp.text[:200])
-        except Exception:
-            logger.warning("[AI-USAGE] Failed to send batch of %d records (CP unreachable)", len(records), exc_info=True)
+        except Exception as exc:
+            logger.warning("[AI-USAGE] Failed to send batch of %d records (CP unreachable): %s", len(records), type(exc).__name__)
 
     async def _fetch_model_registry(self) -> None:
         if not self._client:
@@ -236,8 +236,8 @@ class AIUsageTracker:
                 logger.info("[AI-USAGE] Loaded %d models from CP registry", len(self._model_registry))
             else:
                 logger.warning("[AI-USAGE] Could not fetch model registry: %s", resp.status_code)
-        except Exception:
-            logger.warning("[AI-USAGE] Failed to fetch model registry (CP unreachable)", exc_info=True)
+        except Exception as exc:
+            logger.warning("[AI-USAGE] Failed to fetch model registry (CP unreachable): %s", type(exc).__name__)
 
 
 # ── Module-level helper to get the tracker from app state ────────────────────

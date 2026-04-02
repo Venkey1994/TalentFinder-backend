@@ -328,7 +328,7 @@ async def get_consumption_history(
     start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
     end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
     status: Optional[str] = Query(None, description="Filter by status"),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(100, ge=1, le=10000),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -388,6 +388,7 @@ async def get_consumption_history(
     end_dt = datetime.combine(end_date, datetime.max.time()) if end_date else None
 
     service = UnitPoolService(tenant_db)
+    existing_users = await service.get_existing_users_for_usage()
     history = await service.get_consumption_history(
         tenant_id=UUID(tenant_id),
         unit_type=unit_type,
@@ -520,6 +521,7 @@ async def get_consumption_history(
                     "total": total_count or 0,
                     "limit": limit,
                     "offset": offset,
+                    "users": existing_users,
                     "visibility": visibility,
                     "source": "audit_logs",
                     "note": "Consumption data sourced from audit logs" if history else None,
@@ -536,6 +538,7 @@ async def get_consumption_history(
         "total": len(history),
         "limit": limit,
         "offset": offset,
+        "users": existing_users,
         "visibility": visibility,
         "note": "Standard users see only their own consumption" if visibility == VisibilityLevel.OWN_AND_TEAM else None,
     }
