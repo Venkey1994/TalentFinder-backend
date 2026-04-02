@@ -2389,6 +2389,18 @@ async def create_user(
         request.can_view_scoring = False
         request.can_run_scoring = False
         request.can_run_ai_interviews = False
+        request.can_view_ai_interviews = False
+        request.can_create_ai_interviews = False
+        request.can_update_ai_interviews = False
+        request.can_share_ai_interviews = False
+        request.can_invite_ai_interviews = False
+        request.can_publish_ai_interviews = False
+        request.can_archive_ai_interviews = False
+        request.can_delete_ai_interviews = False
+        request.can_view_hr_question_bank = False
+        request.can_create_hr_question_bank = False
+        request.can_update_hr_question_bank = False
+        request.can_delete_hr_question_bank = False
         request.can_view_ai_match = False
         request.can_run_ai_match = False
         request.can_bulk_operations = False
@@ -3364,6 +3376,18 @@ async def update_user(
         request.can_view_scoring = False
         request.can_run_scoring = False
         request.can_run_ai_interviews = False
+        request.can_view_ai_interviews = False
+        request.can_create_ai_interviews = False
+        request.can_update_ai_interviews = False
+        request.can_share_ai_interviews = False
+        request.can_invite_ai_interviews = False
+        request.can_publish_ai_interviews = False
+        request.can_archive_ai_interviews = False
+        request.can_delete_ai_interviews = False
+        request.can_view_hr_question_bank = False
+        request.can_create_hr_question_bank = False
+        request.can_update_hr_question_bank = False
+        request.can_delete_hr_question_bank = False
         request.can_view_ai_match = False
         request.can_run_ai_match = False
         request.can_bulk_operations = False
@@ -4023,7 +4047,7 @@ async def update_user(
                     entity_id=str(user_id),
                     details={
                         "action_type": "ASSIGN",
-                        "target_user_id": str(user_id),
+                        "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                         "target_role": user_role_code,
                         # Net diff (direct + inherited)
                         "permissions_added": _perms_added,
@@ -4078,7 +4102,7 @@ async def update_user(
                             entity_id=str(user_id),
                             details={
                                 "action_type": "ASSIGN",
-                                "target_user_id": str(user_id),
+                                "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                                 "target_role": user_role_code,
                                 "cascade_rules_applied": _cascade_warnings,
                                 "dependency_rules_auto_added": _dep_auto_added,
@@ -4123,7 +4147,7 @@ async def update_user(
                     entity_id=str(user_id),
                     details={
                         "action_type": "ASSIGN",
-                        "target_user_id": str(user_id),
+                        "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                         "update_result": "failed",
                         "failure_reason": str(e),
                         # Billing impact — no units consumed even on failure
@@ -4191,7 +4215,7 @@ async def update_user(
                 entity_type="user",
                 entity_id=user_id,
                 details={
-                    "target_user_id": str(user_id),
+                    "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                     "old_role": old_role,
                     "new_role": new_role,
                     "changed_by_id": str(current_user.id),
@@ -4341,7 +4365,7 @@ async def deactivate_user_post(
             entity_id=user_id,
             details={
                 "action_type": "DEACTIVATE",
-                "target_user_id": str(user_id),
+                "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                 "target_user_role": user_info.get("role") if user_info else None,
                 "old_status": "ACTIVE",
                 "new_status": "DEACTIVE",
@@ -4352,20 +4376,21 @@ async def deactivate_user_post(
                     "sessions_remaining_active": _sessions_remaining_active,
                     "invalidation_verified": _sessions_remaining_active == 0 if _sessions_remaining_active is not None else None,
                 },
-                "units_deducted": 0,
+                "units_deducted": -1,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
-            units_consumed=0,
+            units_consumed=-1,
+            unit_type="max_seats",
             session_start_time=session_start,
             session_end_time=session_end,
             total_session_duration=int((session_end - session_start).total_seconds()),
             error_origin="NONE",
             error_code=None,
-            refund_flag="NO",
+            refund_flag="YES",
         )
         if _deactivate_audit is not None:
             print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=user_deactivate, id={_deactivate_audit.id}")
@@ -4414,7 +4439,7 @@ async def deactivate_user_post(
                 entity_id=user_id,
                 details={
                     "action_type": "DEACTIVATE",
-                    "target_user_id": str(user_id),
+                    "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                     "error_classification": error_code,
                     "error_code_recorded": error_code,
                     "error_message": type(e).__name__,
@@ -4561,7 +4586,7 @@ async def deactivate_user(
             entity_id=user_id,
             details={
                 "action_type": "DEACTIVATE",
-                "target_user_id": str(user_id),
+                "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                 "target_user_role": user_info.get("role") if user_info else None,
                 "old_status": "ACTIVE",
                 "new_status": "DEACTIVE",
@@ -4572,20 +4597,21 @@ async def deactivate_user(
                     "sessions_remaining_active": _sessions_remaining_active,
                     "invalidation_verified": _sessions_remaining_active == 0 if _sessions_remaining_active is not None else None,
                 },
-                "units_deducted": 0,
+                "units_deducted": -1,
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
             actor_role=current_user.role,
             module_type="USER_MANAGEMENT",
-            units_consumed=0,
+            units_consumed=-1,
+            unit_type="max_seats",
             session_start_time=session_start,
             session_end_time=session_end,
             total_session_duration=int((session_end - session_start).total_seconds()),
             error_origin="NONE",
             error_code=None,
-            refund_flag="NO",
+            refund_flag="YES",
         )
         if _deactivate_audit is not None:
             print(f"[AUDIT] ✅ Audit entry created in audit_logs: action=user_deactivate, id={_deactivate_audit.id}")
@@ -4632,7 +4658,7 @@ async def deactivate_user(
                 entity_id=user_id,
                 details={
                     "action_type": "DEACTIVATE",
-                    "target_user_id": str(user_id),
+                    "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
                     "error_classification": error_code,
                     "error_code_recorded": error_code,
                     "error_message": type(e).__name__,
@@ -4733,6 +4759,8 @@ async def activate_user(
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
             actor_role=current_user.role,
+            units_consumed=1,
+            unit_type="max_seats",
         )
     except Exception:
         pass

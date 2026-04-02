@@ -92,6 +92,7 @@ class AIInterviewInviteRequest(BaseModel):
     expiry_days: int = Field(default=7, ge=0, le=365)
     custom_message: Optional[str] = None
     base_url: Optional[str] = None
+    resume_id: Optional[UUID] = None
 
 
 class AIInterviewUpdate(BaseModel):
@@ -138,6 +139,7 @@ class AIInterviewResponse(BaseModel):
     jd_title: Optional[str] = None
     jd_version: Optional[int] = None
     jd_experience_level: Optional[str] = None
+    jd_location: Optional[str] = None
     jd_must_have_skills: Optional[list] = None
     jd_nice_to_have_skills: Optional[list] = None
     rounds_config: Optional[list] = None

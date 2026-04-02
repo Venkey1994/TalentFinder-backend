@@ -200,8 +200,9 @@ class UserResponse(BaseModel):
     is_trial: Optional[bool] = None
     # UI control flags
     can_upgrade_plan: bool = False  # Only tenant admins can upgrade plan
-    # RBAC: Permission IDs assigned to user
+    # RBAC: Permission IDs and codes assigned to user
     permission_ids: Optional[list[int]] = None  # List of permission IDs from user_permissions table
+    permission_codes: Optional[list[str]] = None  # List of permission code strings (e.g. 'my_resumes:delete')
     can_manage_billing: bool = False  # Only tenant admins can manage billing
     # Tenant info
     tenant_name: Optional[str] = None

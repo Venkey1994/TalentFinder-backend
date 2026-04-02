@@ -758,6 +758,7 @@ def process_resume_task(
                     print(f"[CELERY-RESUME] Embedding generated for: {file_name}")
                     try:
                         from app.models.audit import AuditAction
+                        from app.utils.privacy import mask_candidate_name as _mask_name
                         log_audit_sync(
                             db=db,
                             tenant_id=tenant_id,
@@ -766,12 +767,13 @@ def process_resume_task(
                             entity_type="resume",
                             entity_id=str(resume_id),
                             details={
-                                "candidate_name": resume.candidate_name or "Unknown",
+                                "candidate_name": _mask_name(resume.candidate_name or ''),
                                 "embedding_type": "resume",
                                 "status": "Success",
                                 "model_name": "bge-small-en-v1.5",
                                 "dimension": len(embedding),
                             },
+                            ip_address=None,
                             actor_role=actor_role,
                         )
                     except Exception as _log_err:

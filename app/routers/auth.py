@@ -1127,6 +1127,28 @@ async def get_current_user_info(
     except Exception as e:
         print(f"[AUTH] Error fetching must_reset_password: {e}")
 
+    # Fetch user's RBAC permission codes from user_permissions table
+    user_permission_codes: list[str] = []
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            perm_result = await tenant_db.execute(
+                text("""
+                    SELECT p.code FROM permissions p
+                    JOIN user_permissions up ON p.id = up.permission_id
+                    WHERE up.user_id = CAST(:uid AS uuid)
+                """),
+                {"uid": str(current_user.id)},
+            )
+            user_permission_codes = [row[0] for row in perm_result.fetchall()]
+    except Exception as e:
+        print(f"[AUTH] Error fetching user permission codes: {e}")
+
     # Build full permissions response with ALL granular permissions
     return UserResponse(
         id=current_user.id,
@@ -1269,6 +1291,7 @@ async def get_current_user_info(
         tenant_subdomain=tenant_subdomain,
         tenant_admin_email=tenant_admin_email,
         must_reset_password=user_must_reset_password,
+        permission_codes=user_permission_codes if user_permission_codes else None,
     )
 
 

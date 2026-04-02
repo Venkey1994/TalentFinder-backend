@@ -350,15 +350,19 @@ async def record_consent(token: str, data: CandidateConsentRequest, request: Req
 
         # Audit log: consent accepted (AIU83)
         try:
+            from app.utils.privacy import mask_candidate_name as _mask_name, mask_email as _mask_email
             await log_audit(
                 db=db, tenant_id=interview.tenant_id, user_id=None,
                 action=AuditAction.AI_INTERVIEW_UPDATE,
                 entity_type="ai_interview_session", entity_id=result.id,
                 details={
                     "event": "consent_accepted",
+                    "candidate_name": _mask_name(interview.candidate_name or ""),
+                    "candidate_email": _mask_email(interview.candidate_email or ""),
                     "consent_ip": client_ip,
                     "consent_fields": data.model_dump(),
                 },
+                ip_address=client_ip,
                 auto_commit=True,
                 actor_role="candidate",
             )
@@ -600,11 +604,17 @@ async def record_practice_complete(token: str):
             raise HTTPException(status_code=404, detail="Interview not found")
 
         try:
+            from app.utils.privacy import mask_candidate_name as _mask_name, mask_email as _mask_email
             await log_audit(
                 db=db, tenant_id=interview.tenant_id, user_id=None,
                 action=AuditAction.AI_INTERVIEW_UPDATE,
                 entity_type="ai_interview_session", entity_id=interview.id,
-                details={"event": "practice_completed", "timestamp": tz_now().isoformat()},
+                details={
+                    "event": "practice_completed",
+                    "candidate_name": _mask_name(interview.candidate_name or ""),
+                    "candidate_email": _mask_email(interview.candidate_email or ""),
+                    "timestamp": tz_now().isoformat(),
+                },
                 auto_commit=True,
                 actor_role="candidate",
             )

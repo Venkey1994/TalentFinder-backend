@@ -56,6 +56,7 @@ class AIInterviewSession(Base):
     # JD metadata snapshot (captured at creation time)
     jd_title = Column(String(255), nullable=True)
     jd_experience_level = Column(String(50), nullable=True)
+    jd_location = Column(String(255), nullable=True)
     jd_must_have_skills = Column(JSONB, nullable=True)
     jd_nice_to_have_skills = Column(JSONB, nullable=True)
     jd_version = Column(Integer, nullable=True)  # JD version at time of config creation

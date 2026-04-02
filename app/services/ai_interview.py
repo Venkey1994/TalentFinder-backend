@@ -206,6 +206,7 @@ class AIInterviewService:
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS rounds_config JSONB"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_location VARCHAR(255)"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB"))
             await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_description TEXT"))
@@ -386,6 +387,7 @@ class AIInterviewService:
         jd_id = data.get("jd_id")
         jd_title = None
         jd_experience_level = None
+        jd_location = None
         jd_must_have_skills = None
         jd_nice_to_have_skills = None
         jd_version = None
@@ -413,6 +415,7 @@ class AIInterviewService:
             # Snapshot JD metadata
             jd_title = jd.title
             jd_experience_level = jd.job_level
+            jd_location = getattr(jd, 'location', None)
             jd_must_have_skills = jd.must_have_skills
             jd_nice_to_have_skills = jd.nice_to_have_skills
             jd_version = getattr(jd, 'current_version', 1) or 1
@@ -485,6 +488,7 @@ class AIInterviewService:
             jd_title=jd_title,
             jd_version=jd_version,
             jd_experience_level=jd_experience_level,
+            jd_location=jd_location,
             jd_must_have_skills=jd_must_have_skills,
             jd_nice_to_have_skills=jd_nice_to_have_skills,
             jd_description=jd_description_snapshot,
@@ -1138,6 +1142,7 @@ class AIInterviewService:
         scheduled_at: Optional[datetime] = None,
         custom_message: Optional[str] = None,
         base_url: Optional[str] = None,
+        resume_id: Optional[UUID] = None,
     ) -> AIInterviewSession:
         """Create a new interview session for a candidate from a published config."""
         config = await self.get_by_id(config_id, tenant_id)
@@ -1146,6 +1151,28 @@ class AIInterviewService:
 
         if config.status != AIInterviewStatus.PUBLISHED:
             raise ValueError(f"Config must be published to invite candidates. Current status: {config.status.value}")
+
+        # Prevent duplicate invitations: one email per config (unless cancelled/expired/archived)
+        active_statuses = [
+            AIInterviewStatus.INVITED,
+            AIInterviewStatus.CONSENT_PENDING,
+            AIInterviewStatus.SYSTEM_CHECK,
+            AIInterviewStatus.IN_PROGRESS,
+            AIInterviewStatus.COMPLETED,
+        ]
+        existing = await self.db.execute(
+            select(AIInterviewSession).where(
+                and_(
+                    AIInterviewSession.config_id == config_id,
+                    AIInterviewSession.candidate_email == candidate_email.lower().strip(),
+                    AIInterviewSession.status.in_(active_statuses),
+                )
+            )
+        )
+        if existing.scalars().first():
+            raise ValueError(
+                f"An invitation has already been sent to '{candidate_email}' for this interview."
+            )
 
         await self._ensure_tables()
         token = uuid4()
@@ -1160,8 +1187,10 @@ class AIInterviewService:
             created_by=user_id,
             config_id=config_id,
             jd_id=config.jd_id,
+            resume_id=resume_id,
             jd_title=config.jd_title,
             jd_experience_level=config.jd_experience_level,
+            jd_location=getattr(config, 'jd_location', None),
             jd_must_have_skills=config.jd_must_have_skills,
             jd_nice_to_have_skills=config.jd_nice_to_have_skills,
             rounds_config=config.rounds_config,
@@ -1276,6 +1305,7 @@ class AIInterviewService:
                 "nice_to_have_skills": jd.nice_to_have_skills or [],
                 "experience_min": jd.experience_min,
                 "experience_max": jd.experience_max,
+                "industry_type": getattr(jd, 'industry_type', None),
                 "domain_keywords": jd.domain_keywords or [],
                 "education_requirements": getattr(jd, 'education_requirements', None) or {},
                 "description": jd.description or "",

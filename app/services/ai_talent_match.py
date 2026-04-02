@@ -827,6 +827,7 @@ Include ALL candidates. Return valid JSON only."""
                                 "model_version": jd.embedding_model_version,
                                 "dimension": len(query_embedding),
                             },
+                            ip_address=None,
                             auto_commit=True,
                         )
                     except Exception as log_err:

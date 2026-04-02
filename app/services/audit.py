@@ -960,20 +960,23 @@ class AuditService:
             user = users_dict.get(str(log.user_id)) if log.user_id else None
             user_name = "System"
             user_email = None
+            is_candidate_actor = (log.actor_role or "").lower() == "candidate"
             if user:
                 user_name = user.get("name") or user.get("email") or "Unknown User"
                 user_email = user.get("email")
             elif log.details and "candidate_name" in log.details:
-                # For assessment attempts by candidates (no user_id), show candidate name
+                # For candidate actions (assessment, AI interview) — show masked candidate name
                 user_name = log.details["candidate_name"]
                 user_email = log.details.get("candidate_email")
+            elif is_candidate_actor:
+                user_name = "Candidate"
 
             action_value = log.action if isinstance(log.action, str) else str(log.action)
             logs_with_users.append({
                 "id": str(log.id),
                 "tenant_id": str(log.tenant_id) if log.tenant_id else None,
                 "user_id": str(log.user_id) if log.user_id else None,
-                "user_display_id": user.get("user_display_id") if user else None,
+                "user_display_id": user.get("user_display_id") if user else ("CID" if is_candidate_actor else None),
                 "user_name": user_name,
                 "user_email": user_email,
                 "action": action_value,
@@ -1224,12 +1227,30 @@ class AuditService:
         Used when reading from raw SQL where action is a string, not enum.
         """
         labels = {
+            # Auth
             "login": "User logged in",
             "logout": "User logged out",
             "login_failed": "Login attempt failed",
             "activate_login": "Account activated and logged in",
             "password_change": "Password changed",
             "password_reset": "Password reset",
+            "password_reset_requested": "Password reset requested",
+            "password_reset_otp_sent": "Password reset OTP sent",
+            "password_reset_otp_verified": "Password reset OTP verified",
+            "password_reset_completed": "Password reset completed",
+            "password_reset_failed": "Password reset failed",
+            "password_reset_rate_limited": "Password reset rate limited",
+            # Tenant Signup & Plan Selection
+            "tenant_signup": "Tenant signed up",
+            "tenant_signup_failed": "Tenant signup failed",
+            "signup_email_verification": "Signup email verification",
+            "signup_email_verification_failed": "Signup email verification failed",
+            "signup_registration_completed": "Signup registration completed",
+            "signup_registration_failed": "Signup registration failed",
+            "plan_selection": "Plan selected",
+            "plan_selection_failed": "Plan selection failed",
+            "billing_cycle_selection": "Billing cycle selected",
+            # User Management
             "user_create": "User created",
             "user_update": "User updated",
             "user_delete": "User deleted",
@@ -1237,56 +1258,172 @@ class AuditService:
             "user_deactivate": "User deactivated",
             "user_invite": "User invited",
             "user_role_change": "User role changed",
+            # Role & Permission
             "role_create": "Role created",
             "role_update": "Role updated",
             "role_delete": "Role deleted",
             "permission_update": "Permission updated",
+            "role_assignment_changed": "Role assignment changed",
+            # JD
             "jd_create": "Job description created",
             "jd_update": "Job description updated",
             "jd_delete": "Job description deleted",
             "jd_publish": "Job description published",
             "jd_archive": "Job description archived",
+            "jd_create_failed": "Job description creation failed",
+            "jd_publish_failed": "Job description publish failed",
+            # Resume
             "resume_upload": "Resume uploaded",
             "resume_bulk_uploaded": "Resumes bulk uploaded",
             "resume_update": "Resume updated",
             "resume_delete": "Resume deleted",
             "resume_version": "Resume version created",
             "resume_move": "Resume moved",
+            "resume_viewed": "Resume viewed",
+            "resume_searched": "Resume searched",
+            "resume_downloaded": "Resume downloaded",
+            "resume_upload_failed": "Resume upload failed",
+            "resume_move_failed": "Resume move failed",
+            # Embeddings
+            "embedding_generated": "Embedding generated",
+            "embedding_failed": "Embedding generation failed",
+            "embedding_updated": "Embedding updated",
+            # Folder
             "folder_create": "Folder created",
             "folder_update": "Folder updated",
             "folder_delete": "Folder deleted",
+            "folder_create_failed": "Folder creation failed",
+            "folder_update_failed": "Folder update failed",
+            "folder_delete_failed": "Folder deletion failed",
+            # Scoring
             "scoring_submit": "Scoring submitted",
             "scoring_complete": "Scoring completed",
             "scoring_failed": "Scoring failed",
             "bulk_score": "Bulk resume scoring",
-            "resume_upload_failed": "Resume upload failed",
+            # Duplicate detection
+            "duplicate_detected": "Duplicate detected",
+            "duplicate_resolved": "Duplicate resolved",
+            "resume_batch_retried": "Resume batch retried",
+            "resume_batch_cancelled": "Resume batch cancelled",
+            # Failed / quota
+            "search_failed": "Search failed",
             "quota_exhausted": "Quota exhausted",
+            # AI Match
             "ai_match_run": "AI matching executed",
+            "ai_match_failed": "AI matching failed",
+            # AI Interview
+            "ai_interview_create": "AI interview created",
+            "ai_interview_update": "AI interview updated",
+            "ai_interview_delete": "AI interview deleted",
+            "ai_interview_publish": "AI interview published",
+            "ai_interview_archive": "AI interview archived",
+            "ai_interview_unarchive": "AI interview unarchived",
+            "ai_interview_clone": "AI interview cloned",
+            "ai_interview_invite": "AI interview invitation sent",
+            "ai_interview_start": "AI interview started",
+            "ai_interview_complete": "AI interview completed",
+            "ai_interview_exit": "AI interview exited",
+            "ai_interview_error": "AI interview error",
+            # Assessment
             "assessment_create": "Assessment created",
             "assessment_update": "Assessment updated",
             "assessment_delete": "Assessment deleted",
             "assessment_publish": "Assessment published",
             "assessment_invite": "Assessment invitation sent",
             "assessment_start": "Assessment started",
+            "assessment_exit": "Assessment exited",
             "assessment_complete": "Assessment completed",
             "assessment_error": "Assessment error",
+            "assessment_email_bounced": "Assessment invitation email bounced",
+            "assessment_invitation_email_changed": "Assessment invitation email changed",
+            # Master Data
             "master_create": "Master data created",
             "master_update": "Master data updated",
             "master_delete": "Master data deleted",
+            # Settings
             "settings_update": "Settings updated",
             "company_settings_update": "Company settings updated",
+            # Subscription & Billing
             "subscription_upgrade": "Subscription upgraded",
             "subscription_downgrade": "Subscription downgraded",
             "subscription_cancel": "Subscription cancelled",
+            "subscription_activation": "Subscription activated",
+            "subscription_activation_failed": "Subscription activation failed",
             "payment_method_add": "Payment method added",
             "payment_method_remove": "Payment method removed",
+            "payment_order_created": "Payment order created",
+            "payment_confirmed": "Payment confirmed",
+            "payment_failed": "Payment failed",
+            "payment_processing_error": "Payment processing error",
+            "payment_refunded": "Payment refunded",
+            "invoice_generated": "Invoice generated",
+            "resource_provisioning": "Resources provisioned",
+            "resource_provisioning_failed": "Resource provisioning failed",
+            "activation_failed": "Activation failed",
+            "activation_alert_sent": "Activation alert sent",
+            # Plan
+            "plan_upgrade": "Plan upgraded",
+            "plan_upgrade_immediate": "Plan upgraded immediately",
+            "plan_upgrade_failed": "Plan upgrade failed",
+            "plan_downgrade": "Plan downgraded",
+            "plan_expired": "Plan expired",
+            "plan_renewed": "Plan renewed",
+            "resource_limits_increased": "Resource limits increased",
+            "upgrade_notification_sent": "Upgrade notification sent",
+            "downgrade_notification_sent": "Downgrade notification sent",
+            # Tenant Lifecycle
+            "tenant_created": "Tenant created",
+            "tenant_activated": "Tenant activated",
+            "tenant_suspended": "Tenant suspended",
+            "tenant_unsuspended": "Tenant unsuspended",
+            "tenant_expired": "Tenant expired",
+            "tenant_reactivated": "Tenant reactivated",
+            "tenant_deleted": "Tenant deleted",
+            "expiry_warning_sent": "Expiry warning sent",
+            "expiry_notification_sent": "Expiry notification sent",
+            # Access Blocking
+            "access_blocked_suspended": "Access blocked (suspended)",
+            "access_blocked_expired": "Access blocked (expired)",
+            "access_blocked_inactive": "Access blocked (inactive)",
+            # Read-Only Enforcement
+            "read_only_mode_enabled": "Read-only mode enabled",
+            "read_only_mode_disabled": "Read-only mode disabled",
+            "action_blocked_read_only": "Action blocked (read-only mode)",
+            "upload_blocked_read_only": "Upload blocked (read-only mode)",
+            "usage_violation_detected": "Usage violation detected",
+            "compliance_restored": "Compliance restored",
+            # Addon & Usage
+            "addon_purchase": "Addon purchased",
+            "addon_purchase_failed": "Addon purchase failed",
+            "addon_approve": "Addon approved",
+            "addon_reject": "Addon rejected",
+            "seats_purchase": "Seats purchased",
+            "seats_purchase_failed": "Seats purchase failed",
+            "usage_recorded": "Usage recorded",
+            "usage_recording_failed": "Usage recording failed",
+            "unit_consume": "Unit consumed",
+            # RBAC
+            "tenant_admin_assigned": "Tenant admin assigned",
+            "tenant_admin_revoked": "Tenant admin revoked",
+            "feature_access_granted": "Feature access granted",
+            "feature_access_revoked": "Feature access revoked",
+            "feature_access_blocked_plan": "Feature access blocked by plan",
+            "feature_access_denied": "Feature access denied",
+            "team_created": "Team created",
+            "team_updated": "Team updated",
+            "team_deleted": "Team deleted",
+            "team_members_added": "Team members added",
+            "team_member_removed": "Team member removed",
+            "feature_flag_assigned": "Feature flag assigned",
+            "feature_flag_revoked": "Feature flag revoked",
+            "feature_flag_bulk_update": "Feature flags bulk updated",
+            # Export
             "export_excel": "Data exported to Excel",
             "export_pdf": "Data exported to PDF",
             "export_csv": "Data exported to CSV",
+            # Generic
             "view": "Resource viewed",
             "search": "Search performed",
-            "addon_purchase": "Addon purchased",
-            "usage_recorded": "Usage recorded",
         }
         return labels.get(action_str, action_str.replace("_", " ").title())
 

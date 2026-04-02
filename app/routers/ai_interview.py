@@ -1,7 +1,7 @@
 """
 AI Interview Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, UploadFile, File
 from fastapi.responses import FileResponse, Response as RawResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
@@ -35,7 +35,7 @@ from app.schemas.ai_interview import (
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.utils.privacy import mask_email, mask_candidate_name
 
 router = APIRouter()
@@ -65,6 +65,29 @@ def _enrich_config(config, user_names: dict) -> dict:
     if config.recording_file_path:
         data["recording_url"] = f"/api/v1/ai-interview/{config.id}/recording"
     return data
+
+
+# ==========================================
+# HELPER FUNCTIONS: Tenant User Email Restriction
+# ==========================================
+
+async def _get_tenant_user_emails(db: AsyncSession) -> set:
+    """Fetch all lowercase email addresses of users in this tenant's DB."""
+    from sqlalchemy import select, text
+    result = await db.execute(text("SELECT email FROM users WHERE email IS NOT NULL"))
+    return {row[0].lower() for row in result.fetchall() if row[0]}
+
+
+def _check_candidate_email_not_tenant_user(email: str, tenant_emails: set) -> None:
+    """Raise 400 if the candidate email belongs to a tenant user."""
+    if email.strip().lower() in tenant_emails:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "TENANT_USER_EMAIL",
+                "message": f"Cannot invite '{email}' — this email belongs to an existing team member. AI Interview invitations are for external candidates only.",
+            },
+        )
 
 
 # ==========================================
@@ -770,10 +793,15 @@ async def publish_config(
 async def invite_candidate_from_config(
     interview_id: UUID,
     data: AIInterviewInviteRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """Create a candidate interview session from a published config and send invite."""
+    # Block inviting tenant's own users
+    tenant_emails = await _get_tenant_user_emails(db)
+    _check_candidate_email_not_tenant_user(data.candidate_email, tenant_emails)
+
     try:
         service = AIInterviewService(db)
         # Strip timezone from scheduled_at
@@ -790,22 +818,37 @@ async def invite_candidate_from_config(
             scheduled_at=scheduled_at,
             custom_message=data.custom_message,
             base_url=data.base_url,
+            resume_id=data.resume_id,
         )
         try:
+            from sqlalchemy import select as _select
+            from app.models.ai_interview import AIInterview as _AIC
+            from app.models.job_description import JobDescription as _JD
+            from app.models.user import User as _User
+            _cfg = await db.execute(_select(_AIC.display_id).where(_AIC.id == interview_id))
+            _cfg_display = _cfg.scalar_one_or_none()
+            _jd_display = None
+            if session.jd_id:
+                _jd = await db.execute(_select(_JD.job_id).where(_JD.id == session.jd_id))
+                _jd_display = _jd.scalar_one_or_none()
+            _inviter = await db.execute(_select(_User.user_display_id).where(_User.id == current_user.id))
+            _inviter_display = _inviter.scalar_one_or_none()
             await log_audit(
                 db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
                 action=AuditAction.AI_INTERVIEW_INVITE,
                 entity_type="ai_interview_session", entity_id=session.id,
                 details={
-                    "config_id": str(interview_id),
-                    "jd_id": str(session.jd_id) if session.jd_id else None,
+                    "config_id": _cfg_display or str(interview_id),
+                    "jd_id": _jd_display or (str(session.jd_id) if session.jd_id else None),
                     "position": session.position,
                     "candidate_name": mask_candidate_name(session.candidate_name or ""),
                     "candidate_email": mask_email(session.candidate_email or ""),
-                    "invited_by": str(current_user.id),
+                    "invited_by": _inviter_display or str(current_user.id),
                     "invited_by_email": current_user.email,
                     "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
                 actor_role=current_user.role,
                 auto_commit=True,
             )
@@ -813,7 +856,17 @@ async def invite_candidate_from_config(
             pass
         return session
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        err_msg = str(e)
+        if "already been sent" in err_msg or "already" in err_msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "DUPLICATE_INVITATION",
+                    "message": err_msg,
+                    "candidate_email": data.candidate_email,
+                },
+            )
+        raise HTTPException(status_code=400, detail=err_msg)
     except Exception as e:
         logger.error(f"[AI Interview] invite_candidate error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -956,6 +1009,7 @@ async def get_config_invitations(
 async def send_invite(
     interview_id: UUID,
     data: SendInviteRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -971,6 +1025,13 @@ async def send_invite(
         if not invitations:
             raise HTTPException(status_code=404, detail="Interview not found")
         try:
+            from sqlalchemy import select as _select
+            from app.models.ai_interview import AIInterview as _AIC
+            from app.models.user import User as _User
+            _cfg = await db.execute(_select(_AIC.display_id).where(_AIC.id == interview_id))
+            _cfg_display = _cfg.scalar_one_or_none()
+            _inviter = await db.execute(_select(_User.user_display_id).where(_User.id == current_user.id))
+            _inviter_display = _inviter.scalar_one_or_none()
             masked_candidates = [
                 {
                     "name": mask_candidate_name(c.get("name") or c.get("candidate_name") or ""),
@@ -983,13 +1044,15 @@ async def send_invite(
                 action=AuditAction.AI_INTERVIEW_INVITE,
                 entity_type="ai_interview_session_bulk", entity_id=interview_id,
                 details={
-                    "config_id": str(interview_id),
+                    "config_id": _cfg_display or str(interview_id),
                     "candidate_count": len(invitations),
                     "candidates": masked_candidates,
-                    "invited_by": str(current_user.id),
+                    "invited_by": _inviter_display or str(current_user.id),
                     "invited_by_email": current_user.email,
                     "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
                 },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
                 actor_role=current_user.role,
                 auto_commit=True,
             )

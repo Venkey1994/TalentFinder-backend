@@ -219,7 +219,7 @@ class SystemCheckRequest(BaseModel):
     """System check results from candidate browser"""
     camera_available: bool
     microphone_available: bool
-    screen_share_available: bool
+    screen_share_available: bool = False
     browser_compatible: bool
     internet_speed_mbps: Optional[float] = None
     browser_info: Optional[Dict[str, Any]] = None
@@ -364,6 +364,22 @@ class AnswerSubmitRequest(BaseModel):
         if self.get_video_url():
             return "video"
         return "text"
+
+
+class HRAnswerItemRequest(BaseModel):
+    question_text: str
+    answer_type: Optional[str] = "text"
+    answer_text: Optional[str] = None
+
+
+class HRAnswersSubmitRequest(BaseModel):
+    answers: List[HRAnswerItemRequest]
+
+
+class HRAnswersSubmitResponse(BaseModel):
+    success: bool
+    saved_count: int
+    message: str
 
 
 class ProgressInfo(BaseModel):
@@ -1368,6 +1384,149 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/assessment/{token}/hr-answers", response_model=HRAnswersSubmitResponse)
+async def save_hr_answers(
+    token: str,
+    payload: HRAnswersSubmitRequest,
+    request: Request,
+    _: None = Depends(block_authenticated_admin_recruiter),
+):
+    """
+    Persist HR round questions and candidate answers before the timed assessment starts.
+    These answers are stored as AssessmentQuizAns rows so recruiter result review can show them.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            invitation_result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = invitation_result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=400, detail="Assessment attempt not prepared")
+
+            assessment = invitation.assessment
+            raw_topics = assessment.hr_topics or []
+            normalized_topics: List[Dict[str, Any]] = []
+            for idx, topic in enumerate(raw_topics, start=1):
+                if isinstance(topic, dict):
+                    text = str(topic.get("text") or topic.get("question_text") or "").strip()
+                    answer_type = str(topic.get("type") or topic.get("answer_type") or "text").strip().lower()
+                else:
+                    text = str(topic).strip()
+                    answer_type = "text"
+                if not text:
+                    continue
+                normalized_topics.append({
+                    "question_text": text,
+                    "answer_type": "yes_no" if answer_type in ("yes/no", "yes_no") else "text",
+                    "order": idx,
+                })
+
+            if not normalized_topics:
+                return HRAnswersSubmitResponse(success=True, saved_count=0, message="No HR questions configured")
+
+            answers_by_text: Dict[str, HRAnswerItemRequest] = {
+                item.question_text.strip().lower(): item
+                for item in payload.answers
+                if item.question_text and item.question_text.strip()
+            }
+
+            existing_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.round_type == "hr",
+                )
+                .order_by(AssessmentQuizAns.question_order)
+            )
+            existing_hr_rows = existing_result.scalars().all()
+            existing_by_text = {
+                (row.question_text or "").strip().lower(): row
+                for row in existing_hr_rows
+                if row.question_text
+            }
+
+            saved_count = 0
+            for topic in normalized_topics:
+                key = topic["question_text"].strip().lower()
+                submitted = answers_by_text.get(key)
+                answer_text = (submitted.answer_text or "").strip() if submitted else ""
+                answer_type = submitted.answer_type if submitted and submitted.answer_type else topic["answer_type"]
+                answer_type = "yes_no" if str(answer_type).lower() in ("yes/no", "yes_no") else "text"
+
+                row = existing_by_text.get(key)
+                if not row:
+                    row = AssessmentQuizAns(
+                        id=uuid_module.uuid4(),
+                        assessment_id=assessment.id,
+                        attempt_id=attempt.id,
+                        round_type="hr",
+                        round_order=0,
+                        question_order=topic["order"],
+                        question_type="text",
+                        difficulty="easy",
+                        points=0,
+                        question_text=topic["question_text"],
+                        status="pending",
+                    )
+                    db.add(row)
+                    existing_by_text[key] = row
+
+                row.candidate_answer_text = answer_text or None
+                row.candidate_selected_options = [answer_text] if answer_type == "yes_no" and answer_text else None
+                row.answered_at = tz_now() if answer_text else None
+                row.status = "answered" if answer_text else "pending"
+                row.is_locked = False
+                row.points_earned = None
+                row.is_correct = None
+                saved_count += 1
+
+            await db.commit()
+            return HRAnswersSubmitResponse(
+                success=True,
+                saved_count=saved_count,
+                message="HR answers saved successfully",
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error saving HR answers: {e}")
+        raise HTTPException(status_code=500, detail="Failed to save HR answers")
+
+
 @router.post("/assessment/{token}/consent")
 async def accept_consent(token: str, consent: ConsentRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
@@ -1524,7 +1683,7 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
 async def submit_system_check(token: str, check: SystemCheckRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Submit system check results.
-    Verifies camera, mic, screen share, and browser compatibility.
+    Verifies camera, mic, and browser compatibility.
     AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
@@ -1584,7 +1743,6 @@ async def submit_system_check(token: str, check: SystemCheckRequest, request: Re
             all_checks_passed = (
                 check.camera_available and
                 check.microphone_available and
-                check.screen_share_available and
                 check.browser_compatible
             )
 

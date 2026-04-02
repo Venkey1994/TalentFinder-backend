@@ -83,6 +83,26 @@ class DeepInterviewAgent:
             if delta.content:
                 yield delta.content
 
+    async def get_response(
+        self,
+        conversation_history: List[Dict[str, Any]],
+        system_prompt: Optional[str] = None,
+    ) -> str:
+        """Get a single non-streaming LLM response.
+
+        Used for flexible mode question regeneration — called only when the
+        initial streamed question fails a relevance check.
+        """
+        messages = self._build_messages(conversation_history, system_prompt)
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=messages,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            stream=False,
+        )
+        return result.choices[0].message.content or ""
+
     async def evaluate_turn(
         self,
         question: str,

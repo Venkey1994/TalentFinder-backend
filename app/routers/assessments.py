@@ -1235,6 +1235,12 @@ async def create_assessment(
             else:
                 error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
 
+            try:
+                from app.models.job_description import JobDescription as _JD
+                _jd_row = await db.execute(select(_JD.job_id).where(_JD.id == request.jd_id))
+                _jd_display = _jd_row.scalar_one_or_none()
+            except Exception:
+                _jd_display = None
             await log_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
@@ -1242,7 +1248,7 @@ async def create_assessment(
                 action=AuditAction.ASSESSMENT_CREATE,
                 entity_type="assessment",
                 details={
-                    "jd_id": str(request.jd_id),
+                    "jd_id": _jd_display or str(request.jd_id),
                     "error_classification": error_code,
                 },
                 ip_address=get_client_ip(http_request),
@@ -1289,7 +1295,7 @@ async def create_assessment(
             entity_type="assessment",
             entity_id=assessment.id,
             details={
-                "jd_id": str(assessment.jd_id),
+                "jd_id": jd_number or str(assessment.jd_id),
                 "assessment_number": assessment_number,
             },
             ip_address=get_client_ip(http_request),
@@ -3516,6 +3522,7 @@ async def get_result_details(
             "candidate_code_execution_status": q.candidate_code_execution_status,
             "candidate_code_execution_output": q.candidate_code_execution_output,
             "candidate_code_execution_error": q.candidate_code_execution_error,
+            "candidate_test_results": q.candidate_test_results,
             "options": q.options,
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
@@ -3594,6 +3601,26 @@ async def get_result_details(
                     "weighted_score": (raw_score * weightage_percent) / 100,
                     "weightage_percent": weightage_percent,
                 })
+
+    # Ensure informational rounds like HR still appear in the result view when questions exist,
+    # even if the scoring result omitted a stored round_scores entry.
+    existing_round_types = {rs.get("round_type") for rs in round_scores if isinstance(rs, dict)}
+    for round_type in ["hr", "technical", "coding"]:
+        if not enabled_rounds.get(round_type):
+            continue
+        if round_type in existing_round_types:
+            continue
+        questions_total = int(question_counts_by_round.get(round_type, 0) or 0)
+        if questions_total <= 0:
+            continue
+        round_scores.append({
+            "round_type": round_type,
+            "questions_total": questions_total,
+            "questions_correct": 0,
+            "raw_score": 0.0,
+            "weighted_score": 0.0,
+            "weightage_percent": 0.0,
+        })
 
     # Get proctoring violation stats
     proctoring_stats = {
@@ -4285,6 +4312,8 @@ async def start_candidate_assessment(
                 auto_commit=True,
                 actor_role="candidate",
                 session_start_time=progress.started_at or tz_now(),
+                units_consumed=1,
+                unit_type="AS",
             )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment start: {e}")
@@ -4665,7 +4694,7 @@ async def complete_candidate_assessment(
                 "balance_after": remaining_units if remaining_units is not None and remaining_units != -1 else None,
                 "plan_name": _plan_name,
             },
-            units_consumed=1 if units_to_deduct > 0 else 0,
+            units_consumed=0,
             unit_type="AS",
             auto_commit=True,
             actor_role="candidate",

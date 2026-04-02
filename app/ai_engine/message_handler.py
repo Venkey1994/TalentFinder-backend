@@ -20,6 +20,60 @@ from app.ai_engine.transcript_enhancer import enhance_transcript
 logger = logging.getLogger(__name__)
 
 
+def _derive_deep_dive_intent(skill: str, experience_level: str, position: str) -> str:
+    """Derive the deep dive intent for a skill in flexible/conversational mode.
+
+    Returns a short intent phrase used in the [SYSTEM] deep dive trigger message.
+    Intent choices: implementation details, system design and trade-offs,
+    performance optimization, architectural decisions and trade-offs,
+    problem-solving approach and real-world application.
+
+    Logic:
+    - Skill name keywords (architecture/perf/design) take highest priority.
+    - Senior/lead/architect experience level → design/trade-offs.
+    - Mid-level → problem-solving.
+    - Default → implementation details.
+
+    Only called in flexible mode — never used for fixed/timed mode.
+    """
+    skill_l = (skill or "").lower()
+    exp_l = (experience_level or "").lower()
+    pos_l = (position or "").lower()
+
+    if any(kw in skill_l for kw in ("architect", "system design", "microservice", "distributed", "infrastructure", "cloud")):
+        return "system design and trade-offs"
+    if any(kw in skill_l for kw in ("performance", "optim", "cach", "scaling", "latency", "throughput", "index")):
+        return "performance optimization"
+    if any(kw in exp_l + pos_l for kw in ("senior", "lead", "principal", "architect", "staff")):
+        return "architectural decisions and trade-offs"
+    if any(kw in exp_l for kw in ("mid", "3 year", "4 year", "5 year")):
+        return "problem-solving approach and real-world application"
+    return "implementation details and practical experience"
+
+
+def _flexible_question_is_valid(response: str, session) -> bool:
+    """Check if a generated question is relevant for flexible/conversational mode.
+
+    Returns False only when the response has no question mark AND references
+    no skill from the current round — indicating Linda may have drifted off-topic.
+    Only called in flexible mode; never used for fixed/timed mode.
+    """
+    text = response.strip()
+    if not text or len(text) < 15:
+        return False
+    # Contains a question mark → it asked something, consider valid
+    if "?" in text:
+        return True
+    # No question mark — check if it references a skill from the current round
+    if session.current_round_index >= 0 and session.round_budgets:
+        cur_round = session.round_budgets[session.current_round_index]
+        all_skills = (cur_round.get("jd_skills") or []) + (cur_round.get("custom_skills") or [])
+        text_lower = text.lower()
+        if any(skill.lower() in text_lower for skill in all_skills):
+            return True
+    return False
+
+
 class MessageHandler:
     """
     Handles the interview pipeline for a single WebSocket connection.
@@ -254,6 +308,86 @@ class MessageHandler:
                     self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
                     print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
 
+            # ── Step A2: Flexible mode deep dive trigger / avoid logic ──────────
+            # Tasks: Trigger Condition (#1), Avoid Trigger (#2), Validate Need (#5),
+            #        Deep Dive Intent (#6), Time Awareness (#19), Non-Repetition (#20).
+            # Only fires in flexible/conversational mode. Never runs in fixed/timed mode.
+            if self.session.is_flexible and topic and not self.session.closing_initiated:
+                _dd_cur_idx = self.session.current_round_index
+                if _dd_cur_idx >= 0 and self.session.round_budgets:
+                    _dd_round = self.session.round_budgets[_dd_cur_idx]
+                    _dd_round_type = _dd_round.get("type", "")
+                    # Only fire for skill rounds (MHS or NHS), not HR
+                    if _dd_round_type in ("must_have_skills", "nice_to_have_skills"):
+                        _dd_round_skills = set(
+                            (_dd_round.get("jd_skills") or []) + (_dd_round.get("custom_skills") or [])
+                        )
+                        # Find the matched skill in this round (fuzzy match against evaluator topic)
+                        _dd_matched = next(
+                            (s for s in _dd_round_skills if self.session._skills_topic_match(s, topic)),
+                            None,
+                        )
+                        if _dd_matched:
+                            _dd_coverage = self.session.skill_coverage_map.get(_dd_matched, "not_started")
+                            _dd_elapsed = self.session.get_elapsed_minutes()
+                            _dd_total = self.session.max_duration_minutes or 30
+                            _dd_remaining = _dd_total - _dd_elapsed
+                            _dd_already_dived = _dd_matched in self.session._deep_dived_skills
+
+                            # Task 19 / Task 5: Time constraint — <5 min → suppress deep dives globally
+                            if _dd_remaining <= 5:
+                                if _dd_coverage in ("medium", "covered") and not _dd_already_dived:
+                                    self.session.add_system_message(
+                                        f"[SYSTEM] Less than 5 minutes remain. "
+                                        f"Do NOT ask deep dive questions. "
+                                        f"Use tight, direct questions to cover any remaining skills quickly."
+                                    )
+                                    self.session._deep_dived_skills.add(_dd_matched)  # mark to prevent repeat
+                                    print(f"[FlexibleMode][DeepDive] Suppressed — <5 min remaining for: {_dd_matched}")
+
+                            # Task 2: Low coverage → ask foundational question, no deep dive
+                            elif _dd_coverage == "low":
+                                self.session.add_system_message(
+                                    f"[SYSTEM] '{_dd_matched}' coverage is LOW — "
+                                    f"the candidate's answer was shallow or brief. "
+                                    f"Ask one foundational or clarifying question to build basic understanding first. "
+                                    f"Do not probe for depth yet."
+                                )
+                                print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched}")
+
+                            # Task 1 / Task 3 / Task 6 / Task 20: Medium/covered + time ok + not already dived
+                            elif _dd_coverage in ("medium", "covered") and not _dd_already_dived:
+                                # Task 5: validate time — need at least 8 min to do a meaningful deep dive
+                                if _dd_remaining >= 8:
+                                    # Task 6: generate deep dive intent
+                                    _dd_intent = _derive_deep_dive_intent(
+                                        _dd_matched,
+                                        self.session.experience_level,
+                                        self.session.position,
+                                    )
+                                    # Mark as dived — Task 20 non-repetition guard
+                                    self.session._deep_dived_skills.add(_dd_matched)
+                                    self.session.add_system_message(
+                                        f"[SYSTEM] DEEP DIVE: '{_dd_matched}' is {_dd_coverage}-covered. "
+                                        f"Ask one deeper question probing {_dd_intent}. "
+                                        f"Keep it focused, contextual to what they just described, "
+                                        f"and role-appropriate."
+                                    )
+                                    print(f"[FlexibleMode][DeepDive] Triggered — skill: {_dd_matched}, intent: {_dd_intent}, coverage: {_dd_coverage}")
+                                else:
+                                    # Task 5: time insufficient for deep dive — notify Linda
+                                    self.session.add_system_message(
+                                        f"[SYSTEM] '{_dd_matched}' is {_dd_coverage}-covered but time is limited "
+                                        f"({_dd_remaining:.0f} min left). "
+                                        f"Skip the deep dive — move to the next uncovered skill."
+                                    )
+                                    self.session._deep_dived_skills.add(_dd_matched)
+                                    print(f"[FlexibleMode][DeepDive] Skipped — insufficient time ({_dd_remaining:.1f} min) for: {_dd_matched}")
+
+                            # Task 20: Already dived → no repeated deep dive
+                            elif _dd_already_dived:
+                                print(f"[FlexibleMode][DeepDive] Skipped — already deep-dived: {_dd_matched}")
+
             # ── Step B: Detect cross-cluster skills (Req 10) ─────────────────
             # Skills mentioned that belong to a DIFFERENT round than the current one
             cross_cluster_candidates = []
@@ -268,6 +402,25 @@ class MessageHandler:
                         latest_level = self.session.skill_coverage_map.get(skill_name, "not_started")
                         if latest_level in ("not_started", "low", "medium"):
                             cross_cluster_candidates.append((skill_name, latest_level))
+
+            # ── Flexible mode: defer NHS cross-cluster skills during MHS round [#3] ──
+            # When in a Must-Have round, NHS skills mentioned by the candidate are
+            # tracked for coverage but NOT suggested as immediate follow-ups —
+            # they are deferred until the NHS round begins.
+            # MHS skills mentioned during any round are always evaluated immediately.
+            # Fixed/timed mode: this block never runs.
+            if self.session.is_flexible and cross_cluster_candidates and self.session.round_budgets and self.session.current_round_index >= 0:
+                cur_rnd = self.session.round_budgets[self.session.current_round_index]
+                if cur_rnd.get("type") == "must_have_skills":
+                    nhs_skill_set = set()
+                    for b in self.session.round_budgets:
+                        if b.get("type") == "nice_to_have_skills":
+                            nhs_skill_set.update(b.get("jd_skills") or [])
+                            nhs_skill_set.update(b.get("custom_skills") or [])
+                    deferred = [s for s, _ in cross_cluster_candidates if s in nhs_skill_set]
+                    cross_cluster_candidates = [(s, l) for s, l in cross_cluster_candidates if s not in nhs_skill_set]
+                    if deferred:
+                        print(f"[FlexibleMode] Deferred NHS cross-cluster skills (will cover in NHS round): {deferred}")
 
             # ── Step C: Optional conditional follow-up hint (Req 11) ─────────
             # Inject a soft [SYSTEM] suggestion if Linda hasn't already done a
@@ -651,6 +804,42 @@ class MessageHandler:
             except Exception:
                 pass
 
+    def _build_asr_prompt(self) -> str:
+        """Build a Whisper vocabulary hint from session context.
+
+        Whisper uses the prompt to bias recognition toward domain-specific terms.
+        Keep it under ~150 words so it stays within Whisper's 224-token prompt limit.
+        """
+        parts = []
+
+        # Role title
+        if self.session.position:
+            parts.append(f"Interview for {self.session.position} role.")
+
+        # Collect all skills from jd_skills + current round custom_skills (deduped)
+        skills: list[str] = list(self.session.jd_skills or [])
+        current_budget = next(
+            (b for b in self.session.round_budgets if not b.get("completed")),
+            None,
+        )
+        if current_budget:
+            for s in current_budget.get("custom_skills") or []:
+                if s not in skills:
+                    skills.append(s)
+
+        if skills:
+            # Limit to first 30 skills to stay within token budget
+            skill_str = ", ".join(skills[:30])
+            parts.append(f"Key topics: {skill_str}.")
+
+        # Language hint
+        if self.whisper_language and self.whisper_language != "en":
+            parts.append("The candidate may mix languages.")
+        else:
+            parts.append("Transcribe in English.")
+
+        return " ".join(parts) if parts else "Technical interview conversation. Transcribe accurately."
+
     async def _process_asr(self) -> None:
         """Collect audio chunks → Whisper → transcript."""
         all_audio = bytearray()
@@ -670,9 +859,13 @@ class MessageHandler:
             if chunk is None:
                 print(f"[ASR] End of speech, total audio: {len(all_audio)} bytes")
                 if all_audio:
+                    # Build a domain-specific prompt so Whisper recognises technical terms.
+                    # Whisper uses the prompt as a vocabulary/context hint (up to 224 tokens).
+                    asr_prompt = self._build_asr_prompt()
+
                     # Estimate audio duration for usage tracking
                     _asr_duration_secs = len(all_audio) / (settings.AI_ASR_SAMPLE_RATE * 2)  # 16-bit PCM = 2 bytes/sample
-                    async for result in self.asr.transcribe_final(bytes(all_audio), language=self.whisper_language):
+                    async for result in self.asr.transcribe_final(bytes(all_audio), language=self.whisper_language, prompt=asr_prompt):
                         print(f"[ASR] FINAL: {result.text}")
                         await self.send_json({
                             "type": "transcript",
@@ -925,6 +1118,27 @@ class MessageHandler:
         else:
             active_prompt = self.system_prompt
 
+        # ── Flexible mode: pre-generation relevance reminder [#22] ──
+        # Inject a lightweight [SYSTEM] reminder of the active cluster + uncovered
+        # skills so Linda stays on-topic before generating her next question.
+        # Only fires in flexible mode, during skill rounds, when skills remain.
+        if self.session.is_flexible and not self.session.closing_initiated:
+            _flex_cur_idx = self.session.current_round_index
+            if _flex_cur_idx >= 0 and self.session.round_budgets:
+                _flex_round = self.session.round_budgets[_flex_cur_idx]
+                _flex_round_type = _flex_round.get("type", "")
+                if _flex_round_type in ("must_have_skills", "nice_to_have_skills"):
+                    _flex_uncovered = self.session.get_uncovered_skills_for_current_round()
+                    if _flex_uncovered:
+                        _flex_cluster = _flex_round.get("display_name", "current topic")
+                        _flex_reminder = (
+                            f"[SYSTEM] Active cluster: '{_flex_cluster}'. "
+                            f"Skills still needing coverage: {', '.join(_flex_uncovered[:3])}. "
+                            f"Your next question must target one of these skills."
+                        )
+                        self.session.add_system_message(_flex_reminder)
+                        print(f"[FlexibleMode] Pre-gen reminder injected — cluster: {_flex_cluster}, uncovered: {_flex_uncovered[:3]}")
+
         # Stream LLM tokens to frontend, collect the FULL response text
         full_response = ""
         async for token in self.llm.stream_response(
@@ -935,6 +1149,43 @@ class MessageHandler:
                 break
             await self.send_json({"type": "llm_token", "token": token})
             full_response += token
+
+        # ── Flexible mode: validate question + retry once if off-topic [#25] ──
+        # If Linda's response has no question and references no current-round skill,
+        # inject a correction and retry once (non-streaming). The retry response
+        # replaces full_response before TTS — so the candidate hears the corrected
+        # question. Fixed/timed mode: this block never runs.
+        if self.session.is_flexible and full_response.strip() and not self.session.closing_initiated:
+            if not _flexible_question_is_valid(full_response, self.session):
+                print(f"[FlexibleMode] Question failed relevance check — retrying once")
+                _retry_idx = self.session.current_round_index
+                _retry_round = self.session.round_budgets[_retry_idx] if _retry_idx >= 0 and self.session.round_budgets else {}
+                _retry_cluster = _retry_round.get("display_name", "current topic")
+                _retry_uncovered = self.session.get_uncovered_skills_for_current_round()
+                _correction_msg = (
+                    f"[SYSTEM] Your last response did not ask a question about the required skills. "
+                    f"Please ask a specific, targeted question about one of these skills in the "
+                    f"'{_retry_cluster}' round: {', '.join(_retry_uncovered[:3]) if _retry_uncovered else _retry_cluster}."
+                )
+                self.session.add_system_message(_correction_msg)
+                try:
+                    _retry_response = await self.llm.get_response(
+                        self.session.get_messages_for_llm(),
+                        system_prompt=active_prompt,
+                    )
+                    if _retry_response and _retry_response.strip():
+                        full_response = _retry_response
+                        print(f"[FlexibleMode] Retry succeeded — regenerated question used for TTS")
+                except Exception as _retry_err:
+                    print(f"[FlexibleMode] Retry failed ({_retry_err}) — using original response")
+
+        # ── Flexible mode: clarity check [#23] ──
+        # Log a warning if Linda's response is excessively long (>5 sentences).
+        # Does not block delivery — informational only. Fixed mode: never runs.
+        if self.session.is_flexible and full_response.strip():
+            _sentences = [s for s in full_response.replace("?", ".").replace("!", ".").split(".") if s.strip()]
+            if len(_sentences) > 5:
+                print(f"[FlexibleMode] WARNING: Response is long ({len(_sentences)} sentences) — candidate may find it unclear")
 
         if full_response.strip():
             self.session.add_assistant_message(full_response)

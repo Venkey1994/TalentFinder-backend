@@ -90,8 +90,8 @@ class OpenAIASR:
     # Max audio length to send to Whisper (60s) — longer clips hang the API
     MAX_AUDIO_SECONDS = 60
 
-    async def _transcribe_audio(self, audio: np.ndarray, language: str = None) -> str:
-        """Transcribe audio array using OpenAI API. Language can be overridden per-call."""
+    async def _transcribe_audio(self, audio: np.ndarray, language: str = None, prompt: str = None) -> str:
+        """Transcribe audio array using OpenAI API. Language and prompt can be overridden per-call."""
         if not self.client:
             print("ASR: OpenAI client not initialized")
             return ""
@@ -116,8 +116,11 @@ class OpenAIASR:
             duration = len(audio) / self.sample_rate
             print(f"ASR: Transcribing {duration:.2f}s of audio (language: {effective_language})...")
 
-            # Dynamic prompt based on language
-            if effective_language == "en":
+            # Use caller-supplied prompt if provided, otherwise use a default.
+            # A domain-specific prompt dramatically improves recognition of technical terms.
+            if prompt:
+                transcription_prompt = prompt
+            elif effective_language == "en":
                 transcription_prompt = "Transcribe in English only. Interview conversation."
             else:
                 transcription_prompt = "Transcribe the interview conversation accurately. The candidate may mix languages."
@@ -161,8 +164,9 @@ class OpenAIASR:
         self,
         audio_bytes: Optional[bytes] = None,
         language: str = None,
+        prompt: str = None,
     ) -> AsyncIterator[ASRResult]:
-        """Process final audio chunk and transcribe the full buffer. Language can be overridden per-call."""
+        """Process final audio chunk and transcribe the full buffer. Language and prompt can be overridden per-call."""
         if audio_bytes:
             audio = self._bytes_to_array(audio_bytes)
             self._audio_buffer = np.concatenate([self._audio_buffer, audio])
@@ -175,7 +179,7 @@ class OpenAIASR:
                 buffer_to_transcribe, self.sample_rate
             )
 
-        text = await self._transcribe_audio(buffer_to_transcribe, language=language)
+        text = await self._transcribe_audio(buffer_to_transcribe, language=language, prompt=prompt)
 
         self._audio_buffer = np.array([], dtype=np.float32)
 

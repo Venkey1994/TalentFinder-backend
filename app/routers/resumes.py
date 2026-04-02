@@ -3023,6 +3023,9 @@ async def delete_resume(
             "deletion_type": "soft",
         },
         ip_address=get_client_ip(request),
+        units_consumed=-1,
+        unit_type="RU",
+        refund_flag="YES",
     )
 
 

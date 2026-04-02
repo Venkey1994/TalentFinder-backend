@@ -406,6 +406,35 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
             cutoff_task = asyncio.create_task(enforce_hard_cutoff())
 
+        elif session.is_flexible:
+            # ── Flexible mode: 30-min limit + 5-min buffer [#4 / #16] ──
+            # Fixed-mode cutoff above only fires when interview.duration_minutes > 0.
+            # Flexible sessions may store duration_minutes=0; this ensures the
+            # 30+5 min time envelope is always enforced for conversational mode.
+            async def enforce_flexible_cutoff():
+                """Flexible mode hard cutoff — 30-min interview + 5-min buffer."""
+                flex_total = session.max_duration_minutes or 30
+                await asyncio.sleep(flex_total * 60)
+                if not session.closing_initiated:
+                    print(f"[AI-WS] Flexible mode: {flex_total}-min mark reached — starting {BUFFER_MINUTES}-min buffer")
+                    await handler.send_json({
+                        "type": "buffer_started",
+                        "buffer_minutes": BUFFER_MINUTES,
+                        "message": f"Time is up. {BUFFER_MINUTES}-minute buffer started.",
+                    })
+                    session.add_system_message(
+                        f"[SYSTEM] The 30-minute interview time has ended. "
+                        f"You have a {BUFFER_MINUTES}-minute buffer to finish the current question and close warmly. "
+                        "Complete the current topic, then end the interview. Do not start new topics."
+                    )
+                    await asyncio.sleep(BUFFER_MINUTES * 60)
+                    if not session.closing_initiated:
+                        print(f"[AI-WS] Flexible mode buffer expired — hard ending interview")
+                        session.initiate_closing("flexible_time_limit")
+                        await handler.handle_end_interview()
+
+            cutoff_task = asyncio.create_task(enforce_flexible_cutoff())
+
         # Question timer helpers (timed mode only)
         async def _start_question_timer():
             nonlocal question_timer_task

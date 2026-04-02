@@ -4,7 +4,7 @@ import asyncio
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Set
 from collections import deque
 from datetime import datetime
 from app.utils.tz import tz_now
@@ -92,6 +92,8 @@ class InterviewSession:
     _warned_5min: bool = False
     _warned_3min: bool = False
     _time_up_sent: bool = False
+    # Flexible mode: early HR trigger fired once when ≤5 min remain [#13]
+    _flex_hr_triggered: bool = False
 
     # Round-level time tracking — backend tracks per-round budgets and signals
     _greeting_delivered: bool = False
@@ -141,6 +143,11 @@ class InterviewSession:
     # Maps: skill_name → "must_have" | "nice_to_have"
     # Derived from which round type the skill belongs to.
     skill_priority_map: Dict[str, str] = field(default_factory=dict)
+
+    # Flexible mode: tracks which skills have already had a deep dive question
+    # triggered — prevents repeating deep dives on the same concept. [Task 20]
+    # Fixed/timed mode: never populated.
+    _deep_dived_skills: Set[str] = field(default_factory=set)
 
     # Silence tracking
     last_audio_end_time: Optional[float] = None
@@ -391,6 +398,40 @@ class InterviewSession:
             nice = sum(1 for p in self.skill_priority_map.values() if p == "nice_to_have")
             print(f"[Rounds] Tracking {len(self.skill_coverage_map)} skills ({must} must-have, {nice} nice-to-have)")
 
+        # ── Flexible mode: post-initialization skill map validation ──
+        # Only runs for conversational (flexible) mode. Fixed/timed mode is not affected.
+        if self.is_flexible and self.skill_coverage_map:
+            _valid_categories = {"must_have", "nice_to_have"}
+            # Build full set of skills that are assigned to a cluster
+            _clustered_skills: set = set()
+            for budget in self.round_budgets:
+                _clustered_skills.update(budget.get("jd_skills") or [])
+                _clustered_skills.update(budget.get("custom_skills") or [])
+
+            _issues: list = []
+            for skill in self.skill_coverage_map:
+                # [#20] Orphan skill — exists in map but not in any cluster
+                if skill not in _clustered_skills:
+                    _issues.append(f"Orphan skill (not in any cluster): '{skill}'")
+                # [#21] Category correctness — must be 'must_have' or 'nice_to_have'
+                category = self.skill_priority_map.get(skill)
+                if category not in _valid_categories:
+                    _issues.append(f"Invalid category for '{skill}': {category!r}")
+                # [#22] Data completeness — skill name and status must be non-null
+                if not skill:
+                    _issues.append("Skill entry with empty/null name found in mapping")
+                if self.skill_coverage_map.get(skill) is None:
+                    _issues.append(f"Missing coverage status for '{skill}'")
+
+            if _issues:
+                for issue in _issues:
+                    print(f"[FlexibleMode][SkillMap] WARNING: {issue}")
+            else:
+                print(
+                    f"[FlexibleMode][SkillMap] Validation passed — "
+                    f"{len(self.skill_coverage_map)} skills, all fields complete, no orphans."
+                )
+
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
             + ", ".join(
@@ -437,6 +478,27 @@ class InterviewSession:
         print(f"[Rounds] Started round 0: {budget['display_name']}")
         return msg
 
+    def _is_cluster_majority_covered(self, budget: dict, threshold: float = 0.6) -> bool:
+        """Return True if ≥60% of a round's skills are at Medium or High coverage.
+
+        Used by flexible mode to trigger early cluster transition when the
+        majority of skills are adequately assessed. Only active when is_flexible=True.
+        Fixed/timed mode: always returns False.
+        """
+        if not self.is_flexible:
+            return False
+        all_skills = (budget.get("jd_skills") or []) + (budget.get("custom_skills") or [])
+        if not all_skills:
+            return False
+        covered_count = sum(
+            1 for s in all_skills
+            if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")
+        )
+        result = (covered_count / len(all_skills)) >= threshold
+        if result:
+            print(f"[FlexibleMode] Cluster majority covered ({covered_count}/{len(all_skills)} skills ≥ medium): {budget.get('display_name')}")
+        return result
+
     def check_round_milestones(self) -> Optional[str]:
         """Check if a round transition or warning should fire.
 
@@ -466,14 +528,36 @@ class InterviewSession:
         round_remaining = current["effective_budget_minutes"] - elapsed
         is_flexible = current["budget_minutes"] == 0  # flexible mode has no time cap
 
+        # ── Flexible mode: early HR trigger when ≤5 min remain [#13] ──
+        # If <5 min left and not yet in HR round, immediately push Linda to HR topics.
+        # Only fires once per session. Fixed/timed mode: never fires.
+        if self.is_flexible and not self._flex_hr_triggered and not self.closing_initiated:
+            elapsed_total = self.get_elapsed_minutes()
+            total_dur = self.max_duration_minutes or 30
+            remaining_total = total_dur - elapsed_total
+            if remaining_total <= 5:
+                hr_rounds = [b for b in self.round_budgets if b.get("type") == "hr" and not b.get("completed")]
+                if hr_rounds and current.get("type") != "hr":
+                    self._flex_hr_triggered = True
+                    hr_display = hr_rounds[0].get("display_name", "HR")
+                    print(f"[FlexibleMode] <5 min left — triggering early HR section: {hr_display}")
+                    return (
+                        f"[SYSTEM] URGENT: Less than 5 minutes remain. "
+                        f"Immediately wrap up the current topic and transition to the {hr_display} section. "
+                        f"Combine all HR topics (background, why this role, strengths/weaknesses) "
+                        f"into 1-2 focused questions. Complete HR and close the interview warmly."
+                    )
+
         # Check if round should transition:
         # - questions done OR time exhausted
         # - OR 3+ consecutive skips (candidate clearly can't answer this round)
-        # Flexible mode: only transition on question count / skips, never on time
+        # Flexible mode: only transition on question count / skips, never on time.
+        # Flexible mode also: advance early when majority of cluster skills are covered [#1]
         should_advance = (
             self.round_question_count >= current["planned_questions"]
             or (not is_flexible and round_remaining <= 0)
             or (self.consecutive_skips >= 3 and self.round_question_count >= 1)
+            or self._is_cluster_majority_covered(current)  # [#1] flexible majority rule
         )
         if should_advance:
             if self.consecutive_skips >= 3:
@@ -552,6 +636,31 @@ class InterviewSession:
             b for b in self.round_budgets
             if not b["completed"] and b["round_index"] > self.current_round_index
         ]
+
+        # ── Flexible mode: Must-Have priority enforcement [#11] ──
+        # Block transition to NHS if any MHS round still has not_started skills.
+        # Injects a warning so Linda covers them before moving on.
+        # Fixed/timed mode: this block never runs.
+        if self.is_flexible and remaining_rounds:
+            next_round = remaining_rounds[0]
+            if next_round.get("type") == "nice_to_have_skills":
+                mhs_uncovered = []
+                for budget in self.round_budgets:
+                    if budget.get("type") == "must_have_skills":
+                        all_skills = (budget.get("jd_skills") or []) + (budget.get("custom_skills") or [])
+                        for s in all_skills:
+                            if self.skill_coverage_map.get(s, "not_started") == "not_started":
+                                mhs_uncovered.append(s)
+                if mhs_uncovered:
+                    print(f"[FlexibleMode] NHS blocked — {len(mhs_uncovered)} MHS skill(s) uncovered: {mhs_uncovered[:3]}")
+                    # Un-complete current so it can be revisited
+                    current["completed"] = False
+                    self.round_question_count = 0
+                    return (
+                        f"[SYSTEM] Must-Have skills are not fully assessed yet. "
+                        f"Before moving to Nice-to-Have topics, cover these remaining skills: "
+                        f"{', '.join(mhs_uncovered[:5])}. Ask targeted questions about them now."
+                    )
 
         if not remaining_rounds:
             # All rounds done
@@ -823,6 +932,22 @@ class InterviewSession:
             print(f"[Coverage] Marked low (skip): {skill}")
         return skill
 
+    @staticmethod
+    def _derive_question_intent(question: str) -> str:
+        """Derive question intent type for flexible mode logging.
+
+        Returns one of: 'follow_up' | 'probe' | 'deep_dive' | 'explore'.
+        Only called when is_flexible=True — never used in fixed/timed mode.
+        """
+        q = question.lower()
+        if any(kw in q for kw in ("you mentioned", "you said", "earlier you", "going back to", "building on that")):
+            return "follow_up"
+        if any(kw in q for kw in ("tell me more", "elaborate", "explain that", "in more detail", "expand on", "what do you mean")):
+            return "probe"
+        if any(kw in q for kw in ("design", "architect", "trade-off", "trade off", "scalab", "at scale", "how would you handle", "performance")):
+            return "deep_dive"
+        return "explore"
+
     def add_question_history_entry(
         self,
         question: str,
@@ -834,7 +959,7 @@ class InterviewSession:
         round_type: str,
     ) -> None:
         """Append a per-question metadata record for finalization storage."""
-        self.question_history.append({
+        entry = {
             "question_number": len(self.question_history) + 1,
             "question": question,
             "answer": answer,
@@ -844,7 +969,13 @@ class InterviewSession:
             "topic": topic or "",
             "round_type": round_type,
             "timestamp": tz_now().isoformat(),
-        })
+        }
+        # ── Flexible mode only: tag question intent [#6 / #29 / #30] ──
+        # Derives intent (explore/probe/deep_dive/follow_up) from question text.
+        # Fixed/timed mode: field is not added to keep their records unchanged.
+        if self.is_flexible:
+            entry["question_intent"] = self._derive_question_intent(question)
+        self.question_history.append(entry)
 
     # ── Question timer methods (Timed Mode) ──
 
