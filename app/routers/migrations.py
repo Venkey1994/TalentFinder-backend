@@ -3985,7 +3985,16 @@ async def copy_tenant_admin_to_users(
     This allows login to authenticate against tenant's users table.
     """
     import json
+    import bcrypt as _bcrypt
     from uuid import uuid4
+
+    # Ensure the password is stored as a bcrypt hash.
+    # The landlord tenants.password column may contain plain text (e.g. set via
+    # control-plane admin tools). If it isn't already a bcrypt hash, hash it now.
+    if not password_hash.startswith(("$2b$", "$2a$", "$2y$")):
+        password_hash = _bcrypt.hashpw(
+            password_hash.encode("utf-8"), _bcrypt.gensalt()
+        ).decode("utf-8")
 
     try:
         # Default admin permissions
