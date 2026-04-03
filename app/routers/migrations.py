@@ -1062,7 +1062,7 @@ MIGRATION_TABLES = {
     # Billing Transactions Table (for tracking billing history)
     "billing_transactions": """
         CREATE TABLE IF NOT EXISTS billing_transactions (
-            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             tenant_id UUID NOT NULL,
             invoice_number VARCHAR(100) NOT NULL,
             transaction_id VARCHAR(100),
@@ -1354,7 +1354,7 @@ MIGRATION_TABLES = {
 
     "team_history": """
         CREATE TABLE IF NOT EXISTS team_history (
-            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             tenant_id UUID NOT NULL,
             team_id UUID NOT NULL,
             team_name VARCHAR(255) NOT NULL,

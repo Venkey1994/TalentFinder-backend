@@ -250,7 +250,7 @@ def generate_create_table_sql(
                 primary_keys.append(col_name)
                 # Add default for UUID primary keys
                 if col_type == 'UUID':
-                    col_def += " DEFAULT uuid_generate_v4()"
+                    col_def += " DEFAULT gen_random_uuid()"
                 elif col_type == 'INTEGER' and len(primary_keys) == 1:
                     # SERIAL for integer PKs
                     col_def = f"{col_name} SERIAL"

@@ -1328,6 +1328,253 @@ Return ONLY valid JSON:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — EXTENDED PER-TURN EVALUATOR PROMPT
+# Adds alignment + completeness detection on top of the standard evaluator.
+# Only used in flexible/conversational mode — never called for fixed/timed.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_flexible_evaluator_turn_prompt(
+    question: str,
+    response: str,
+    position: str = "",
+    experience_level: str = "",
+    known_skills: list | None = None,
+) -> str:
+    """Extended per-turn evaluation prompt for flexible mode.
+
+    Returns the standard fields PLUS:
+    - alignment (1-5): how on-topic the response is (1=completely off-topic, 5=perfectly aligned)
+    - is_complete (bool): whether the candidate addressed the key aspects of the question
+    - missing_aspects (str): brief note on what was missing (empty string if complete)
+
+    Only called in flexible/conversational mode. Fixed/timed mode uses build_evaluator_turn_prompt.
+    """
+    context = ""
+    if position:
+        context += f"Position: {position}. "
+    if experience_level:
+        context += f"Experience level: {experience_level}. "
+
+    skills_hint = ""
+    if known_skills:
+        skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
+        skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
+
+    return f"""Evaluate this interview Q&A for a flexible (conversational) interview.
+{context}{skills_hint}
+Interviewer asked: "{question}"
+Candidate answered: "{response}"
+
+Scoring guide (map directly to coverage level):
+- score 1: mention only — candidate just named the technology with no explanation (Coverage: Low)
+- score 2: shallow — brief explanation given but key concepts mostly missing (Coverage: Low)
+- score 3: adequate explanation — main point addressed, lacks real-world context or depth (Coverage: Medium)
+- score 4: good — solid explanation with real-world examples or practical experience (Coverage: High)
+- score 5: thorough — deep understanding, trade-offs discussed, specific implementation details (Coverage: High)
+
+Alignment guide:
+- alignment 1-2: response is largely off-topic or about a different subject
+- alignment 3: partially on-topic but drifted or missed the main point
+- alignment 4-5: response directly addresses the question
+
+Completeness guide:
+- is_complete false: candidate gave a partial/surface-level answer, missing important aspects
+- is_complete true: candidate addressed the key aspects adequately for the level
+
+Return ONLY valid JSON:
+{{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete"}}"""
+
+
+def build_flexible_misaligned_message(skill: str, original_question_hint: str = "") -> str:
+    """Build a [SYSTEM] hint when the candidate's response is misaligned with the question.
+
+    Instructs Linda to gently refocus the candidate on the actual topic.
+    Only used in flexible mode.
+    """
+    q_hint = f" (question was about: {original_question_hint})" if original_question_hint else ""
+    return (
+        f"[SYSTEM] MISALIGNED RESPONSE: The candidate's last answer was off-topic{q_hint}. "
+        f"Their response did not address '{skill}' as asked. "
+        f"Gently refocus them: acknowledge what they said briefly, then steer back to the original topic. "
+        f"Example: 'That's interesting — I'd like to bring it back to {skill}. "
+        f"Could you tell me specifically about your experience with that?'"
+    )
+
+
+def build_flexible_incomplete_message(skill: str, missing_aspects: str) -> str:
+    """Build a [SYSTEM] hint when the candidate's response is incomplete.
+
+    Instructs Linda to ask a targeted follow-up for the missing aspects.
+    Only used in flexible mode.
+    """
+    aspects_note = f" Specifically, they did not cover: {missing_aspects}." if missing_aspects else ""
+    return (
+        f"[SYSTEM] INCOMPLETE RESPONSE: The candidate's answer on '{skill}' was partial.{aspects_note} "
+        f"Ask one specific follow-up question targeting the missing aspect. "
+        f"Be direct — avoid generic 'Can you tell me more?' type questions. "
+        f"Example: 'You mentioned X — how did you handle [missing aspect] in that context?'"
+    )
+
+
+def build_flexible_followup_transition_message(skill: str, old_level: str, new_level: str) -> str:
+    """Build a [SYSTEM] hint after a follow-up response updates skill coverage.
+
+    Tells Linda whether to move on or probe further based on new coverage.
+    Only used in flexible mode.
+    """
+    _LEVEL_LABELS = {
+        "not_started": "not covered",
+        "low": "low",
+        "medium": "medium",
+        "covered": "well covered",
+    }
+    old_label = _LEVEL_LABELS.get(old_level, old_level)
+    new_label = _LEVEL_LABELS.get(new_level, new_level)
+
+    if new_level == "covered":
+        return (
+            f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage improved from {old_label} → {new_label}. "
+            f"The candidate has now demonstrated solid understanding. "
+            f"Move on to the next uncovered skill — no need to probe further on '{skill}'."
+        )
+    elif new_level == "medium":
+        return (
+            f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage improved from {old_label} → {new_label}. "
+            f"The candidate gave an adequate answer. "
+            f"You may move on to the next skill, or ask one more targeted question if time allows."
+        )
+    else:
+        # Still low or not_started — coverage didn't improve
+        return (
+            f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage remains {new_label} after follow-up. "
+            f"The candidate is still struggling with this topic. "
+            f"Consider one brief clarifying question, or move on to ensure all skills are covered."
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — CLARIFICATION HANDLING HINTS (AIU93)
+# Only injected in flexible/conversational mode — never used in fixed/timed.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_flexible_clarification_hint(
+    clarification_type: str,
+    is_relevant: bool,
+    current_question: str,
+    clarification_count: int,
+    remaining_minutes: float,
+) -> str:
+    """Build a [SYSTEM] hint telling Linda how to handle a candidate clarification request.
+
+    clarification_type: "question_repetition" | "scope" | "example" | "permission" | "irrelevant"
+    is_relevant: False when the clarification is off-topic (e.g. "Can I skip this?")
+    clarification_count: how many clarifications on the current question (for time-awareness)
+    remaining_minutes: total remaining interview time (for brevity nudge)
+
+    Only called in flexible mode (AIU93). Never used in fixed/timed mode.
+    """
+    # Brevity nudge when time is short or candidate is over-clarifying
+    _needs_brevity = clarification_count >= 3 or remaining_minutes <= 5
+    _brevity_note = (
+        " Keep your response brief — we need to use interview time efficiently."
+        if _needs_brevity else ""
+    )
+    # Count note for multiple clarifications on same question
+    _count_note = (
+        f" (This is the candidate's {clarification_count}{'rd' if clarification_count == 3 else 'th'} clarification on this question.)"
+        if clarification_count >= 3 else ""
+    )
+    _no_score_note = " Do NOT move to a new question yet — skill scoring is unaffected by this exchange."
+
+    if not is_relevant:
+        return (
+            f"[SYSTEM] IRRELEVANT REQUEST: The candidate's request is not relevant to the current question.{_count_note} "
+            f"Politely redirect them: 'Let's focus on this question — share whatever you're comfortable with.' "
+            f"Do NOT skip the question. Keep your tone warm but firm.{_brevity_note}{_no_score_note}"
+        )
+
+    if clarification_type == "question_repetition":
+        return (
+            f"[SYSTEM] CLARIFICATION — QUESTION REPETITION: The candidate is asking you to repeat the question.{_count_note} "
+            f"Restate it naturally — you may rephrase slightly to make it easier to approach. "
+            f"After repeating, invite them to answer: 'Take your time.'{_brevity_note}{_no_score_note}"
+        )
+
+    if clarification_type == "scope":
+        return (
+            f"[SYSTEM] CLARIFICATION — SCOPE: The candidate is asking what to include or focus on.{_count_note} "
+            f"Briefly clarify the scope in one sentence (e.g. 'You can focus on the backend aspects.' "
+            f"or 'Feel free to cover whichever part you know best.'). Then ask them to proceed.{_brevity_note}{_no_score_note}"
+        )
+
+    if clarification_type == "example":
+        return (
+            f"[SYSTEM] CLARIFICATION — EXAMPLE: The candidate is asking if they can use a real-world example.{_count_note} "
+            f"Confirm briefly: 'Yes, a real-world example would be great — go ahead.' "
+            f"Then let them answer.{_brevity_note}{_no_score_note}"
+        )
+
+    if clarification_type == "permission":
+        return (
+            f"[SYSTEM] CLARIFICATION — PERMISSION: The candidate is asking if they can draw on experience from a related area.{_count_note} "
+            f"If the experience is relevant to the topic, allow it: 'Yes, as long as it relates to the concepts being discussed, that works.' "
+            f"If it's unrelated, gently keep them on topic. Then ask them to proceed.{_brevity_note}{_no_score_note}"
+        )
+
+    # Fallback for any other relevant clarification
+    return (
+        f"[SYSTEM] CLARIFICATION REQUEST: The candidate asked for clarification.{_count_note} "
+        f"Answer briefly and clearly, then encourage them to answer the original question.{_brevity_note}{_no_score_note}"
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — LONG ANSWER HANDLING HINTS
+# Injected after per-batch processing of long candidate answers (>= 300 chars).
+# Only used in flexible/conversational mode — never used in fixed/timed.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_long_answer_early_completion_message(
+    skill: str,
+    batch_num: int,
+    total_batches: int,
+) -> str:
+    """Build a [SYSTEM] hint when primary skill coverage is achieved in early batches.
+
+    Tells Linda the candidate has already covered the skill sufficiently and she
+    can move on to the next topic rather than probing further on this one.
+    Only used in flexible mode long answer handling.
+    """
+    return (
+        f"[SYSTEM] LONG ANSWER — EARLY COMPLETION: '{skill}' was adequately covered "
+        f"in the first {batch_num} of {total_batches} segments of the candidate's answer. "
+        f"The candidate has demonstrated sufficient knowledge on this topic. "
+        f"Acknowledge their answer warmly and move to the next uncovered skill — "
+        f"do not probe further on '{skill}'."
+    )
+
+
+def build_long_answer_coverage_summary(
+    covered_skills: list,
+    batch_count: int,
+    total_chars: int,
+) -> str:
+    """Build a [SYSTEM] summary of skills covered in a long answer across all batches.
+
+    Gives Linda a clear picture of what the long answer addressed so she can
+    decide her next question intelligently.
+    Only used in flexible mode long answer handling.
+    """
+    skills_str = ", ".join(f"'{s}'" for s in covered_skills[:5])
+    return (
+        f"[SYSTEM] LONG ANSWER SUMMARY: The candidate gave a detailed answer "
+        f"({total_chars} chars across {batch_count} segments). "
+        f"Skills addressed in this answer: {skills_str}. "
+        f"Update your coverage tracking accordingly and target any remaining uncovered skills next."
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # PER-TURN SENTIMENT ANALYSIS PROMPT — lightweight, fire-and-forget
 # ═══════════════════════════════════════════════════════════════════════════
 

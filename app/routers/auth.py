@@ -36,6 +36,7 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
+from app.utils.privacy import mask_email
 from app.tenant_db import TenantDatabaseManager
 from app.config import settings
 from app.models.user import User
@@ -441,7 +442,7 @@ async def login(
                             details={
                                 "reason": result.code.value,
                                 "error_message": result.message,
-                                "email": request.email,
+                                "email": mask_email(request.email),
                             },
                             ip_address=get_client_ip(req),
                             user_agent=req.headers.get("user-agent"),
@@ -488,7 +489,7 @@ async def login(
                     entity_id=result.user.id,
                     details={
                         "login_method": "password",
-                        "email": request.email,
+                        "email": mask_email(request.email),
                         # TC1: Mark invite-flow logins so they're distinguishable in audit trail
                         "invite_flow": result.must_reset_password,
                         "is_first_login": result.must_reset_password,
@@ -660,7 +661,7 @@ async def login_form(
                     action=AuditAction.LOGIN,
                     entity_type="user",
                     entity_id=result.user.id,
-                    details={"login_method": "form", "email": form_data.username},
+                    details={"login_method": "form", "email": mask_email(form_data.username)},
                     ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
@@ -1713,7 +1714,7 @@ async def verify_reset_otp(
             user_id=user_id,
             action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
             entity_type="user",
-            details={"verification_method": "otp", "email": email},
+            details={"verification_method": "otp", "email": mask_email(email)},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             actor_role="anonymous",

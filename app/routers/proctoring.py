@@ -63,7 +63,7 @@ async def get_proctoring_settings(
         try:
             await db.execute(text(f'''
                 CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
-                    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                     tenant_id UUID NOT NULL UNIQUE,
                     proctoring_enabled BOOLEAN DEFAULT TRUE,
                     webcam_monitoring BOOLEAN DEFAULT TRUE,

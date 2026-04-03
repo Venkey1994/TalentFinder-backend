@@ -27,14 +27,28 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Use raw SQL with IF NOT EXISTS to handle cases where columns may already exist
     conn = op.get_bind()
+    schema = conn.execute(sa.text("SELECT current_schema()")).scalar()
+
+    # Skip entirely if assessment_invitations doesn't exist yet in this schema.
+    # Base tables are created by run_migrations(); this migration only adds columns
+    # to already-existing tables.
+    table_exists = conn.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = :schema AND table_name = 'assessment_invitations'
+        )
+    """), {"schema": schema}).scalar()
+    if not table_exists:
+        return
 
     # Check and add unit_consumed column
     result = conn.execute(sa.text("""
         SELECT column_name FROM information_schema.columns
-        WHERE table_name = 'assessment_invitations' AND column_name = 'unit_consumed'
-    """))
+        WHERE table_schema = :schema
+          AND table_name = 'assessment_invitations'
+          AND column_name = 'unit_consumed'
+    """), {"schema": schema})
     if not result.fetchone():
         op.add_column(
             'assessment_invitations',
@@ -44,8 +58,10 @@ def upgrade() -> None:
     # Check and add units_consumed_amount column
     result = conn.execute(sa.text("""
         SELECT column_name FROM information_schema.columns
-        WHERE table_name = 'assessment_invitations' AND column_name = 'units_consumed_amount'
-    """))
+        WHERE table_schema = :schema
+          AND table_name = 'assessment_invitations'
+          AND column_name = 'units_consumed_amount'
+    """), {"schema": schema})
     if not result.fetchone():
         # Numeric(3, 1) allows values like 0.0, 0.5, 1.0
         op.add_column(
@@ -55,19 +71,23 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Remove the columns (with safety checks)
     conn = op.get_bind()
+    schema = conn.execute(sa.text("SELECT current_schema()")).scalar()
 
     result = conn.execute(sa.text("""
         SELECT column_name FROM information_schema.columns
-        WHERE table_name = 'assessment_invitations' AND column_name = 'units_consumed_amount'
-    """))
+        WHERE table_schema = :schema
+          AND table_name = 'assessment_invitations'
+          AND column_name = 'units_consumed_amount'
+    """), {"schema": schema})
     if result.fetchone():
         op.drop_column('assessment_invitations', 'units_consumed_amount')
 
     result = conn.execute(sa.text("""
         SELECT column_name FROM information_schema.columns
-        WHERE table_name = 'assessment_invitations' AND column_name = 'unit_consumed'
-    """))
+        WHERE table_schema = :schema
+          AND table_name = 'assessment_invitations'
+          AND column_name = 'unit_consumed'
+    """), {"schema": schema})
     if result.fetchone():
         op.drop_column('assessment_invitations', 'unit_consumed')

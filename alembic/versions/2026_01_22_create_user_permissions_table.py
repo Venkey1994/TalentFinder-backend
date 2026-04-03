@@ -22,6 +22,17 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def _create_in_schema(conn, schema: str) -> None:
+    # Require both users and permissions to exist before creating user_permissions
+    # (permissions is seeded separately; skip rather than fail on FK error)
+    for required_table in ("users", "permissions"):
+        exists = conn.execute(text(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = :s AND table_name = :t)"
+        ), {"s": schema, "t": required_table}).scalar()
+        if not exists:
+            print(f"[MIGRATION] Skipping {schema}.user_permissions: {required_table} table not found")
+            return
+
     conn.execute(text(f"""
         CREATE TABLE IF NOT EXISTS "{schema}".user_permissions (
             user_id UUID NOT NULL,

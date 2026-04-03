@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.dependencies import get_current_user, get_client_ip, CurrentUser
 from app.services.agreement import AgreementService, AgreementError, AgreementNotAcceptedError
+from app.utils.privacy import mask_email
 
 
 router = APIRouter(prefix="/agreements", tags=["Tenant Agreements"])
@@ -418,7 +419,7 @@ async def get_agreement_logs(
             "filters": {
                 "agreement_type": agreement_type,
                 "agreement_status": agreement_status,
-                "user_email": user_email,
+                "user_email": mask_email(user_email) if user_email else None,
             }
         }
     )

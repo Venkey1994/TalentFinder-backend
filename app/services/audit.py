@@ -14,6 +14,7 @@ import logging
 from app.models.audit import AuditLog, AuditAction
 from app.models.user import User
 from app.dependencies import normalize_ip
+from app.utils.privacy import mask_audit_details
 
 logger = logging.getLogger(__name__)
 
@@ -1468,7 +1469,7 @@ async def log_audit(
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        details=details,
+        details=mask_audit_details(details) if details else details,
         ip_address=ip_address,
         user_agent=user_agent,
         units_consumed=units_consumed,

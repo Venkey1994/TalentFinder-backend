@@ -3795,7 +3795,7 @@ async def share_resume(
         action=AuditAction.VIEW,  # Using VIEW as closest action type
         entity_type="resume",
         entity_id=resume_id,
-        details={"action": "share", "recipient": request.to_email},
+        details={"action": "share", "recipient": mask_email(request.to_email)},
         actor_role=current_user.role,
     )
 

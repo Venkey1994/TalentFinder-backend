@@ -94,6 +94,8 @@ class InterviewSession:
     _time_up_sent: bool = False
     # Flexible mode: early HR trigger fired once when ≤5 min remain [#13]
     _flex_hr_triggered: bool = False
+    # Flexible mode: True once 30-min base time expires and 5-min buffer is active
+    is_in_buffer: bool = False
 
     # Round-level time tracking — backend tracks per-round budgets and signals
     _greeting_delivered: bool = False
@@ -173,6 +175,30 @@ class InterviewSession:
     # main question.  Resets when start_main_question() / reset_exchange_count()
     # is called so only ONE conditional follow-up fires per question.
     follow_up_triggered_this_question: bool = False
+
+    # ── Flexible mode follow-up state tracking ──
+    # Tracks the most recent follow-up hint injected by the evaluator so the
+    # next evaluator run can detect it is a follow-up answer and inject a
+    # transition message (move on / probe deeper) based on coverage change.
+    # Cleared when a follow-up answer is evaluated or a new main question starts.
+    # Fixed/timed mode: never populated.
+    flexible_followup_skill: str = ""   # exact skill name the follow-up targeted
+    flexible_followup_type: str = ""    # "foundational" | "incomplete" | "misaligned" | ""
+
+    # ── Flexible mode long answer batch processing results ──
+    # Stores per-batch analysis results for the most recent long answer (>= 300 chars).
+    # Each entry: {batch_num, char_count, skills_detected, intent, clarification_type, off_topic}
+    # Overwritten each time a long answer is processed. Used for analytics/debugging.
+    # Fixed/timed mode: never populated.
+    flexible_long_answer_batch_results: List[Dict] = field(default_factory=list)
+
+    # ── Flexible mode clarification tracking (AIU93) ──
+    # Counts clarification requests from the candidate in flexible mode.
+    # Per-question count resets with reset_exchange_count() on each new main question.
+    # Total count is interview-wide (never resets) — used for analytics.
+    # Fixed/timed mode: never incremented.
+    flexible_clarification_count: int = 0    # clarifications on current question
+    flexible_total_clarifications: int = 0   # total across entire interview
 
     # ── Candidate response tracking ──
     # Set to True as soon as the candidate starts answering (end_turn received).
@@ -916,6 +942,11 @@ class InterviewSession:
         self.question_main_start_time = None
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
+        # Clear flexible follow-up state — new main question starts fresh
+        self.flexible_followup_skill = ""
+        self.flexible_followup_type = ""
+        # Reset per-question clarification count (AIU93)
+        self.flexible_clarification_count = 0
 
     def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
         """Mark the first not-started skill in the current round as 'low' coverage.

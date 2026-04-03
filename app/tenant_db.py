@@ -116,7 +116,7 @@ class TenantDatabaseManager:
         CREATE_TABLE_STATEMENTS = [
             """
             CREATE TABLE IF NOT EXISTS assessments (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID,
                 jd_id UUID,
                 jd_version INTEGER DEFAULT 1,
@@ -142,14 +142,14 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS assessment_invitations (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 assessment_id UUID NOT NULL,
                 tenant_id UUID,
                 invited_by UUID,
                 candidate_name VARCHAR(255) NOT NULL,
                 candidate_email VARCHAR(255) NOT NULL,
                 resume_id UUID,
-                invitation_token UUID DEFAULT uuid_generate_v4(),
+                invitation_token UUID DEFAULT gen_random_uuid(),
                 invitation_link TEXT,
                 status VARCHAR(20) DEFAULT 'pending',
                 sent_at TIMESTAMP,
@@ -176,7 +176,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS assessment_attempts (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 invitation_id UUID NOT NULL,
                 started_at TIMESTAMP,
                 completed_at TIMESTAMP,
@@ -213,7 +213,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS jd_locations (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 jd_id UUID NOT NULL,
                 location VARCHAR(255) NOT NULL,
                 city VARCHAR(100),
@@ -227,7 +227,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS jd_versions (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 jd_id UUID NOT NULL,
                 tenant_id UUID NOT NULL,
                 version_number INTEGER NOT NULL,
@@ -265,7 +265,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS billing_transactions (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 invoice_number VARCHAR(100) NOT NULL,
                 transaction_id VARCHAR(100),
@@ -296,7 +296,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS queued_plan_upgrades (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 current_plan_id INTEGER,
                 current_plan_name VARCHAR(255),
@@ -323,7 +323,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS assessment_quiz_ans (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 assessment_id UUID NOT NULL,
                 attempt_id UUID NOT NULL,
 
@@ -392,7 +392,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS assessment_results (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 attempt_id UUID NOT NULL UNIQUE,
 
                 -- Scores
@@ -440,7 +440,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS proctoring_events (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 attempt_id UUID NOT NULL,
                 tenant_id UUID,
                 event_type VARCHAR(50) NOT NULL,
@@ -458,7 +458,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS audit_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
@@ -498,7 +498,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS resume_upload_batches (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 uploaded_by UUID NOT NULL,
                 batch_name VARCHAR(255),
@@ -516,7 +516,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS resume_upload_items (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 batch_id UUID NOT NULL,
                 resume_id UUID,
                 file_name VARCHAR(255) NOT NULL,
@@ -568,7 +568,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS candidate_consent_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 candidate_id UUID,
                 candidate_email VARCHAR(255) NOT NULL,
@@ -600,7 +600,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS consent_audit_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 action VARCHAR(50) NOT NULL,
                 consent_log_id UUID,
@@ -619,7 +619,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS activity_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
                 entity_type VARCHAR(100),
@@ -633,7 +633,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS proctoring_settings (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL UNIQUE,
                 proctoring_enabled BOOLEAN DEFAULT TRUE,
                 webcam_monitoring BOOLEAN DEFAULT TRUE,
@@ -651,7 +651,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS scoring_batches (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 user_id UUID NOT NULL,
                 jd_id UUID NOT NULL,
@@ -669,7 +669,7 @@ class TenantDatabaseManager:
             """,
             """
             CREATE TABLE IF NOT EXISTS scoring_batch_items (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 batch_id UUID NOT NULL,
                 resume_id UUID NOT NULL,
                 candidate_name VARCHAR(500),
@@ -1697,7 +1697,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessments (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID,
                 jd_id UUID,
                 jd_version INTEGER DEFAULT 1,
@@ -1723,14 +1723,14 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_invitations (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 assessment_id UUID NOT NULL,
                 tenant_id UUID,
                 invited_by UUID,
                 candidate_name VARCHAR(255) NOT NULL,
                 candidate_email VARCHAR(255) NOT NULL,
                 resume_id UUID,
-                invitation_token UUID DEFAULT uuid_generate_v4(),
+                invitation_token UUID DEFAULT gen_random_uuid(),
                 invitation_link TEXT,
                 status VARCHAR(20) DEFAULT 'pending',
                 sent_at TIMESTAMP,
@@ -1757,7 +1757,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_attempts (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 invitation_id UUID NOT NULL,
                 started_at TIMESTAMP,
                 completed_at TIMESTAMP,
@@ -1794,7 +1794,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_quiz_ans (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 assessment_id UUID NOT NULL,
                 attempt_id UUID NOT NULL,
                 round_type VARCHAR(20) NOT NULL,
@@ -1849,7 +1849,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_results (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 attempt_id UUID NOT NULL UNIQUE,
                 overall_score DECIMAL(5, 2) NOT NULL,
                 pass_status VARCHAR(10) NOT NULL,
@@ -1884,7 +1884,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_events (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 attempt_id UUID NOT NULL,
                 tenant_id UUID,
                 event_type VARCHAR(50) NOT NULL,
@@ -1902,7 +1902,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL UNIQUE,
                 proctoring_enabled BOOLEAN DEFAULT TRUE,
                 webcam_monitoring BOOLEAN DEFAULT TRUE,
@@ -1920,7 +1920,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".audit_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
@@ -1937,7 +1937,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".jd_locations (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 jd_id UUID NOT NULL,
                 location VARCHAR(255) NOT NULL,
                 city VARCHAR(100),
@@ -1951,7 +1951,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".jd_versions (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 jd_id UUID NOT NULL,
                 tenant_id UUID NOT NULL,
                 version_number INTEGER NOT NULL,
@@ -1989,7 +1989,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".billing_transactions (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 invoice_number VARCHAR(100) NOT NULL,
                 transaction_id VARCHAR(100),
@@ -2020,7 +2020,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".queued_plan_upgrades (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 current_plan_id INTEGER,
                 current_plan_name VARCHAR(255),
@@ -2070,7 +2070,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_batches (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 uploaded_by UUID NOT NULL,
                 batch_name VARCHAR(255),
@@ -2088,7 +2088,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_items (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 batch_id UUID NOT NULL,
                 resume_id UUID,
                 file_name VARCHAR(255) NOT NULL,
@@ -2140,7 +2140,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".candidate_consent_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 candidate_id UUID,
                 candidate_email VARCHAR(255) NOT NULL,
@@ -2172,7 +2172,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".consent_audit_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 action VARCHAR(50) NOT NULL,
                 consent_log_id UUID,
@@ -2191,7 +2191,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".activity_logs (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
                 entity_type VARCHAR(100),
@@ -2205,7 +2205,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL UNIQUE,
                 proctoring_enabled BOOLEAN DEFAULT TRUE,
                 webcam_monitoring BOOLEAN DEFAULT TRUE,
@@ -2223,7 +2223,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".scoring_batches (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 tenant_id UUID NOT NULL,
                 user_id UUID NOT NULL,
                 jd_id UUID NOT NULL,
@@ -2241,7 +2241,7 @@ class TenantDatabaseManager:
             """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".scoring_batch_items (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 batch_id UUID NOT NULL,
                 resume_id UUID NOT NULL,
                 candidate_name VARCHAR(500),

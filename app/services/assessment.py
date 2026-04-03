@@ -1365,7 +1365,7 @@ class AssessmentService:
         attempt.completed_at = tz_now()
 
         # Determine pass/fail
-        passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
+        passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 70
         attempt.passed = overall_score >= passing_threshold
 
         # Update invitation

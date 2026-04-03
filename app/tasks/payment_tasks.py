@@ -128,7 +128,7 @@ def retry_payment_activation_task(
                         id, tenant_id, user_id, action, entity_type, entity_id,
                         details, actor_role, error_origin, refund_flag, created_at
                     ) VALUES (
-                        uuid_generate_v4(), :tenant_id, :user_id, :action,
+                        gen_random_uuid(), :tenant_id, :user_id, :action,
                         :entity_type, :entity_id, :details::jsonb,
                         'tenant_admin', 'NONE', 'NO', :now
                     )

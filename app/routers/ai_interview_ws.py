@@ -412,21 +412,80 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Flexible sessions may store duration_minutes=0; this ensures the
             # 30+5 min time envelope is always enforced for conversational mode.
             async def enforce_flexible_cutoff():
-                """Flexible mode hard cutoff — 30-min interview + 5-min buffer."""
+                """Flexible mode hard cutoff — 30-min interview + 5-min buffer.
+
+                Buffer mode rules (30–35 min):
+                - No new deep-dive or long questions
+                - Short targeted questions only
+                - Prioritise uncovered MHS skills
+                - Force HR compression if not yet triggered
+                - Let any ongoing candidate response finish before enforcing
+                """
                 flex_total = session.max_duration_minutes or 30
                 await asyncio.sleep(flex_total * 60)
                 if not session.closing_initiated:
                     print(f"[AI-WS] Flexible mode: {flex_total}-min mark reached — starting {BUFFER_MINUTES}-min buffer")
+
+                    # Mark session as in buffer mode (used by deep-dive / follow-up logic)
+                    session.is_in_buffer = True
+
                     await handler.send_json({
                         "type": "buffer_started",
                         "buffer_minutes": BUFFER_MINUTES,
                         "message": f"Time is up. {BUFFER_MINUTES}-minute buffer started.",
                     })
-                    session.add_system_message(
-                        f"[SYSTEM] The 30-minute interview time has ended. "
-                        f"You have a {BUFFER_MINUTES}-minute buffer to finish the current question and close warmly. "
-                        "Complete the current topic, then end the interview. Do not start new topics."
+
+                    # ── Build dynamic buffer system message ──────────────────
+                    buffer_lines = [
+                        f"[SYSTEM] BUFFER MODE ACTIVE: The {flex_total}-minute base interview time has ended. "
+                        f"You have a {BUFFER_MINUTES}-minute buffer (total max = {flex_total + BUFFER_MINUTES} mins). "
+                        f"Strict rules for the buffer period:",
+                        "1. Do NOT start new topics or ask deep-dive questions.",
+                        "2. Ask only short, targeted questions (1 sentence max).",
+                        "3. If the candidate is currently speaking, let them finish before proceeding — do not interrupt.",
+                        "4. If the candidate is silent or has just finished, move directly to closure.",
+                    ]
+
+                    # Priority: uncovered must-have skills
+                    uncovered_mhs = [
+                        s for s, lvl in session.skill_coverage_map.items()
+                        if session.skill_priority_map.get(s) == "must_have"
+                        and lvl in ("not_started", "low")
+                    ]
+                    if uncovered_mhs:
+                        skills_str = ", ".join(uncovered_mhs[:3])
+                        buffer_lines.append(
+                            f"5. PRIORITY — These must-have skills are still not covered: {skills_str}. "
+                            f"Ask ONE short direct question about the most critical skill, then move on."
+                        )
+
+                    # HR compression: force if not yet triggered at this point
+                    if not session._flex_hr_triggered and session.round_budgets:
+                        hr_rounds = [
+                            b for b in session.round_budgets
+                            if b.get("type") == "hr" and not b.get("completed")
+                        ]
+                        if hr_rounds:
+                            session._flex_hr_triggered = True
+                            hr_display = hr_rounds[0].get("display_name", "HR")
+                            buffer_lines.append(
+                                f"6. HR COMPRESSION: Combine all {hr_display} topics "
+                                f"(background, why this role, strengths/weaknesses, salary expectations, "
+                                f"notice period, relocation) into 1–2 focused questions. Keep them brief."
+                            )
+                            print(f"[AI-WS][Buffer] Force-triggered HR compression for: {hr_display}")
+
+                    buffer_lines.append(
+                        "After addressing the above, close the interview warmly with the standard closing message."
                     )
+
+                    session.add_system_message("\n".join(buffer_lines))
+                    print(
+                        f"[AI-WS][Buffer] Buffer activated — "
+                        f"uncovered MHS: {uncovered_mhs}, "
+                        f"is_user_speaking: {session.is_user_speaking}"
+                    )
+
                     await asyncio.sleep(BUFFER_MINUTES * 60)
                     if not session.closing_initiated:
                         print(f"[AI-WS] Flexible mode buffer expired — hard ending interview")

@@ -1020,10 +1020,10 @@ async def complete_registration(
             tenant_id = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
             return {
                 "message": "Account created successfully",
-                "email": registration_data.email,
-                "full_name": registration_data.full_name,
+                "email": email_lower,
+                "full_name": actual_full_name,
                 "tenant_id": tenant_id,
-                "subdomain": registration_data.subdomain,
+                "subdomain": subdomain,
                 "access_token": data.get("access_token"),
                 "refresh_token": data.get("refresh_token"),
                 # Include purchase info for frontend routing
@@ -1034,9 +1034,9 @@ async def complete_registration(
         except:
             return {
                 "message": "Account created successfully",
-                "email": registration_data.email,
-                "full_name": registration_data.full_name,
-                "subdomain": registration_data.subdomain,
+                "email": email_lower,
+                "full_name": actual_full_name,
+                "subdomain": subdomain,
                 "purchase_intent": "paid" if is_paid_signup else "trial",
                 "plan_id": selected_plan_id if is_paid_signup else None,
                 "billing_interval": billing_interval if is_paid_signup else None,
@@ -1637,7 +1637,7 @@ async def process_signup_payment(
                                 (id, tenant_id, invoice_number, external_transaction_id, razorpay_order_id,
                                  transaction_type, status, amount, total_amount, currency,
                                  plan_id, plan_name, billing_interval, description, transaction_date, created_at, updated_at)
-                                VALUES (uuid_generate_v4(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
+                                VALUES (gen_random_uuid(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
                                         :amount, :amount, :currency, :plan_id, :plan_name, :interval, :desc, :now, :now, :now)
                                 RETURNING id"""),
                             {"tid": tenant_uuid, "inv": invoice_number, "ext": razorpay_payment_id,
@@ -2174,7 +2174,7 @@ async def process_signup_payment(
                                  total_amount, plan_id, plan_name, billing_interval,
                                  billing_period_start, billing_period_end, payment_method,
                                  description, extra_data, transaction_date, created_at, updated_at)
-                                VALUES (uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                VALUES (gen_random_uuid(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
                                  'subscription', 'paid', :amount, :currency, 0, 0, :total_amount, :plan_id, :plan_name,
                                  :billing_interval, :billing_period_start, :billing_period_end, 'card',
                                  :description, :extra_data, :transaction_date, :now, :now)"""),

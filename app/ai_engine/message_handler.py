@@ -3,13 +3,25 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Dict
 from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
-from app.ai_engine.prompts import CLOSING_SYSTEM_PROMPT, build_time_message, build_skill_coverage_injection, build_cross_cluster_follow_up_message
+from app.ai_engine.prompts import (
+    CLOSING_SYSTEM_PROMPT,
+    build_time_message,
+    build_skill_coverage_injection,
+    build_cross_cluster_follow_up_message,
+    build_flexible_misaligned_message,
+    build_flexible_incomplete_message,
+    build_flexible_followup_transition_message,
+    build_flexible_clarification_hint,
+    build_long_answer_early_completion_message,
+    build_long_answer_coverage_summary,
+)
 from app.services.ai_usage_helpers import (
     track_interview_asr, track_interview_tts, track_interview_llm,
 )
@@ -72,6 +84,130 @@ def _flexible_question_is_valid(response: str, session) -> bool:
         if any(skill.lower() in text_lower for skill in all_skills):
             return True
     return False
+
+
+def _split_long_answer_batches(text: str, batch_size: int = 350) -> list[str]:
+    """Split a long answer into batches of ~batch_size chars at sentence boundaries.
+
+    Splits at sentence-ending punctuation (. ! ?) followed by whitespace so each
+    batch is a meaningful, coherent unit. Falls back to hard-splitting at batch_size
+    if a single sentence exceeds the limit.
+
+    Returns a list of batch strings. If text fits in one batch, returns [text].
+    Only used in flexible mode long answer handling — never in fixed/timed mode.
+    """
+    text = text.strip()
+    if len(text) <= batch_size:
+        return [text]
+
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+    batches: list[str] = []
+    current = ""
+
+    for sentence in sentences:
+        if current and len(current) + 1 + len(sentence) > batch_size:
+            batches.append(current.strip())
+            current = sentence
+        else:
+            current = (current + " " + sentence).strip() if current else sentence
+        # Hard-split any single sentence that exceeds the limit
+        while len(current) > batch_size * 1.5:
+            batches.append(current[:batch_size].strip())
+            current = current[batch_size:].strip()
+
+    if current:
+        batches.append(current.strip())
+
+    return batches if batches else [text]
+
+
+def _detect_clarification_flexible(text: str) -> tuple[str, bool]:
+    """Detect if a candidate utterance is a clarification request in flexible mode.
+
+    Returns (clarification_type, is_relevant):
+    - clarification_type: "question_repetition" | "scope" | "example" | "permission" | "irrelevant" | ""
+      Empty string means NOT a clarification — treat as a normal answer.
+    - is_relevant: True when the clarification relates to the current question;
+      False for off-topic requests like "Can I skip this?" that need a redirect.
+
+    Uses rule-based phrase matching — no LLM call, runs synchronously in the pipeline.
+    Only called in flexible mode (AIU93). Never used in fixed/timed mode.
+    """
+    t = text.lower().strip()
+    word_count = len(t.split())
+
+    # Very long utterances are almost certainly real answers, not clarifications
+    if word_count > 25:
+        return "", True
+
+    # ── Question Repetition ──
+    _REPEAT_PHRASES = (
+        "can you repeat", "could you repeat", "repeat the question",
+        "say that again", "could you say that again", "say it again",
+        "what was the question", "didn't catch that", "didn't get that",
+        "pardon", "come again", "what did you ask", "i didn't hear",
+        "can you say it again", "what was that", "could you rephrase",
+        # Common "I don't understand the question" patterns
+        "what do you mean by", "what exactly do you mean",
+        "could you clarify", "not sure what you mean",
+        "not sure what you're asking", "not sure what you are asking",
+        "i don't understand", "i dont understand",
+        "don't understand the question", "dont understand the question",
+        "what exactly are you asking", "not clear on what",
+        "i'm not clear", "im not clear",
+    )
+    if any(p in t for p in _REPEAT_PHRASES):
+        return "question_repetition", True
+
+    # ── Scope Clarification ──
+    # NOTE: keep phrases specific — avoid single common words that appear in real answers
+    _SCOPE_PHRASES = (
+        "should i include", "can i include", "do i need to include",
+        "what should i focus", "should i focus on", "which aspect",
+        "how broad", "should i cover", "do you want me to cover",
+        "both or just", "frontend or backend",
+        "do you want both", "how much detail",
+        "how deep should i", "in depth or high level",
+        "do you want the full", "cover everything or",
+    )
+    if any(p in t for p in _SCOPE_PHRASES):
+        return "scope", True
+
+    # ── Example Clarification ──
+    _EXAMPLE_PHRASES = (
+        "can i give an example", "should i give an example",
+        "do you want an example", "can i use an example",
+        "do you want a real", "should i provide an example",
+        "can i share an example", "do you want me to give an example",
+        "real world example", "practical example", "want an example",
+        "give a specific example", "use a specific",
+    )
+    if any(p in t for p in _EXAMPLE_PHRASES):
+        return "example", True
+
+    # ── Permission-Based Clarification ──
+    _PERMISSION_PHRASES = (
+        "can i use my experience", "can i mention", "can i talk about",
+        "is it okay if", "am i allowed to", "can i include experience",
+        "from another domain", "from a different domain", "can i relate",
+        "can i bring in", "can i draw from", "from a related",
+        "can i use something", "can i reference", "can i apply",
+        "can i use experience from",
+    )
+    if any(p in t for p in _PERMISSION_PHRASES):
+        return "permission", True
+
+    # ── Irrelevant / Off-topic Request ──
+    _IRRELEVANT_PHRASES = (
+        "can i skip", "can we skip", "skip this question",
+        "take a break", "can i take a moment", "need a moment",
+        "can we move to", "different question", "can i come back to this",
+        "can i pass", "i want to pass",
+    )
+    if any(p in t for p in _IRRELEVANT_PHRASES):
+        return "irrelevant", False
+
+    return "", True
 
 
 class MessageHandler:
@@ -263,17 +399,46 @@ class MessageHandler:
 
         Calls evaluate_turn(), updates skill_coverage_map, injects skill
         coverage context into conversation, and sends WS update to frontend.
+
+        In flexible mode: uses evaluate_turn_flexible() which also returns
+        alignment and completeness fields — used to detect misaligned/incomplete
+        responses and inject targeted follow-up or refocus hints.
         """
         if not question.strip() or not answer.strip() or answer.strip() == "[skip]":
             return
         try:
-            result = await self.llm.evaluate_turn(
-                question=question,
-                response=answer,
-                position=self.session.position,
-                experience_level=self.session.experience_level,
-                known_skills=known_skills or [],
-            )
+            # ── Flexible mode: capture pre-update follow-up coverage for transition logic ──
+            # If a follow-up hint was injected for a specific skill, capture its current
+            # coverage level BEFORE the evaluator updates it so we can detect improvement.
+            _flex_followup_skill = ""
+            _flex_followup_type = ""
+            _flex_old_coverage = None
+            if self.session.is_flexible and self.session.flexible_followup_skill:
+                _flex_followup_skill = self.session.flexible_followup_skill
+                _flex_followup_type = self.session.flexible_followup_type
+                _flex_old_coverage = self.session.skill_coverage_map.get(
+                    _flex_followup_skill, "not_started"
+                )
+
+            # ── Call the appropriate evaluator based on mode ──────────────────
+            # Flexible mode: extended evaluator with alignment + completeness fields.
+            # Fixed/timed mode: standard lightweight evaluator (unchanged).
+            if self.session.is_flexible:
+                result = await self.llm.evaluate_turn_flexible(
+                    question=question,
+                    response=answer,
+                    position=self.session.position,
+                    experience_level=self.session.experience_level,
+                    known_skills=known_skills or [],
+                )
+            else:
+                result = await self.llm.evaluate_turn(
+                    question=question,
+                    response=answer,
+                    position=self.session.position,
+                    experience_level=self.session.experience_level,
+                    known_skills=known_skills or [],
+                )
             if not result:
                 return
 
@@ -281,10 +446,11 @@ class MessageHandler:
             self.session.add_evaluator_result(result)
 
             # ── Step A: Update primary skill coverage from evaluator ──────────
-            # score 4-5 = thorough ("covered"), score 3 = adequate ("medium"), <3 = not good enough
+            # score 1 = mention only → Low, score 2 = shallow → Low,
+            # score 3 = adequate explanation → Medium, score 4-5 = real-world depth → High
             topic = result.get("topic", "")
             score = result.get("score", 0)
-            if topic and score >= 2:
+            if topic and score >= 1:
                 if score >= 4:
                     level = "covered"
                 elif score >= 3:
@@ -307,6 +473,98 @@ class MessageHandler:
                 if current_level in upgrade_map:
                     self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
                     print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
+
+            # ── Step A1 (flexible only): Follow-up response transition logic ─────
+            # When a follow-up hint was previously injected for a specific skill,
+            # compare old vs new coverage and tell Linda whether to move on or probe.
+            # Clears the follow-up tracking so it only fires once per follow-up cycle.
+            if (
+                self.session.is_flexible
+                and _flex_followup_skill
+                and _flex_old_coverage is not None
+                and not self.session.closing_initiated
+            ):
+                _flex_new_coverage = self.session.skill_coverage_map.get(
+                    _flex_followup_skill, "not_started"
+                )
+                if _flex_new_coverage != _flex_old_coverage:
+                    # Coverage changed after follow-up → inject transition guidance
+                    transition_msg = build_flexible_followup_transition_message(
+                        _flex_followup_skill, _flex_old_coverage, _flex_new_coverage
+                    )
+                    self.session.add_system_message(transition_msg)
+                    print(
+                        f"[FlexibleMode][FollowUp] Transition: {_flex_followup_skill} "
+                        f"{_flex_old_coverage} → {_flex_new_coverage}"
+                    )
+                else:
+                    # Coverage unchanged after follow-up → still struggling, give Linda guidance
+                    self.session.add_system_message(
+                        build_flexible_followup_transition_message(
+                            _flex_followup_skill, _flex_old_coverage, _flex_new_coverage
+                        )
+                    )
+                    print(
+                        f"[FlexibleMode][FollowUp] No improvement: {_flex_followup_skill} "
+                        f"still {_flex_new_coverage}"
+                    )
+                # Clear follow-up tracking — this follow-up cycle is complete
+                self.session.flexible_followup_skill = ""
+                self.session.flexible_followup_type = ""
+
+            # ── Step A1b (flexible only): Misaligned + Incomplete response detection ──
+            # Uses the extra fields from evaluate_turn_flexible() to detect:
+            # 1. Misaligned response (answer is off-topic) → inject refocus hint
+            # 2. Incomplete response (answer is partial) → inject targeted follow-up hint
+            # Only fires in flexible mode when not closing and topic is in a skill round.
+            if (
+                self.session.is_flexible
+                and topic
+                and not self.session.closing_initiated
+                and not _flex_followup_skill  # skip if this was already a follow-up answer
+            ):
+                _alignment = result.get("alignment", 5)
+                _is_complete = result.get("is_complete", True)
+                _missing_aspects = result.get("missing_aspects", "")
+
+                # Only apply to skill rounds (MHS / NHS), not HR
+                _cur_idx = self.session.current_round_index
+                _in_skill_round = (
+                    _cur_idx >= 0
+                    and self.session.round_budgets
+                    and self.session.round_budgets[_cur_idx].get("type", "")
+                    in ("must_have_skills", "nice_to_have_skills")
+                )
+
+                if _in_skill_round:
+                    # No follow-up for high coverage: skip detection when skill is already
+                    # well covered — there is nothing to probe and it would feel forced.
+                    _current_topic_coverage = self.session.skill_coverage_map.get(topic, "not_started")
+                    _skip_followup = _current_topic_coverage == "covered"
+
+                    if not _skip_followup and _alignment <= 2:
+                        # Misaligned response — candidate answered off-topic
+                        _q_hint = topic if topic else ""
+                        self.session.add_system_message(
+                            build_flexible_misaligned_message(topic, _q_hint)
+                        )
+                        self.session.flexible_followup_skill = topic
+                        self.session.flexible_followup_type = "misaligned"
+                        print(f"[FlexibleMode][Misaligned] Detected for topic: {topic} (alignment={_alignment})")
+
+                    elif not _skip_followup and not _is_complete and score <= 2:
+                        # Incomplete response — candidate gave a partial answer with low score
+                        self.session.add_system_message(
+                            build_flexible_incomplete_message(topic, _missing_aspects)
+                        )
+                        self.session.flexible_followup_skill = topic
+                        self.session.flexible_followup_type = "incomplete"
+                        print(
+                            f"[FlexibleMode][Incomplete] Detected for topic: {topic} "
+                            f"(score={score}, missing='{_missing_aspects[:60]}')"
+                        )
+                    elif _skip_followup:
+                        print(f"[FlexibleMode][FollowUp] Skipped — '{topic}' already well covered")
 
             # ── Step A2: Flexible mode deep dive trigger / avoid logic ──────────
             # Tasks: Trigger Condition (#1), Avoid Trigger (#2), Validate Need (#5),
@@ -346,13 +604,18 @@ class MessageHandler:
                                     print(f"[FlexibleMode][DeepDive] Suppressed — <5 min remaining for: {_dd_matched}")
 
                             # Task 2: Low coverage → ask foundational question, no deep dive
-                            elif _dd_coverage == "low":
+                            # Guard: skip if Step A1b already injected a misaligned/incomplete hint
+                            # for this same skill — one follow-up hint per turn is enough.
+                            elif _dd_coverage == "low" and not self.session.flexible_followup_skill:
                                 self.session.add_system_message(
                                     f"[SYSTEM] '{_dd_matched}' coverage is LOW — "
                                     f"the candidate's answer was shallow or brief. "
                                     f"Ask one foundational or clarifying question to build basic understanding first. "
                                     f"Do not probe for depth yet."
                                 )
+                                # Track this as a foundational follow-up so transition logic fires
+                                self.session.flexible_followup_skill = _dd_matched
+                                self.session.flexible_followup_type = "foundational"
                                 print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched}")
 
                             # Task 1 / Task 3 / Task 6 / Task 20: Medium/covered + time ok + not already dived
@@ -495,6 +758,175 @@ class MessageHandler:
                 print(f"[Sentiment] Q{question_number}: emotion={result.get('dominant_emotion','?')} confidence={result.get('confidence','?')}")
         except Exception as e:
             logger.warning(f"[Sentiment] Background sentiment error: {e}")
+
+    async def _process_long_answer_batches_flexible(
+        self,
+        transcript: str,
+        prev_question: str,
+        known_skills: list,
+    ) -> bool:
+        """Process a long candidate answer in batches for flexible mode (Long Answer Handling).
+
+        Splits the transcript into ~350-char batches at sentence boundaries.
+        For each batch:
+          - Detects skills mentioned (rule-based via detect_mentioned_skills)
+          - Detects intent: answer / clarification (via _detect_clarification_flexible)
+          - Updates skill coverage incrementally (one level bump per batch, max "medium")
+          - Tracks off-topic segments (no skill mentions)
+          - Records batch result for analytics
+
+        After all batches, injects [SYSTEM] messages for Linda:
+          - Clarification detected mid-answer → clarification hint
+          - Early completion (primary skill covered in first half) → move-on hint
+          - Coverage summary → Linda knows which skills this answer addressed
+          - Off-topic warning → 2+ consecutive off-topic batches → redirect hint
+
+        Returns True if long answer processing was applied (>= 300 chars, >= 2 batches).
+        Only called in flexible mode — never runs in fixed/timed mode.
+        """
+        if len(transcript.strip()) < 300 or self.session.closing_initiated:
+            return False
+
+        batches = _split_long_answer_batches(transcript)
+        if len(batches) < 2:
+            return False  # single batch — no incremental value
+
+        batch_results = []
+        # Track best coverage level seen per skill across all batches
+        batch_skills_accumulated: dict[str, str] = {}
+        # Batch where primary skill first reached medium+ (for early completion)
+        early_completion_batch: int | None = None
+        # First clarification detected mid-answer (batch_num, clarif_type)
+        clarification_in_batch: tuple[int, str] | None = None
+        # Count of consecutive batches with no skill mentions (off-topic detection)
+        off_topic_batch_count = 0
+
+        _ORDER = {"not_started": 0, "low": 1, "medium": 2, "covered": 3}
+
+        # Identify the primary skill this question targets (fuzzy match)
+        primary_skill = next(
+            (s for s in (known_skills or []) if self.session._skills_topic_match(s, prev_question)),
+            None,
+        )
+
+        for batch_num, batch_text in enumerate(batches, 1):
+            # ── Skill detection for this batch ────────────────────────────────
+            mentioned = self.session.detect_mentioned_skills(batch_text)
+            batch_skill_updates: dict[str, str] = {}
+
+            for skill_name, current_level in mentioned:
+                # Conservative bump: max one level per batch, never "covered" from batch alone
+                bump_map = {"not_started": "low", "low": "medium"}
+                new_level = bump_map.get(current_level, current_level)
+                # Only upgrade accumulated level, never downgrade
+                if _ORDER.get(new_level, 0) > _ORDER.get(
+                    batch_skills_accumulated.get(skill_name, "not_started"), 0
+                ):
+                    batch_skills_accumulated[skill_name] = new_level
+                    batch_skill_updates[skill_name] = new_level
+                # Apply coverage update to session map immediately
+                self.session.mark_skill_covered(skill_name, level=new_level)
+
+            # ── Intent detection for this batch ───────────────────────────────
+            clarif_type, _ = _detect_clarification_flexible(batch_text.lower())
+            intent = "clarification" if clarif_type else "answer"
+
+            # Off-topic: no skill mentions in this batch
+            if not mentioned:
+                off_topic_batch_count += 1
+            else:
+                off_topic_batch_count = 0
+
+            # ── Early completion detection (first half of batches only) ───────
+            if early_completion_batch is None and primary_skill:
+                primary_coverage = self.session.skill_coverage_map.get(primary_skill, "not_started")
+                half = max(2, len(batches) // 2)
+                if primary_coverage in ("medium", "covered") and batch_num <= half:
+                    early_completion_batch = batch_num
+
+            # ── Clarification mid-answer ───────────────────────────────────────
+            if clarif_type and clarification_in_batch is None:
+                clarification_in_batch = (batch_num, clarif_type)
+
+            batch_results.append({
+                "batch_num": batch_num,
+                "char_count": len(batch_text),
+                "skills_detected": batch_skill_updates,
+                "intent": intent,
+                "clarification_type": clarif_type or "",
+                "off_topic": not bool(mentioned),
+            })
+            print(
+                f"[FlexibleMode][LongAnswer] Batch {batch_num}/{len(batches)} "
+                f"({len(batch_text)} chars): intent={intent}, "
+                f"skills={list(batch_skill_updates.keys()) or 'none'}"
+            )
+
+        # Store batch results for analytics
+        self.session.flexible_long_answer_batch_results = batch_results
+
+        # ── Inject [SYSTEM] decision messages for Linda ───────────────────────
+
+        # 1. Mid-answer clarification detected → clarification hint takes priority
+        if clarification_in_batch:
+            _cb_num, _cb_type = clarification_in_batch
+            _cb_remaining = (
+                (self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes()
+            )
+            self.session.add_system_message(
+                build_flexible_clarification_hint(
+                    clarification_type=_cb_type,
+                    is_relevant=True,
+                    current_question=prev_question,
+                    clarification_count=self.session.flexible_clarification_count + 1,
+                    remaining_minutes=_cb_remaining,
+                )
+            )
+            print(
+                f"[FlexibleMode][LongAnswer] Mid-answer clarification — "
+                f"batch {_cb_num}/{len(batches)}, type={_cb_type}"
+            )
+
+        # 2. Early completion → tell Linda to move on
+        elif early_completion_batch is not None and primary_skill:
+            self.session.add_system_message(
+                build_long_answer_early_completion_message(
+                    skill=primary_skill,
+                    batch_num=early_completion_batch,
+                    total_batches=len(batches),
+                )
+            )
+            print(
+                f"[FlexibleMode][LongAnswer] Early completion — "
+                f"batch {early_completion_batch}/{len(batches)} for: {primary_skill}"
+            )
+
+        # 3. Off-topic warning: 2+ consecutive batches with no skill mentions
+        if off_topic_batch_count >= 2 and not clarification_in_batch:
+            self.session.add_system_message(
+                f"[SYSTEM] LONG ANSWER — OFF-TOPIC: The last {off_topic_batch_count} "
+                f"segments of the candidate's answer did not address any assessed skills. "
+                f"Acknowledge their answer, then gently redirect to the core topic."
+            )
+            print(
+                f"[FlexibleMode][LongAnswer] Off-topic warning: "
+                f"{off_topic_batch_count} consecutive segments with no skill mentions"
+            )
+
+        # 4. Coverage summary — always inject so Linda knows what this answer covered
+        covered_in_answer = [
+            s for s, lv in batch_skills_accumulated.items() if lv in ("medium", "covered")
+        ]
+        if covered_in_answer:
+            self.session.add_system_message(
+                build_long_answer_coverage_summary(
+                    covered_skills=covered_in_answer,
+                    batch_count=len(batches),
+                    total_chars=len(transcript),
+                )
+            )
+
+        return True
 
     # ─────────────────────────────────────────────────────────────
     # WEBSOCKET HELPERS
@@ -988,6 +1420,17 @@ class MessageHandler:
         _word_count = len(_t_lower.split())
         # Only detect skip on short responses (≤ 8 words) — long answers are real
         _is_skip = _t_lower == "[skip]" or (_word_count <= 8 and any(p in _t_lower for p in _SKIP_PHRASES))
+        # Clarification flag — set below in flexible mode detection block
+        _is_clarification = False
+
+        # ── Flexible mode: override skip if utterance is actually a clarification ──
+        # "I'm not sure what you're asking" shares "not sure" with skip phrases but
+        # is a clarification request, not a skip. Check and override skip for flexible mode.
+        if _is_skip and self.session.is_flexible:
+            _early_clarif_type, _ = _detect_clarification_flexible(_t_lower)
+            if _early_clarif_type:
+                _is_skip = False
+                print(f"[FlexibleMode][Clarification] Skip override — classified as clarification: '{_t_lower[:60]}'")
 
         # Track consecutive skips for early round advancement
         if _is_skip:
@@ -1025,8 +1468,56 @@ class MessageHandler:
             )
             print(f"[LLM] Skip intent detected (consecutive: {self.session.consecutive_skips}): '{final_transcript[:60]}'")
         elif _t_lower != "[skip]":
-            # Add user message to history
-            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+            # ── Flexible mode: clarification intent detection (AIU93) ──────────
+            # Detects if the candidate is asking for clarification rather than answering.
+            # When detected: skip skill evaluation, inject typed [SYSTEM] hint for Linda,
+            # track clarification count, record as "clarification" in question history.
+            # Scoring and coverage are NOT affected.
+            # Fixed/timed mode: this block never runs.
+            if self.session.is_flexible:
+                _clarif_type, _clarif_relevant = _detect_clarification_flexible(_t_lower)
+                if _clarif_type:
+                    _is_clarification = True
+                    self.session.flexible_clarification_count += 1
+                    self.session.flexible_total_clarifications += 1
+
+                    # Add to conversation history so Linda sees what the candidate said
+                    self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+
+                    # Record in question history as "clarification" — no score impact
+                    _clarif_rtype = ""
+                    if self.session.current_round_index >= 0 and self.session.round_budgets:
+                        _clarif_rtype = self.session.round_budgets[self.session.current_round_index].get("type", "")
+                    self.session.add_question_history_entry(
+                        question=_prev_question_for_eval,
+                        answer=final_transcript,
+                        response_type="clarification",
+                        skip_source=None,
+                        score=None,
+                        topic=None,
+                        round_type=_clarif_rtype,
+                    )
+
+                    # Inject typed [SYSTEM] hint for Linda (context-aware, time-aware)
+                    _clarif_remaining = (
+                        (self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes()
+                    )
+                    _clarif_hint = build_flexible_clarification_hint(
+                        clarification_type=_clarif_type,
+                        is_relevant=_clarif_relevant,
+                        current_question=_prev_question_for_eval,
+                        clarification_count=self.session.flexible_clarification_count,
+                        remaining_minutes=_clarif_remaining,
+                    )
+                    self.session.add_system_message(_clarif_hint)
+                    print(
+                        f"[FlexibleMode][Clarification] type={_clarif_type}, "
+                        f"relevant={_clarif_relevant}, count={self.session.flexible_clarification_count}"
+                    )
+
+            if not _is_clarification:
+                # Add user message to history (normal answer)
+                self.session.add_user_message(final_transcript, raw_content=raw_transcript)
 
         # Timed + flexible modes: fire background evaluator and sentiment analyzer.
         # Fires when: timed mode, OR rounds configured, OR skill tracking active.
@@ -1035,11 +1526,13 @@ class MessageHandler:
             or self.session.round_budgets
             or self.session.skill_coverage_map
         )
-        if _should_evaluate and not _is_skip and _prev_question_for_eval.strip():
-            # Collect all known skill names so the evaluator can pick the exact match
-            _known_skills: list[str] = list(dict.fromkeys(
-                list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
-            ))
+        # Collect known skill names (used by background evaluator + long answer processor)
+        _known_skills: list[str] = list(dict.fromkeys(
+            list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
+        ))
+
+        # Clarifications bypass evaluation and sentiment — skill scoring is unaffected (AIU93)
+        if _should_evaluate and not _is_skip and not _is_clarification and _prev_question_for_eval.strip():
             asyncio.create_task(self._run_background_evaluator(
                 question=_prev_question_for_eval,
                 answer=final_transcript,
@@ -1052,8 +1545,8 @@ class MessageHandler:
                 question_number=self.session.question_count + 1,
             ))
 
-        # Record answered questions in history (skips are already recorded above)
-        if not _is_skip and _prev_question_for_eval.strip():
+        # Record answered questions in history (skips + clarifications are already recorded above)
+        if not _is_skip and not _is_clarification and _prev_question_for_eval.strip():
             _cur_rtype = ""
             if self.session.current_round_index >= 0 and self.session.round_budgets:
                 _cur_rtype = self.session.round_budgets[self.session.current_round_index].get("type", "")
@@ -1108,6 +1601,31 @@ class MessageHandler:
                 await self.llm_queue.put(None)
                 await self._save_transcript_to_db()
                 return
+
+        # ── Flexible mode: long answer batch processing ──────────────────────
+        # Process answers >= 300 chars in incremental batches before the LLM call
+        # so [SYSTEM] decisions (early completion, coverage summary, off-topic warning)
+        # are available in Linda's context when she generates her next question.
+        # Runs synchronously (awaited) — uses rule-based skill/intent detection,
+        # no extra LLM calls added.
+        # Fixed/timed mode: this block never runs.
+        if (
+            self.session.is_flexible
+            and not _is_skip
+            and not _is_clarification
+            and not self.session.closing_initiated
+            and _prev_question_for_eval.strip()
+        ):
+            _la_applied = await self._process_long_answer_batches_flexible(
+                transcript=final_transcript,
+                prev_question=_prev_question_for_eval,
+                known_skills=_known_skills,
+            )
+            # Send updated coverage to frontend if batches updated the skill map
+            if _la_applied:
+                _la_coverage = self.session.get_skill_coverage_for_ws()
+                if _la_coverage:
+                    await self.send_json({"type": "skill_coverage_update", **_la_coverage})
 
         await self.send_json({"type": "processing", "user_text": final_transcript})
 
@@ -1519,33 +2037,84 @@ class MessageHandler:
             # → Section score (priority-weighted clusters) → Final score (0-100)
 
             # Step 1: Build skill → score (0-10) from per-turn evaluator results.
-            # Evaluator uses 1-5 scale; convert: (score - 1) / 4 * 10
-            _topic_buckets: dict[str, list] = {}
+            # Flexible mode uses spec-aligned discrete mapping so scores fall in
+            # the correct bands: Not Covered=0, Low=2-4, Medium=5-7, High=8-10.
+            # Fixed/timed mode keeps the original linear formula unchanged.
+            _FLEX_SCORE_MAP = {1: 0.0, 2: 3.0, 3: 6.0, 4: 8.5, 5: 10.0}
+
+            # _topic_score_notes: topic → list of (score_010, note) tuples
+            # Keeps score and note together so explainability note always matches
+            # the evaluation that produced the final score.
+            _topic_score_notes: dict[str, list] = {}
             for er in (session.evaluator_results or []):
                 _t = er.get("topic", "").strip().lower()
                 _s15 = er.get("score")
                 if not _t or not isinstance(_s15, (int, float)):
                     continue
-                _topic_buckets.setdefault(_t, []).append(
-                    max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10))
-                )
-            # Average multiple mentions of the same topic
-            _skill_score_010: dict[str, float] = {
-                t: round(sum(v) / len(v), 3) for t, v in _topic_buckets.items()
-            }
+                if session.is_flexible:
+                    s010 = _FLEX_SCORE_MAP.get(int(_s15), max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10)))
+                else:
+                    s010 = max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10))
+                note = er.get("one_line_note", "") if session.is_flexible else ""
+                _topic_score_notes.setdefault(_t, []).append((s010, note))
+
+            # Flexible mode: use MAX score per topic — conversational evaluation is
+            # progressive (Low→Medium→High), so the best demonstrated answer represents
+            # the candidate's true capability (spec: Initial→3, Follow-up→6, Deep Dive→9 → final=9).
+            # Fixed/timed mode: average scores (independent questions on the same skill).
+            _skill_score_010: dict[str, float] = {}
+            _skill_best_note: dict[str, str] = {}  # note from the max-scoring evaluation
+            for t, pairs in _topic_score_notes.items():
+                if session.is_flexible:
+                    best_pair = max(pairs, key=lambda p: p[0])
+                    _skill_score_010[t] = round(best_pair[0], 3)
+                    _skill_best_note[t] = best_pair[1]
+                else:
+                    scores = [p[0] for p in pairs]
+                    _skill_score_010[t] = round(sum(scores) / len(scores), 3)
 
             def _lookup_skill_010(skill: str):
-                """Return 0-10 score or None if skill was never evaluated."""
+                """Return 0-10 score or None if skill was never evaluated.
+
+                Flexible mode only: if the skill was never directly LLM-evaluated but
+                has a coverage level from batch processing or cross-skill mentions,
+                use a conservative coverage-level score so those skills still
+                contribute to the final aggregate (Step 7 / AC Skill Coverage Engine).
+                """
                 sl = skill.lower().strip()
                 if sl in _skill_score_010:
                     return _skill_score_010[sl]
                 for kl, v in _skill_score_010.items():
                     if sl in kl or kl in sl:
                         return v
+                # Flexible mode: fall back to coverage-level score for unevaluated skills.
+                # Values aligned with spec bands: Low=2-4, Medium=5-7, High=8-10.
+                if session.is_flexible:
+                    _cov_score = {"covered": 8.5, "medium": 6.0, "low": 3.0}
+                    cov_level = session.skill_coverage_map.get(skill, "not_started")
+                    if cov_level in _cov_score:
+                        return _cov_score[cov_level]
                 return None
 
             def _to_band(s010: float) -> str:
                 return _band_from_score(s010 * 10)
+
+            def _find_skill_note(skill: str) -> str:
+                """Return the evaluator note from the highest-scoring evaluation for a skill.
+
+                Note is always paired with the max-score evaluation so the recruiter
+                explanation matches the final score (AC – Score Explainability).
+                Only populated in flexible mode; returns "" for fixed/timed mode.
+                """
+                if not session.is_flexible:
+                    return ""
+                sl = skill.lower().strip()
+                if sl in _skill_best_note:
+                    return _skill_best_note[sl]
+                for kl, n in _skill_best_note.items():
+                    if (sl in kl or kl in sl) and n:
+                        return n
+                return ""
 
             # Step 2: Parse cluster configs from special_instructions.
             # Clusters: [{id, name, priority (1-5), skills}]
@@ -1576,6 +2145,8 @@ class MessageHandler:
                                 # store 0-100 for display; None = not evaluated (skip from avg)
                                 "score": round(sc * 10, 1) if sc is not None else None,
                                 "band": _to_band(sc) if sc is not None else "Not Evaluated",
+                                # score reasoning for recruiter explainability (flexible mode)
+                                "note": _find_skill_note(sk),
                             })
                         asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
                         c_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
@@ -1608,6 +2179,7 @@ class MessageHandler:
                             "skill": sk,
                             "score": round(sc * 10, 1) if sc is not None else None,
                             "band": _to_band(sc) if sc is not None else "Not Evaluated",
+                            "note": _find_skill_note(sk),
                         })
                     asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
                     sec_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None

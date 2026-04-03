@@ -2267,7 +2267,7 @@ class UnitPoolService:
         unit_type: str,
         units_consumed: float,  # UN04: Changed to float to support fractional units
         status: str,
-        user_id: UUID,
+        user_id: Optional[UUID],
         user_email: Optional[str] = None,
         user_name: Optional[str] = None,
         team_id: Optional[UUID] = None,  # Team-Level Usage Visibility

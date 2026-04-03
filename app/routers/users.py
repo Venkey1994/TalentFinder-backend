@@ -14,6 +14,7 @@ from app.services.user import UserService
 from app.services.tenant_user import TenantUserService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 from app.dependencies import (
     get_current_user,
     require_permission,
@@ -4732,14 +4733,14 @@ async def activate_user(
             entity_type="user",
             entity_id=user_id,
             details={
-                "target_user_email": user_info.get("email") if user_info else None,
-                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_id": user_info.get("user_display_id") or str(user_id) if user_info else str(user_id),
+                "target_user_email": mask_email(user_info.get("email") or "") if user_info else None,
+                "target_user_name": mask_candidate_name(user_info.get("full_name") or "") if user_info else None,
                 "target_user_role": user_info.get("role") if user_info else None,
                 "old_status": "inactive",
                 "new_status": "active",
-                "activated_by_id": str(current_user.id),
-                "activated_by_email": current_user.email,
-                "activated_by_name": current_user.name or current_user.email,
+                "activated_by_id": current_user.user_display_id or str(current_user.id),
+                "activated_by_email": mask_email(current_user.email),
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),

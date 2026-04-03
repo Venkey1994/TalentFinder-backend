@@ -641,6 +641,28 @@ async def consume_assessment_units(
             remaining_units = ext_result.get("remaining_units", {})
             remaining = remaining_units.get("AS", 0) if isinstance(remaining_units, dict) else 0
             print(f"[UNIT] External API deducted 1 AS unit for tenant {tenant_id}. Remaining: {remaining}")
+
+            # Mirror to local UnitConsumptionLog so usage-history page shows AS consumption
+            try:
+                from app.services.unit_pool import UnitPoolService
+                pool_service = UnitPoolService(db)
+                await pool_service._log_consumption(
+                    tenant_id=tenant_id,
+                    unit_type="AS",
+                    units_consumed=1,
+                    status="SUCCESS",
+                    user_id=user_id,
+                    team_id=team_id,
+                    team_name=team_name,
+                    entity_type="assessment",
+                    entity_id=assessment_id,
+                    candidate_id=candidate_id,
+                    balance_before=remaining + 1,
+                    balance_after=remaining,
+                )
+            except Exception as log_err:
+                print(f"[UNIT WARNING] Failed to mirror AS consumption to local log: {log_err}")
+
             return True, remaining
         else:
             print(f"[UNIT WARNING] External API rejected AS deduction for tenant {tenant_id}: {ext_result}")
@@ -661,6 +683,7 @@ async def consume_ai_interview_units(
     tenant_id: UUID,
     interview_id: UUID,
     candidate_email: str,
+    db: Optional[AsyncSession] = None,
 ) -> tuple[bool, float]:
     """
     Consume 1 AIU unit when an AI Interview starts.
@@ -687,6 +710,30 @@ async def consume_ai_interview_units(
             remaining_units = ext_result.get("remaining_units", {})
             remaining = remaining_units.get("AIU", 0) if isinstance(remaining_units, dict) else 0
             print(f"[UNIT] External API deducted 1 AIU unit for tenant {tenant_id}. Remaining: {remaining}")
+
+            # Mirror to local UnitConsumptionLog so usage-history page shows AIU consumption
+            if db is not None:
+                try:
+                    from app.services.unit_pool import UnitPoolService
+                    pool_service = UnitPoolService(db)
+                    await pool_service._log_consumption(
+                        tenant_id=tenant_id,
+                        unit_type="AIU",
+                        units_consumed=1,
+                        status="SUCCESS",
+                        user_id=None,
+                        entity_type="ai_interview",
+                        entity_id=interview_id,
+                        balance_before=remaining + 1,
+                        balance_after=remaining,
+                    )
+                except Exception as log_err:
+                    print(f"[UNIT WARNING] Failed to mirror AIU consumption to local log: {log_err}")
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
+
             return True, remaining
         else:
             print(f"[UNIT WARNING] External API rejected AIU deduction for tenant {tenant_id}: {ext_result}")

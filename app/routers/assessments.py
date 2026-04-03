@@ -67,6 +67,62 @@ from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttemp
 router = APIRouter()
 
 
+def build_authoritative_round_scores_from_questions(
+    assessment: Assessment,
+    questions: List[AssessmentQuizAns],
+    existing_round_scores: Optional[List[dict]] = None,
+) -> List[dict]:
+    """
+    Rebuild per-round aggregates from persisted question-level scores only.
+    This is used to repair incomplete stored round_scores without changing the
+    final overall result or pass/fail decision.
+    """
+    existing_map = {
+        str(item.get("round_type")): item
+        for item in (existing_round_scores or [])
+        if isinstance(item, dict) and item.get("round_type")
+    }
+    round_scores: List[dict] = []
+
+    if "hr" in existing_map:
+        round_scores.append(dict(existing_map["hr"]))
+
+    for round_type, default_weightage in (
+        ("technical", float(getattr(assessment, "technical_percentage", 0) or 0)),
+        ("coding", float(getattr(assessment, "coding_percentage", 0) or 0)),
+    ):
+        round_questions = [
+            q for q in (questions or [])
+            if (q.round_type or "").lower() == round_type
+        ]
+        if not round_questions:
+            continue
+
+        total_points = sum(float(q.points or 10) for q in round_questions)
+        earned_points = sum(float(q.points_earned or 0) for q in round_questions)
+        questions_correct = sum(
+            1
+            for q in round_questions
+            if (q.is_correct is True) or (
+                q.is_correct is None and float(q.points or 10) > 0 and ((float(q.points_earned or 0) / float(q.points or 10)) * 100.0) >= 70
+            )
+        )
+        raw_score = round((earned_points / total_points * 100.0), 2) if total_points > 0 else 0.0
+        stored_round = existing_map.get(round_type, {})
+        weightage_percent = float(stored_round.get("weightage_percent", default_weightage) or default_weightage or 0.0)
+
+        round_scores.append({
+            "round_type": round_type,
+            "questions_total": len(round_questions),
+            "questions_correct": questions_correct,
+            "raw_score": raw_score,
+            "weighted_score": round((raw_score * weightage_percent) / 100.0, 2),
+            "weightage_percent": weightage_percent,
+        })
+
+    return round_scores
+
+
 # ==========================================
 # HELPER FUNCTION: Tenant User Email Restriction
 # ==========================================
@@ -2176,7 +2232,7 @@ async def invite_candidate(
                 "candidate_name": mask_candidate_name(invitation.candidate_name),  # GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
                 "invited_by": current_user.user_display_id or str(current_user.id),
-                "invited_by_email": current_user.email,
+                "invited_by_email": mask_email(current_user.email),
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
@@ -2315,7 +2371,7 @@ async def bulk_invite_candidates(
                     for inv in invitations
                 ],
                 "invited_by": str(current_user.id),
-                "invited_by_email": current_user.email,
+                "invited_by_email": mask_email(current_user.email),
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(http_request),
@@ -2491,7 +2547,7 @@ async def list_invitations(
             # Get passed status from attempt or calculate from score
             passed = attempt.passed
             if passed is None and overall_score is not None:
-                passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
+                passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 70
                 passed = overall_score >= passing_threshold
 
         items.append(
@@ -2881,8 +2937,8 @@ async def list_assessment_results(
 
         # Build response items - results are (invitation, attempt) tuples
         items = []
-        # Get passing threshold from assessment (default 60%)
-        passing_threshold = assessment.passing_threshold if assessment and hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
+        # Get passing threshold from assessment (default 70%)
+        passing_threshold = assessment.passing_threshold if assessment and hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 70
 
         # Fetch all AssessmentResult records for this assessment's attempts in one query
         # This is more efficient than querying for each attempt individually
@@ -3010,6 +3066,8 @@ async def list_assessment_results(
                         passed_value = True
                     elif assessment_result.pass_status == "failed":
                         passed_value = False
+                    elif assessment_result.pass_status == "invalid":
+                        passed_value = None
                     elif assessment_result.pass_status == "error":
                         passed_value = False
 
@@ -3363,6 +3421,16 @@ async def get_result_details(
         .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
     )
     questions = questions_result.scalars().all()
+    response_round_scores = assessment_result.round_scores if assessment_result and isinstance(assessment_result.round_scores, list) else []
+
+    if assessment_result:
+        authoritative_round_scores = build_authoritative_round_scores_from_questions(
+            assessment,
+            questions,
+            assessment_result.round_scores if isinstance(assessment_result.round_scores, list) else [],
+        )
+        if authoritative_round_scores:
+            response_round_scores = authoritative_round_scores
 
     # DEBUG: Log question feedback data
     print(f"[DEBUG-RESULTS] Total questions: {len(questions)}")
@@ -3432,8 +3500,8 @@ async def get_result_details(
 
     # Determine passed status - check multiple sources
     # Priority: 1) attempt.passed, 2) assessment_result.pass_status, 3) calculate from score
-    # Get passing threshold (default 60%)
-    passing_threshold = 60
+    # Get passing threshold (default 70%)
+    passing_threshold = 70
     if assessment_result and assessment_result.passing_threshold:
         passing_threshold = assessment_result.passing_threshold
     elif assessment and hasattr(assessment, 'passing_threshold') and assessment.passing_threshold:
@@ -3447,6 +3515,8 @@ async def get_result_details(
                 passed_value = True
             elif assessment_result.pass_status == "failed":
                 passed_value = False
+            elif assessment_result.pass_status == "invalid":
+                passed_value = None
             elif assessment_result.overall_score is not None:
                 # Calculate from score and threshold
                 passed_value = float(assessment_result.overall_score) >= passing_threshold
@@ -3503,6 +3573,26 @@ async def get_result_details(
             except Exception:
                 pass  # Keep original correct_answer if parsing fails
 
+        candidate_test_results = q.candidate_test_results if isinstance(q.candidate_test_results, dict) else None
+        if q.question_type == "coding" and candidate_test_results:
+            stored_details = candidate_test_results.get("details")
+            question_test_cases = q.test_cases if isinstance(q.test_cases, list) else []
+            if isinstance(stored_details, list) and question_test_cases:
+                enriched_details = []
+                for idx, detail in enumerate(stored_details, start=1):
+                    detail_dict = detail if isinstance(detail, dict) else {}
+                    test_case = question_test_cases[idx - 1] if idx - 1 < len(question_test_cases) else {}
+                    test_case = test_case if isinstance(test_case, dict) else {}
+
+                    enriched_detail = dict(detail_dict)
+                    enriched_detail["input"] = test_case.get("input", detail_dict.get("input"))
+                    enriched_detail["expected_output"] = test_case.get("expected_output", detail_dict.get("expected_output"))
+                    enriched_detail["is_hidden"] = bool(test_case.get("is_hidden", detail_dict.get("is_hidden", False)))
+                    enriched_details.append(enriched_detail)
+
+                candidate_test_results = dict(candidate_test_results)
+                candidate_test_results["details"] = enriched_details
+
         question_evaluations.append({
             "question_id": str(q.id),
             "round_type": q.round_type,
@@ -3515,7 +3605,7 @@ async def get_result_details(
             "candidate_code_execution_status": q.candidate_code_execution_status,
             "candidate_code_execution_output": q.candidate_code_execution_output,
             "candidate_code_execution_error": q.candidate_code_execution_error,
-            "candidate_test_results": q.candidate_test_results,
+            "candidate_test_results": candidate_test_results,
             "options": q.options,
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
@@ -3530,17 +3620,17 @@ async def get_result_details(
 
     # Build round scores from the stored AssessmentResult only.
     round_scores = []
-    enabled_rounds = {
-        "hr": bool(assessment and assessment.hr_enabled),
-        "technical": bool(assessment and assessment.technical_enabled),
-        "coding": bool(assessment and assessment.coding_enabled),
-    }
     question_counts_by_round = {}
     for q in questions:
         question_counts_by_round[q.round_type] = question_counts_by_round.get(q.round_type, 0) + 1
+    enabled_rounds = {
+        "hr": bool((assessment and assessment.hr_enabled) or question_counts_by_round.get("hr", 0) > 0),
+        "technical": bool((assessment and assessment.technical_enabled) or question_counts_by_round.get("technical", 0) > 0),
+        "coding": bool((assessment and assessment.coding_enabled) or question_counts_by_round.get("coding", 0) > 0),
+    }
 
     if assessment_result:
-        stored_round_scores = assessment_result.round_scores or []
+        stored_round_scores = response_round_scores or []
         if isinstance(stored_round_scores, list):
             for stored_round in stored_round_scores:
                 if not isinstance(stored_round, dict):

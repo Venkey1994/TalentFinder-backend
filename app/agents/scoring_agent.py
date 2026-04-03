@@ -343,8 +343,20 @@ overall_score = ((technical_points_earned + coding_points_earned) / (technical_t
 **CRITICAL: HR round is for INSIGHT ONLY - NOT included in overall_score or pass/fail determination.**
 
 ## Pass/Fail Determination
-- **PASS**: overall_score >= passing_score_percent (default 70%)
-- **FAIL**: overall_score < passing_score_percent
+Use ONLY Technical + Coding questions for pass/fail.
+
+- A question is considered **passing** if its score is **>= 70%** (equivalent to 7/10)
+- A question is **failing** if its score is **< 70%**
+
+Candidate passes if EITHER rule is satisfied:
+
+- **Rule A – Per-Question Rule**:
+  - At least **70%** of Technical + Coding questions have score **>= 70%**
+- **Rule B – Average Score Rule**:
+  - The average score across all Technical + Coding questions is **>= 70%**
+
+- **PASS**: Rule A OR Rule B is true
+- **FAIL**: both Rule A and Rule B are false
 
 ---
 
@@ -846,14 +858,18 @@ class ScoringAgent:
                 rs['questions_total'] = round_scores_map[rt]['total']
 
         # IMPORTANT: Calculate FINAL overall_score EXCLUDING HR round
-        # Formula: (Technical Earned + Coding Earned) / (Technical Total + Coding Total) * 100
-        # HR score is for insight only, not for pass/fail determination
+        # HR score is for insight only, not for pass/fail determination.
+        # PASS/FAIL uses:
+        # Rule A: >= 70% of Technical + Coding questions score >= 70%
+        # Rule B: average Technical + Coding question score >= 70%
 
         hr_score = None
         technical_earned = 0
         technical_total = 0
         coding_earned = 0
         coding_total = 0
+        eligible_question_scores = []
+        eligible_question_pass_count = 0
 
         # Get actual points earned/possible from round_scores_map
         for rt, stats in round_scores_map.items():
@@ -867,29 +883,47 @@ class ScoringAgent:
                 coding_earned = stats['earned']
                 coding_total = stats['possible']
 
-        # Calculate FINAL score using simple formula (not weighted)
-        # If only Technical: (tech_earned / tech_total) * 100
-        # If only Coding: (coding_earned / coding_total) * 100
-        # If both: (tech_earned + coding_earned) / (tech_total + coding_total) * 100
-        total_earned = technical_earned + coding_earned
-        total_possible = technical_total + coding_total
+        for q in questions:
+            round_type = (q.get('round_type') or '').lower()
+            if round_type not in ('technical', 'coding'):
+                continue
 
-        if total_possible > 0:
-            result['overall_score'] = round((total_earned / total_possible) * 100, 2)
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if not q_eval:
+                continue
+
+            max_points = float(q.get('points', 10) or 10)
+            raw_score = q_eval.get('score')
+            if isinstance(raw_score, (int, float)):
+                question_score_percent = float(raw_score)
+            else:
+                earned = float(q_eval.get('points_earned', 0) or 0)
+                question_score_percent = (earned / max_points * 100) if max_points > 0 else 0
+
+            eligible_question_scores.append(question_score_percent)
+            is_question_pass = question_score_percent >= 70
+            if is_question_pass:
+                eligible_question_pass_count += 1
+            q_eval['is_correct'] = is_question_pass
+
+        total_eligible_questions = len(eligible_question_scores)
+        pass_ratio = (eligible_question_pass_count / total_eligible_questions * 100) if total_eligible_questions > 0 else 0
+        average_question_score = (sum(eligible_question_scores) / total_eligible_questions) if total_eligible_questions > 0 else 0
+
+        if total_eligible_questions > 0:
+            result['overall_score'] = round(average_question_score, 2)
         elif result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
-            print("[SCORING_AGENT] WARNING: No Technical/Coding rounds found")
+            print("[SCORING_AGENT] WARNING: No Technical/Coding questions found")
             result['overall_score'] = 0
 
-        print(f"[SCORING_AGENT] Final Score: ({technical_earned} + {coding_earned}) / ({technical_total} + {coding_total}) = {total_earned}/{total_possible} = {result['overall_score']}%")
+        print(f"[SCORING_AGENT] Final Rule A pass ratio: {eligible_question_pass_count}/{total_eligible_questions} = {pass_ratio:.2f}%")
+        print(f"[SCORING_AGENT] Final Rule B average score: {average_question_score:.2f}%")
         print(f"[SCORING_AGENT] HR score (insight only): {hr_score}%")
 
-        # Ensure pass_status is valid - based on non-HR score only
-        if result.get('pass_status') not in ['passed', 'failed']:
-            result['pass_status'] = 'passed' if result['overall_score'] >= passing_threshold else 'failed'
+        result['pass_status'] = 'passed' if (pass_ratio >= 70 or average_question_score >= 70) else 'failed'
 
         # Ensure passing_threshold is set
-        if result.get('passing_threshold') is None:
-            result['passing_threshold'] = passing_threshold
+        result['passing_threshold'] = 70
 
         # Ensure question_evaluations exists and has entries for all questions
         if not result.get('question_evaluations'):
@@ -944,7 +978,9 @@ Please evaluate the following assessment and provide comprehensive scoring.
 2. Apply difficulty calibration based on the experience level: {assessment_config.get('experience_level', 'mid')}
 3. Calculate round scores for each round (HR, Technical, Coding)
 4. **IMPORTANT**: Calculate overall_score using ONLY Technical and Coding rounds - HR is for insight only
-5. Determine pass/fail status based on passing threshold: {assessment_config.get('passing_score_percent', 70)}% (Technical + Coding only)
+5. Determine pass/fail status using ONLY Technical + Coding questions:
+   - Rule A: PASS if at least 70% of Technical + Coding questions score >= 70%
+   - OR Rule B: PASS if the average Technical + Coding question score is >= 70%
 6. Provide specific, actionable feedback with evidence from the answers
 7. Generate hiring recommendation with justification (can consider HR insights here)
 
@@ -1008,14 +1044,15 @@ Please evaluate the following assessment and provide comprehensive scoring.
    - Each round score = (points_earned / points_possible) * 100
    - Example: If 2 out of 6 MCQs correct (each worth 10): score = 20/60 * 100 = 33.33%
 
-7. **FINAL Score Calculation** (for pass/fail):
-   - HR is EXCLUDED from final score (insight only)
-   - If only Technical: Final = (Tech Earned / Tech Total) * 100
-   - If only Coding: Final = (Coding Earned / Coding Total) * 100
-   - If both: Final = (Tech Earned + Coding Earned) / (Tech Total + Coding Total) * 100
-   - Example: Tech 30/50 + Coding 20/30 = 50/80 * 100 = 62.5%
+7. **FINAL PASS/FAIL LOGIC**:
+   - HR is EXCLUDED from final score and pass/fail (insight only)
+   - A Technical/Coding question is "passing" only if its score is >= 70%
+   - PASS if:
+     * at least 70% of Technical + Coding questions are passing
+     * OR the average score across Technical + Coding questions is >= 70%
+   - overall_score should represent the average score across Technical + Coding questions only
 
-**CRITICAL**: overall_score must use the FINAL formula above. HR scores are for insights only.
+**CRITICAL**: HR scores are for insights only and must not affect overall_score or pass/fail.
 
 **EXAMPLES - How to evaluate answers:**
 
@@ -1151,6 +1188,7 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
         # Core fields needed for evaluation
         question_data = {
             "question_id": str(q.id),
+            "round_type": q.round_type,
             "question_type": q.question_type,
             "question_text": q.question_text,
             "correct_answer": q.correct_answer,

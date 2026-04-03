@@ -30,7 +30,7 @@ def upgrade():
     # Create user_column_preferences table
     op.execute("""
         CREATE TABLE IF NOT EXISTS user_column_preferences (
-            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             tenant_id UUID NOT NULL,
             module VARCHAR(50) NOT NULL,

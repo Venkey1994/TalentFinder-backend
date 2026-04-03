@@ -543,6 +543,18 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 extracted_params['salary_min'] = None
                 extracted_params['salary_max'] = None
                 extracted_params['salary'] = None
+                # Also strip any Compensation section the AI injected into the description,
+                # so that extract_jd_params won't re-extract a hallucinated salary later.
+                description = result.get('description', '')
+                if description:
+                    cleaned = re.sub(
+                        r'\n?#{1,3}\s*Compensation\b[^\n]*\n(?:[^#\n][^\n]*\n?)*',
+                        '\n',
+                        description,
+                        flags=re.IGNORECASE,
+                    )
+                    result['description'] = cleaned.strip()
+                    safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: Stripped Compensation section from description")
             elif ai_has_salary:
                 # If both min and max are the same, clear max — user must enter it
                 if extracted_params.get('salary_min') is not None and extracted_params.get('salary_max') is not None and extracted_params['salary_min'] == extracted_params['salary_max']:

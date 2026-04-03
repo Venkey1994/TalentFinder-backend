@@ -10,7 +10,7 @@ from uuid import UUID
 from datetime import datetime
 from app.utils.tz import tz_now
 from sqlalchemy import select
-from app.utils.privacy import mask_candidate_name
+from app.utils.privacy import mask_candidate_name, mask_email
 from app.config import settings
 
 from app.database import get_db
@@ -520,7 +520,7 @@ async def export_assessment_results_bulk(
                 "pdfs_generated": successful_pdfs,
                 "failed_count": len(failed_results),
                 "candidate_identifiers": ", ".join(candidate_names_generated) if candidate_names_generated else None,
-                "generated_by": current_user.email,
+                "generated_by": current_user.user_display_id or mask_email(current_user.email),
                 "timestamp": tz_now().strftime('%Y-%m-%d %H:%M:%S UTC'),
             },
             ip_address=get_client_ip(request),
@@ -624,7 +624,7 @@ async def export_assessments_bulk(
                 "assessment_count": len(assessment_ids),
                 "format": "pdf",
                 "export_type": "bulk",
-                "generated_by": current_user.email,
+                "generated_by": current_user.user_display_id or mask_email(current_user.email),
             },
             ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),

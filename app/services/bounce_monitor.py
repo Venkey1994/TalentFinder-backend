@@ -223,7 +223,8 @@ async def _mark_bounced(failed_email: str) -> None:
 
                         if rows_updated > 0:
                             # Write an audit_log entry for each bounced invitation
-                            details_json = json.dumps({"candidate_email": failed_email})
+                            from app.utils.privacy import mask_email as _mask_email
+                            details_json = json.dumps({"candidate_email": _mask_email(failed_email)})
                             for inv_id in bounced_ids:
                                 try:
                                     await db.execute(

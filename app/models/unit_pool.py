@@ -123,7 +123,7 @@ class UnitConsumptionLog(Base):
     status = Column(String(30), nullable=False)  # SUCCESS, INSUFFICIENT_UNITS, etc.
 
     # Actor info
-    user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     user_email = Column(String(255))  # Denormalized for quick lookup
     user_name = Column(String(255))   # Denormalized for quick lookup
 

@@ -24,43 +24,6 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _ensure_uuid_function(conn) -> str:
-    has_gen_random = conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'gen_random_uuid')"
-    )).scalar()
-    if has_gen_random:
-        return "gen_random_uuid()"
-
-    try:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
-    except Exception:
-        pass
-
-    has_gen_random = conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'gen_random_uuid')"
-    )).scalar()
-    if has_gen_random:
-        return "gen_random_uuid()"
-
-    has_uuid_v4 = conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid_generate_v4')"
-    )).scalar()
-    if has_uuid_v4:
-        return "uuid_generate_v4()"
-
-    try:
-        conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
-    except Exception:
-        pass
-
-    has_uuid_v4 = conn.execute(text(
-        "SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uuid_generate_v4')"
-    )).scalar()
-    if has_uuid_v4:
-        return "uuid_generate_v4()"
-
-    return None
-
 
 def _process_schema(conn, schema: str) -> None:
     """Create hr_question_bank table in a single tenant schema."""
@@ -71,11 +34,9 @@ def _process_schema(conn, schema: str) -> None:
     ), {"s": schema}).scalar()
 
     if not has_table:
-        uuid_default = _ensure_uuid_function(conn)
-        id_default = f" DEFAULT {uuid_default}" if uuid_default else ""
         conn.execute(text(f"""
             CREATE TABLE "{schema}".hr_question_bank (
-                id              UUID            NOT NULL{id_default},
+                id              UUID            NOT NULL DEFAULT gen_random_uuid(),
                 tenant_id       UUID            NOT NULL,
                 question_text   TEXT            NOT NULL,
                 answer_type     VARCHAR(10)     NOT NULL DEFAULT 'text',

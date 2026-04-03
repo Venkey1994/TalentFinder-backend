@@ -20,6 +20,7 @@ from app.dependencies import (
 from app.services.tenant_admin import TenantAdminService, PLAN_FEATURES
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email
 
 router = APIRouter()
 
@@ -757,7 +758,7 @@ async def update_user_permissions(
                         entity_type="user",
                         entity_id=user_id,
                         details={
-                            "user_email": user_email,
+                            "user_email": mask_email(user_email),
                             "attempted_permissions": granting_permissions,
                             "blocked_reason": "Viewer role cannot be granted additional feature-level permissions",
                         },

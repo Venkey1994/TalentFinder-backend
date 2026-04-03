@@ -1049,7 +1049,7 @@ async def select_plan(
                             text("""INSERT INTO billing_transactions
                                 (id, tenant_id, invoice_number, external_transaction_id, razorpay_order_id,
                                  transaction_type, status, amount, total_amount, currency, description, transaction_date, created_at, updated_at)
-                                VALUES (uuid_generate_v4(), :tid, :inv, :ext, :oid, 'subscription', 'payment_failed', 0, 0, 'INR', :desc, :now, :now, :now)"""),
+                                VALUES (gen_random_uuid(), :tid, :inv, :ext, :oid, 'subscription', 'payment_failed', 0, 0, 'INR', :desc, :now, :now, :now)"""),
                             {"tid": current_user.tenant_id, "inv": f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}",
                              "ext": razorpay_payment_id, "oid": razorpay_order_id,
                              "desc": "Payment signature verification failed", "now": tz_now()}
@@ -1130,7 +1130,7 @@ async def select_plan(
                                 (id, tenant_id, invoice_number, external_transaction_id, razorpay_order_id,
                                  transaction_type, status, amount, total_amount, currency,
                                  plan_id, plan_name, billing_interval, description, transaction_date, created_at, updated_at)
-                                VALUES (uuid_generate_v4(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
+                                VALUES (gen_random_uuid(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
                                         :amount, :amount, :currency, :plan_id, :plan_name, :interval, :desc, :now, :now, :now)
                                 RETURNING id"""),
                             {"tid": current_user.tenant_id,
@@ -1361,7 +1361,7 @@ async def select_plan(
                                 billing_period_start, billing_period_end, payment_method,
                                 description, extra_data, transaction_date, created_at, updated_at
                             ) VALUES (
-                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                gen_random_uuid(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
                                 'subscription', 'paid', :amount, :currency, 0, 0,
                                 :total_amount, :plan_id, :plan_name, :billing_interval,
                                 :billing_period_start, :billing_period_end, 'card',
@@ -1704,7 +1704,7 @@ async def select_plan(
                                  total_amount, plan_id, plan_name, billing_interval,
                                  billing_period_start, billing_period_end, payment_method,
                                  description, extra_data, transaction_date, created_at, updated_at)
-                                VALUES (uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                VALUES (gen_random_uuid(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
                                  'subscription', 'paid', :amount, :currency, 0, 0,
                                  :total_amount, :plan_id, :plan_name, :billing_interval,
                                  :billing_period_start, :billing_period_end, 'card',

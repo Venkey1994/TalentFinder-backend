@@ -635,6 +635,29 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         print(f"[SCORING] All {MAX_SCORING_RETRIES} attempts failed. Raising error.")
                         raise last_error
 
+            deterministic_pass_fail = compute_assessment_pass_fail_from_question_scores(
+                quiz_answers,
+                scoring_result.get("question_evaluations", []),
+            )
+            scoring_result["round_scores"] = normalize_round_scores_from_actual_data(
+                assessment,
+                quiz_answers,
+                scoring_result.get("question_evaluations", []),
+                scoring_result.get("round_scores", []),
+            )
+            scoring_result["overall_score"] = deterministic_pass_fail["average_score"]
+            scoring_result["pass_status"] = deterministic_pass_fail["pass_status"]
+            scoring_result["passing_threshold"] = deterministic_pass_fail["passing_threshold"]
+            if deterministic_pass_fail.get("invalid"):
+                scoring_result["candidate_insights"] = {
+                    "summary": "Assessment marked invalid because no Technical or Coding questions were available for scoring.",
+                    "strengths": [],
+                    "improvement_areas": [],
+                    "review_required": True,
+                }
+                scoring_result["hiring_recommendation"] = "pending_review"
+                scoring_result["recommendation_reason"] = deterministic_pass_fail.get("review_reason")
+
             overall_score = scoring_result.get("overall_score", 0)
             print(f"[SCORING] Scoring complete! Overall score: {overall_score}%")
 
@@ -649,7 +672,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[SCORING] Updating existing result for attempt {attempt.id}")
                 existing_result.overall_score = overall_score
                 existing_result.pass_status = scoring_result.get("pass_status", "failed")
-                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 70)
                 existing_result.round_scores = scoring_result.get("round_scores", [])
                 existing_result.candidate_insights = scoring_result.get("candidate_insights")
                 existing_result.hiring_recommendation = scoring_result.get("hiring_recommendation")
@@ -667,7 +690,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     attempt_id=attempt.id,
                     overall_score=overall_score,
                     pass_status=scoring_result.get("pass_status", "failed"),
-                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    passing_threshold=scoring_result.get("passing_threshold", 70),
                     round_scores=scoring_result.get("round_scores", []),
                     candidate_insights=scoring_result.get("candidate_insights"),
                     hiring_recommendation=scoring_result.get("hiring_recommendation"),
@@ -679,7 +702,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     set_={
                         'overall_score': overall_score,
                         'pass_status': scoring_result.get("pass_status", "failed"),
-                        'passing_threshold': scoring_result.get("passing_threshold", 60),
+                        'passing_threshold': scoring_result.get("passing_threshold", 70),
                         'round_scores': scoring_result.get("round_scores", []),
                         'candidate_insights': scoring_result.get("candidate_insights"),
                         'hiring_recommendation': scoring_result.get("hiring_recommendation"),
@@ -693,7 +716,8 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
             # Update attempt with score
             attempt.overall_score = overall_score
-            attempt.passed = scoring_result.get("pass_status") == "passed"
+            pass_status = scoring_result.get("pass_status")
+            attempt.passed = True if pass_status == "passed" else (False if pass_status == "failed" else None)
 
             # Update individual question scores
             for q_eval in scoring_result.get("question_evaluations", []):
@@ -734,13 +758,19 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     else:
                         points_earned = round((score_percent / 100) * q_points)
 
+                    round_type = (question.round_type or "").lower() if question else ""
+                    if round_type in ("technical", "coding"):
+                        is_correct = score_percent >= 70
+                    else:
+                        is_correct = False
+
                     await db.execute(
                         update(AssessmentQuizAns)
                         .where(AssessmentQuizAns.id == q_id)
                         .values(
                             score=score_percent,
                             points_earned=points_earned,
-                            is_correct=q_eval.get("is_correct", False),
+                            is_correct=is_correct,
                             feedback=feedback_text,
                             strengths=strengths,
                             improvements=improvements,
@@ -814,7 +844,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         attempt_id=attempt_id,
                         overall_score=0,
                         pass_status="error",
-                        passing_threshold=60,
+                        passing_threshold=70,
                         round_scores=[],
                         candidate_insights={
                             "summary": "AI scoring failed. Please retry or contact support.",
@@ -829,6 +859,32 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     db.add(error_result)
                     await db.commit()
                     print(f"[SCORING] Created error result for attempt {attempt_id} - AI scoring required")
+
+                    # Log scoring failure to audit trail
+                    try:
+                        assessment_for_audit = await db.execute(
+                            select(Assessment).where(Assessment.id == scoring_info['assessment_id'])
+                        )
+                        assessment_obj = assessment_for_audit.scalar_one_or_none()
+                        if assessment_obj:
+                            await log_audit(
+                                db=db,
+                                tenant_id=assessment_obj.tenant_id,
+                                user_id=assessment_obj.created_by,
+                                action=AuditAction.SCORING_FAILED,
+                                entity_type="assessment_attempt",
+                                entity_id=attempt_id,
+                                details={
+                                    "status": "failed",
+                                    "assessment_id": str(scoring_info['assessment_id']),
+                                    "attempt_id": str(attempt_id),
+                                    "error": str(e)[:500],
+                                    "scoring_status": "error",
+                                },
+                                auto_commit=True,
+                            )
+                    except Exception as audit_error:
+                        print(f"[SCORING] Warning: failed to write scoring failure audit log: {audit_error}")
 
         except Exception as error_result_error:
             print(f"[SCORING] CRITICAL: Cannot create error result: {error_result_error}")
@@ -3905,6 +3961,169 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def compute_assessment_pass_fail_from_question_scores(
+    quiz_answers: List[AssessmentQuizAns],
+    question_evaluations: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Determine pass/fail from Technical + Coding questions only.
+
+    Rules:
+    - A question passes if score >= 70% (equivalent to 7/10)
+    - PASS if >= 70% of Technical + Coding questions pass
+      OR average Technical + Coding question score >= 70%
+    - HR is excluded entirely from pass/fail logic
+    """
+    question_map = {str(q.id): q for q in quiz_answers}
+    eligible_scores: List[float] = []
+    passed_questions = 0
+
+    for q_eval in question_evaluations or []:
+        question_id = str(q_eval.get("question_id") or "")
+        question = question_map.get(question_id)
+        if not question:
+            continue
+
+        round_type = (question.round_type or "").lower()
+        if round_type not in ("technical", "coding"):
+            continue
+
+        max_points = float(question.points or 10)
+        raw_score = q_eval.get("score")
+        if isinstance(raw_score, (int, float)):
+            score_percent = float(raw_score)
+        else:
+            points_earned = float(q_eval.get("points_earned", 0) or 0)
+            score_percent = (points_earned / max_points * 100) if max_points > 0 else 0.0
+
+        is_pass = score_percent >= 70
+        q_eval["is_correct"] = is_pass
+        eligible_scores.append(score_percent)
+        if is_pass:
+            passed_questions += 1
+
+    total_questions = len(eligible_scores)
+    if total_questions == 0:
+        return {
+            "passing_threshold": 70.0,
+            "total_questions": 0,
+            "passed_questions": 0,
+            "pass_ratio": 0.0,
+            "average_score": 0.0,
+            "pass_status": "invalid",
+            "invalid": True,
+            "review_required": True,
+            "review_reason": "No Technical or Coding questions were available for scoring.",
+        }
+
+    pass_ratio = (passed_questions / total_questions * 100) if total_questions > 0 else 0.0
+    average_score = (sum(eligible_scores) / total_questions) if total_questions > 0 else 0.0
+    pass_status = "passed" if (pass_ratio >= 70 or average_score >= 70) else "failed"
+
+    return {
+        "passing_threshold": 70.0,
+        "total_questions": total_questions,
+        "passed_questions": passed_questions,
+        "pass_ratio": round(pass_ratio, 2),
+        "average_score": round(average_score, 2),
+        "pass_status": pass_status,
+        "invalid": False,
+        "review_required": False,
+        "review_reason": None,
+    }
+
+
+def normalize_round_scores_from_actual_data(
+    assessment: Assessment,
+    quiz_answers: List[AssessmentQuizAns],
+    question_evaluations: List[Dict[str, Any]],
+    existing_round_scores: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build complete per-round aggregates from actual scored question data.
+
+    This keeps stored result summaries consistent without recalculating the final
+    overall result or pass/fail outcome.
+    """
+    eval_map = {
+        str(q_eval.get("question_id")): q_eval
+        for q_eval in (question_evaluations or [])
+        if q_eval.get("question_id")
+    }
+    existing_map = {
+        str(item.get("round_type")): item
+        for item in (existing_round_scores or [])
+        if isinstance(item, dict) and item.get("round_type")
+    }
+
+    normalized: List[Dict[str, Any]] = []
+
+    if "hr" in existing_map:
+        hr_item = dict(existing_map["hr"])
+        hr_item.setdefault("round_type", "hr")
+        hr_item.setdefault("questions_total", 0)
+        hr_item.setdefault("questions_correct", 0)
+        hr_item.setdefault("raw_score", 0.0)
+        hr_item.setdefault("weighted_score", 0.0)
+        hr_item.setdefault("weightage_percent", float(getattr(assessment, "hr_percentage", 0) or 0))
+        normalized.append(hr_item)
+
+    for round_type, default_weightage in (
+        ("technical", float(getattr(assessment, "technical_percentage", 0) or 0)),
+        ("coding", float(getattr(assessment, "coding_percentage", 0) or 0)),
+    ):
+        round_questions = [
+            q for q in (quiz_answers or [])
+            if (q.round_type or "").lower() == round_type
+        ]
+        if not round_questions:
+            continue
+
+        total_points = 0.0
+        earned_points = 0.0
+        questions_correct = 0
+
+        for question in round_questions:
+            q_eval = eval_map.get(str(question.id), {})
+            max_points = float(question.points or 10)
+            total_points += max_points
+
+            q_points_earned = q_eval.get("points_earned")
+            if q_points_earned is None and question.points_earned is not None:
+                q_points_earned = float(question.points_earned)
+            if q_points_earned is None:
+                raw_score = q_eval.get("score")
+                if isinstance(raw_score, (int, float)):
+                    raw_score = float(raw_score)
+                    q_points_earned = raw_score if raw_score <= max_points else (raw_score / 100.0) * max_points
+                else:
+                    q_points_earned = 0.0
+
+            q_points_earned = max(0.0, min(float(q_points_earned), max_points))
+            earned_points += q_points_earned
+
+            q_is_correct = q_eval.get("is_correct")
+            if q_is_correct is None:
+                q_is_correct = ((q_points_earned / max_points) * 100.0) >= 70 if max_points > 0 else False
+            if bool(q_is_correct):
+                questions_correct += 1
+
+        raw_score = round((earned_points / total_points * 100.0), 2) if total_points > 0 else 0.0
+        stored_round = existing_map.get(round_type, {})
+        weightage_percent = float(stored_round.get("weightage_percent", default_weightage) or default_weightage or 0.0)
+
+        normalized.append({
+            "round_type": round_type,
+            "questions_total": len(round_questions),
+            "questions_correct": questions_correct,
+            "raw_score": raw_score,
+            "weighted_score": round((raw_score * weightage_percent) / 100.0, 2),
+            "weightage_percent": weightage_percent,
+        })
+
+    return normalized
+
+
 async def run_background_scoring(
     attempt_id: UUID,
     invitation_id: UUID,
@@ -4019,6 +4238,43 @@ async def run_background_scoring(
 
         print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
+        deterministic_pass_fail = compute_assessment_pass_fail_from_question_scores(
+            quiz_answers,
+            scoring_result.get("question_evaluations", []),
+        )
+        scoring_result["round_scores"] = normalize_round_scores_from_actual_data(
+            assessment,
+            quiz_answers,
+            scoring_result.get("question_evaluations", []),
+            scoring_result.get("round_scores", []),
+        )
+        scoring_result["overall_score"] = deterministic_pass_fail["average_score"]
+        scoring_result["pass_status"] = deterministic_pass_fail["pass_status"]
+        scoring_result["passing_threshold"] = deterministic_pass_fail["passing_threshold"]
+        scoring_result["pass_rule_summary"] = {
+            "rule_a_pass_ratio_percent": deterministic_pass_fail["pass_ratio"],
+            "rule_a_required_percent": 70.0,
+            "rule_a_passed_questions": deterministic_pass_fail["passed_questions"],
+            "rule_a_total_questions": deterministic_pass_fail["total_questions"],
+            "rule_b_average_score_percent": deterministic_pass_fail["average_score"],
+            "rule_b_required_percent": 70.0,
+        }
+        if deterministic_pass_fail.get("invalid"):
+            scoring_result["candidate_insights"] = {
+                "summary": "Assessment marked invalid because no Technical or Coding questions were available for scoring.",
+                "strengths": [],
+                "improvement_areas": [],
+                "review_required": True,
+            }
+            scoring_result["hiring_recommendation"] = "pending_review"
+            scoring_result["recommendation_reason"] = deterministic_pass_fail.get("review_reason")
+            print(
+                f"[BACKGROUND_SCORING] Final deterministic pass/fail: "
+                f"ratio={deterministic_pass_fail['pass_ratio']}%, "
+                f"avg={deterministic_pass_fail['average_score']}%, "
+                f"status={deterministic_pass_fail['pass_status']}"
+        )
+
         # ── PHASE 2: Fresh session to write results ──────────────────────────
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
@@ -4045,6 +4301,7 @@ async def run_background_scoring(
             coding_score = None
             coding_weightage = None
             coding_questions_total = None
+            coding_tests_passed = None
 
             for round_score in scoring_result.get("round_scores", []):
                 if round_score.get("round_type") == "hr":
@@ -4061,13 +4318,14 @@ async def run_background_scoring(
                     coding_score = round_score.get("raw_score")
                     coding_weightage = round_score.get("weightage_percent")
                     coding_questions_total = round_score.get("questions_total")
+                    coding_tests_passed = round_score.get("questions_correct")
 
             if existing_result:
                 # Update existing result
                 print(f"[BACKGROUND_SCORING] Updating existing result for attempt {attempt.id}")
                 existing_result.overall_score = scoring_result.get("overall_score", 0)
                 existing_result.pass_status = scoring_result.get("pass_status", "failed")
-                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 70)
                 existing_result.round_scores = scoring_result.get("round_scores", [])
                 existing_result.candidate_insights = scoring_result.get("candidate_insights")
                 existing_result.skill_assessment = scoring_result.get("candidate_insights", {}).get("skill_assessment")
@@ -4088,6 +4346,7 @@ async def run_background_scoring(
                 existing_result.coding_score = coding_score
                 existing_result.coding_weightage = coding_weightage
                 existing_result.coding_questions_total = coding_questions_total
+                existing_result.coding_tests_passed = coding_tests_passed
             else:
                 # Create new result
                 print(f"[BACKGROUND_SCORING] Creating new result for attempt {attempt.id}")
@@ -4101,7 +4360,7 @@ async def run_background_scoring(
                     attempt_id=attempt.id,
                     overall_score=scoring_result.get("overall_score", 0),
                     pass_status=scoring_result.get("pass_status", "failed"),
-                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    passing_threshold=scoring_result.get("passing_threshold", 70),
                     round_scores=scoring_result.get("round_scores", []),
                     candidate_insights=scoring_result.get("candidate_insights"),
                     skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
@@ -4122,12 +4381,13 @@ async def run_background_scoring(
                     coding_score=coding_score,
                     coding_weightage=coding_weightage,
                     coding_questions_total=coding_questions_total,
+                    coding_tests_passed=coding_tests_passed,
                 ).on_conflict_do_update(
                     index_elements=['attempt_id'],
                     set_={
                         'overall_score': scoring_result.get("overall_score", 0),
                         'pass_status': scoring_result.get("pass_status", "failed"),
-                        'passing_threshold': scoring_result.get("passing_threshold", 60),
+                        'passing_threshold': scoring_result.get("passing_threshold", 70),
                         'round_scores': scoring_result.get("round_scores", []),
                         'candidate_insights': scoring_result.get("candidate_insights"),
                         'skill_assessment': scoring_result.get("candidate_insights", {}).get("skill_assessment"),
@@ -4145,6 +4405,7 @@ async def run_background_scoring(
                         'coding_score': coding_score,
                         'coding_weightage': coding_weightage,
                         'coding_questions_total': coding_questions_total,
+                        'coding_tests_passed': coding_tests_passed,
                     }
                 )
                 await db.execute(insert_stmt)
@@ -4218,13 +4479,19 @@ async def run_background_scoring(
                 else:
                     points_earned = round((score_percent / 100) * q_points)
 
+                round_type = (matching_q.round_type or "").lower() if matching_q else ""
+                if round_type in ("technical", "coding"):
+                    is_correct = score_percent >= 70
+                else:
+                    is_correct = False
+
                 await db.execute(
                     update(AssessmentQuizAns)
                     .where(AssessmentQuizAns.id == question_uuid)
                     .values(
                         score=score_percent,
                         points_earned=points_earned,
-                        is_correct=q_eval.get("is_correct", score_percent >= 50),
+                        is_correct=is_correct,
                         feedback=feedback_text,
                         strengths=strengths,
                         improvements=improvements,
@@ -4237,7 +4504,7 @@ async def run_background_scoring(
             # Update attempt with final scores using explicit update() for reliable commit
             # Direct object modification may not track properly in async sessions
             pass_status = scoring_result.get("pass_status", "failed")
-            is_passed = pass_status == "passed"
+            is_passed = True if pass_status == "passed" else (False if pass_status == "failed" else None)
 
             await db.execute(
                 update(AssessmentAttempt)
@@ -4977,7 +5244,7 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     # Count correct answers based on question type
                     # MCQ: must be 100% correct (exact match)
                     # Behavioral/Text: must score >= 70% to be considered "correct"
-                    # Coding: must score >= 60% (pass most test cases)
+                    # Coding: must score >= 70% (equivalent to 7/10)
                     # Note: q.score is a percentage (0-100)
                     def is_correct(q):
                         score = q.score or 0  # This is percentage 0-100
@@ -4989,8 +5256,8 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                             # Text questions need >= 70% to be "correct"
                             return score >= 70
                         elif q_type == "coding":
-                            # Coding needs >= 60%
-                            return score >= 60
+                            # Coding needs >= 70%
+                            return score >= 70
                         else:
                             # Default: 70% threshold
                             return score >= 70
@@ -5049,7 +5316,7 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 time_spent_seconds=total_time,
                 overall_score=float(assessment_result.overall_score or 0),
                 pass_status=assessment_result.pass_status or "unknown",
-                passing_threshold=float(assessment_result.passing_threshold or 60),
+                passing_threshold=float(assessment_result.passing_threshold or 70),
                 hiring_recommendation=assessment_result.hiring_recommendation or "pending",
                 recommendation_reason=assessment_result.recommendation_reason or "",
                 round_scores=round_scores,
