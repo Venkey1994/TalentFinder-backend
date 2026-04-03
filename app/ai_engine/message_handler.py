@@ -446,11 +446,14 @@ class MessageHandler:
             self.session.add_evaluator_result(result)
 
             # ── Step A: Update primary skill coverage from evaluator ──────────
-            # score 1 = mention only → Low, score 2 = shallow → Low,
+            # score 1 = mention only → Low (flexible only), score 2 = shallow → Low,
             # score 3 = adequate explanation → Medium, score 4-5 = real-world depth → High
+            # Fixed mode: score 1 is too weak to warrant any coverage update (threshold = 2).
+            # Flexible mode: score 1 = "mention only" explicitly maps to Low (threshold = 1).
             topic = result.get("topic", "")
             score = result.get("score", 0)
-            if topic and score >= 1:
+            _min_score = 1 if self.session.is_flexible else 2
+            if topic and score >= _min_score:
                 if score >= 4:
                     level = "covered"
                 elif score >= 3:
