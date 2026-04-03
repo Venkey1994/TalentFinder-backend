@@ -244,6 +244,7 @@ async def consume_unit_on_success(
     team_name: Optional[str] = None,
     plan_id: Optional[int] = None,
     plan_name: Optional[str] = None,
+    tenant_db: Optional[AsyncSession] = None,
 ) -> tuple[bool, int]:
     """
     UN03: Consume units ONLY on successful operation completion
@@ -314,6 +315,32 @@ async def consume_unit_on_success(
         print(f"[UN03] Unit consumed successfully: {unit_type} - Remaining: {remaining}")
         print(f"[UN03] Tenant: {tenant_id}, User: {user_id}, Entity: {entity_type}/{entity_id}")
         print(f"[UN03] Score ID: {score_id}, Overall Score: {overall_score}, Status: {scoring_status}")
+
+        # Mirror to tenant UnitConsumptionLog so usage-history page shows consumption
+        if tenant_db is not None:
+            try:
+                from app.services.unit_pool import UnitPoolService as _UPS
+                _pool = _UPS(tenant_db)
+                await _pool._log_consumption(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    units_consumed=units,
+                    status="SUCCESS",
+                    user_id=user_id,
+                    user_email=user_email,
+                    user_name=user_name,
+                    team_id=team_id,
+                    team_name=team_name,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    entity_name=entity_name,
+                    job_description_id=job_description_id,
+                    candidate_id=candidate_id,
+                    plan_id=plan_id,
+                    plan_name=plan_name,
+                )
+            except Exception as _log_err:
+                print(f"[UN03 WARNING] Failed to mirror {unit_type} consumption to tenant log: {_log_err}")
 
         return True, remaining
 
@@ -602,6 +629,7 @@ async def consume_assessment_units(
     candidate_email: str,
     team_id: Optional[UUID] = None,
     team_name: Optional[str] = None,
+    tenant_db: Optional[AsyncSession] = None,
 ) -> tuple[bool, float]:
     """
     Consume 1 AS unit when assessment starts (first question shown).
@@ -643,25 +671,38 @@ async def consume_assessment_units(
             print(f"[UNIT] External API deducted 1 AS unit for tenant {tenant_id}. Remaining: {remaining}")
 
             # Mirror to local UnitConsumptionLog so usage-history page shows AS consumption
-            try:
-                from app.services.unit_pool import UnitPoolService
-                pool_service = UnitPoolService(db)
-                await pool_service._log_consumption(
-                    tenant_id=tenant_id,
-                    unit_type="AS",
-                    units_consumed=1,
-                    status="SUCCESS",
-                    user_id=user_id,
-                    team_id=team_id,
-                    team_name=team_name,
-                    entity_type="assessment",
-                    entity_id=assessment_id,
-                    candidate_id=candidate_id,
-                    balance_before=remaining + 1,
-                    balance_after=remaining,
-                )
-            except Exception as log_err:
-                print(f"[UNIT WARNING] Failed to mirror AS consumption to local log: {log_err}")
+            if tenant_db is not None:
+                try:
+                    from app.services.unit_pool import UnitPoolService
+                    from sqlalchemy import select
+                    from app.models.user import User
+                    user_email = None
+                    user_name = None
+                    if user_id is not None:
+                        user_row = await tenant_db.execute(select(User.email, User.full_name).where(User.id == user_id))
+                        user_row = user_row.first()
+                        if user_row:
+                            user_email = user_row.email
+                            user_name = user_row.full_name
+                    pool_service = UnitPoolService(tenant_db)
+                    await pool_service._log_consumption(
+                        tenant_id=tenant_id,
+                        unit_type="AS",
+                        units_consumed=1,
+                        status="SUCCESS",
+                        user_id=user_id,
+                        user_email=user_email,
+                        user_name=user_name,
+                        team_id=team_id,
+                        team_name=team_name,
+                        entity_type="assessment",
+                        entity_id=assessment_id,
+                        candidate_id=candidate_id,
+                        balance_before=remaining + 1,
+                        balance_after=remaining,
+                    )
+                except Exception as log_err:
+                    print(f"[UNIT WARNING] Failed to mirror AS consumption to local log: {log_err}")
 
             return True, remaining
         else:
@@ -684,6 +725,7 @@ async def consume_ai_interview_units(
     interview_id: UUID,
     candidate_email: str,
     db: Optional[AsyncSession] = None,
+    user_id: Optional[UUID] = None,
 ) -> tuple[bool, float]:
     """
     Consume 1 AIU unit when an AI Interview starts.
@@ -715,13 +757,25 @@ async def consume_ai_interview_units(
             if db is not None:
                 try:
                     from app.services.unit_pool import UnitPoolService
+                    from sqlalchemy import select
+                    from app.models.user import User
+                    user_email = None
+                    user_name = None
+                    if user_id is not None:
+                        user_row = await db.execute(select(User.email, User.full_name).where(User.id == user_id))
+                        user_row = user_row.first()
+                        if user_row:
+                            user_email = user_row.email
+                            user_name = user_row.full_name
                     pool_service = UnitPoolService(db)
                     await pool_service._log_consumption(
                         tenant_id=tenant_id,
                         unit_type="AIU",
                         units_consumed=1,
                         status="SUCCESS",
-                        user_id=None,
+                        user_id=user_id,
+                        user_email=user_email,
+                        user_name=user_name,
                         entity_type="ai_interview",
                         entity_id=interview_id,
                         balance_before=remaining + 1,

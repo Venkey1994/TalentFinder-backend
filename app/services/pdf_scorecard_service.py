@@ -223,7 +223,7 @@ class PDFScorecardService:
 
         # --- Hiring Recommendation ---
         story.extend(self._hiring_recommendation(
-            esc(candidate_name), overall_score, esc(ai_summary), styles
+            esc(candidate_name), overall_score, esc(ai_summary), styles, match_status=match_status
         ))
 
         # --- AI-Powered Insights (Strengths & Gaps) ---
@@ -554,14 +554,15 @@ class PDFScorecardService:
         elements.append(Spacer(1, 0.2 * inch))
         return elements
 
-    def _hiring_recommendation(self, candidate_name, overall_score, ai_summary, styles):
+    def _hiring_recommendation(self, candidate_name, overall_score, ai_summary, styles, match_status: str = ""):
         """Hiring Recommendation card with green left border"""
         elements = []
         W = self.W
         n = styles['base']['Normal']
 
-        # Determine status
-        if overall_score >= 50:
+        # Determine status: Exact Match or Partial Match → Eligible, No Match → Not Eligible
+        is_eligible = match_status.lower() in ("exact match", "partial match", "exact_match", "partial_match")
+        if is_eligible:
             status = "Eligible"
             status_color = "#16a34a"
             icon_bg = "#16a34a"
@@ -585,21 +586,12 @@ class PDFScorecardService:
         ]))
 
         # Recommendation text
+        eligibility_label = "Eligible" if is_eligible else "Not Eligible"
         rec_text = (
-            f"Based on comprehensive JD-based screening criteria, candidate "
-            f"<b>{candidate_name}</b> has achieved an overall score of <b>{int(overall_score)}%</b>, "
+            f"According to the JD screening criteria, candidate "
+            f"<b>{candidate_name}</b> achieved an overall score of <b>{int(overall_score)}%</b> "
+            f"and is considered as <b>{eligibility_label}</b>"
         )
-        if overall_score >= 50:
-            rec_text += (
-                "successfully meeting all required and preferred qualification thresholds. "
-                "The candidate demonstrates strong alignment with the position requirements and is "
-                "recommended to proceed to the next stage of the hiring process."
-            )
-        else:
-            rec_text += (
-                "which is below the required qualification thresholds. "
-                "The candidate may need further evaluation or may not be suitable for this position at this time."
-            )
 
         rec_para = Paragraph(
             f'<font face="Helvetica" size=10 color="#374151">{rec_text}</font>',

@@ -361,6 +361,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     )
 
     question_timer_task = None
+    _session_error = False  # True if an unexpected exception caused early exit
 
     try:
         # Step 10: Send connected message with config
@@ -743,6 +744,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         logger.error(f"[AI-WS] Error in session {session_id}: {e}")
         import traceback
         traceback.print_exc()
+        _session_error = True
     finally:
         if question_timer_task:
             question_timer_task.cancel()
@@ -761,9 +763,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             await handler.save_on_disconnect()
         except Exception as save_err:
             logger.error(f"[AI-WS] Error saving on disconnect: {save_err}")
-        # Close WebSocket cleanly with 1000 so frontend doesn't auto-reconnect
+        # Use code 1000 (normal close) only when session ended cleanly.
+        # Use code 1011 (server error) on unexpected exceptions so the frontend
+        # can distinguish a real completion from a backend crash — code 1000
+        # signals "interview complete" to the frontend and would show the
+        # "Interview Complete" screen even if the interview never actually started.
+        close_code = 1011 if _session_error else 1000
         try:
-            await websocket.close(code=1000, reason="Interview ended")
+            await websocket.close(code=close_code, reason="Interview ended")
         except Exception:
             pass  # Already closed by client
         await manager.remove_session(session_id)

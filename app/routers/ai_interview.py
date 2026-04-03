@@ -514,9 +514,11 @@ async def list_interviews(
 @router.post("/", response_model=AIInterviewResponse, status_code=status.HTTP_201_CREATED)
 async def create_interview(
     data: AIInterviewCreate,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
+    _session_start = tz_now()
     try:
         service = AIInterviewService(db)
         interview = await service.create(
@@ -524,15 +526,97 @@ async def create_interview(
             user_id=current_user.id,
             data=data.model_dump(),
         )
+        _session_end = tz_now()
+
+        # Resolve JD display ID for audit (AL16 row 227 — JD linkage validation)
+        _jd_display = None
+        if interview.jd_id:
+            try:
+                from sqlalchemy import select as _select
+                from app.models.job_description import JobDescription as _JD
+                _jd_row = await db.execute(_select(_JD.job_id).where(_JD.id == interview.jd_id))
+                _jd_display = _jd_row.scalar_one_or_none() or str(interview.jd_id)
+            except Exception:
+                _jd_display = str(interview.jd_id)
+
+        # AL16 rows 225-228, 231-234: Success audit
         await log_audit(
-            db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
             action=AuditAction.AI_INTERVIEW_CREATE,
-            entity_type="ai_interview", entity_id=interview.id,
-            details={"description": "AI Interview config created", "config_title": interview.jd_title or interview.position},
+            entity_type="ai_interview",
+            entity_id=interview.id,
+            details={
+                "config_title": interview.jd_title or interview.position,
+                "config_id": interview.display_id or str(interview.id),
+                "jd_id": _jd_display,
+                "position": interview.position,
+                "status": interview.status,
+            },
+            ip_address=get_client_ip(http_request),
+            user_agent=http_request.headers.get("user-agent"),
             actor_role=current_user.role,
+            module_type="AI_INTERVIEW",
+            units_consumed=0,
+            unit_type=None,
+            session_start_time=_session_start,
+            session_end_time=_session_end,
+            total_session_duration=int((_session_end - _session_start).total_seconds()),
+            error_origin="NONE",
+            error_code=None,
+            refund_flag="NO",
+            auto_commit=True,
         )
         return interview
+
+    except HTTPException:
+        raise
     except Exception as e:
+        _session_end = tz_now()
+        # AL16 rows 229-230, 232, 235: System failure audit
+        _err_name = type(e).__name__.lower()
+        _err_module = (type(e).__module__ or "").lower()
+        _err_str = str(e).lower()
+        if (
+            any(kw in _err_name for kw in ("database", "sql", "asyncpg", "operational"))
+            or any(kw in _err_module for kw in ("asyncpg", "sqlalchemy"))
+            or any(kw in _err_str for kw in ("deadlock", "unique constraint", "foreign key"))
+        ):
+            _error_code = "SYSTEM_DATABASE_FAILURE"
+        else:
+            _error_code = "SYSTEM_UNEXPECTED_EXCEPTION"
+
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_CREATE,
+                entity_type="ai_interview",
+                entity_id=None,
+                details={
+                    "config_title": getattr(data, "jd_title", None) or getattr(data, "position", None),
+                    "error_classification": _error_code,
+                    "error_message": type(e).__name__,
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                actor_role=current_user.role,
+                module_type="AI_INTERVIEW",
+                units_consumed=1,
+                unit_type=None,
+                session_start_time=_session_start,
+                session_end_time=_session_end,
+                total_session_duration=int((_session_end - _session_start).total_seconds()),
+                error_origin="SYSTEM",
+                error_code=_error_code,
+                refund_flag="YES",
+                auto_commit=True,
+            )
+        except Exception as _audit_err:
+            logger.error(f"[AI Interview] Failed to log failure audit: {_audit_err}")
+
         logger.error(f"[AI Interview] create error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -562,11 +562,24 @@ async def generate_job_description_stream(
                 extracted_params = full_result.get("extracted_params", {})
                 safe_print(f"[DEBUG] Parameter extraction complete")
 
+                # Strip hallucinated Compensation section from streamed description
+                # when no salary was found in extracted_params (generate_jd_from_prompt
+                # already sanitized extracted_params, so salary_min==None means no salary).
+                sanitized_markdown = accumulated_markdown
+                if not extracted_params.get('salary_min') and not extracted_params.get('salary_max'):
+                    import re as _re
+                    sanitized_markdown = _re.sub(
+                        r'\n?#{1,3}\s*Compensation\b[^\n]*\n(?:[^#\n][^\n]*\n?)*',
+                        '\n',
+                        accumulated_markdown,
+                        flags=_re.IGNORECASE,
+                    ).strip()
+
                 # Send completion event with full data
                 complete_data = {
                     'type': 'complete',
                     'title': extracted_title or full_result.get("title", ""),
-                    'description': accumulated_markdown,
+                    'description': sanitized_markdown,
                     'extracted_params': extracted_params
                 }
                 yield f"data: {json.dumps(complete_data)}\n\n"

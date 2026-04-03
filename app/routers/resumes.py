@@ -1262,31 +1262,36 @@ async def upload_single_resume(
         from app.services.unit_pool import UnitPoolService
         from app.middleware.unit_visibility import get_user_team
 
-        pool_service = UnitPoolService(main_db)
+        from app.tenant_db import TenantDatabaseManager
         _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
         # Extract remaining balance from deduction response (dict keyed by quota type or plain value)
         _remaining_raw = _ru_remaining.get("RU", _ru_remaining) if isinstance(_ru_remaining, dict) else _ru_remaining
         _balance_after = int(_remaining_raw) if _remaining_raw is not None else None
         _balance_before = (_balance_after + 1) if _balance_after is not None else None
-        await pool_service._log_consumption(
-            tenant_id=current_user.tenant_id,
-            unit_type="RU",
-            units_consumed=1,
-            status="SUCCESS",
-            user_id=current_user.id,
-            user_email=current_user.email,
-            user_name=current_user.name,
-            team_id=_user_team["team_id"] if _user_team else None,
-            team_name=_user_team["team_name"] if _user_team else None,
-            entity_type="resume",
-            entity_id=resume_id,
-            entity_name=resume_dict.get("candidate_name", file.filename),
-            balance_before=_balance_before,
-            balance_after=_balance_after,
-            ip_address=get_client_ip(request),
-            plan_id=_plan_id,
-            plan_name=_plan_name,
-        )
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+        ) as _tenant_db:
+            pool_service = UnitPoolService(_tenant_db)
+            await pool_service._log_consumption(
+                tenant_id=current_user.tenant_id,
+                unit_type="RU",
+                units_consumed=1,
+                status="SUCCESS",
+                user_id=current_user.id,
+                user_email=current_user.email,
+                user_name=current_user.name,
+                team_id=_user_team["team_id"] if _user_team else None,
+                team_name=_user_team["team_name"] if _user_team else None,
+                entity_type="resume",
+                entity_id=resume_id,
+                entity_name=resume_dict.get("candidate_name", file.filename),
+                balance_before=_balance_before,
+                balance_after=_balance_after,
+                ip_address=get_client_ip(request),
+                plan_id=_plan_id,
+                plan_name=_plan_name,
+            )
     except Exception as consumption_err:
         print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
         try:

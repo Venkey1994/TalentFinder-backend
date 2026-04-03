@@ -9,6 +9,7 @@ from typing import Any, Dict
 from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
+from app.utils.tz import tz_now
 from app.ai_engine.models.deep_agent import DeepInterviewAgent
 from app.ai_engine.prompts import (
     CLOSING_SYSTEM_PROMPT,
@@ -1020,17 +1021,27 @@ class MessageHandler:
 
         # Stream LLM tokens to frontend for display, collect full text
         greeting_text = ""
-        async for token in self.llm.stream_response(
-            conversation_history=[],
-            system_prompt=self.system_prompt,
-        ):
-            if self.session.is_cancelled():
-                break
-            await self.send_json({"type": "llm_token", "token": token})
-            greeting_text += token
+        try:
+            async for token in self.llm.stream_response(
+                conversation_history=[],
+                system_prompt=self.system_prompt,
+            ):
+                if self.session.is_cancelled():
+                    break
+                await self.send_json({"type": "llm_token", "token": token})
+                greeting_text += token
+        except Exception as e:
+            logger.error(f"[Greeting] LLM error during greeting generation: {e}")
+            greeting_text = (
+                "Hello! Welcome to your interview. I'm Linda, your AI interviewer. "
+                "Let's get started — please tell me a bit about yourself."
+            )
 
         if not greeting_text.strip():
-            return
+            greeting_text = (
+                "Hello! Welcome to your interview. I'm Linda, your AI interviewer. "
+                "Let's get started — please tell me a bit about yourself."
+            )
 
         # Track LLM greeting usage
         _llm_model = settings.AI_LLM_MODEL_GROQ if settings.AI_LLM_PROVIDER == "groq" else settings.AI_LLM_MODEL_OPENAI
@@ -2054,10 +2065,11 @@ class MessageHandler:
                 _s15 = er.get("score")
                 if not _t or not isinstance(_s15, (int, float)):
                     continue
-                if session.is_flexible:
-                    s010 = _FLEX_SCORE_MAP.get(int(_s15), max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10)))
-                else:
-                    s010 = max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10))
+                # Both modes use the same discrete map so scores land in the correct
+                # bands: Not Covered=0, Low=2-4, Medium=5-7, High=8-10.
+                # Linear formula (score-1)/4*10 puts score 4 at 7.5 which falls in
+                # the Medium band — discrete map fixes this for both modes.
+                s010 = _FLEX_SCORE_MAP.get(int(_s15), max(0.0, min(10.0, (float(_s15) - 1) / 4 * 10)))
                 note = er.get("one_line_note", "") if session.is_flexible else ""
                 _topic_score_notes.setdefault(_t, []).append((s010, note))
 
@@ -2298,6 +2310,8 @@ class MessageHandler:
 
             from app.tenant_db import TenantDatabaseManager
             from app.services.ai_interview import AIInterviewService
+            from app.services.audit import log_audit, AuditAction
+            from app.utils.privacy import mask_candidate_name
             from uuid import UUID
             from sqlalchemy import text as sql_text
 
@@ -2331,6 +2345,36 @@ class MessageHandler:
                     score=avg_score,
                     ai_evaluation=ai_evaluation,
                 )
+
+                _session_end = tz_now()
+                _duration_minutes = round(session.get_elapsed_minutes(), 1)
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=UUID(session.tenant_id),
+                        user_id=None,
+                        action=AuditAction.AI_INTERVIEW_COMPLETE,
+                        entity_type="ai_interview_session",
+                        entity_id=session.interview_id,
+                        details={
+                            "candidate_name": mask_candidate_name(session.candidate_name) if session.candidate_name else None,
+                            "position": session.position or None,
+                            "questions_asked": session.question_count,
+                            "duration_minutes": _duration_minutes,
+                            "score": avg_score,
+                            "end_reason": session.closing_reason or "candidate_ended",
+                        },
+                        module_type="AI_INTERVIEW",
+                        session_start_time=session.created_at,
+                        session_end_time=_session_end,
+                        total_session_duration=int(_duration_minutes),
+                        error_origin="NONE",
+                        refund_flag="NO",
+                        ip_address=None,
+                        auto_commit=True,
+                    )
+                except Exception as _audit_err:
+                    print(f"[Save] Audit log error (non-fatal): {_audit_err}")
 
             print(f"[Save] Done: score={avg_score}, evals={len(evaluations)}, rounds={len(round_scores)}")
 

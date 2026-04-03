@@ -240,7 +240,8 @@ Mix question types (MCQ, short-answer, scenario) within each round as appropriat
 
 IMPORTANT: This is a {total_duration}-minute assessment for TECHNICAL + CODING ONLY.
 HR questions are handled separately via the HR Question Bank and are NOT part of this timer.
-Do NOT generate HR/behavioral questions. Generate ONLY Technical and Coding round questions.
+Do NOT generate HR/behavioral questions. Generate ONLY the round types explicitly present in CONTEXT_JSON.rounds.
+NEVER invent or add an extra round that is not configured in CONTEXT_JSON.rounds.
 
 ROUND TIME ALLOCATION (from recruiter config):
 Each round's time = (round weightage_percent / 100) x {total_duration} minutes.
@@ -279,6 +280,7 @@ Every question must be specific to the JD skills — no generic or textbook ques
 QUALITY RULES
 1. NO textbook definitions — test real-world applied thinking only.
 2. Technical: edge cases, trade-offs, scalability, failure modes.
+2a. TECHNICAL ROUND MUST INCLUDE SOME SCENARIO-BASED QUESTIONS: keep the existing technical-round mix, but ensure a meaningful subset of technical questions are framed as realistic job-context situations, incidents, implementation decisions, debugging cases, design choices, or trade-offs. Do not make the entire round theory-only, and do not force every technical question to be scenario-based.
 3. MCQ: all 4 options must be plausible — no obviously wrong distractors.
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
@@ -458,6 +460,7 @@ Generate the assessment now."""
             result = self._parse_response(content)
             print(f"[AUTONOMOUS_AGENT] Successfully parsed JSON response")
 
+            result = self._enforce_configured_rounds(result, context)
             # Validate and fix MCQ questions
             result = self._validate_and_fix_questions(result)
             result = self._ensure_uuids(result)
@@ -695,6 +698,28 @@ Generate the assessment now."""
                         if not question.get("correct_answer"):
                             question["correct_answer"] = [valid_options[0]["id"]]
 
+        return result
+
+    def _enforce_configured_rounds(self, result: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        """Drop any AI-generated rounds that were not explicitly configured."""
+        configured_rounds = {
+            (r.get("type") or r.get("round_type") or "").lower()
+            for r in (context.get("assessment_config", {}).get("rounds", []) or [])
+            if isinstance(r, dict) and r.get("enabled", True) and float(r.get("weightage_percent") or r.get("percentage") or 0) > 0
+        }
+        if not configured_rounds:
+            result["rounds"] = []
+            return result
+
+        filtered_rounds = []
+        for round_data in result.get("rounds", []):
+            round_type = (round_data.get("round_type") or round_data.get("type") or "").lower()
+            if round_type in configured_rounds:
+                filtered_rounds.append(round_data)
+            else:
+                print(f"[AUTONOMOUS_AGENT] Dropping unexpected round from AI output: {round_type or 'unknown'}")
+
+        result["rounds"] = filtered_rounds
         return result
 
     def _regenerate_mcq_with_options(
@@ -1033,7 +1058,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
 
     # HR is handled via Question Bank — NOT included in AI generation rounds
 
-    if assessment_model.technical_enabled:
+    if assessment_model.technical_enabled and float(assessment_model.technical_percentage or 0) > 0:
         # Use provided topics OR use skills from JD
         tech_topics = assessment_model.technical_topics
 
@@ -1078,7 +1103,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
         })
 
     # Include coding round info - ALWAYS if enabled, with default languages if needed
-    if assessment_model.coding_enabled:
+    if assessment_model.coding_enabled and float(assessment_model.coding_percentage or 0) > 0:
         detected_languages = []
         if jd_model:
             supported_langs = getattr(jd_model, 'supported_languages', None)

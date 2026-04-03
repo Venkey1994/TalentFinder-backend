@@ -551,23 +551,29 @@ async def score_resume(
             from app.services.usage_tracking import get_plan_context
             _plan_id, _plan_name = await get_plan_context(db)
             if was_freshly_scored:
-                unit_consumed, remaining_units = await consume_unit_on_success(
-                    db=main_db,
-                    tenant_id=current_user.tenant_id,
-                    unit_type="RS",
-                    user_id=current_user.id,
-                    user_email=current_user.email,
-                    user_name=current_user.name,
-                    entity_type="resume_score",
-                    entity_id=score_id,
-                    entity_name=f"Resume {request.resume_id}",
-                    job_description_id=request.jd_id,
-                    scoring_status="SUCCESS",
-                    score_id=score_id,
-                    overall_score=score_overall_score,
-                    plan_id=_plan_id,
-                    plan_name=_plan_name,
-                )
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                ) as _tenant_db:
+                    unit_consumed, remaining_units = await consume_unit_on_success(
+                        db=main_db,
+                        tenant_id=current_user.tenant_id,
+                        unit_type="RS",
+                        user_id=current_user.id,
+                        user_email=current_user.email,
+                        user_name=current_user.name,
+                        entity_type="resume_score",
+                        entity_id=score_id,
+                        entity_name=f"Resume {request.resume_id}",
+                        job_description_id=request.jd_id,
+                        scoring_status="SUCCESS",
+                        score_id=score_id,
+                        overall_score=score_overall_score,
+                        plan_id=_plan_id,
+                        plan_name=_plan_name,
+                        tenant_db=_tenant_db,
+                    )
                 if not unit_consumed:
                     # Local pool deduction failed — likely the local tenant_unit_pools table is
                     # out of sync with the control plane (e.g. pool never initialized for this tenant).
@@ -2559,11 +2565,20 @@ async def bulk_download_scorecards(
                     })
                 breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-                # Odoo formula using stored is_essential
+                # Simple average formula (matches the scored resumes list view)
                 _sc = compute_odoo_scores(criteria_scores)
                 required_percentage = _sc["essential_score_pct"]
                 preferred_percentage = _sc["non_essential_score_pct"]
-                calculated_overall = _sc["overall"]
+                _num_ess = _sc["num_essential"]
+                _num_non = _sc["num_non_essential"]
+                if _num_ess > 0 and _num_non > 0:
+                    calculated_overall = round((required_percentage + preferred_percentage) / 2)
+                elif _num_ess > 0:
+                    calculated_overall = round(required_percentage)
+                elif _num_non > 0:
+                    calculated_overall = round(preferred_percentage)
+                else:
+                    calculated_overall = 0
 
                 # Get scored_by user name (users are in tenant schema, not main db)
                 scored_by_name = ""
@@ -2588,10 +2603,11 @@ async def bulk_download_scorecards(
                     except Exception:
                         scoring_timestamp = str(score.created_at)
 
-                # Compute match status
-                if calculated_overall >= 70:
+                # Compute match status - use stored value to match web UI
+                _stored_status = score.match_status
+                if _stored_status == "exact_match":
                     match_status_label = "Exact Match"
-                elif calculated_overall >= 50:
+                elif _stored_status == "partial_match":
                     match_status_label = "Partial Match"
                 else:
                     match_status_label = "No Match"
@@ -2796,11 +2812,20 @@ async def download_scorecard_pdf(
         })
     breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-    # Odoo formula using stored is_essential
+    # Simple average formula (matches the scored resumes list view)
     _sc = compute_odoo_scores(criteria_scores)
     required_percentage = _sc["essential_score_pct"]
     preferred_percentage = _sc["non_essential_score_pct"]
-    calculated_overall = _sc["overall"]
+    _num_ess = _sc["num_essential"]
+    _num_non = _sc["num_non_essential"]
+    if _num_ess > 0 and _num_non > 0:
+        calculated_overall = round((required_percentage + preferred_percentage) / 2)
+    elif _num_ess > 0:
+        calculated_overall = round(required_percentage)
+    elif _num_non > 0:
+        calculated_overall = round(preferred_percentage)
+    else:
+        calculated_overall = 0
 
     # Get scored_by user name (users are in tenant schema, not main db)
     scored_by_name = ""
@@ -2825,8 +2850,8 @@ async def download_scorecard_pdf(
         except Exception:
             scoring_timestamp = str(score.created_at)
 
-    # Compute match status using Odoo deterministic logic
-    _raw_status = _sc.get("match_status", "no_match")
+    # Compute match status - use stored value to match web UI
+    _raw_status = score.match_status
     match_status_label = {"exact_match": "Exact Match", "partial_match": "Partial Match", "no_match": "No Match"}.get(_raw_status, "No Match")
 
     # Build JD experience range

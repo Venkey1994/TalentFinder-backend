@@ -538,13 +538,11 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             # Also trust AI if it extracted valid salary_min/salary_max with numbers in the prompt
             ai_has_salary = extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None
 
-            if not prompt_has_salary and ai_has_salary:
-                safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary keywords in user prompt, clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
-                extracted_params['salary_min'] = None
-                extracted_params['salary_max'] = None
-                extracted_params['salary'] = None
-                # Also strip any Compensation section the AI injected into the description,
-                # so that extract_jd_params won't re-extract a hallucinated salary later.
+            if not prompt_has_salary:
+                # Always strip the Compensation section from the description when no salary
+                # was in the user prompt — the AI sometimes adds placeholder text like
+                # "Rupees.1 to Rupees.2 per year" or real-looking numbers even when salary_min
+                # is null in extracted_params, so we can't rely on ai_has_salary alone.
                 description = result.get('description', '')
                 if description:
                     cleaned = re.sub(
@@ -553,8 +551,14 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                         description,
                         flags=re.IGNORECASE,
                     )
-                    result['description'] = cleaned.strip()
-                    safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: Stripped Compensation section from description")
+                    if cleaned.strip() != description.strip():
+                        result['description'] = cleaned.strip()
+                        safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: Stripped Compensation section from description")
+                if ai_has_salary:
+                    safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary keywords in user prompt, clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
+                    extracted_params['salary_min'] = None
+                    extracted_params['salary_max'] = None
+                    extracted_params['salary'] = None
             elif ai_has_salary:
                 # If both min and max are the same, clear max — user must enter it
                 if extracted_params.get('salary_min') is not None and extracted_params.get('salary_max') is not None and extracted_params['salary_min'] == extracted_params['salary_max']:

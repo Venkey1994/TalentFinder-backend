@@ -908,7 +908,7 @@ class AssessmentService:
         allow_duplicate: bool = False,
         frontend_url: Optional[str] = None,
         custom_message: Optional[str] = None,
-        expiry_days: int = 7,
+        expiry_days: int = 1,
     ) -> AssessmentInvitation:
         from app.services.email import send_assessment_invitation_email
 
@@ -1022,7 +1022,7 @@ class AssessmentService:
         invited_by: Optional[UUID] = None,
         frontend_url: Optional[str] = None,
         custom_message: Optional[str] = None,
-        expiry_days: int = 7,
+        expiry_days: int = 1,
     ) -> List[AssessmentInvitation]:
         invitations = []
         for candidate in candidates:
@@ -1061,7 +1061,7 @@ class AssessmentService:
             resume_id=data.resume_id if hasattr(data, 'resume_id') else data.get("resume_id"),
             invited_by=user_id,
             custom_message=data.custom_message if hasattr(data, 'custom_message') else data.get("custom_message"),
-            expiry_days=data.expiry_days if hasattr(data, 'expiry_days') else data.get("expiry_days", 7),
+            expiry_days=data.expiry_days if hasattr(data, 'expiry_days') else data.get("expiry_days", 1),
             frontend_url=data.frontend_url if hasattr(data, 'frontend_url') else data.get("frontend_url"),
         )
 
@@ -1073,7 +1073,7 @@ class AssessmentService:
         candidates: List[dict],
         frontend_url: Optional[str] = None,
         custom_message: Optional[str] = None,
-        expiry_days: int = 7,
+        expiry_days: int = 1,
     ) -> List[AssessmentInvitation]:
         """Create bulk invitations - alias for bulk_invite (used by router)."""
         return await self.bulk_invite(

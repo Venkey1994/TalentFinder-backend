@@ -1323,6 +1323,13 @@ def build_evaluator_turn_prompt(
 Interviewer asked: "{question}"
 Candidate answered: "{response}"
 
+Scoring guide:
+- score 1: very weak — candidate barely mentioned the topic with no explanation
+- score 2: shallow — brief explanation but key concepts mostly missing
+- score 3: adequate — main point addressed, lacks depth or real-world context
+- score 4: good — solid explanation with real-world examples or practical experience
+- score 5: thorough — deep understanding, trade-offs discussed, specific implementation details
+
 Return ONLY valid JSON:
 {{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment"}}"""
 

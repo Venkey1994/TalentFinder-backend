@@ -2704,6 +2704,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     from app.database import AsyncSessionLocal
 
                     # Look up team via tenant DB (Team/TeamMember live in tenant schema)
+                    assessment_creator_id = invitation.assessment.created_by
                     team_id = None
                     team_name = None
                     try:
@@ -2711,7 +2712,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         from sqlalchemy import select as sa_select
                         row = (await db.execute(
                             sa_select(team_members.c.team_id).where(
-                                team_members.c.user_id == invitation.invited_by
+                                team_members.c.user_id == assessment_creator_id
                             ).limit(1)
                         )).first()
                         if row:
@@ -2729,13 +2730,14 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         success, remaining = await consume_assessment_units(
                             db=landlord_db,
                             tenant_id=invitation.tenant_id,
-                            user_id=invitation.invited_by,
+                            user_id=assessment_creator_id,
                             assessment_id=invitation.assessment_id,
                             attempt_id=attempt.id,
                             candidate_id=None,
                             candidate_email=invitation.candidate_email,
                             team_id=team_id,
                             team_name=team_name,
+                            tenant_db=db,
                         )
 
                     if success:
@@ -3033,6 +3035,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 from app.models.user import User
                 from app.database import AsyncSessionLocal
 
+                assessment_creator_id = invitation.assessment.created_by
                 team_id = None
                 team_name = None
                 try:
@@ -3040,7 +3043,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     from sqlalchemy import select as sa_select
                     row = (await db.execute(
                         sa_select(team_members.c.team_id).where(
-                            team_members.c.user_id == invitation.invited_by
+                            team_members.c.user_id == assessment_creator_id
                         ).limit(1)
                     )).first()
                     if row:
@@ -3057,13 +3060,14 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     success, remaining = await consume_assessment_units(
                         db=landlord_db,
                         tenant_id=invitation.tenant_id,
-                        user_id=invitation.invited_by,
+                        user_id=assessment_creator_id,
                         assessment_id=invitation.assessment_id,
                         attempt_id=attempt.id,
                         candidate_id=None,
                         candidate_email=invitation.candidate_email,
                         team_id=team_id,
                         team_name=team_name,
+                        tenant_db=db,
                     )
 
                 if success:
@@ -3634,8 +3638,10 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 question.status = "answered"
                 question.is_locked = should_lock  # Lock answer if is_draft=False
 
-                # Run test cases for coding questions if not already evaluated
-                if question.question_type == "coding" and not question.candidate_test_results:
+                # Re-evaluate coding questions on every save so the latest code/input
+                # state is reflected in the stored result instead of keeping a stale
+                # first-attempt evaluation.
+                if question.question_type == "coding":
                     code_sub = answer.get_code_submission()
                     code_lang = answer.get_code_language()
                     test_cases = question.test_cases or []
@@ -3651,7 +3657,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                 syntax_valid = True
                                 has_runtime_error = False
                                 has_timeout = False
-                                details = []
+                                test_results: List[TestCaseResult] = []
+                                stored_details: List[Dict[str, Any]] = []
 
                                 async with httpx.AsyncClient(timeout=30.0) as client:
                                     syntax_valid, syntax_error = await validate_code_syntax(
@@ -3668,14 +3675,33 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                             tc_points = tc.get("points", 10)
                                             points_total += tc_points
                                             is_hidden = tc.get("is_hidden", False)
-                                            details.append({
+                                            visible_error = f"Syntax error: {(syntax_error or 'Invalid code syntax')[:200]}"
+                                            hint = build_test_case_improvement_hint(status="syntax_error")
+                                            test_results.append(build_test_case_result(
+                                                test_number=idx,
+                                                passed=False,
+                                                is_hidden=is_hidden,
+                                                points=tc_points,
+                                                points_earned=0,
+                                                status="syntax_error",
+                                                input_value=tc.get("input", ""),
+                                                expected_output=tc.get("expected_output", ""),
+                                                actual_output=None,
+                                                error=visible_error,
+                                                improvement_hint=hint,
+                                            ))
+                                            stored_details.append({
                                                 "test_number": idx,
                                                 "passed": False,
                                                 "is_hidden": is_hidden,
                                                 "points": tc_points,
                                                 "points_earned": 0,
                                                 "status": "syntax_error",
-                                                "error": "Hidden test failed due to invalid syntax" if is_hidden else f"Syntax error: {(syntax_error or 'Invalid code syntax')[:200]}",
+                                                "input": tc.get("input", ""),
+                                                "expected_output": tc.get("expected_output", ""),
+                                                "actual_output": None,
+                                                "error": visible_error,
+                                                "improvement_hint": hint,
                                             })
 
                                     else:
@@ -3702,24 +3728,192 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                                                     if not ran:
                                                         syntax_valid = False
-                                                        details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "syntax_error", "error": "Hidden test failed due to invalid syntax" if is_hidden else f"Syntax error: {stderr[:200]}"})
+                                                        visible_error = f"Syntax error: {stderr[:200]}"
+                                                        hint = build_test_case_improvement_hint(status="syntax_error")
+                                                        test_results.append(build_test_case_result(
+                                                            test_number=idx,
+                                                            passed=False,
+                                                            is_hidden=is_hidden,
+                                                            points=tc_points,
+                                                            points_earned=0,
+                                                            status="syntax_error",
+                                                            input_value=tc_input,
+                                                            expected_output=tc.get("expected_output", ""),
+                                                            actual_output=None,
+                                                            error=visible_error,
+                                                            improvement_hint=hint,
+                                                        ))
+                                                        stored_details.append({
+                                                            "test_number": idx,
+                                                            "passed": False,
+                                                            "is_hidden": is_hidden,
+                                                            "points": tc_points,
+                                                            "points_earned": 0,
+                                                            "status": "syntax_error",
+                                                            "input": tc_input,
+                                                            "expected_output": tc.get("expected_output", ""),
+                                                            "actual_output": None,
+                                                            "error": visible_error,
+                                                            "improvement_hint": hint,
+                                                        })
                                                     elif stderr:
                                                         has_runtime_error = True
-                                                        details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "runtime_error", "error": "Hidden test runtime error" if is_hidden else f"Runtime error: {stderr[:200]}"})
+                                                        visible_error = f"Runtime error: {stderr[:200]}"
+                                                        actual_output = stdout if stdout else None
+                                                        hint = build_test_case_improvement_hint(status="runtime_error")
+                                                        test_results.append(build_test_case_result(
+                                                            test_number=idx,
+                                                            passed=False,
+                                                            is_hidden=is_hidden,
+                                                            points=tc_points,
+                                                            points_earned=0,
+                                                            status="runtime_error",
+                                                            input_value=tc_input,
+                                                            expected_output=tc.get("expected_output", ""),
+                                                            actual_output=actual_output,
+                                                            error=visible_error,
+                                                            improvement_hint=hint,
+                                                        ))
+                                                        stored_details.append({
+                                                            "test_number": idx,
+                                                            "passed": False,
+                                                            "is_hidden": is_hidden,
+                                                            "points": tc_points,
+                                                            "points_earned": 0,
+                                                            "status": "runtime_error",
+                                                            "input": tc_input,
+                                                            "expected_output": tc.get("expected_output", ""),
+                                                            "actual_output": actual_output,
+                                                            "error": visible_error,
+                                                            "improvement_hint": hint,
+                                                        })
                                                     else:
                                                         passed = (stdout == tc_expected)
                                                         earned = tc_points if passed else 0
                                                         if passed:
                                                             tests_passed += 1
                                                             points_earned += tc_points
-                                                        details.append({"test_number": idx, "passed": passed, "is_hidden": is_hidden, "points": tc_points, "points_earned": earned, "status": "passed" if passed else "failed", "error": None if passed else ("Hidden test failed" if is_hidden else "Output mismatch")})
+                                                        actual_output = stdout if stdout else None
+                                                        visible_error = None if passed else "Output mismatch. The candidate output did not match the expected output exactly."
+                                                        hint = build_test_case_improvement_hint(
+                                                            status="passed" if passed else "failed",
+                                                            expected_output=tc.get("expected_output", ""),
+                                                            actual_output=actual_output,
+                                                        )
+                                                        test_results.append(build_test_case_result(
+                                                            test_number=idx,
+                                                            passed=passed,
+                                                            is_hidden=is_hidden,
+                                                            points=tc_points,
+                                                            points_earned=earned,
+                                                            status="passed" if passed else "failed",
+                                                            input_value=tc_input,
+                                                            expected_output=tc.get("expected_output", ""),
+                                                            actual_output=actual_output,
+                                                            error=visible_error,
+                                                            improvement_hint=hint,
+                                                        ))
+                                                        stored_details.append({
+                                                            "test_number": idx,
+                                                            "passed": passed,
+                                                            "is_hidden": is_hidden,
+                                                            "points": tc_points,
+                                                            "points_earned": earned,
+                                                            "status": "passed" if passed else "failed",
+                                                            "input": tc_input,
+                                                            "expected_output": tc.get("expected_output", ""),
+                                                            "actual_output": actual_output,
+                                                            "error": visible_error,
+                                                            "improvement_hint": hint,
+                                                        })
                                                 else:
-                                                    details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Hidden test failed" if is_hidden else "Execution service error"})
+                                                    visible_error = "Execution service error"
+                                                    hint = "Re-run the submission. If this keeps happening, the execution service needs review."
+                                                    test_results.append(build_test_case_result(
+                                                        test_number=idx,
+                                                        passed=False,
+                                                        is_hidden=is_hidden,
+                                                        points=tc_points,
+                                                        points_earned=0,
+                                                        status="failed",
+                                                        input_value=tc_input,
+                                                        expected_output=tc.get("expected_output", ""),
+                                                        actual_output=None,
+                                                        error=visible_error,
+                                                        improvement_hint=hint,
+                                                    ))
+                                                    stored_details.append({
+                                                        "test_number": idx,
+                                                        "passed": False,
+                                                        "is_hidden": is_hidden,
+                                                        "points": tc_points,
+                                                        "points_earned": 0,
+                                                        "status": "failed",
+                                                        "input": tc_input,
+                                                        "expected_output": tc.get("expected_output", ""),
+                                                        "actual_output": None,
+                                                        "error": visible_error,
+                                                        "improvement_hint": hint,
+                                                    })
                                             except httpx.TimeoutException:
                                                 has_timeout = True
-                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "timeout", "error": "Hidden test timed out" if is_hidden else "Execution timeout - possible infinite loop"})
+                                                visible_error = "Execution timeout - possible infinite loop"
+                                                hint = build_test_case_improvement_hint(status="timeout")
+                                                test_results.append(build_test_case_result(
+                                                    test_number=idx,
+                                                    passed=False,
+                                                    is_hidden=is_hidden,
+                                                    points=tc_points,
+                                                    points_earned=0,
+                                                    status="timeout",
+                                                    input_value=tc_input,
+                                                    expected_output=tc.get("expected_output", ""),
+                                                    actual_output=None,
+                                                    error=visible_error,
+                                                    improvement_hint=hint,
+                                                ))
+                                                stored_details.append({
+                                                    "test_number": idx,
+                                                    "passed": False,
+                                                    "is_hidden": is_hidden,
+                                                    "points": tc_points,
+                                                    "points_earned": 0,
+                                                    "status": "timeout",
+                                                    "input": tc_input,
+                                                    "expected_output": tc.get("expected_output", ""),
+                                                    "actual_output": None,
+                                                    "error": visible_error,
+                                                    "improvement_hint": hint,
+                                                })
                                             except Exception as tc_err:
-                                                details.append({"test_number": idx, "passed": False, "is_hidden": is_hidden, "points": tc_points, "points_earned": 0, "status": "failed", "error": "Hidden test failed" if is_hidden else str(tc_err)[:200]})
+                                                visible_error = str(tc_err)[:200]
+                                                hint = "Review the implementation and rerun the code. The execution failed before the expected output could be produced."
+                                                test_results.append(build_test_case_result(
+                                                    test_number=idx,
+                                                    passed=False,
+                                                    is_hidden=is_hidden,
+                                                    points=tc_points,
+                                                    points_earned=0,
+                                                    status="failed",
+                                                    input_value=tc_input,
+                                                    expected_output=tc.get("expected_output", ""),
+                                                    actual_output=None,
+                                                    error=visible_error,
+                                                    improvement_hint=hint,
+                                                ))
+                                                stored_details.append({
+                                                    "test_number": idx,
+                                                    "passed": False,
+                                                    "is_hidden": is_hidden,
+                                                    "points": tc_points,
+                                                    "points_earned": 0,
+                                                    "status": "failed",
+                                                    "input": tc_input,
+                                                    "expected_output": tc.get("expected_output", ""),
+                                                    "actual_output": None,
+                                                    "error": visible_error,
+                                                    "improvement_hint": hint,
+                                                })
 
                                 execution_status = derive_execution_status(
                                     syntax_valid=syntax_valid,
@@ -3742,11 +3936,12 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                     "score_percentage": round(score_pct, 2),
                                     "syntax_valid": syntax_valid,
                                     "execution_status": execution_status,
-                                    "details": details
+                                    "details": stored_details
                                 }
                                 question.candidate_code_execution_status = execution_status
+                                question.candidate_code_execution_output = build_execution_log_summary(test_results)
                                 question.candidate_code_execution_error = None if execution_status == "success" else next(
-                                    (detail.get("error") for detail in details if detail.get("error")),
+                                    (detail.get("error") for detail in stored_details if detail.get("error")),
                                     None,
                                 )
                                 print(f"[CANDIDATE] Auto-evaluated coding Q{question.id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_pct, 1)}%)")
@@ -5731,6 +5926,7 @@ def build_test_case_result(
     expected_output: Optional[str] = None,
     actual_output: Optional[str] = None,
     error: Optional[str] = None,
+    improvement_hint: Optional[str] = None,
 ) -> TestCaseResult:
     """Build a candidate-safe test result, stripping hidden test details."""
     if is_hidden:
@@ -5751,6 +5947,7 @@ def build_test_case_result(
             expected_output=None,
             actual_output=None,
             error=generic_error,
+            improvement_hint=None,
             is_hidden=True,
             points=points,
             points_earned=points_earned,
@@ -5764,11 +5961,48 @@ def build_test_case_result(
         expected_output=expected_output,
         actual_output=actual_output,
         error=error,
+        improvement_hint=improvement_hint,
         is_hidden=False,
         points=points,
         points_earned=points_earned,
         status=status,
     )
+
+
+def build_test_case_improvement_hint(
+    *,
+    status: str,
+    expected_output: Optional[str] = None,
+    actual_output: Optional[str] = None,
+) -> Optional[str]:
+    if status == "passed":
+        return None
+    if status == "syntax_error":
+        return "Fix the syntax or compile errors before submitting again."
+    if status == "runtime_error":
+        return "Handle the input safely and avoid runtime exceptions for all test cases."
+    if status == "timeout":
+        return "Optimize the implementation so it finishes within the allowed execution time."
+    if status == "failed":
+        if expected_output and actual_output:
+            return "Make the printed output match the expected output exactly. Remove extra prompts or labels and keep the formatting identical."
+        return "Adjust the solution so the output matches the expected result for this test case."
+    return None
+
+
+def build_execution_log_summary(test_results: List[TestCaseResult]) -> Optional[str]:
+    summaries: List[str] = []
+    for result in test_results:
+        if not result.actual_output:
+            continue
+        label = f"Test Case {result.test_number}"
+        if result.is_hidden:
+            label += " (Hidden)"
+        summaries.append(f"{label} Output:\n{result.actual_output}")
+
+    if not summaries:
+        return None
+    return "\n\n".join(summaries)
 
 
 def derive_execution_status(
@@ -6262,6 +6496,7 @@ class TestCaseResult(BaseModel):
     expected_output: Optional[str] = None
     actual_output: Optional[str] = None
     error: Optional[str] = None
+    improvement_hint: Optional[str] = None
     is_hidden: bool
     points: int = 10
     points_earned: int = 0
@@ -6382,6 +6617,7 @@ async def submit_code_solution(
             # 3. Execution result   - run code, capture stdout/stderr/timeout
 
             test_results: List[TestCaseResult] = []
+            stored_test_result_details: List[dict] = []
             tests_passed = 0
             points_earned = 0
             points_total = 0
@@ -6435,7 +6671,21 @@ async def submit_code_solution(
                             expected_output=test_case.get("expected_output", ""),
                             actual_output=None,
                             error=f"Syntax/Compile error: {(syntax_error or 'Invalid code syntax')[:200]}",
+                            improvement_hint=build_test_case_improvement_hint(status="syntax_error"),
                         ))
+                        stored_test_result_details.append({
+                            "test_number": idx,
+                            "passed": False,
+                            "is_hidden": is_hidden,
+                            "points": tc_points,
+                            "points_earned": 0,
+                            "status": "syntax_error",
+                            "input": test_case.get("input", ""),
+                            "expected_output": test_case.get("expected_output", ""),
+                            "actual_output": None,
+                            "error": f"Syntax/Compile error: {(syntax_error or 'Invalid code syntax')[:200]}",
+                            "improvement_hint": build_test_case_improvement_hint(status="syntax_error"),
+                        })
 
                     execution_status = "syntax_error"
                     score_percentage = 0.0
@@ -6445,6 +6695,7 @@ async def submit_code_solution(
                         question.candidate_code_language = submission.language
                         question.candidate_code_input = submission.code_input
                         question.candidate_code_execution_status = execution_status
+                        question.candidate_code_execution_output = None
                         question.candidate_code_execution_error = syntax_error or "Syntax/compile error detected"
                         question.candidate_test_results = {
                             "passed": 0,
@@ -6455,18 +6706,7 @@ async def submit_code_solution(
                             "score_percentage": 0.0,
                             "syntax_valid": False,
                             "execution_status": execution_status,
-                            "details": [
-                                {
-                                    "test_number": tr.test_number,
-                                    "passed": tr.passed,
-                                    "is_hidden": tr.is_hidden,
-                                    "points": tr.points,
-                                    "points_earned": tr.points_earned,
-                                    "status": tr.status,
-                                    "error": tr.error,
-                                }
-                                for tr in test_results
-                            ]
+                            "details": stored_test_result_details,
                         }
                         # Keep invalid syntax submissions editable so candidates can fix
                         # them; do not finalize/lock the coding question on a failed precheck.
@@ -6515,6 +6755,8 @@ async def submit_code_solution(
                         response = await client.post(piston_url, json=payload)
 
                         if response.status_code != 200:
+                            failure_error = "Code execution service error"
+                            improvement_hint = "Re-run the submission. If this keeps happening, the execution service needs review."
                             test_results.append(build_test_case_result(
                                 test_number=idx,
                                 passed=False,
@@ -6525,8 +6767,22 @@ async def submit_code_solution(
                                 input_value=test_input,
                                 expected_output=expected_output,
                                 actual_output=None,
-                                error="Code execution service error",
+                                error=failure_error,
+                                improvement_hint=improvement_hint,
                             ))
+                            stored_test_result_details.append({
+                                "test_number": idx,
+                                "passed": False,
+                                "is_hidden": is_hidden,
+                                "points": tc_points,
+                                "points_earned": 0,
+                                "status": "failed",
+                                "input": test_input,
+                                "expected_output": expected_output,
+                                "actual_output": None,
+                                "error": failure_error,
+                                "improvement_hint": improvement_hint,
+                            })
                             continue
 
                         result = response.json()
@@ -6537,6 +6793,8 @@ async def submit_code_solution(
                         # 2. Syntax validation - code didn't compile/parse
                         if not ran:
                             syntax_valid = False
+                            failure_error = f"Syntax/Compile error: {stderr[:200]}"
+                            improvement_hint = build_test_case_improvement_hint(status="syntax_error")
                             test_results.append(build_test_case_result(
                                 test_number=idx,
                                 passed=False,
@@ -6547,13 +6805,29 @@ async def submit_code_solution(
                                 input_value=test_input,
                                 expected_output=expected_output,
                                 actual_output=None,
-                                error=f"Syntax/Compile error: {stderr[:200]}",
+                                error=failure_error,
+                                improvement_hint=improvement_hint,
                             ))
+                            stored_test_result_details.append({
+                                "test_number": idx,
+                                "passed": False,
+                                "is_hidden": is_hidden,
+                                "points": tc_points,
+                                "points_earned": 0,
+                                "status": "syntax_error",
+                                "input": test_input,
+                                "expected_output": expected_output,
+                                "actual_output": None,
+                                "error": failure_error,
+                                "improvement_hint": improvement_hint,
+                            })
                             continue
 
                         # 3. Execution result - runtime error
                         if stderr:
                             has_runtime_error = True
+                            failure_error = f"Runtime error: {stderr[:200]}"
+                            improvement_hint = build_test_case_improvement_hint(status="runtime_error")
                             test_results.append(build_test_case_result(
                                 test_number=idx,
                                 passed=False,
@@ -6564,8 +6838,22 @@ async def submit_code_solution(
                                 input_value=test_input,
                                 expected_output=expected_output,
                                 actual_output=stdout if stdout else None,
-                                error=f"Runtime error: {stderr[:200]}",
+                                error=failure_error,
+                                improvement_hint=improvement_hint,
                             ))
+                            stored_test_result_details.append({
+                                "test_number": idx,
+                                "passed": False,
+                                "is_hidden": is_hidden,
+                                "points": tc_points,
+                                "points_earned": 0,
+                                "status": "runtime_error",
+                                "input": test_input,
+                                "expected_output": expected_output,
+                                "actual_output": stdout if stdout else None,
+                                "error": failure_error,
+                                "improvement_hint": improvement_hint,
+                            })
                             continue
 
                         # 1. Output correctness - compare actual vs expected
@@ -6578,6 +6866,12 @@ async def submit_code_solution(
                             tests_passed += 1
                             points_earned += tc_points
 
+                        mismatch_error = None if passed else "Output mismatch. The candidate output did not match the expected output exactly."
+                        improvement_hint = build_test_case_improvement_hint(
+                            status="passed" if passed else "failed",
+                            expected_output=expected_output,
+                            actual_output=actual if actual else None,
+                        )
                         test_results.append(build_test_case_result(
                             test_number=idx,
                             passed=passed,
@@ -6588,11 +6882,27 @@ async def submit_code_solution(
                             input_value=test_input,
                             expected_output=expected_output,
                             actual_output=actual if actual else None,
-                            error=None if passed else "Output mismatch",
+                            error=mismatch_error,
+                            improvement_hint=improvement_hint,
                         ))
+                        stored_test_result_details.append({
+                            "test_number": idx,
+                            "passed": passed,
+                            "is_hidden": is_hidden,
+                            "points": tc_points,
+                            "points_earned": earned,
+                            "status": "passed" if passed else "failed",
+                            "input": test_input,
+                            "expected_output": expected_output,
+                            "actual_output": actual if actual else None,
+                            "error": mismatch_error,
+                            "improvement_hint": improvement_hint,
+                        })
 
                     except httpx.TimeoutException:
                         has_timeout = True
+                        failure_error = "Execution timeout - possible infinite loop"
+                        improvement_hint = build_test_case_improvement_hint(status="timeout")
                         test_results.append(build_test_case_result(
                             test_number=idx,
                             passed=False,
@@ -6603,10 +6913,26 @@ async def submit_code_solution(
                             input_value=test_input,
                             expected_output=expected_output,
                             actual_output=None,
-                            error="Execution timeout - possible infinite loop",
+                            error=failure_error,
+                            improvement_hint=improvement_hint,
                         ))
+                        stored_test_result_details.append({
+                            "test_number": idx,
+                            "passed": False,
+                            "is_hidden": is_hidden,
+                            "points": tc_points,
+                            "points_earned": 0,
+                            "status": "timeout",
+                            "input": test_input,
+                            "expected_output": expected_output,
+                            "actual_output": None,
+                            "error": failure_error,
+                            "improvement_hint": improvement_hint,
+                        })
                     except Exception as e:
                         print(f"[CODE_SUBMIT] Test case {idx} error: {e}")
+                        failure_error = f"Execution error: {str(e)[:200]}"
+                        improvement_hint = "Review the implementation and rerun the code. The execution failed before the expected output could be produced."
                         test_results.append(build_test_case_result(
                             test_number=idx,
                             passed=False,
@@ -6617,8 +6943,22 @@ async def submit_code_solution(
                             input_value=test_input,
                             expected_output=expected_output,
                             actual_output=None,
-                            error=f"Execution error: {str(e)[:200]}",
+                            error=failure_error,
+                            improvement_hint=improvement_hint,
                         ))
+                        stored_test_result_details.append({
+                            "test_number": idx,
+                            "passed": False,
+                            "is_hidden": is_hidden,
+                            "points": tc_points,
+                            "points_earned": 0,
+                            "status": "failed",
+                            "input": test_input,
+                            "expected_output": expected_output,
+                            "actual_output": None,
+                            "error": failure_error,
+                            "improvement_hint": improvement_hint,
+                        })
 
             # Determine execution status
             execution_status = derive_execution_status(
@@ -6643,6 +6983,7 @@ async def submit_code_solution(
                 question.candidate_code_language = submission.language
                 question.candidate_code_input = submission.code_input
                 question.candidate_code_execution_status = execution_status
+                question.candidate_code_execution_output = build_execution_log_summary(test_results)
                 question.candidate_code_execution_error = None if execution_status == "success" else next(
                     (tr.error for tr in test_results if tr.error),
                     None,
@@ -6656,18 +6997,7 @@ async def submit_code_solution(
                     "score_percentage": round(score_percentage, 2),
                     "syntax_valid": syntax_valid,
                     "execution_status": execution_status,
-                    "details": [
-                        {
-                            "test_number": tr.test_number,
-                            "passed": tr.passed,
-                            "is_hidden": tr.is_hidden,
-                            "points": tr.points,
-                            "points_earned": tr.points_earned,
-                            "status": tr.status,
-                            "error": tr.error,
-                        }
-                        for tr in test_results
-                    ]
+                    "details": stored_test_result_details,
                 }
                 question.status = "answered"
                 question.is_locked = True

@@ -471,6 +471,7 @@ async def start_interview(token: str):
                     interview_id=result.id,
                     candidate_email=result.candidate_email or '',
                     db=db,
+                    user_id=result.created_by,
                 )
                 if _unit_ok:
                     units_consumed = 1

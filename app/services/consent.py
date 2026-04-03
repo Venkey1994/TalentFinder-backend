@@ -20,6 +20,7 @@ from app.models.consent import (
     ConsentFeature,
     ConsentAction,
 )
+from app.models.assessment import Assessment
 
 
 class ConsentError(Exception):
@@ -325,9 +326,11 @@ class ConsentService:
         Returns:
             Tuple of (list of consent logs, total count)
         """
-        # Build query
-        query = select(CandidateConsentLog).where(
-            CandidateConsentLog.tenant_id == tenant_id
+        # Build query — join Assessment to get title and sequence_number
+        query = (
+            select(CandidateConsentLog, Assessment.title, Assessment.sequence_number)
+            .outerjoin(Assessment, Assessment.id == CandidateConsentLog.feature_context_id)
+            .where(CandidateConsentLog.tenant_id == tenant_id)
         )
 
         count_query = select(func.count(CandidateConsentLog.id)).where(
@@ -363,9 +366,12 @@ class ConsentService:
         query = query.limit(limit).offset(offset)
 
         result = await self.db.execute(query)
-        logs = result.scalars().all()
+        rows = result.all()
 
-        return [self._consent_log_to_dict(log) for log in logs], total
+        return [
+            {**self._consent_log_to_dict(row[0]), "assessment_title": row[1], "assessment_sequence_number": row[2]}
+            for row in rows
+        ], total
 
     async def get_consent_audit_trail(
         self,
