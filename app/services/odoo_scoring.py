@@ -1066,13 +1066,19 @@ Contextual Considerations: If there are gaps (e.g., missing degree or unrelated 
 **NON-NEGOTIABLE SCORING RULES:**
     If candidate is over qualified means then must give score more than 6.
 
+    DEGREE HIERARCHY (higher degree always satisfies lower degree requirement):
+    - If JD requires Bachelor's degree: candidates with Master's, MBA, PhD, or any postgraduate degree MUST receive a score of 8 or higher — they exceed the requirement.
+    - If JD requires Master's degree: candidates with PhD or Doctorate MUST receive a score of 8 or higher — they exceed the requirement.
+    - NEVER score a candidate below 7 solely because they hold a higher degree than required. A higher degree is always better than or equal to the required degree.
+    - Only score below 7 if the candidate's degree field is completely unrelated to the JD requirement AND no relevant experience compensates.
+
 Note:
       Only score for "Education" only, do not take any additional values from Resume.
       Give Name of the criteria as "Education Level".
       Do not mention ```json.
       A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
       ***If "Education Level" is "False" do not return Anything.***
-      If Candidate Resume is not a proper resume score it as 0.
+      Do NOT score a candidate as 0 based on resume formatting — only score 0 if there is genuinely no relevant education whatsoever.
 
 Example output format:
 [{"Name of the criteria": ["Education Level", 8, "Explanation for provided score"]}]
