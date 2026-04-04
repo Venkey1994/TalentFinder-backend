@@ -232,9 +232,15 @@ Exclude skills should be excluded or avoided in the job description.
 """
 
         # Pre-detect salary in user prompt to explicitly instruct the AI
-        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
+        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|per\s*month|per\s*year|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
         if not _sal_match:
-            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(?:₹|Rs\.?)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+        if not _sal_match:
+            # Plain large-number range without keywords: "600,000 to 900,000" or "600000-900000"
+            _sal_match = re.search(r'(?:₹|Rs\.?)?\s*\d[\d,]{4,}\s*(?:to|-)\s*\d[\d,]{4,}', prompt, re.IGNORECASE)
+        if not _sal_match:
+            # ₹-prefixed single amount: ₹600,000
+            _sal_match = re.search(r'(?:₹|Rs\.)\s*\d[\d,]{3,}', prompt, re.IGNORECASE)
         _sal_inst = ""
         if _sal_match:
             _sal_inst = f"""
@@ -533,8 +539,14 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             # === SALARY SANITIZATION (matches extract_jd_params guard) ===
             # Prevent AI from hallucinating salary values when none were mentioned
             # Check the original user prompt for salary-related numbers, not the AI's extracted fields
-            salary_keywords = r'(?:salary|sal|lpa|lakhs?|lakh|per\s*annum|compensation|ctc|package)'
-            prompt_has_salary = bool(re.search(r'\d', prompt)) and bool(re.search(salary_keywords, prompt, re.IGNORECASE))
+            # Detect salary in user prompt: either ₹/Rs before a digit, or a digit near salary keywords
+            _prompt_salary_pattern = (
+                r'(?:₹|Rs\.?)\s*\d'
+                r'|(?:\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|per\s*month|per\s*year|ctc|package|k\b))'
+                r'|(?:(?:salary|sal|compensation|ctc|package)\s*(?:is|of|from|:|\s)\s*(?:₹|Rs\.?)?\s*\d)'
+                r'|(?:\d[\d,]{4,}\s*(?:to|-)\s*\d[\d,]{4,})'  # plain large-number range: 600,000 to 900,000
+            )
+            prompt_has_salary = bool(re.search(_prompt_salary_pattern, prompt, re.IGNORECASE))
             # Also trust AI if it extracted valid salary_min/salary_max with numbers in the prompt
             ai_has_salary = extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None
 
@@ -724,9 +736,15 @@ Exclude skills should be excluded or avoided in the job description.
 """
 
         # Pre-detect salary in user prompt to explicitly instruct the AI
-        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
+        _sal_match = re.search(r'(\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|per\s*month|per\s*year|salary|sal|ctc|package|k\b))', prompt, re.IGNORECASE)
         if not _sal_match:
-            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+            _sal_match = re.search(r'(?:salary|sal|ctc|package)\s*(?:is|of|from|:)?\s*(?:₹|Rs\.?)?\s*(\d[\d,.\s]*)', prompt, re.IGNORECASE)
+        if not _sal_match:
+            # Plain large-number range without keywords: "600,000 to 900,000" or "600000-900000"
+            _sal_match = re.search(r'(?:₹|Rs\.?)?\s*\d[\d,]{4,}\s*(?:to|-)\s*\d[\d,]{4,}', prompt, re.IGNORECASE)
+        if not _sal_match:
+            # ₹-prefixed single amount: ₹600,000
+            _sal_match = re.search(r'(?:₹|Rs\.)\s*\d[\d,]{3,}', prompt, re.IGNORECASE)
         _sal_inst = ""
         if _sal_match:
             _sal_inst = f"""
@@ -1698,9 +1716,11 @@ In Industry if no matching industry means you should return "others", and strict
             # Require salary keywords to be ADJACENT to actual numbers — generic phrases like
             # "competitive salary", "## Compensation", "attractive package" must NOT trigger this.
             salary_with_number_pattern = (
-                r'(?:\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|ctc|package|k\b))'   # number then unit: "5 LPA", "50000 ctc"
-                r'|(?:(?:salary|sal|compensation|ctc|package)\s*(?:is|of|from|:|\s)\s*\d)'  # keyword then number: "salary: 50000"
-                r'|(?:\d[\d,.\s]*\s*(?:to|-)\s*\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|ctc|package|k\b))'  # range: "3 to 5 LPA"
+                r'(?:₹|Rs\.?)\s*\d'                                                                          # ₹50,000 or Rs. 50,000
+                r'|(?:\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|per\s*month|per\s*year|ctc|package|k\b))'  # 5 LPA / 50000 per month
+                r'|(?:(?:salary|sal|compensation|ctc|package)\s*(?:is|of|from|:|\s)\s*(?:₹|Rs\.?)?\s*\d)'     # salary: ₹50,000 / salary 50000
+                r'|(?:\d[\d,.\s]*\s*(?:to|-)\s*\d[\d,.\s]*\s*(?:lpa|lakhs?|lakh|per\s*annum|per\s*month|ctc|package|k\b))'  # 3 to 5 LPA
+                r'|(?:\d[\d,]{4,}\s*(?:to|-)\s*\d[\d,]{4,})'                                                 # plain large-number range: 600,000 to 900,000
             )
             jd_has_salary = bool(re.search(salary_with_number_pattern, jd_text, re.IGNORECASE))
             ai_has_salary = result.get('salary_min') is not None or result.get('salary_max') is not None
