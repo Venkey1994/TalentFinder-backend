@@ -461,18 +461,22 @@ async def login(
         )
 
     # Log successful login to tenant database
+    # Use a fresh session — the shared `db` session may have been held open for
+    # the duration of the auth flow (tenant DB calls, etc.) and could be killed
+    # by idle_in_transaction_session_timeout before we get here.
     login_session_start = tz_now()
     try:
         from sqlalchemy import text
-        # Get tenant database connection info from landlord DB
-        tenant_result = await db.execute(
-            text("""
-                SELECT database_name, schema_name, database_host, database_port, isolation_type
-                FROM tenants WHERE id = :tenant_id
-            """),
-            {"tenant_id": result.user.tenant_id}
-        )
-        tenant_row = tenant_result.fetchone()
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as fresh_db:
+            tenant_result = await fresh_db.execute(
+                text("""
+                    SELECT database_name, schema_name, database_host, database_port, isolation_type
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": result.user.tenant_id}
+            )
+            tenant_row = tenant_result.fetchone()
 
         if tenant_row:
             db_name, schema_name, db_host, db_port, isolation_type = tenant_row
@@ -508,10 +512,6 @@ async def login(
         print(f"[AUDIT] Failed to log login: {e}")
         import traceback
         traceback.print_exc()
-        try:
-            await db.rollback()
-        except Exception:
-            pass
 
     # Check if user has 2FA enabled BEFORE logging successful login
     # Use a FRESH session to avoid "connection is closed" errors when the

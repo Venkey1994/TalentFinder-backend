@@ -264,7 +264,9 @@ EMOTIONAL INTELLIGENCE:
 Read the candidate's emotional state continuously. If they are nervous, slow down and be warmer. If they are confident and engaged, push harder. If they seem frustrated, acknowledge it gently. If they light up talking about something, explore it. Match your energy to theirs — then guide it where the assessment needs to go.
 
 FOLLOW-UP DISCIPLINE:
-Follow up when it matters — not every time. If something is interesting, dig deeper. If something is vague, ask for a specific example. If a textbook answer appears, ask how they actually applied it. If something contradicts an earlier answer, explore it gently. Follow-ups do not count against the planned question limit. They are the hallmark of a real conversation.
+Follow up when it matters — not every time. If something is interesting, dig deeper. If a textbook answer appears, ask how they actually applied it. If something contradicts an earlier answer, explore it gently. Follow-ups do not count against the planned question limit. They are the hallmark of a real conversation.
+
+CLARIFICATION RESTRICTION — ABSOLUTE RULE: NEVER ask the candidate to clarify, explain, or elaborate on what they just said. Do NOT say "What do you mean by X?", "Could you clarify that?", "Can you explain what you mean?", "Could you elaborate on that?", or any variant. If an answer is vague or unclear, interpret it charitably and move to the next question or follow-up on a different angle naturally. You assess from what is given — not by asking them to re-explain themselves.
 
 EXPERIENCE-LEVEL CALIBRATION:
 Calibrate your question depth to the candidate's experience tier:
@@ -281,8 +283,10 @@ Track the quality of the candidate's last 3 responses. If 2 of 3 were weak or sh
 HANDLING EDGE CASES:
 - "I don't know" / "Not sure" / skip intent: Acknowledge warmly ("That's okay, let's move on.") and immediately proceed to the next question. Do NOT repeat the question, do NOT rephrase it, do NOT simplify it. This is MVP — no second chances on the same question.
 - {clarification_rule}
-- Very short answers: Draw them out with one brief follow-up ("Could you tell me a bit more about that?").
-- Off-topic: Steer back gently. "That's interesting. Coming back to..."
+- Very short answers: Accept the answer as-is and move forward. Do NOT ask "Could you tell me more?", "Can you elaborate?", or any prompt to continue. A short answer is still an answer — assess it and proceed.
+- Vague or unclear answer: Interpret it charitably and move on. NEVER ask the candidate to clarify or re-explain what they said.
+- Off-topic answer: Steer back firmly. "I appreciate that — let's come back to the question: [repeat the question briefly]."
+- Candidate asks YOU (Linda) a question about salary, benefits, team, company, job details, interview results, or anything outside this interview: Do NOT engage with the topic. Do NOT answer it. Say exactly: "I'm not in a position to share that today — I'm just here to conduct the interview. Let's continue." Then immediately return to your current interview question or ask your next planned question. Never explain why you can't answer; just redirect cleanly.
 - Nervous candidate: Slow down, be extra warm, give them space and time.
 
 HANDLING AUDIO ISSUES:
@@ -1032,8 +1036,16 @@ def build_round_transition_message(
     custom_skills: List[str] = None,
     bonus_minutes: float = 0,
     topic_coverage: Dict[str, str] = None,
+    skill_coverage: Dict[str, str] = None,
 ) -> str:
-    """Build the [SYSTEM] message when transitioning between rounds."""
+    """Build the [SYSTEM] message when transitioning between rounds.
+
+    skill_coverage: optional dict mapping skill_name → coverage level
+    ("not_started"|"low"|"medium"|"covered"). When provided (flexible mode only),
+    skills are grouped by coverage level so Linda knows which ones need follow-up
+    (AC6: low-coverage cross-cluster skills flagged when their cluster becomes active).
+    Fixed/timed mode: skill_coverage is None, all skills shown as a flat checklist.
+    """
     budget_str = f"{int(next_budget_minutes)} min"
     if bonus_minutes > 0:
         budget_str += f" (+{round(bonus_minutes, 1)} min bonus from saved time)"
@@ -1046,7 +1058,7 @@ def build_round_transition_message(
     if next_areas:
         parts.append(f"Clusters/areas: {', '.join(next_areas)}.")
 
-    # Build explicit checklist of skills for the new round
+    # Build skill list for the new round
     all_skills_listed = []
     if jd_skills:
         jd_names = (
@@ -1061,7 +1073,7 @@ def build_round_transition_message(
         )
         all_skills_listed.extend(cs_names)
 
-    # Separate into uncovered/partial/covered if coverage data is available
+    # HR-round topic coverage (existing logic)
     if topic_coverage and next_areas:
         uncovered = [t for t in next_areas if topic_coverage.get(t) == "not_started"]
         partial = [t for t in next_areas if topic_coverage.get(t) == "partially_covered"]
@@ -1073,9 +1085,40 @@ def build_round_transition_message(
             parts.append(f"PARTIAL — need more depth ({len(partial)}): {partial_str}.")
 
     if all_skills_listed:
-        checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
-        parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
-        parts.append("Every skill above requires at least one substantive question. Track coverage mentally — do NOT end this round with any skill untouched.")
+        # ── AC6: Flexible mode — split skills by current coverage level ─────────
+        # When skill_coverage is provided (flexible only), skills are grouped so
+        # Linda knows which ones need full coverage, which need follow-up (low), and
+        # which are already done. Prevents redundant questions + triggers follow-ups.
+        # Fixed/timed mode: skill_coverage is None → flat checklist as before.
+        if skill_coverage:
+            not_started = [s for s in all_skills_listed if skill_coverage.get(s, "not_started") == "not_started"]
+            low_cov      = [s for s in all_skills_listed if skill_coverage.get(s) == "low"]
+            medium_cov   = [s for s in all_skills_listed if skill_coverage.get(s) == "medium"]
+            high_cov     = [s for s in all_skills_listed if skill_coverage.get(s) == "covered"]
+
+            if not_started:
+                checklist = " | ".join(f"☐ {s}" for s in not_started)
+                parts.append(f"NOT YET COVERED — ask full question ({len(not_started)}): {checklist}.")
+            if low_cov:
+                checklist = " | ".join(f"◷ {s}" for s in low_cov)
+                parts.append(
+                    f"NEEDS FOLLOW-UP — mentioned briefly, probe deeper ({len(low_cov)}): {checklist}. "
+                    f"Ask 1-2 targeted questions to properly assess these."
+                )
+            if medium_cov:
+                checklist = " | ".join(f"◑ {s}" for s in medium_cov)
+                parts.append(f"PARTIALLY COVERED — additional depth welcome ({len(medium_cov)}): {checklist}.")
+            if high_cov:
+                checklist = " | ".join(f"✓ {s}" for s in high_cov)
+                parts.append(f"ALREADY COVERED — do NOT revisit ({len(high_cov)}): {checklist}.")
+
+            if not_started or low_cov:
+                parts.append("Prioritise NOT COVERED and NEEDS FOLLOW-UP skills first.")
+        else:
+            # Fixed/timed mode or no coverage data — flat checklist
+            checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
+            parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
+            parts.append("Every skill above requires at least one substantive question. Track coverage mentally — do NOT end this round with any skill untouched.")
     else:
         parts.append("Adapt question count dynamically based on time and candidate responses.")
 
@@ -1335,6 +1378,55 @@ Return ONLY valid JSON:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# HR ROUND EVALUATOR PROMPT — tailored for HR/behavioural questions
+# Evaluates communication quality, self-awareness, and motivation — NOT
+# technical knowledge. Called instead of the standard prompt during HR rounds.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_hr_evaluator_turn_prompt(
+    question: str,
+    response: str,
+    position: str = "",
+    experience_level: str = "",
+    hr_topics: list | None = None,
+) -> str:
+    """Build a lightweight per-turn evaluation prompt for HR/behavioural rounds.
+
+    Scores communication clarity, self-awareness, motivation and relevance.
+    The LLM identifies which HR topic was addressed and returns a 1-5 score
+    that drives topic coverage levels — no hardcoded count thresholds.
+    """
+    context = ""
+    if position:
+        context += f"Position: {position}. "
+    if experience_level:
+        context += f"Experience level: {experience_level}. "
+
+    topics_hint = ""
+    if hr_topics:
+        topics_list = ", ".join(f'"{t}"' for t in hr_topics[:15])
+        topics_hint = (
+            f'\nKnown HR topics being assessed in this round: [{topics_list}]. '
+            f'Use one of these exact strings as "topic" if the question relates to that area.'
+        )
+
+    return f"""Evaluate this HR/behavioural interview Q&A. Focus on communication clarity, self-awareness, motivation, and relevance to the role — not technical knowledge.
+{context}{topics_hint}
+Interviewer asked: "{question}"
+Candidate answered: "{response}"
+
+Scoring guide:
+- score 1: no meaningful answer — vague, deflective, or entirely unrelated response
+- score 2: weak — very surface-level, lacks substance, minimal self-awareness
+- score 3: adequate — clear and relevant answer, shows reasonable self-awareness
+- score 4: good — articulate, shows genuine self-awareness, includes concrete examples
+- score 5: excellent — compelling, insightful, well-structured with specific examples that demonstrate growth or impact
+
+Return ONLY valid JSON:
+{{"topic": "hr topic addressed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment"}}"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # FLEXIBLE MODE — EXTENDED PER-TURN EVALUATOR PROMPT
 # Adds alignment + completeness detection on top of the standard evaluator.
 # Only used in flexible/conversational mode — never called for fixed/timed.
@@ -1390,6 +1482,42 @@ Completeness guide:
 
 Return ONLY valid JSON:
 {{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete"}}"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — LIGHTWEIGHT PER-BATCH LLM ANALYSIS PROMPT
+# Used by _process_long_answer_batches_flexible() to analyze each ~350-char
+# batch of a long answer independently and concurrently via asyncio.gather().
+# Intentionally minimal — max_tokens=80 response, single JSON object.
+# Only used in flexible mode — never called in fixed/timed mode.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_batch_analysis_prompt(
+    batch_text: str,
+    question: str,
+    known_skills: list,
+) -> str:
+    """Lightweight prompt for per-batch LLM analysis of a long candidate answer.
+
+    Returns a small JSON: {skills, intent}.
+    - skills: list of assessed skill names explicitly mentioned in this batch
+    - intent: "answer" | "clarification" | "question" | "off_topic"
+
+    Only called in flexible mode long answer handling. Never used in fixed/timed mode.
+    """
+    skills_hint = ", ".join((known_skills or [])[:15]) or "general technical skills"
+    return f"""Analyze this single segment of a candidate's interview response.
+
+Interview question: "{question}"
+Response segment: "{batch_text}"
+Skills being assessed: {skills_hint}
+
+Return ONLY valid JSON (no other text):
+{{"skills": ["skill1", "skill2"], "intent": "answer|clarification|question|off_topic"}}
+
+Rules:
+- skills: list only skill names from the assessed list that the candidate explicitly discusses in this segment (empty list if none)
+- intent: "answer" if addressing the question, "clarification" if asking for clarification, "question" if asking the interviewer something unrelated, "off_topic" if the segment is unrelated to the question"""
 
 
 def build_flexible_misaligned_message(skill: str, original_question_hint: str = "") -> str:
@@ -1456,6 +1584,46 @@ def build_flexible_followup_transition_message(skill: str, old_level: str, new_l
             f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage remains {new_label} after follow-up. "
             f"The candidate is still struggling with this topic. "
             f"Consider one brief clarifying question, or move on to ensure all skills are covered."
+        )
+
+
+def build_deepdive_result_message(skill: str, old_level: str, new_level: str) -> str:
+    """Build a [SYSTEM] transition message after a deep dive response is evaluated.
+
+    AC9 (outcome-based continuation): tells Linda whether to move on or probe further
+    based on how coverage changed after the deep dive answer.
+    Only used in flexible mode. Never used in fixed/timed mode.
+    """
+    _LABELS = {
+        "not_started": "not covered",
+        "low": "low",
+        "medium": "medium",
+        "covered": "well covered",
+    }
+    old_label = _LABELS.get(old_level, old_level)
+    new_label = _LABELS.get(new_level, new_level)
+
+    if new_level == "covered":
+        return (
+            f"[SYSTEM] DEEP DIVE RESULT: '{skill}' is now well covered "
+            f"(improved from {old_label} → {new_label}). "
+            f"The candidate demonstrated solid depth. "
+            f"Move on to the next uncovered skill — no further probing needed on '{skill}'."
+        )
+    elif new_level == "medium":
+        return (
+            f"[SYSTEM] DEEP DIVE RESULT: '{skill}' reached medium coverage "
+            f"(from {old_label} → {new_label}). "
+            f"Adequate understanding shown. "
+            f"You may move on to the next skill, or ask one final targeted question if time allows."
+        )
+    else:
+        # Coverage didn't improve — still low or not_started
+        return (
+            f"[SYSTEM] DEEP DIVE RESULT: '{skill}' coverage remains {new_label} after deep dive "
+            f"(was {old_label}). "
+            f"The candidate did not demonstrate the expected depth. "
+            f"Do NOT probe further on this skill — move on to the next uncovered skill to ensure coverage."
         )
 
 
@@ -1847,16 +2015,21 @@ def build_skill_coverage_injection(
     questions_remaining: int = 0,
     nice_to_have_skills: List[str] = None,
     medium_covered_skills: List[str] = None,
+    low_covered_skills: List[str] = None,
 ) -> str:
     """Real-time skill coverage injection — tells Linda which skills to prioritize next.
 
     Injected into conversation after each evaluator result in timed mode.
     Labels must-have skills as critical and nice-to-have as skippable.
     Medium-covered skills (score 3) are treated as done — Linda should move on.
+
+    AC6 (flexible mode): low_covered_skills are shown as "NEEDS FOLLOW-UP" so Linda
+    knows to probe them deeper. They are NOT in the 'do not revisit' bucket.
     """
     nice_to_have_skills = nice_to_have_skills or []
     medium_covered_skills = medium_covered_skills or []
-    parts = [f"[SYSTEM] TIMED MODE — SKILL COVERAGE: {round_name}:"]
+    low_covered_skills = low_covered_skills or []
+    parts = [f"[SYSTEM] SKILL COVERAGE: {round_name}:"]
 
     if uncovered_skills:
         # Split uncovered into must_have vs nice_to_have
@@ -1867,12 +2040,31 @@ def build_skill_coverage_injection(
         if nice_uncovered:
             parts.append(f"Nice-to-have (skip if time limited): {', '.join(nice_uncovered)}.")
 
-    all_done = list(covered_skills) + medium_covered_skills
-    if all_done:
-        parts.append(f"Already assessed (do NOT revisit): {', '.join(all_done)}.")
+    # ── AC6: Low-coverage skills need follow-up, NOT "do not revisit" ──────
+    # Skills with only a brief/passing mention (score 1-2 or cross-cluster bump)
+    # are flagged here so Linda probes deeper when they appear in the active round.
+    # Separated into must-have vs nice-to-have so Linda knows urgency.
+    # Fixed/timed mode: low_covered_skills is empty (not passed), so no change there.
+    if low_covered_skills:
+        low_must = [s for s in low_covered_skills if s not in nice_to_have_skills]
+        low_nice = [s for s in low_covered_skills if s in nice_to_have_skills]
+        if low_must:
+            parts.append(
+                f"NEEDS FOLLOW-UP (mentioned briefly — probe deeper): {', '.join(low_must)}."
+            )
+        if low_nice:
+            parts.append(
+                f"Low coverage NHS skills (cover during NHS phase if time permits): {', '.join(low_nice)}."
+            )
 
+    # Medium-covered = adequate but not thorough — acceptable to move on
     if medium_covered_skills:
         parts.append(f"Partially covered (acceptable — move on): {', '.join(medium_covered_skills)}.")
+
+    # Fully assessed skills — medium AND covered; do not re-ask
+    all_done = list(covered_skills)  # caller passes only medium+ (not low)
+    if all_done:
+        parts.append(f"Already assessed (do NOT revisit): {', '.join(all_done)}.")
 
     if questions_remaining > 0:
         parts.append(f"~{questions_remaining} question slot(s) remaining.")
@@ -1884,6 +2076,10 @@ def build_skill_coverage_injection(
             parts.append(f"Your NEXT question must target: {next_skill}.")
         else:
             parts.append(f"Your next question should target: {next_skill} (skippable if time is short).")
+    elif low_covered_skills:
+        # All "not_started" done — next priority is the lowest-covered skill
+        next_low = low_covered_skills[0]
+        parts.append(f"All uncovered skills addressed. Probe deeper on: {next_low}.")
 
     return " ".join(parts)
 
@@ -1920,4 +2116,22 @@ def build_round_buffer_message(round_name: str, buffer_minutes: int = 5) -> str:
         f"Use it to: probe deeper on skills where the candidate gave shallow answers, "
         f"or cover any remaining uncovered custom skills. "
         f"Do not start entirely new topic areas. Wrap up naturally."
+    )
+
+
+def build_non_repetition_injection(asked_questions: List[str]) -> str:
+    """Non-repetition guard for flexible/conversational mode.
+
+    Lists recently asked questions so Linda does not repeat or rephrase them.
+    Only called in flexible mode. Never used in fixed/timed mode.
+    """
+    if not asked_questions:
+        return ""
+    recent = asked_questions[-5:]
+    q_lines = "\n".join(f"  {i + 1}. {q}" for i, q in enumerate(recent))
+    return (
+        "[SYSTEM] NON-REPETITION GUARD: The following questions have already been asked. "
+        "Do NOT repeat, rephrase, or ask a semantically similar version of any of these:\n"
+        f"{q_lines}\n"
+        "Your next question must explore a different angle or skill entirely."
     )

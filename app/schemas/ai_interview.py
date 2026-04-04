@@ -168,6 +168,10 @@ class AIInterviewResponse(BaseModel):
     recording_url: Optional[str] = None
     recording_duration_seconds: Optional[int] = None
     introduction_video_url: Optional[str] = None
+    # Proctoring
+    tab_switch_count: Optional[int] = 0
+    copy_paste_count: Optional[int] = 0
+    proctoring_violations: Optional[list] = None
     invitation_sent: bool = False
     created_by: UUID
     created_by_name: Optional[str] = None

@@ -846,17 +846,73 @@ async def upload_single_resume(
             }
         )
 
-    # ATOMIC QUOTA DEDUCTION — deduct-first pattern prevents race conditions.
-    # Reserve the unit BEFORE upload so concurrent requests cannot both pass a
-    # read-only check and then both upload, exceeding the quota.
-    _ru_deduction = await track_usage_external(
-        api_key=str(current_user.tenant_id),
-        quota_type="RU",
-        amount=1,
-        operation_type="resume_upload",
-        tenant_id=str(current_user.tenant_id),
-        metadata={"file_name": file.filename},
-    )
+    # ATOMIC QUOTA DEDUCTION — advisory lock + explicit quota check mirrors the bulk-upload pattern.
+    # Step 1 (under lock): check_quota_external — enforces limit at data-plane level so we never
+    #   depend on CP's /record endpoint returning 402 (it does not enforce limits, it only records).
+    # Step 2 (under lock): track_usage_external — consume the unit while the lock is still held.
+    # This ensures two concurrent requests for the same tenant are fully serialized: the second
+    # request sees the already-decremented balance from step 1 of the first request.
+    import hashlib as _hashlib
+    from sqlalchemy import text as _sql_text
+    from app.services.usage_tracking import check_quota_external as _check_ru_quota
+    _ru_lock_id = int(_hashlib.md5(f"{current_user.tenant_id}:RU".encode()).hexdigest()[:15], 16)
+    await main_db.execute(_sql_text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _ru_lock_id})
+    try:
+        _ru_quota = await _check_ru_quota(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+        if not _ru_quota.get("is_unlimited") and _ru_quota.get("remaining", -1) != -1:
+            if not _ru_quota.get("allowed") or _ru_quota.get("remaining", 0) < 1:
+                from app.models.audit import AuditAction
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.QUOTA_EXHAUSTED,
+                        entity_type="resume",
+                        details={
+                            "reason": "quota_exhausted",
+                            "quota_type": "RU",
+                            "quota_name": "Resume Upload",
+                            "file_name": file.filename,
+                            "used": _ru_quota.get("used", 0),
+                            "limit": _ru_quota.get("limit", 0),
+                        },
+                        ip_address=get_client_ip(request),
+                        units_consumed=0,
+                        unit_type="RU",
+                        auto_commit=True,
+                        actor_role=current_user.role,
+                    )
+                except Exception:
+                    pass
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "error": "QUOTA_EXHAUSTED",
+                        "quota_type": "RU",
+                        "quota_name": "Resume Upload",
+                        "message": f"Resume upload quota exhausted. You have used {_ru_quota.get('used', 0)} out of {_ru_quota.get('limit', 0)} available uploads.",
+                        "used": _ru_quota.get("used", 0),
+                        "limit": _ru_quota.get("limit", 0),
+                        "remaining": 0,
+                    }
+                )
+        _ru_deduction = await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=1,
+            operation_type="resume_upload",
+            tenant_id=str(current_user.tenant_id),
+            metadata={"file_name": file.filename},
+        )
+    finally:
+        try:
+            await main_db.execute(_sql_text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _ru_lock_id})
+        except Exception:
+            pass
 
     if _ru_deduction.get("error") == "QUOTA_EXHAUSTED":
         # Log quota exhausted to audit trail

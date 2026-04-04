@@ -363,7 +363,7 @@ class ChatService:
                 SELECT
                     m.id, m.channel_id, m.user_id, m.content, m.message_type,
                     m.reply_to_id, m.is_pinned, m.is_edited, m.is_deleted,
-                    m.message_metadata, m.created_at, m.updated_at,
+                    m.metadata, m.created_at, m.updated_at,
                     u.full_name as user_name
                 FROM chat_messages m
                 LEFT JOIN users u ON m.user_id = u.id

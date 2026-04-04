@@ -1,6 +1,7 @@
 """WebSocket connection and session management for AI interviews."""
 
 import asyncio
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -97,6 +98,13 @@ class InterviewSession:
     # Flexible mode: True once 30-min base time expires and 5-min buffer is active
     is_in_buffer: bool = False
 
+    # Flexible mode only: accumulated candidate speaking time (seconds).
+    # Linda's speech, silence between turns, and processing time are NOT counted —
+    # only the window from `listening_started` to `listening_ended` per turn.
+    # Fixed/timed mode: never incremented — uses wall-clock time instead.
+    candidate_speaking_seconds: float = 0.0
+    _candidate_speaking_start: Optional[float] = None  # monotonic timestamp, None when idle
+
     # Round-level time tracking — backend tracks per-round budgets and signals
     _greeting_delivered: bool = False
     _first_user_response_received: bool = False
@@ -146,10 +154,24 @@ class InterviewSession:
     # Derived from which round type the skill belongs to.
     skill_priority_map: Dict[str, str] = field(default_factory=dict)
 
+    # Flexible mode only: maps skill_name → cluster_name (e.g. "Backend Architecture")
+    # Built from mth_clusters / nth_clusters in special_instructions at session start.
+    # Fixed/timed mode: never populated.
+    skill_cluster_map: Dict[str, str] = field(default_factory=dict)
+
+    # Flexible mode only: maps skill_name → cluster priority (1–5, higher = more important)
+    # Fixed/timed mode: never populated.
+    skill_cluster_priority_map: Dict[str, int] = field(default_factory=dict)
+
     # Flexible mode: tracks which skills have already had a deep dive question
     # triggered — prevents repeating deep dives on the same concept. [Task 20]
     # Fixed/timed mode: never populated.
     _deep_dived_skills: Set[str] = field(default_factory=set)
+
+    # Per-question accumulated candidate answers (main + follow-up combined).
+    # Cleared on each new main question; used by background evaluator so that
+    # follow-up answers are scored in context of the full exchange, not in isolation.
+    current_question_accumulated_answers: List[str] = field(default_factory=list)
 
     # Silence tracking
     last_audio_end_time: Optional[float] = None
@@ -184,6 +206,14 @@ class InterviewSession:
     # Fixed/timed mode: never populated.
     flexible_followup_skill: str = ""   # exact skill name the follow-up targeted
     flexible_followup_type: str = ""    # "foundational" | "incomplete" | "misaligned" | ""
+
+    # Flexible mode only: tracks the skill for which a DEEP DIVE was just triggered.
+    # Set when Step A2 fires the deep dive [SYSTEM] message; read on the NEXT evaluator
+    # run to inject a "DEEP DIVE RESULT" transition message (AC9: outcome-based continuation).
+    # Cleared when the result is processed or a new main question starts.
+    # Fixed/timed mode: never populated.
+    flexible_deepdive_skill: str = ""    # exact skill name the deep dive targeted
+    flexible_deepdive_old_coverage: str = ""  # coverage level BEFORE the deep dive answer
 
     # ── Flexible mode long answer batch processing results ──
     # Stores per-batch analysis results for the most recent long answer (>= 300 chars).
@@ -326,9 +356,50 @@ class InterviewSession:
     def get_remaining_minutes(self) -> int:
         """Get remaining interview time in whole minutes."""
         if self.is_flexible:
-            return 999  # flexible mode has no time limit
+            # Flexible mode: budget is candidate speaking time, not wall-clock
+            elapsed = self.get_candidate_speaking_minutes()
+            total = self.max_duration_minutes or 30
+            return max(0, int(total - elapsed))
         elapsed = self.get_elapsed_minutes()
         return max(0, int(self.max_duration_minutes - elapsed))
+
+    # ── Candidate speaking time tracking (Flexible mode only) ──
+
+    def start_candidate_speaking_timer(self) -> None:
+        """Record when candidate starts speaking. Flexible mode only.
+
+        Called when `listening_started` fires (ASR begins collecting audio).
+        Fixed/timed mode: no-op — wall-clock time is used there instead.
+        """
+        if self.is_flexible:
+            self._candidate_speaking_start = time.monotonic()
+
+    def stop_candidate_speaking_timer(self) -> None:
+        """Accumulate candidate speaking duration. Flexible mode only.
+
+        Called when `listening_ended` fires (ASR collection complete).
+        Fixed/timed mode: no-op.
+        """
+        if self.is_flexible and self._candidate_speaking_start is not None:
+            elapsed = time.monotonic() - self._candidate_speaking_start
+            self.candidate_speaking_seconds += elapsed
+            self._candidate_speaking_start = None
+            print(
+                f"[FlexibleMode][SpeakTime] +{elapsed:.1f}s — "
+                f"total candidate speaking: {self.candidate_speaking_seconds:.1f}s "
+                f"({self.candidate_speaking_seconds / 60:.1f} min)"
+            )
+
+    def get_candidate_speaking_minutes(self) -> float:
+        """Total accumulated candidate speaking time in minutes.
+
+        Includes the currently-active speaking segment (if candidate is speaking now)
+        so callers always get the up-to-date value even mid-turn.
+        """
+        total = self.candidate_speaking_seconds
+        if self.is_flexible and self._candidate_speaking_start is not None:
+            total += time.monotonic() - self._candidate_speaking_start
+        return total / 60.0
 
     # ── Round tracking methods ──
 
@@ -457,6 +528,35 @@ class InterviewSession:
                     f"[FlexibleMode][SkillMap] Validation passed — "
                     f"{len(self.skill_coverage_map)} skills, all fields complete, no orphans."
                 )
+
+        # ── Flexible mode: build skill → cluster association map ──────────────
+        # Parses mth_clusters / nth_clusters from special_instructions and maps
+        # each skill to its cluster name and priority (1–5).
+        # Fixed/timed mode: this block never runs — skill_cluster_map stays empty.
+        if self.is_flexible and self.special_instructions:
+            try:
+                _si = json.loads(self.special_instructions)
+                _all_clusters = (
+                    (_si.get("mth_clusters") or []) +
+                    (_si.get("nth_clusters") or [])
+                )
+                for _cluster in _all_clusters:
+                    _cluster_name: str = _cluster.get("name", "").strip()
+                    _cluster_priority: int = int(_cluster.get("priority") or 3)
+                    for _skill in (_cluster.get("skills") or []):
+                        if _skill and _skill not in self.skill_cluster_map:
+                            self.skill_cluster_map[_skill] = _cluster_name
+                            self.skill_cluster_priority_map[_skill] = _cluster_priority
+                if self.skill_cluster_map:
+                    print(
+                        f"[FlexibleMode][SkillMap] Cluster association built — "
+                        f"{len(self.skill_cluster_map)} skills mapped across "
+                        f"{len(_all_clusters)} clusters."
+                    )
+                else:
+                    print("[FlexibleMode][SkillMap] WARNING: No cluster data found in special_instructions.")
+            except Exception as _e:
+                print(f"[FlexibleMode][SkillMap] WARNING: Failed to build cluster map: {_e}")
 
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
@@ -718,6 +818,28 @@ class InterviewSession:
             f"{f', +{bonus_per_round:.1f}min bonus' if bonus_per_round > 0 else ''})"
         )
 
+        # ── Flexible mode: pass skill coverage so transition message shows follow-up needs ──
+        # AC6: When a skill round becomes active, Linda must know which skills were
+        # already mentioned with low coverage (need follow-up), partially covered (medium),
+        # and fully covered (skip). Fixed/timed mode: skill_coverage stays None.
+        _next_skill_coverage: Optional[Dict[str, str]] = None
+        if self.is_flexible and next_budget.get("type") in ("must_have_skills", "nice_to_have_skills"):
+            _next_skills = (
+                list(next_budget.get("jd_skills") or []) +
+                list(next_budget.get("custom_skills") or [])
+            )
+            if _next_skills and self.skill_coverage_map:
+                _next_skill_coverage = {
+                    s: self.skill_coverage_map.get(s, "not_started")
+                    for s in _next_skills
+                }
+                _low_count = sum(1 for lvl in _next_skill_coverage.values() if lvl == "low")
+                if _low_count:
+                    print(
+                        f"[FlexibleMode][AC6] Transition to {next_budget['display_name']}: "
+                        f"{_low_count} skill(s) with low coverage flagged for follow-up."
+                    )
+
         return build_round_transition_message(
             completed_round_name=current["display_name"],
             next_round_name=next_budget["display_name"],
@@ -728,6 +850,7 @@ class InterviewSession:
             custom_skills=next_budget.get("custom_skills") or [],
             bonus_minutes=round(bonus_per_round, 1) if bonus_per_round > 0 else 0,
             topic_coverage=self.topic_coverage if self.topic_coverage else None,
+            skill_coverage=_next_skill_coverage,
         )
 
     # ── Evaluator helpers ──
@@ -910,6 +1033,7 @@ class InterviewSession:
         self.question_main_start_time = time.monotonic()
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
+        self.current_question_accumulated_answers = []
 
     def increment_exchange_count(self) -> None:
         """Increment follow-up counter each time Linda finishes speaking.
@@ -942,11 +1066,15 @@ class InterviewSession:
         self.question_main_start_time = None
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
-        # Clear flexible follow-up state — new main question starts fresh
+        # Clear flexible follow-up and deep dive state — new main question starts fresh
         self.flexible_followup_skill = ""
         self.flexible_followup_type = ""
+        self.flexible_deepdive_skill = ""
+        self.flexible_deepdive_old_coverage = ""
         # Reset per-question clarification count (AIU93)
         self.flexible_clarification_count = 0
+        # Clear accumulated answer context for the next question
+        self.current_question_accumulated_answers = []
 
     def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
         """Mark the first not-started skill in the current round as 'low' coverage.
@@ -1073,6 +1201,26 @@ class InterviewSession:
         # Match if ≥2 keywords overlap, OR topic words ≥50% covered by skill words
         return len(overlap) >= 2 or (len(overlap) / len(t_words)) >= 0.5
 
+    def mark_hr_topic_covered(self, topic: str, level: str) -> None:
+        """Update HR topic coverage using LLM-driven score, not hardcoded counts.
+
+        level = 'partially_covered' (score 2-3) or 'completed' (score 4-5).
+        Coverage only upgrades: not_started → partially_covered → completed.
+        Uses fuzzy match so evaluator topic strings align with configured HR topic names.
+        """
+        _ORDER = {"not_started": 0, "partially_covered": 1, "completed": 2}
+        if not topic or not self.topic_coverage:
+            return
+        topic_lower = topic.lower()
+        for cluster_topic in list(self.topic_coverage.keys()):
+            ct_lower = cluster_topic.lower()
+            if ct_lower in topic_lower or topic_lower in ct_lower:
+                current = self.topic_coverage[cluster_topic]
+                if _ORDER.get(level, 0) > _ORDER.get(current, 0):
+                    self.topic_coverage[cluster_topic] = level
+                    print(f"[HRCoverage] Marked {level}: {cluster_topic} (from evaluator topic: {topic})")
+                break
+
     def mark_skill_covered(self, topic: str, level: str = "covered") -> None:
         """Mark a skill as covered using fuzzy match on evaluator topic string.
 
@@ -1163,6 +1311,18 @@ class InterviewSession:
         uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
         nice_to_have_skills = [s for s in all_skills if self.skill_priority_map.get(s) == "nice_to_have"]
 
+        # Include HR topic coverage when currently in an HR round
+        hr_topics: dict = {}
+        if (
+            self.current_round_index >= 0
+            and self.current_round_index < len(self.round_budgets)
+            and self.round_budgets[self.current_round_index].get("type") == "hr"
+            and self.topic_coverage
+        ):
+            hr_round = self.round_budgets[self.current_round_index]
+            for topic in (hr_round.get("topics") or []):
+                hr_topics[topic] = self.topic_coverage.get(topic, "not_started")
+
         return {
             "round": round_type,
             "round_name": round_name,
@@ -1174,6 +1334,7 @@ class InterviewSession:
             "total_questions": total_questions,
             "questions_asked": self.round_question_count,
             "leftover_seconds": leftover_seconds,
+            "hr_topics": hr_topics,
         }
 
     def get_current_uncovered_skill_priority(self) -> str:
@@ -1193,6 +1354,10 @@ class InterviewSession:
         """
         if self.closing_initiated:
             return None
+
+        # All rounds completed → close immediately (regardless of question count or time left)
+        if self.has_rounds() and self._all_rounds_completed:
+            return "all_rounds_completed"
 
         # User explicitly wants to end
         closing_phrases = [

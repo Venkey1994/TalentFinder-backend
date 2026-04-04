@@ -597,7 +597,7 @@ async def complete_registration(
         print(f"\n[DEBUG] Calling external API: {target_url}")
         print(f"[DEBUG] Payload: {payload_dict}\n")
 
-        async with httpx.AsyncClient(timeout=120, verify=False) as client:
+        async with httpx.AsyncClient(timeout=300, verify=False) as client:
             response = await client.post(
                 target_url,
                 json=payload_dict,

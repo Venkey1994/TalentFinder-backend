@@ -77,18 +77,35 @@ async def _reconcile_ru_on_plan_change(
             )
             actual_count = row.scalar() or 0
 
+            # Include in-flight bulk-upload items whose RU unit was pre-consumed but whose
+            # Celery task has not yet finished (no resume row exists yet).  Without this, a
+            # plan-change reconcile that races with an active bulk upload overwrites the
+            # pre-consumed units, causing CP's ru_used to drift below the true figure and
+            # effectively granting free uploads.
+            in_flight_row = await tenant_db.execute(
+                text(
+                    "SELECT COUNT(*) FROM resume_upload_items "
+                    "WHERE pre_consumed = true AND status IN ('pending', 'processing')"
+                )
+            )
+            in_flight_count = in_flight_row.scalar() or 0
+
+        reconcile_count = actual_count + in_flight_count
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             resp = await client.post(
                 f"{ADMIN_API_URL}/external/usage/reconcile",
                 json={
                     "tenant_id": tenant_id,
                     "quota_type": "RU",
-                    "actual_count": actual_count,
+                    "actual_count": reconcile_count,
                     "reason": reason,
                 },
             )
             if resp.status_code == 200:
-                print(f"[RU-RECONCILE] tenant={tenant_id} actual={actual_count} synced to CP")
+                print(
+                    f"[RU-RECONCILE] tenant={tenant_id} actual={actual_count} "
+                    f"in_flight={in_flight_count} reconcile_count={reconcile_count} synced to CP"
+                )
             else:
                 print(f"[RU-RECONCILE] CP returned {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
@@ -889,7 +906,7 @@ async def select_plan(
                 cs_result = await tenant_db.execute(
                     text("""
                         SELECT current_plan_id, current_plan_name, subscription_status,
-                               plan_expiry_date, plan_start_date
+                               plan_expiry_date, plan_start_date, billing_interval
                         FROM company_settings LIMIT 1
                     """)
                 )
@@ -900,6 +917,8 @@ async def select_plan(
                     current_plan_name = cs_row[1]
                     subscription_status = cs_row[2]
                     plan_expiry_date = cs_row[3]
+                    # cs_row[4] = plan_start_date (unused here)
+                    current_plan_billing_period = (cs_row[5] or "").upper() or None
 
                     # Has active paid plan if: plan_id > 1 (not trial), status is active, and not expired
                     if current_plan_id and current_plan_id > 1 and subscription_status == 'active':
@@ -983,8 +1002,10 @@ async def select_plan(
                                 if variant and isinstance(variant, dict) and variant.get("id") == current_plan_id:
                                     current_plan_price = int(variant.get("base_price") or variant.get("monthly_price") or 0)
                                     current_plan_tier = variant.get("plan_tier") or gp.get("plan_tier", "")
-                                    current_plan_billing_period = variant.get("billing_period", "")
-                                    print(f"[SELECT-PLAN] Current plan price: {current_plan_price} (ID: {current_plan_id})")
+                                    # Only use API billing_period as fallback if company_settings didn't have it
+                                    if not current_plan_billing_period:
+                                        current_plan_billing_period = variant.get("billing_period", "")
+                                    print(f"[SELECT-PLAN] Current plan price: {current_plan_price} (ID: {current_plan_id}), billing_period: {current_plan_billing_period}")
                                     break
                             if current_plan_price is not None:
                                 break
@@ -1523,13 +1544,14 @@ async def select_plan(
                     "current_plan_name": current_plan_name,
                     "new_plan_id": request.plan_id,
                     "new_plan_name": plan_data["plan_name"],
+                    "plan_name": plan_data["plan_name"],
                     "plan_tier": plan_data["plan_tier"],
                     "total_amount": total_amount,
                     "currency": plan_data["currency"],
                     "billing_interval": request.billing_interval,
                     "auto_apply_date": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
                     "current_plan_expires": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
-                    "message": f"Your upgrade to {plan_data['plan_name']} has been queued. It will automatically apply when your current plan expires on {plan_expiry_date.strftime('%B %d, %Y') if plan_expiry_date else 'expiry date'}. You can also apply it immediately by accepting the terms and conditions.",
+                    "message": f"Your {queued_change_type} to {plan_data['plan_name']} has been queued. It will automatically apply when your current plan expires on {plan_expiry_date.strftime('%B %d, %Y') if plan_expiry_date else 'expiry date'}. You can also apply it immediately by accepting the terms and conditions.",
                     "invoice_number": invoice_number,
                     "external_transaction_id": payment_ref,
                     "razorpay": {
@@ -1603,6 +1625,7 @@ async def select_plan(
                                 payment_reference = :payment_ref,
                                 payment_method = 'razorpay',
                                 payment_attempted_at = :now,
+                                billing_interval = :billing_interval,
                                 max_seats = :max_seats,
                                 max_jobs = :max_jobs,
                                 max_resume_uploads = :max_ru,
@@ -1620,6 +1643,7 @@ async def select_plan(
                             "plan_end": plan_end,
                             "payment_ref": payment_ref,
                             "now": now,
+                            "billing_interval": (request.billing_interval or "MONTHLY").upper(),
                             "max_seats": sanitize_quota_value(plan_data["quotas"]["max_seats"], "5"),
                             "max_jobs": sanitize_quota_value(plan_data["quotas"]["max_jobs"], "10"),
                             "max_ru": sanitize_quota_value(plan_data["quotas"]["RU"], "0"),
@@ -1637,6 +1661,7 @@ async def select_plan(
                                 tenant_id, current_plan_id, current_plan_name,
                                 subscription_status, status, plan_start_date, plan_expiry_date,
                                 payment_status, payment_reference, payment_method, payment_attempted_at,
+                                billing_interval,
                                 max_seats, max_jobs, max_resume_uploads, max_resume_searches,
                                 max_assessments, max_ai_interviews, storage_limit_gb,
                                 created_at, updated_at
@@ -1644,6 +1669,7 @@ async def select_plan(
                                 :tenant_id, :plan_id, :plan_name,
                                 'active', 'active', :plan_start, :plan_end,
                                 'success', :payment_ref, 'razorpay', :now,
+                                :billing_interval,
                                 :max_seats, :max_jobs, :max_ru, :max_rs,
                                 :max_as, :max_aiu, :storage_gb,
                                 :now, :now
@@ -1659,6 +1685,7 @@ async def select_plan(
                                 payment_reference = EXCLUDED.payment_reference,
                                 payment_method = EXCLUDED.payment_method,
                                 payment_attempted_at = EXCLUDED.payment_attempted_at,
+                                billing_interval = EXCLUDED.billing_interval,
                                 max_seats = EXCLUDED.max_seats,
                                 max_jobs = EXCLUDED.max_jobs,
                                 max_resume_uploads = EXCLUDED.max_resume_uploads,
@@ -1676,6 +1703,7 @@ async def select_plan(
                             "plan_end": plan_end,
                             "payment_ref": payment_ref,
                             "now": now,
+                            "billing_interval": (request.billing_interval or "MONTHLY").upper(),
                             "max_seats": sanitize_quota_value(plan_data["quotas"]["max_seats"], "5"),
                             "max_jobs": sanitize_quota_value(plan_data["quotas"]["max_jobs"], "10"),
                             "max_ru": sanitize_quota_value(plan_data["quotas"]["RU"], "0"),
@@ -2477,6 +2505,7 @@ async def apply_queued_upgrade(
                             status = 'active',
                             plan_start_date = :plan_start,
                             plan_expiry_date = :plan_end,
+                            billing_interval = :billing_interval,
                             max_seats = :max_seats,
                             max_jobs = :max_jobs,
                             max_resume_uploads = :max_ru,
@@ -2492,6 +2521,7 @@ async def apply_queued_upgrade(
                         "plan_name": new_plan_name,
                         "plan_start": now,
                         "plan_end": plan_end,
+                        "billing_interval": (billing_interval or "MONTHLY").upper(),
                         "max_seats": sanitize_quota_value(plan_quotas.get("max_seats"), "5"),
                         "max_jobs": sanitize_quota_value(plan_quotas.get("max_jobs"), "10"),
                         "max_ru": sanitize_quota_value(plan_quotas.get("RU"), "100"),

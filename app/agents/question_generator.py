@@ -300,6 +300,14 @@ CODING ROUND
 - Use the exact coding question count from the MANDATORY COVERAGE PLAN (= floor(coding_time / 5)).
 - Every coding question MUST be a standalone algorithm/data-structure problem (arrays, strings,
   trees, graphs, sorting, searching, dynamic programming, etc.) solved via stdin/stdout.
+- EXECUTION MODEL IS STRICTLY STDIN/STDOUT:
+  - the candidate must read input from standard input and print the final answer to standard output
+  - do NOT generate function-only prompts like "complete the function ..." or "implement a method ..."
+  - do NOT assume the platform will call a function automatically
+  - the problem statement, input_format, output_format, sample_input, sample_output, starter_code,
+    and test_cases must all describe the same stdin/stdout execution model
+  - sample_input must be the exact text a candidate would place into the Input (stdin) box
+  - sample_output must be the exact text the candidate program should print
 - STRICT PROHIBITION: Coding questions must NEVER be about the technical round topics.
   If technical topics are Python, React, AWS — do NOT ask "write Python code about React" or
   "implement an AWS S3 uploader". Ask a pure algorithmic problem instead.
@@ -338,6 +346,8 @@ Generate questions that can be solved using ONLY these standard libraries:
 **Test cases MUST have concrete input/output values that can be verified by exact string match.**
 **Each coding question MUST have at least 2 test cases: 1 visible + 1 hidden.**
 **Test case points: visible = 10 points each, hidden = 15 points each.**
+**Coding question text MUST explicitly explain the input format and what the program must print.**
+**Never generate a coding question whose statement implies the candidate only needs to return a value from a function.**
 
 OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
 

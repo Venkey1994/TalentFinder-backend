@@ -751,8 +751,9 @@ async def transcribe_practice_audio(token: str, audio: UploadFile = File(...)):
 
     try:
         from openai import AsyncOpenAI
+        from app.config import settings
 
-        client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         audio_content = await audio.read()
 
         if not audio_content:
@@ -928,6 +929,41 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 "message": "Failed to log proctoring event",
             },
         )
+
+
+class SendOtpRequest(BaseModel):
+    email: str
+
+class VerifyOtpRequest(BaseModel):
+    email: str
+    otp: str
+
+@router.post("/ai-interview/{token}/send-otp")
+async def send_interview_otp(token: str, request: SendOtpRequest):
+    """Send OTP to candidate email for identity verification."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    from app.services.email import generate_otp, store_otp, send_verification_email
+    otp = generate_otp()
+    store_otp(request.email, otp, expires_minutes=10)
+    success, message = send_verification_email(request.email, otp)
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to send OTP email")
+    return {"message": "OTP sent successfully"}
+
+
+@router.post("/ai-interview/{token}/verify-otp")
+async def verify_interview_otp(token: str, request: VerifyOtpRequest):
+    """Verify OTP for candidate identity step."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    from app.services.email import verify_otp
+    success, message = verify_otp(request.email, request.otp)
+    return {"verified": success, "message": message}
 
 
 @router.post("/ai-interview/{token}/identity-verify")

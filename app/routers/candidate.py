@@ -260,6 +260,9 @@ class PreviousAnswer(BaseModel):
     code_submission: Optional[str] = None
     language: Optional[str] = None  # Coding language used (python, java, etc.)
     code_input: Optional[str] = None
+    code_execution_status: Optional[str] = None
+    code_execution_output: Optional[str] = None
+    code_execution_error: Optional[str] = None
     is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
@@ -2681,9 +2684,14 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 attempt.session_token = new_session_token
                 print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
-                # Determine first round
-                first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
-                attempt.round_start_times = {first_round: tz_now().isoformat()}
+                # Determine first timed round. HR is handled separately before timed assessment.
+                allowed_rounds = []
+                if invitation.assessment.technical_enabled:
+                    allowed_rounds.append("technical")
+                if invitation.assessment.coding_enabled:
+                    allowed_rounds.append("coding")
+                first_round = attempt.current_round if attempt.current_round in allowed_rounds else (allowed_rounds[0] if allowed_rounds else None)
+                attempt.round_start_times = {first_round: tz_now().isoformat()} if first_round else {}
 
                 # Update invitation status
                 invitation.status = InvitationStatus.STARTED
@@ -2784,10 +2792,18 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
                 # Get first question with retry (handles race condition with background generation)
                 first_q = None
+                allowed_rounds = []
+                if invitation.assessment.technical_enabled:
+                    allowed_rounds.append("technical")
+                if invitation.assessment.coding_enabled:
+                    allowed_rounds.append("coding")
                 for retry in range(3):
                     first_q_result = await db.execute(
                         select(AssessmentQuizAns)
-                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type.in_(allowed_rounds),
+                        )
                         .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                         .limit(1)
                     )
@@ -2889,26 +2905,42 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 has_questions = existing_questions.scalar_one_or_none() is not None
 
                 if has_questions:
-                    # Can resume - get current question
-                    current_q_result = await db.execute(
-                        select(AssessmentQuizAns)
-                        .where(
-                            AssessmentQuizAns.attempt_id == attempt.id,
-                            AssessmentQuizAns.round_type == attempt.current_round,
-                            AssessmentQuizAns.question_order == (attempt.current_question_index or 0) + 1,
-                        )
-                    )
-                    current_q = current_q_result.scalar_one_or_none()
+                    allowed_rounds = []
+                    if invitation.assessment.technical_enabled:
+                        allowed_rounds.append("technical")
+                    if invitation.assessment.coding_enabled:
+                        allowed_rounds.append("coding")
 
-                    # If no question at current index, get first question
+                    # Can resume - get current question
+                    current_q = None
+                    if attempt.current_round and attempt.current_round in allowed_rounds:
+                        current_q_result = await db.execute(
+                            select(AssessmentQuizAns)
+                            .where(
+                                AssessmentQuizAns.attempt_id == attempt.id,
+                                AssessmentQuizAns.round_type == attempt.current_round,
+                                AssessmentQuizAns.question_order == (attempt.current_question_index or 0) + 1,
+                            )
+                        )
+                        current_q = current_q_result.scalar_one_or_none()
+
+                    # If no enabled question at current index, get first enabled timed question
                     if not current_q:
                         first_q_result = await db.execute(
                             select(AssessmentQuizAns)
-                            .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            .where(
+                                AssessmentQuizAns.attempt_id == attempt.id,
+                                AssessmentQuizAns.round_type.in_(allowed_rounds),
+                            )
                             .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                             .limit(1)
                         )
                         current_q = first_q_result.scalar_one_or_none()
+
+                        if current_q:
+                            attempt.current_round = current_q.round_type
+                            attempt.current_question_index = current_q.question_order - 1
+                            await db.commit()
 
                     # Build rounds info for response (HR handled separately via Question Bank)
                     rounds = []
@@ -2998,8 +3030,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             if assessment.coding_enabled:
                 rounds.append({"type": "coding", "order": 2, "weightage": assessment.coding_percentage})
 
-            # Determine first round
-            first_round = rounds[0]["type"] if rounds else "hr"
+            # Determine first timed round. HR is handled separately before timed assessment.
+            first_round = rounds[0]["type"] if rounds else None
 
             # Generate unique session token for this session
             new_session_token = secrets.token_hex(32)
@@ -3483,6 +3515,9 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     code_submission=question.candidate_code_submission,
                     language=question.candidate_code_language,
                     code_input=question.candidate_code_input,
+                    code_execution_status=question.candidate_code_execution_status,
+                    code_execution_output=question.candidate_code_execution_output,
+                    code_execution_error=question.candidate_code_execution_error,
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
@@ -3794,7 +3829,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                                             tests_passed += 1
                                                             points_earned += tc_points
                                                         actual_output = stdout if stdout else None
-                                                        visible_error = None if passed else "Output mismatch. The candidate output did not match the expected output exactly."
+                                                        visible_error = None if passed else "Output mismatch. The output for the test case input did not match the expected output exactly."
                                                         hint = build_test_case_improvement_hint(
                                                             status="passed" if passed else "failed",
                                                             expected_output=tc.get("expected_output", ""),
@@ -3938,12 +3973,6 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                     "execution_status": execution_status,
                                     "details": stored_details
                                 }
-                                question.candidate_code_execution_status = execution_status
-                                question.candidate_code_execution_output = build_execution_log_summary(test_results)
-                                question.candidate_code_execution_error = None if execution_status == "success" else next(
-                                    (detail.get("error") for detail in stored_details if detail.get("error")),
-                                    None,
-                                )
                                 print(f"[CANDIDATE] Auto-evaluated coding Q{question.id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_pct, 1)}%)")
                         except Exception as eval_err:
                             print(f"[CANDIDATE] Error auto-evaluating coding question: {eval_err}")
@@ -6005,6 +6034,13 @@ def build_execution_log_summary(test_results: List[TestCaseResult]) -> Optional[
     return "\n\n".join(summaries)
 
 
+def is_test_case_execution_log(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    normalized = str(text).strip()
+    return normalized.startswith("Test Case ") and " Output:" in normalized
+
+
 def derive_execution_status(
     *,
     syntax_valid: bool,
@@ -6691,11 +6727,15 @@ async def submit_code_solution(
                     score_percentage = 0.0
 
                     try:
+                        existing_execution_output = question.candidate_code_execution_output
+                        if is_test_case_execution_log(existing_execution_output):
+                            existing_execution_output = None
+
                         question.candidate_code_submission = submission.code
                         question.candidate_code_language = submission.language
                         question.candidate_code_input = submission.code_input
                         question.candidate_code_execution_status = execution_status
-                        question.candidate_code_execution_output = None
+                        question.candidate_code_execution_output = existing_execution_output
                         question.candidate_code_execution_error = syntax_error or "Syntax/compile error detected"
                         question.candidate_test_results = {
                             "passed": 0,
@@ -6866,7 +6906,7 @@ async def submit_code_solution(
                             tests_passed += 1
                             points_earned += tc_points
 
-                        mismatch_error = None if passed else "Output mismatch. The candidate output did not match the expected output exactly."
+                        mismatch_error = None if passed else "Output mismatch. The output for the test case input did not match the expected output exactly."
                         improvement_hint = build_test_case_improvement_hint(
                             status="passed" if passed else "failed",
                             expected_output=expected_output,
@@ -6979,15 +7019,24 @@ async def submit_code_solution(
 
             # Save submission to database
             try:
+                existing_execution_status = question.candidate_code_execution_status
+                existing_execution_output = question.candidate_code_execution_output
+                existing_execution_error = question.candidate_code_execution_error
+                if is_test_case_execution_log(existing_execution_output):
+                    existing_execution_output = None
+
                 question.candidate_code_submission = submission.code
                 question.candidate_code_language = submission.language
                 question.candidate_code_input = submission.code_input
-                question.candidate_code_execution_status = execution_status
-                question.candidate_code_execution_output = build_execution_log_summary(test_results)
-                question.candidate_code_execution_error = None if execution_status == "success" else next(
-                    (tr.error for tr in test_results if tr.error),
-                    None,
-                )
+                if execution_status != "success" and not existing_execution_error:
+                    existing_execution_status = execution_status
+                    existing_execution_error = next(
+                        (tr.error for tr in test_results if tr.error),
+                        None,
+                    )
+                question.candidate_code_execution_status = existing_execution_status
+                question.candidate_code_execution_output = existing_execution_output
+                question.candidate_code_execution_error = existing_execution_error
                 question.candidate_test_results = {
                     "passed": tests_passed,
                     "failed": len(test_cases) - tests_passed,

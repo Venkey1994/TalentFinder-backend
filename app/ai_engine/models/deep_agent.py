@@ -10,7 +10,9 @@ from openai import AsyncOpenAI
 from app.ai_engine.prompts import (
     build_evaluation_prompt,
     build_evaluator_turn_prompt,
+    build_hr_evaluator_turn_prompt,
     build_flexible_evaluator_turn_prompt,
+    build_batch_analysis_prompt,
     build_interview_summary_prompt,
     build_sentiment_turn_prompt,
 )
@@ -151,6 +153,55 @@ class DeepInterviewAgent:
             "one_line_note": parsed.get("one_line_note", ""),
         }
 
+    async def evaluate_turn_hr(
+        self,
+        question: str,
+        response: str,
+        position: str = "",
+        experience_level: str = "",
+        hr_topics: list | None = None,
+    ) -> Dict[str, Any]:
+        """HR-specific per-turn evaluation — fire-and-forget background call.
+
+        Uses a tailored prompt that scores communication quality, self-awareness,
+        and motivation rather than technical knowledge. The LLM identifies which
+        HR topic was addressed and assigns a 1-5 score that drives topic coverage
+        levels — no hardcoded count thresholds.
+        Returns {topic, score, strength, one_line_note}.
+        """
+        eval_prompt = build_hr_evaluator_turn_prompt(
+            question=question,
+            response=response,
+            position=position,
+            experience_level=experience_level,
+            hr_topics=hr_topics or [],
+        )
+
+        _start = time.time()
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a concise HR interview evaluator. Return ONLY valid JSON, no other text."},
+                {"role": "user", "content": eval_prompt},
+            ],
+            max_tokens=150,
+            temperature=0.2,
+        )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                eval_prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
+        parsed = self._parse_json_response(result.choices[0].message.content)
+
+        return {
+            "topic": parsed.get("topic", "general"),
+            "score": parsed.get("score", 3),
+            "strength": parsed.get("strength", "average"),
+            "one_line_note": parsed.get("one_line_note", ""),
+        }
+
     async def evaluate_turn_flexible(
         self,
         question: str,
@@ -203,6 +254,49 @@ class DeepInterviewAgent:
             "alignment": parsed.get("alignment", 4),
             "is_complete": parsed.get("is_complete", True),
             "missing_aspects": parsed.get("missing_aspects", ""),
+        }
+
+    async def analyze_batch_flexible(
+        self,
+        batch_text: str,
+        question: str,
+        known_skills: list | None = None,
+        position: str = "",
+    ) -> Dict[str, Any]:
+        """Lightweight LLM analysis of a single ~350-char batch from a long candidate answer.
+
+        AC2 (Long Answer Handling): each batch is sent to the LLM immediately and
+        analyzed concurrently with other batches via asyncio.gather() — without
+        waiting for the full response to be transcribed.
+
+        Returns {"skills": [...], "intent": "answer|clarification|question|off_topic"}.
+        Only called in flexible mode — never in fixed/timed mode.
+        """
+        prompt = build_batch_analysis_prompt(
+            batch_text=batch_text,
+            question=question,
+            known_skills=known_skills or [],
+        )
+        _start = time.time()
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a concise interview evaluator. Return ONLY valid JSON, no other text."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=80,
+            temperature=0.1,
+        )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
+        parsed = self._parse_json_response(result.choices[0].message.content)
+        return {
+            "skills": parsed.get("skills", []),
+            "intent": parsed.get("intent", "answer"),
         }
 
     async def analyze_sentiment(

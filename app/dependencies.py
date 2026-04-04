@@ -986,6 +986,15 @@ async def get_current_user(
                 user_permission_codes = {row[0] for row in perm_result.fetchall()}
             except Exception as perm_err:
                 print(f"[AUTH] Could not load user_permissions fallback for {tenant_user.id}: {perm_err}")
+                # CRITICAL: Reset the landlord DB session after the failure.
+                # ensure_user_permissions_table() tries to CREATE TABLE with FK to `permissions`
+                # which doesn't exist in the landlord DB, causing a transaction-aborted state.
+                # Without this rollback, ALL subsequent DB queries in this request fail with
+                # "current transaction is aborted", breaking every regular-user API request.
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
 
         permission_code_fallbacks: dict[str, tuple[str, ...]] = {
             "can_view_hr_question_bank": ("hr_question_bank:read",),

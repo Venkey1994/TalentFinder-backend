@@ -3574,8 +3574,15 @@ async def get_result_details(
                 pass  # Keep original correct_answer if parsing fails
 
         candidate_test_results = q.candidate_test_results if isinstance(q.candidate_test_results, dict) else None
+        execution_status = q.candidate_code_execution_status
         execution_output = q.candidate_code_execution_output
+        if isinstance(execution_output, str):
+            normalized_execution_output = execution_output.strip()
+            if normalized_execution_output.startswith("Test Case ") and " Output:" in normalized_execution_output:
+                execution_output = None
         execution_error = q.candidate_code_execution_error
+        if not execution_output and not execution_error:
+            execution_status = None
         if q.question_type == "coding" and candidate_test_results:
             stored_details = candidate_test_results.get("details")
             question_test_cases = q.test_cases if isinstance(q.test_cases, list) else []
@@ -3595,31 +3602,6 @@ async def get_result_details(
                 candidate_test_results = dict(candidate_test_results)
                 candidate_test_results["details"] = enriched_details
 
-                if not execution_output:
-                    output_chunks = []
-                    for detail in enriched_details:
-                        if not isinstance(detail, dict):
-                            continue
-                        actual_output = detail.get("actual_output")
-                        if not actual_output:
-                            continue
-                        test_number = detail.get("test_number", "?")
-                        is_hidden = bool(detail.get("is_hidden", False))
-                        label = f"Test Case {test_number}"
-                        if is_hidden:
-                            label += " (Hidden)"
-                        output_chunks.append(f"{label} Output:\n{actual_output}")
-                    if output_chunks:
-                        execution_output = "\n\n".join(output_chunks)
-
-                if not execution_error:
-                    for detail in enriched_details:
-                        if not isinstance(detail, dict):
-                            continue
-                        if detail.get("error"):
-                            execution_error = detail.get("error")
-                            break
-
         question_evaluations.append({
             "question_id": str(q.id),
             "round_type": q.round_type,
@@ -3629,7 +3611,7 @@ async def get_result_details(
             "candidate_selected_options": q.candidate_selected_options,
             "candidate_code_submission": q.candidate_code_submission,
             "candidate_code_input": q.candidate_code_input,
-            "candidate_code_execution_status": q.candidate_code_execution_status,
+            "candidate_code_execution_status": execution_status,
             "candidate_code_execution_output": execution_output,
             "candidate_code_execution_error": execution_error,
             "candidate_test_results": candidate_test_results,

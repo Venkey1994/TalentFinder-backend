@@ -286,13 +286,20 @@ For each coding question, your evaluation MUST include:
     "output_correctness": <0 to 4, can be decimal like 2.5>
   },
   "feedback": {
-    "summary": "Syntax: Pass/Fail | Execution: Pass/Fail | Output: Full/Partial/None | Score: X/10",
+    "summary": "Syntax: Pass/0-3 marks | Execution: Pass/0-3 marks | Output: Full/Partial/None/0-4 marks | Score: X/10",
     "correct_answer": "What the correct solution should look like",
     "strengths": ["..."],
     "improvements": ["..."]
   }
 }
 ```
+
+For coding questions, the `feedback.summary` MUST include the awarded marks in the summary itself.
+Use this exact style:
+- `Syntax: Pass/3 marks | Execution: Pass/3 marks | Output: Full/4 marks | Score: 10/10`
+- `Syntax: Pass/3 marks | Execution: Pass/3 marks | Output: Partial/2 marks | Score: 8/10`
+- `Syntax: Pass/3 marks | Execution: Fail/0 marks | Output: None/0 marks | Score: 3/10`
+- `Syntax: Fail/0 marks | Execution: Fail/0 marks | Output: None/0 marks | Score: 0/10`
 
 **IMPORTANT: Be strict but fair. If output is partially correct, calculate proportional marks.
 Do not assume missing variables; evaluate only the given code.**

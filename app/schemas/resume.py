@@ -1,21 +1,45 @@
 """
 Resume and Folder Schemas
 """
+import re
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_DANGEROUS_RE = re.compile(r'(javascript:|data:|vbscript:)', re.IGNORECASE)
+
+
+def _sanitize_folder_name(name: str) -> str:
+    if _HTML_TAG_RE.search(name):
+        raise ValueError("Folder name must not contain HTML tags")
+    if _DANGEROUS_RE.search(name):
+        raise ValueError("Folder name contains disallowed content")
+    return name.strip()
+
 
 class FolderCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     parent_id: Optional[UUID] = None
 
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        return _sanitize_folder_name(v)
+
 
 class FolderUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     parent_id: Optional[UUID] = None
+
+    @field_validator('name')
+    @classmethod
+    def validate_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            return _sanitize_folder_name(v)
+        return v
 
 
 class FolderResponse(BaseModel):

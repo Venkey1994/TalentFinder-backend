@@ -361,6 +361,7 @@ async def score_resume(
 
     unit_consumed = False
     remaining_units = available_units
+    _rs_pre_consumed = False  # True once a unit is pre-consumed from CP under advisory lock
 
     if existing_score:
         # UN03 AC5: Idempotent - return existing score without consuming another unit
@@ -510,11 +511,54 @@ async def score_resume(
                 detail="Duplicate resumes cannot be scored. Please resolve the duplicate first."
             )
 
+        # ATOMIC QUOTA GATE — pre-consume 1 RS unit under advisory lock before scoring starts.
+        # UN03 (validate→execute→consume) is unsafe for concurrent requests: two requests both
+        # pass validate, both run the LLM, then compete for consume.  Pre-consuming here converts
+        # this to the UN02 pattern (consume→execute→refund-on-failure) for the CP quota, while
+        # keeping consume_unit_on_success below for local pool tracking/audit purposes.
+        import hashlib as _rs_hashlib
+        from sqlalchemy import text as _rs_sql_text
+        from app.services.usage_tracking import check_quota_external as _check_rs, track_usage_external as _track_rs
+        _rs_lock_id = int(_rs_hashlib.md5(f"{current_user.tenant_id}:RS".encode()).hexdigest()[:15], 16)
+        await main_db.execute(_rs_sql_text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _rs_lock_id})
+        try:
+            _rs_quota = await _check_rs(tenant_id=str(current_user.tenant_id), quota_type="RS")
+            _rs_is_unlimited = _rs_quota.get("is_unlimited", False) or _rs_quota.get("remaining", -1) == -1
+            if not _rs_is_unlimited:
+                if not _rs_quota.get("allowed") or _rs_quota.get("remaining", 0) < 1:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail={
+                            "error": "QUOTA_EXHAUSTED",
+                            "quota_type": "RS",
+                            "quota_name": "Resume Scoring",
+                            "message": f"Resume scoring quota exhausted. You have used {_rs_quota.get('used', 0)} out of {_rs_quota.get('limit', 0)} available scoring credits.",
+                            "used": _rs_quota.get("used", 0),
+                            "limit": _rs_quota.get("limit", 0),
+                            "remaining": 0,
+                        }
+                    )
+                _rs_pre_result = await _track_rs(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RS",
+                    amount=1,
+                    operation_type="single_scoring_reservation",
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={"resume_id": str(request.resume_id), "jd_id": str(request.jd_id)},
+                )
+                if _rs_pre_result.get("status") == "success":
+                    _rs_pre_consumed = True
+        finally:
+            try:
+                await main_db.execute(_rs_sql_text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _rs_lock_id})
+            except Exception:
+                pass
+
         # Use ResumeScoringService which saves to database
         scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
 
         try:
-            # UN03 AC2: Execute scoring operation with timeout
+            # UN02/UN03 AC2: Execute scoring operation with timeout
             from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
             from app.utils.scoring_errors import create_timeout_error
 
@@ -585,9 +629,23 @@ async def score_resume(
                           f"score_id={score_id} tenant={current_user.tenant_id}")
             else:
                 # Race-condition path: concurrent request already scored and paid.
+                # Refund the pre-consumed unit — this request didn't actually run the LLM.
                 unit_consumed = False
                 remaining_units = available_units
                 print(f"[UN03] Race-condition hit for score_id={score_id}: returning existing score, no unit deducted.")
+                if _rs_pre_consumed:
+                    try:
+                        await _track_rs(
+                            api_key=str(current_user.tenant_id),
+                            quota_type="RS",
+                            amount=-1,
+                            operation_type="single_scoring_refund_concurrent",
+                            tenant_id=str(current_user.tenant_id),
+                            metadata={"resume_id": str(request.resume_id), "jd_id": str(request.jd_id)},
+                        )
+                        _rs_pre_consumed = False
+                    except Exception as _ref_err:
+                        print(f"[SCORING] Failed to refund RS unit (concurrent hit): {_ref_err}")
 
             # UN03 AC6: Log successful scoring attempt with match_result
             await log_scoring_attempt(
@@ -650,6 +708,13 @@ async def score_resume(
                 )
             except Exception:
                 pass
+            if _rs_pre_consumed:
+                try:
+                    await _track_rs(api_key=str(current_user.tenant_id), quota_type="RS", amount=-1,
+                                    operation_type="single_scoring_refund_timeout",
+                                    tenant_id=str(current_user.tenant_id))
+                except Exception:
+                    pass
             raise create_timeout_error(SCORING_TIMEOUT_SECONDS, "AI resume scoring")
 
         except ValueError as e:
@@ -703,6 +768,13 @@ async def score_resume(
                     )
                 )
             else:
+                if _rs_pre_consumed:
+                    try:
+                        await _track_rs(api_key=str(current_user.tenant_id), quota_type="RS", amount=-1,
+                                        operation_type="single_scoring_refund_parse_error",
+                                        tenant_id=str(current_user.tenant_id))
+                    except Exception:
+                        pass
                 raise create_parsing_error(str(e))
 
         except Exception as e:
@@ -751,6 +823,13 @@ async def score_resume(
             except Exception:
                 pass
 
+            if _rs_pre_consumed:
+                try:
+                    await _track_rs(api_key=str(current_user.tenant_id), quota_type="RS", amount=-1,
+                                    operation_type="single_scoring_refund_error",
+                                    tenant_id=str(current_user.tenant_id))
+                except Exception:
+                    pass
             # Categorize and return user-friendly error
             raise categorize_exception(e)
 
@@ -823,9 +902,10 @@ async def score_resume(
 
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
+    # SKIP if the unit was already pre-consumed under the advisory lock above.
     external_tracking_warning = None
     unit_actually_consumed = unit_consumed  # Track if unit was consumed (locally or externally)
-    if unit_consumed or not existing_score:
+    if (unit_consumed or not existing_score) and not _rs_pre_consumed:
         try:
             from app.services.usage_tracking import track_usage_external
 
@@ -1243,37 +1323,79 @@ async def bulk_score_resumes(
             detail="At least one resume ID is required"
         )
 
-    # Check quota before bulk scoring
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RS",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "RS",
-                "quota_name": "Resume Scoring",
-                "message": f"Resume scoring quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available scoring credits.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue scoring resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
+    # ATOMIC QUOTA RESERVATION — advisory lock + pre-consume under the same lock.
+    # The lock serializes concurrent bulk-scoring requests for the same tenant.
+    # Pre-consuming N units inside the lock prevents two jobs from both passing
+    # the availability check before either deduction is committed (TOCTOU fix).
+    # Resumes that are not actually scored (archived, inactive, failed) get a
+    # refund after scoring completes — mirrors the RU bulk-upload pattern exactly.
+    import hashlib as _hashlib
+    from sqlalchemy import text as _sql_text
+    from app.services.usage_tracking import track_usage_external as _track_rs_external
+    _rs_lock_id = int(_hashlib.md5(f"{current_user.tenant_id}:RS".encode()).hexdigest()[:15], 16)
+    await main_db.execute(_sql_text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": _rs_lock_id})
+    _rs_pre_consumed = False
+    _rs_pre_consume_result = {}
+    try:
+        quota_check = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RS",
         )
 
-    # Check if remaining quota is enough for bulk scoring
-    remaining = quota_check.get("remaining", 0)
-    if remaining < len(request.resume_ids):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Insufficient Resume Scoring quota. Need {len(request.resume_ids)} units, only {remaining} remaining."
-        )
+        if not quota_check.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "quota_type": "RS",
+                    "quota_name": "Resume Scoring",
+                    "message": f"Resume scoring quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available scoring credits.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": 0,
+                    "action_required": "upgrade_or_addon",
+                    "action_message": "Please upgrade your plan or purchase addon credits to continue scoring resumes.",
+                    "upgrade_url": "/subscription/current-plan",
+                    "addon_url": "/subscription/addons"
+                }
+            )
+
+        remaining = quota_check.get("remaining", 0)
+        _is_rs_unlimited = quota_check.get("is_unlimited", False) or remaining == -1
+
+        if not _is_rs_unlimited and remaining < len(request.resume_ids):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Insufficient Resume Scoring quota. Need {len(request.resume_ids)} units, only {remaining} remaining."
+            )
+
+        # Pre-consume all N units atomically while the lock is still held.
+        # This prevents a second concurrent request from seeing the same quota
+        # balance and also proceeding to score.
+        if not _is_rs_unlimited:
+            _rs_pre_consume_result = await _track_rs_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RS",
+                amount=len(request.resume_ids),
+                operation_type="bulk_scoring_reservation",
+                tenant_id=str(current_user.tenant_id),
+            )
+            if _rs_pre_consume_result.get("status") != "success":
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail={
+                        "error": "QUOTA_RESERVATION_FAILED",
+                        "quota_type": "RS",
+                        "message": "Failed to reserve scoring quota. Please try again.",
+                        "required": len(request.resume_ids),
+                    }
+                )
+            _rs_pre_consumed = True
+    finally:
+        try:
+            await main_db.execute(_sql_text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": _rs_lock_id})
+        except Exception:
+            pass
 
     # Get JD data
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
@@ -1334,10 +1456,27 @@ async def bulk_score_resumes(
 
         for resume_id in request.resume_ids:
             if str(resume_id) not in actually_scored_ids:
-                print(f"[USAGE-SCORING] Skipping deduction for {resume_id} — not scored (archived/inactive/failed)")
+                # Resume was not scored (archived/inactive/failed).
+                # If we pre-consumed a unit for it, refund it now.
+                if _rs_pre_consumed:
+                    try:
+                        _refund = await track_usage_external(
+                            api_key=str(current_user.tenant_id),
+                            quota_type="RS",
+                            amount=-1,
+                            operation_type="bulk_scoring_refund",
+                            resource_id=str(resume_id),
+                            tenant_id=str(current_user.tenant_id),
+                            metadata={"jd_id": str(request.jd_id), "reason": "not_scored"},
+                        )
+                        print(f"[USAGE-SCORING] Refunded 1 RS for {resume_id}: {_refund.get('status')}")
+                    except Exception as _ref_err:
+                        print(f"[USAGE-SCORING] Failed to refund RS for {resume_id}: {_ref_err}")
+                else:
+                    print(f"[USAGE-SCORING] Skipping deduction for {resume_id} — not scored (archived/inactive/failed)")
                 continue
 
-            # Track locally
+            # Resume was scored — unit already pre-consumed, just log locally.
             await track_resume_scoring(
                 db=db,
                 tenant_id=current_user.tenant_id,
@@ -1345,53 +1484,49 @@ async def bulk_score_resumes(
                 jd_id=str(request.jd_id),
                 user_id=current_user.id,
             )
+            total_units_consumed += 1
 
-            # Track to Admin API
+            if not _rs_pre_consumed:
+                # Unlimited plan — no pre-consume happened, deduct now per resume.
+                try:
+                    ext_result = await track_usage_external(
+                        api_key=str(current_user.tenant_id),
+                        quota_type="RS",
+                        amount=1,
+                        operation_type="resume_scoring",
+                        resource_id=str(resume_id),
+                        tenant_id=str(current_user.tenant_id),
+                        metadata={"jd_id": str(request.jd_id)},
+                    )
+                    if not ext_result.get("recorded", False):
+                        print(f"[USAGE-SCORING] WARNING: Admin API did not record deduction for resume {resume_id} "
+                              f"(recorded=False, error={ext_result.get('error')}). Resume was scored but unit not deducted.")
+                except Exception as e:
+                    print(f"[USAGE-SCORING] ERROR: Failed to track to Admin API for resume {resume_id}: {e}.")
+
+            # Log consumption record for dispute/history visibility
             try:
-                ext_result = await track_usage_external(
-                    api_key=str(current_user.tenant_id),
-                    quota_type="RS",  # Resume Scoring quota
-                    amount=1,
-                    operation_type="resume_scoring",
-                    resource_id=str(resume_id),
-                    tenant_id=str(current_user.tenant_id),
-                    metadata={
-                        "jd_id": str(request.jd_id),
-                    }
+                from app.services.unit_pool import UnitPoolService
+                pool_service = UnitPoolService(main_db)
+                await pool_service._log_consumption(
+                    tenant_id=current_user.tenant_id,
+                    unit_type="RS",
+                    units_consumed=1,
+                    status="SUCCESS",
+                    user_id=current_user.id,
+                    user_email=current_user.email,
+                    user_name=current_user.name,
+                    team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
+                    team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
+                    entity_type="resume_score",
+                    entity_name=f"Resume {resume_id}",
+                    job_description_id=request.jd_id,
+                    balance_before=remaining - total_units_consumed + 1,
+                    balance_after=remaining - total_units_consumed,
                 )
-                if ext_result.get("recorded", False):
-                    total_units_consumed += 1
-
-                    # Log SUCCESS consumption record for dispute/history visibility
-                    try:
-                        from app.services.unit_pool import UnitPoolService
-                        pool_service = UnitPoolService(main_db)
-                        await pool_service._log_consumption(
-                            tenant_id=current_user.tenant_id,
-                            unit_type="RS",
-                            units_consumed=1,
-                            status="SUCCESS",
-                            user_id=current_user.id,
-                            user_email=current_user.email,
-                            user_name=current_user.name,
-                            team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
-                            team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
-                            entity_type="resume_score",
-                            entity_name=f"Resume {resume_id}",
-                            job_description_id=request.jd_id,
-                            balance_before=remaining - total_units_consumed + 1,
-                            balance_after=remaining - total_units_consumed,
-                        )
-                        await main_db.commit()
-                    except Exception as log_err:
-                        print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
-                else:
-                    print(f"[USAGE-SCORING] WARNING: Admin API did not record deduction for resume {resume_id} "
-                          f"(recorded=False, error={ext_result.get('error')}). Resume was scored but unit not deducted.")
-            except Exception as e:
-                print(f"[USAGE-SCORING] ERROR: Failed to track to Admin API for resume {resume_id}: {e}. "
-                      f"Resume was scored but unit not deducted.")
-
+                await main_db.commit()
+            except Exception as log_err:
+                print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
         # AL09: Batch-level audit entry for bulk scoring
         # PII compliance: only IDs and counts are stored — no candidate names, emails, or phone numbers
         _resumes_requested = len(request.resume_ids)

@@ -1113,6 +1113,8 @@ class TenantDatabaseManager:
             "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS control_plane_consumption_id VARCHAR(255)",
             "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS match_result VARCHAR(50)",
             "ALTER TABLE unit_consumption_logs ADD COLUMN IF NOT EXISTS resume_version VARCHAR(100)",
+            # company_settings - store current billing interval for reliable downgrade/upgrade detection
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS billing_interval VARCHAR(50) DEFAULT 'MONTHLY'",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -2700,6 +2702,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_aiu INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_seats INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_jobs INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS billing_interval VARCHAR(50) DEFAULT \'MONTHLY\'',
             # users table - view permission columns for granular RBAC
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE',
