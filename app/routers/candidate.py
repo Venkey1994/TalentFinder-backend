@@ -12,10 +12,14 @@ from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
+import hashlib
+import json
 from app.utils.tz import tz_now
 from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import DBAPIError
 import asyncio
 
 from app.models.assessment import (
@@ -50,6 +54,14 @@ from app.agents.scoring_agent import (
 )
 
 router = APIRouter(tags=["Candidate Assessment"])
+
+
+SYNTAX_VALIDATION_CACHE_TTL_SECONDS = 20
+CODE_RUN_CACHE_TTL_SECONDS = 10
+PISTON_MAX_RETRIES = 2
+PISTON_RETRY_DELAYS_SECONDS = [1.0, 2.0]
+_syntax_validation_cache: Dict[str, Tuple[datetime, Tuple[bool, Optional[str]]]] = {}
+_code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
 
 
 # ==================== COMPILER AVAILABILITY ====================
@@ -341,6 +353,9 @@ class AnswerSubmitRequest(BaseModel):
     code_input: Optional[str] = None
     code_language: Optional[str] = None
     language: Optional[str] = None  # Frontend alternate field name
+    code_execution_status: Optional[str] = None
+    code_execution_output: Optional[str] = None
+    code_execution_error: Optional[str] = None
     time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
     is_draft: Optional[bool] = True  # True = draft (auto-save, editable), False = submitted (locked)
 
@@ -518,6 +533,16 @@ async def get_invitation_by_token(token: str) -> tuple:
     return None, None, "Token validation requires tenant context"
 
 
+def parse_invitation_token_or_404(token: str) -> UUID:
+    try:
+        return UUID(str(token))
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=404,
+            detail="Invalid or expired invitation token"
+        )
+
+
 async def validate_token_and_get_context(token: str, request: Request):
     """
     Validate the invitation token and return the database context.
@@ -594,6 +619,14 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[SCORING] Q{i+1}: {q.question_text[:80]}...")
                 print(f"[SCORING]   Answer: {(q.candidate_answer_text or 'N/A')[:100]}...")
                 print(f"[SCORING]   Round: {q.round_type}, Type: {q.question_type}")
+
+            if await ensure_coding_test_results_for_scoring(TenantDatabaseManager(), attempt.id, quiz_answers):
+                refreshed_questions = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                quiz_answers = refreshed_questions.scalars().all()
 
             # Build inputs for scoring agent
             scoring_input = build_scoring_input(attempt, quiz_answers)
@@ -961,6 +994,7 @@ async def find_invitation_tenant(token: str):
     from app.models.tenant import Tenant
     from sqlalchemy import select, text
     import asyncio
+    token_uuid = parse_invitation_token_or_404(token)
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -990,7 +1024,7 @@ async def find_invitation_tenant(token: str):
                     f"SELECT '{t.database_name}' as db_name, '{t.schema_name or ''}' as schema_name, "
                     f"'{t.database_host or ''}' as db_host, '{t.database_port or ''}' as db_port "
                     f"FROM \"{schema}\".assessment_invitations "
-                    f"WHERE invitation_token = :token"
+                    f"WHERE invitation_token = CAST(:token AS uuid)"
                 )
 
             if not schema_queries:
@@ -1006,7 +1040,7 @@ async def find_invitation_tenant(token: str):
                 first_tenant.database_port,
                 "SCHEMA" if first_tenant.schema_name else "DATABASE",
             ) as tenant_db:
-                check_result = await tenant_db.execute(text(union_sql), {"token": token})
+                check_result = await tenant_db.execute(text(union_sql), {"token": str(token_uuid)})
                 row = check_result.fetchone()
                 if row:
                     return (
@@ -1028,8 +1062,8 @@ async def find_invitation_tenant(token: str):
                         "SCHEMA" if tenant.schema_name else "DATABASE",
                     ) as tenant_db:
                         check_result = await tenant_db.execute(
-                            text("SELECT id FROM assessment_invitations WHERE invitation_token = :token"),
-                            {"token": token}
+                            text("SELECT id FROM assessment_invitations WHERE invitation_token = CAST(:token AS uuid)"),
+                            {"token": str(token_uuid)}
                         )
                         if check_result.fetchone():
                             return (
@@ -1077,6 +1111,7 @@ async def verify_candidate_identity(
 
     Security feature to ensure only the invited candidate can access the assessment link.
     """
+    token_uuid = parse_invitation_token_or_404(token)
     # Find tenant for this invitation token
     tenant_info = await find_invitation_tenant(token)
     if not tenant_info:
@@ -1099,7 +1134,7 @@ async def verify_candidate_identity(
             # Find invitation by token
             result = await db.execute(
                 select(AssessmentInvitation)
-                .where(AssessmentInvitation.invitation_token == token)
+                .where(AssessmentInvitation.invitation_token == token_uuid)
             )
             invitation = result.scalar_one_or_none()
 
@@ -1145,6 +1180,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
 
     AS-20: This endpoint is for candidates only. Authenticated Admin/Recruiter users are blocked.
     """
+    token_uuid = parse_invitation_token_or_404(token)
     # First try to get tenant info from query params (if provided)
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1178,7 +1214,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     joinedload(AssessmentInvitation.assessment)
                     .joinedload(Assessment.job_description)
                 )
-                .where(AssessmentInvitation.invitation_token == token)
+                .where(AssessmentInvitation.invitation_token == token_uuid)
             )
             invitation = result.unique().scalar_one_or_none()
 
@@ -2697,11 +2733,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 invitation.status = InvitationStatus.STARTED
                 invitation.started_at = tz_now()
 
-                # Generate candidate display ID (CID-01, CID-02, ...)
+                # Ensure candidate record exists and CID is set (fallback for invitations
+                # created before this migration, or if invite flow was bypassed)
                 if not invitation.candidate_display_id:
-                    seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id, invitation.assessment_id)
-                    invitation.candidate_seq_no = seq_no
-                    invitation.candidate_display_id = display_id
+                    from app.services.candidate import get_or_create_candidate
+                    _cand, _ = await get_or_create_candidate(
+                        db=db,
+                        tenant_id=invitation.tenant_id,
+                        email=invitation.candidate_email,
+                        name=invitation.candidate_name,
+                        first_seen_in="assessment_invite",
+                    )
+                    invitation.candidate_id = _cand.id
+                    invitation.candidate_seq_no = _cand.cid_seq_no
+                    invitation.candidate_display_id = _cand.cid
 
                 # ==========================================
                 # DEDUCT 1 AS UNIT WHEN ASSESSMENT STARTS
@@ -2786,6 +2831,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     auto_commit=False,  # Don't commit here, will commit below
                     actor_role="candidate",
                     session_start_time=attempt.started_at or tz_now(),
+                    candidate_id=invitation.candidate_id,
                 )
 
                 await db.commit()
@@ -3053,11 +3099,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             invitation.status = InvitationStatus.STARTED
             invitation.started_at = tz_now()
 
-            # Generate candidate display ID (CID-01, CID-02, ...)
+            # Ensure candidate record exists and CID is set (fallback for invitations
+            # created before this migration, or if invite flow was bypassed)
             if not invitation.candidate_display_id:
-                seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id, invitation.assessment_id)
-                invitation.candidate_seq_no = seq_no
-                invitation.candidate_display_id = display_id
+                from app.services.candidate import get_or_create_candidate
+                _cand, _ = await get_or_create_candidate(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    email=invitation.candidate_email,
+                    name=invitation.candidate_name,
+                    first_seen_in="assessment_invite",
+                )
+                invitation.candidate_id = _cand.id
+                invitation.candidate_seq_no = _cand.cid_seq_no
+                invitation.candidate_display_id = _cand.cid
 
             # ==========================================
             # DEDUCT 1 AS UNIT WHEN ASSESSMENT STARTS
@@ -3647,6 +3702,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # This handles duplicate submissions (double-click, network retry, race conditions)
             # We skip updating the answer content but still return the next question
             answer_was_already_locked = question.is_locked
+            attempt_update_values: Dict[str, Any] = {}
+            invitation_update_values: Dict[str, Any] = {}
 
             if not answer_was_already_locked:
                 # Only update answer content if not already locked
@@ -3668,15 +3725,26 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 question.candidate_code_submission = answer.get_code_submission()  # Use getter to support multiple field names
                 question.candidate_code_language = answer.get_code_language()
                 question.candidate_code_input = answer.code_input
+                if (
+                    answer.code_execution_status is not None
+                    or answer.code_execution_output is not None
+                    or answer.code_execution_error is not None
+                ):
+                    question.candidate_code_execution_status = answer.code_execution_status
+                    question.candidate_code_execution_output = answer.code_execution_output
+                    question.candidate_code_execution_error = answer.code_execution_error
                 question.time_taken_seconds = answer.time_taken_seconds or 0
                 question.answered_at = tz_now()
                 question.status = "answered"
                 question.is_locked = should_lock  # Lock answer if is_draft=False
 
-                # Re-evaluate coding questions on every save so the latest code/input
-                # state is reflected in the stored result instead of keeping a stale
-                # first-attempt evaluation.
-                if question.question_type == "coding":
+                # IMPORTANT: Do not run expensive coding testcase evaluation on
+                # draft/auto-save requests. Those requests happen frequently and
+                # can overlap with Next/Previous/Submit, which keeps the current
+                # transaction open too long and causes lock timeouts on
+                # assessment_attempts. Final scoring still happens on explicit
+                # code submit and on assessment completion.
+                if question.question_type == "coding" and should_lock:
                     code_sub = answer.get_code_submission()
                     code_lang = answer.get_code_language()
                     test_cases = question.test_cases or []
@@ -3750,7 +3818,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                             is_hidden = tc.get("is_hidden", False)
 
                                             try:
-                                                resp = await client.post(piston_url, json={
+                                                resp = await call_piston_with_retry(client, piston_url, {
                                                     "language": lang_info["language"],
                                                     "source": code_sub,
                                                     "stdin": tc_input,
@@ -3977,7 +4045,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         except Exception as eval_err:
                             print(f"[CANDIDATE] Error auto-evaluating coding question: {eval_err}")
 
-            attempt.auto_saved_at = tz_now()
+            attempt_update_values["auto_saved_at"] = tz_now()
 
             # Get the next question based on the submitted question's position and round
             # This works correctly for both new answers and editing previous answers
@@ -3996,8 +4064,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # Draft auto-saves should not advance the tracking index, otherwise
             # refreshing the page would skip to the next question
             if not is_editing_previous and should_lock:
-                attempt.current_question_index = question.question_order
-                attempt.current_round = question.round_type
+                attempt_update_values["current_question_index"] = question.question_order
+                attempt_update_values["current_round"] = question.round_type
 
             # Check if we've reached the end of this round (for the submitted question's round)
             round_completed = next_question is None
@@ -4036,17 +4104,17 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
                         round_end_times[question.round_type] = tz_now().isoformat()
-                        attempt.round_end_times = round_end_times
+                        attempt_update_values["round_end_times"] = round_end_times
 
                         # Move to next round
-                        attempt.current_round = next_round
-                        attempt.current_round_order += 1
-                        attempt.current_question_index = 0
+                        attempt_update_values["current_round"] = next_round
+                        attempt_update_values["current_round_order"] = (attempt.current_round_order or 0) + 1
+                        attempt_update_values["current_question_index"] = 0
 
                         # Mark round start time
                         round_start_times = attempt.round_start_times or {}
                         round_start_times[next_round] = tz_now().isoformat()
-                        attempt.round_start_times = round_start_times
+                        attempt_update_values["round_start_times"] = round_start_times
                 else:
                     # All rounds completed - only mark as complete if:
                     # 1. Not editing a previous answer
@@ -4060,14 +4128,29 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
                         round_end_times[question.round_type] = tz_now().isoformat()
-                        attempt.round_end_times = round_end_times
+                        attempt_update_values["round_end_times"] = round_end_times
 
                         # Mark attempt and invitation as completed
-                        attempt.completed_at = tz_now()
+                        completed_at = tz_now()
                         if attempt.started_at:
-                            attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
-                        invitation.status = InvitationStatus.COMPLETED
-                        invitation.completed_at = tz_now()
+                            attempt_update_values["time_spent_seconds"] = int((completed_at - attempt.started_at).total_seconds())
+                        attempt_update_values["completed_at"] = completed_at
+                        invitation_update_values["status"] = InvitationStatus.COMPLETED
+                        invitation_update_values["completed_at"] = completed_at
+
+            if attempt_update_values:
+                await db.execute(
+                    update(AssessmentAttempt)
+                    .where(AssessmentAttempt.id == attempt.id)
+                    .values(**attempt_update_values)
+                )
+
+            if invitation_update_values:
+                await db.execute(
+                    update(AssessmentInvitation)
+                    .where(AssessmentInvitation.id == invitation.id)
+                    .values(**invitation_update_values)
+                )
 
             await db.commit()
 
@@ -4421,10 +4504,56 @@ async def run_background_scoring(
                 print(f"[BACKGROUND_SCORING] Assessment {assessment_id} not found")
                 return
 
-            # Build inputs for scoring agent — capture everything needed before closing session
-            scoring_input = build_scoring_input(attempt, quiz_answers)
-            assessment_config = build_assessment_config_for_scoring(assessment)
-            attempt_invitation_tenant_id = str(attempt.invitation.tenant_id)
+            tenant_id_for_scoring = str(attempt.invitation.tenant_id)
+            needs_coding_eval_sync = any(
+                q.question_type == "coding"
+                and q.candidate_code_submission
+                and q.candidate_code_language
+                and q.test_cases
+                and not (
+                    isinstance(q.candidate_test_results, dict)
+                    and isinstance(q.candidate_test_results.get("details"), list)
+                    and len(q.candidate_test_results.get("details")) > 0
+                )
+                for q in quiz_answers
+            )
+
+        if needs_coding_eval_sync:
+            sync_db_manager = TenantDatabaseManager()
+            await ensure_coding_test_results_for_scoring(sync_db_manager, attempt_id, quiz_answers)
+
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                tenant_port,
+                isolation_type,
+            ) as db:
+                attempt_result = await db.execute(
+                    select(AssessmentAttempt)
+                    .options(joinedload(AssessmentAttempt.invitation))
+                    .where(AssessmentAttempt.id == attempt_id)
+                )
+                attempt = attempt_result.unique().scalar_one_or_none()
+
+                questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt_id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                quiz_answers = questions_result.scalars().all()
+
+                assessment_result = await db.execute(
+                    select(Assessment)
+                    .options(joinedload(Assessment.job_description))
+                    .where(Assessment.id == assessment_id)
+                )
+                assessment = assessment_result.unique().scalar_one_or_none()
+
+        # Build inputs for scoring agent — capture everything needed before closing session
+        scoring_input = build_scoring_input(attempt, quiz_answers)
+        assessment_config = build_assessment_config_for_scoring(assessment)
+        attempt_invitation_tenant_id = tenant_id_for_scoring
 
         # ── DB session closed — now run AI scoring (no open connection held) ─
         print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
@@ -5050,6 +5179,7 @@ async def exit_assessment(
                 session_end_time=_exit_time,
                 interruption_time=_exit_time,
                 total_session_duration=_exit_duration,
+                candidate_id=invitation.candidate_id,
             )
         except Exception as audit_err:
             print(f"[BILLING] Audit log failed: {audit_err}")
@@ -5226,6 +5356,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     session_start_time=_session_start,
                     session_end_time=_completion_time,
                     total_session_duration=_session_duration,
+                    candidate_id=invitation.candidate_id,
                 )
             except Exception as audit_err:
                 print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
@@ -5562,7 +5693,6 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
     Send heartbeat to keep session alive and track proctoring status.
     AS-20: This endpoint is for candidates only.
     """
-    from sqlalchemy.orm.attributes import flag_modified
     import traceback
 
     tenant_db_name = request.query_params.get("db")
@@ -5639,7 +5769,15 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             if heartbeat.screen_share_active is not None:
                 attempt.screen_share_enabled = heartbeat.screen_share_active
 
-            await db.commit()
+            try:
+                await db.commit()
+            except DBAPIError as db_err:
+                error_text = str(db_err)
+                if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
+                    await db.rollback()
+                    print(f"[CANDIDATE] Heartbeat skipped due to transient lock timeout for attempt {attempt.id}")
+                else:
+                    raise
 
             # Calculate remaining time
             if attempt.started_at:
@@ -5760,78 +5898,82 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
             )
             db.add(proctor_event)
 
-            # Also update attempt counters and JSONB for backward compatibility
+            # Use atomic SQL UPDATE to avoid row-level lock contention.
+            # Rapid-fire events (e.g. window_blur) from the same attempt can arrive
+            # concurrently; ORM read-modify-write requires an exclusive row lock and
+            # causes LockNotAvailableError under load.  A single UPDATE ... RETURNING
+            # is atomic at the DB level and needs no prior SELECT-for-update.
+            import json
+            from sqlalchemy import text as sa_text
+
+            new_entry = {
+                "type": event.event_type,
+                "timestamp": event_timestamp.isoformat(),
+                "details": event_details,
+            }
+
             if event.event_type in ["copy_attempt", "paste_attempt"]:
-                attempt.copy_paste_count = (attempt.copy_paste_count or 0) + 1
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
+                update_sql = sa_text("""
+                    UPDATE assessment_attempts
+                    SET copy_paste_count = COALESCE(copy_paste_count, 0) + 1,
+                        proctoring_violations = COALESCE(proctoring_violations, '[]'::jsonb)
+                                               || CAST(:new_entry AS jsonb),
+                        updated_at = :now
+                    WHERE id = :id
+                    RETURNING tab_switch_count, copy_paste_count, proctoring_violations
+                """)
+                update_params = {"new_entry": json.dumps([new_entry]), "now": event_timestamp, "id": attempt.id}
 
             elif event.event_type in ["camera_snapshot", "screen_snapshot"]:
-                snapshots = attempt.proctoring_snapshots or []
-                snapshots.append({
+                snapshot_data = {
                     "type": event.event_type,
-                    "url": event.snapshot_url,
+                    "url": event.snapshot_url if hasattr(event, "snapshot_url") else None,
                     "timestamp": event_timestamp.isoformat(),
-                })
-                attempt.proctoring_snapshots = snapshots
+                }
+                update_sql = sa_text("""
+                    UPDATE assessment_attempts
+                    SET proctoring_snapshots = COALESCE(proctoring_snapshots, '[]'::jsonb)
+                                              || CAST(:new_entry AS jsonb),
+                        updated_at = :now
+                    WHERE id = :id
+                    RETURNING tab_switch_count, copy_paste_count, proctoring_violations
+                """)
+                update_params = {"new_entry": json.dumps([snapshot_data]), "now": event_timestamp, "id": attempt.id}
 
             elif event.event_type in ["tab_switch", "window_blur", "fullscreen_exit"]:
-                attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
+                update_sql = sa_text("""
+                    UPDATE assessment_attempts
+                    SET tab_switch_count = COALESCE(tab_switch_count, 0) + 1,
+                        proctoring_violations = COALESCE(proctoring_violations, '[]'::jsonb)
+                                               || CAST(:new_entry AS jsonb),
+                        updated_at = :now
+                    WHERE id = :id
+                    RETURNING tab_switch_count, copy_paste_count, proctoring_violations
+                """)
+                update_params = {"new_entry": json.dumps([new_entry]), "now": event_timestamp, "id": attempt.id}
 
-            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
+            else:
+                # camera_disabled, screen_share_stopped, voice_detected, multiple_voices,
+                # multiple_faces, face_missing, gaze_away, microphone_disabled,
+                # camera_obstructed, screenshot_attempt, screen_recording_attempt
+                update_sql = sa_text("""
+                    UPDATE assessment_attempts
+                    SET proctoring_violations = COALESCE(proctoring_violations, '[]'::jsonb)
+                                               || CAST(:new_entry AS jsonb),
+                        updated_at = :now
+                    WHERE id = :id
+                    RETURNING tab_switch_count, copy_paste_count, proctoring_violations
+                """)
+                update_params = {"new_entry": json.dumps([new_entry]), "now": event_timestamp, "id": attempt.id}
 
-            # New proctoring events
-            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces",
-                                      "face_missing", "gaze_away"]:
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
-
-            elif event.event_type in ["microphone_disabled", "camera_obstructed"]:
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
-
-            elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
-                violations = attempt.proctoring_violations or []
-                violations.append({
-                    "type": event.event_type,
-                    "timestamp": event_timestamp.isoformat(),
-                    "details": event_details,
-                })
-                attempt.proctoring_violations = violations
-
+            update_result = await db.execute(update_sql, update_params)
+            updated_row = update_result.fetchone()
             await db.commit()
 
-            # Count all violation types from the JSONB log
-            all_violations = attempt.proctoring_violations or []
+            # Count all violation types from the JSONB log (use RETURNING values)
+            updated_tab_switch = (updated_row[0] or 0) if updated_row else (attempt.tab_switch_count or 0)
+            updated_copy_paste = (updated_row[1] or 0) if updated_row else (attempt.copy_paste_count or 0)
+            all_violations = (updated_row[2] if updated_row else None) or []
             face_violation_count = sum(
                 1 for v in all_violations if v.get("type") in ("multiple_faces", "face_missing")
             )
@@ -5839,7 +5981,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 1 for v in all_violations
                 if v.get("type") in ("voice_detected", "multiple_voices")
             )
-            tab_copy_count = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
+            tab_copy_count = updated_tab_switch + updated_copy_paste
             total_violations = tab_copy_count + face_violation_count + voice_violation_count
 
             warning_issued = total_violations >= 3
@@ -5890,6 +6032,57 @@ class CodeExecutionResponse(BaseModel):
     exit_code: int = 0
 
 
+def _make_piston_cache_key(prefix: str, payload: Dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    return f"{prefix}:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
+
+
+def _get_cached_value(cache: Dict[str, Tuple[datetime, Any]], key: str) -> Optional[Any]:
+    item = cache.get(key)
+    if not item:
+        return None
+    expires_at, value = item
+    if expires_at <= tz_now():
+        cache.pop(key, None)
+        return None
+    return value
+
+
+def _set_cached_value(cache: Dict[str, Tuple[datetime, Any]], key: str, ttl_seconds: int, value: Any) -> None:
+    cache[key] = (tz_now() + timedelta(seconds=ttl_seconds), value)
+
+
+async def call_piston_with_retry(
+    client: Any,
+    piston_url: str,
+    payload: Dict[str, Any],
+) -> Any:
+    """
+    Call the public Piston API with a small retry/backoff window for 429s.
+
+    This keeps syntax validation enabled while reducing failures caused by the
+    public shared runner rate-limiting bursty candidate traffic.
+    """
+    import httpx
+
+    attempts = PISTON_MAX_RETRIES + 1
+    last_response = None
+
+    for attempt_index in range(attempts):
+        response = await client.post(piston_url, json=payload)
+        last_response = response
+
+        if response.status_code != 429:
+            return response
+
+        if attempt_index < PISTON_MAX_RETRIES:
+            delay = PISTON_RETRY_DELAYS_SECONDS[min(attempt_index, len(PISTON_RETRY_DELAYS_SECONDS) - 1)]
+            print(f"[PISTON] 429 received. Retrying in {delay:.1f}s (attempt {attempt_index + 2}/{attempts})")
+            await asyncio.sleep(delay)
+
+    return last_response
+
+
 async def validate_code_syntax(
     client: Any,
     piston_url: str,
@@ -5909,23 +6102,33 @@ async def validate_code_syntax(
         "source": source_code,
         "stdin": "",
     }
+    cache_key = _make_piston_cache_key("syntax", payload)
+    cached_result = _get_cached_value(_syntax_validation_cache, cache_key)
+    if cached_result is not None:
+        return cached_result
 
     try:
-        response = await client.post(piston_url, json=payload)
+        response = await call_piston_with_retry(client, piston_url, payload)
     except httpx.TimeoutException:
         return False, "Syntax validation timed out before execution"
 
     if response.status_code != 200:
-        return False, f"Syntax validation service error: {response.status_code}"
+        result = (False, f"Syntax validation service error: {response.status_code}")
+        _set_cached_value(_syntax_validation_cache, cache_key, SYNTAX_VALIDATION_CACHE_TTL_SECONDS, result)
+        return result
 
     result = response.json()
     stderr = (result.get("stderr") or "").strip()
     ran = result.get("ran", False)
 
     if not ran:
-        return False, stderr or "Syntax/compile error detected"
+        syntax_result = (False, stderr or "Syntax/compile error detected")
+        _set_cached_value(_syntax_validation_cache, cache_key, SYNTAX_VALIDATION_CACHE_TTL_SECONDS, syntax_result)
+        return syntax_result
 
-    return True, None
+    syntax_result = (True, None)
+    _set_cached_value(_syntax_validation_cache, cache_key, SYNTAX_VALIDATION_CACHE_TTL_SECONDS, syntax_result)
+    return syntax_result
 
 
 def normalize_code_output(output: Any) -> str:
@@ -6369,6 +6572,7 @@ async def execute_code(
         "source": code_request.code,
         "stdin": code_request.stdin or "",
     }
+    run_cache_key = _make_piston_cache_key("run", payload)
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -6397,30 +6601,42 @@ async def execute_code(
                     exit_code=1
                 )
 
-            response = await client.post(piston_url, json=payload)
+            cached_run_result = _get_cached_value(_code_run_cache, run_cache_key)
+            if cached_run_result is not None:
+                stdout = cached_run_result.get("stdout") or ""
+                stderr = cached_run_result.get("stderr") or ""
+                ran = cached_run_result.get("ran", False)
+            else:
+                response = await call_piston_with_retry(client, piston_url, payload)
 
-            if response.status_code != 200:
-                await persist_latest_code_run_state(
-                    db_manager,
-                    attempt_id=code_request.attempt_id,
-                    question_id=code_request.question_id,
-                    code=code_request.code,
-                    language=code_request.language,
-                    code_input=code_request.stdin or "",
-                    execution_status="failed",
-                    execution_output=None,
-                    execution_error=f"Code execution service error: {response.status_code}",
-                )
-                return CodeExecutionResponse(
-                    success=False,
-                    error=f"Code execution service error: {response.status_code}"
-                )
+                if response.status_code != 200:
+                    error_message = (
+                        "Execution service is busy. Please wait a moment and try again."
+                        if response.status_code == 429
+                        else f"Code execution service error: {response.status_code}"
+                    )
+                    await persist_latest_code_run_state(
+                        db_manager,
+                        attempt_id=code_request.attempt_id,
+                        question_id=code_request.question_id,
+                        code=code_request.code,
+                        language=code_request.language,
+                        code_input=code_request.stdin or "",
+                        execution_status="failed",
+                        execution_output=None,
+                        execution_error=error_message,
+                    )
+                    return CodeExecutionResponse(
+                        success=False,
+                        error=error_message
+                    )
 
-            result = response.json()
+                result = response.json()
+                _set_cached_value(_code_run_cache, run_cache_key, CODE_RUN_CACHE_TTL_SECONDS, result)
 
-            stdout = (result.get("stdout") or "")
-            stderr = (result.get("stderr") or "")
-            ran = result.get("ran", False)
+                stdout = (result.get("stdout") or "")
+                stderr = (result.get("stderr") or "")
+                ran = result.get("ran", False)
 
             if not ran:
                 await persist_latest_code_run_state(
@@ -6552,6 +6768,51 @@ class CodeSubmissionResponse(BaseModel):
     execution_status: str = "success"  # success | syntax_error | runtime_error | timeout
     message: str
     error: Optional[str] = None
+
+
+async def ensure_coding_test_results_for_scoring(
+    db_manager: TenantDatabaseManager,
+    attempt_id: UUID,
+    quiz_answers: List[AssessmentQuizAns],
+) -> bool:
+    """
+    Ensure coding questions have stored testcase evaluation results before
+    assessment-level scoring runs.
+
+    This prevents AI scoring from assigning coding marks without the underlying
+    testcase evidence being present for recruiter review.
+    """
+    evaluated_any = False
+
+    for question in quiz_answers:
+        if question.question_type != "coding":
+            continue
+        if not question.candidate_code_submission or not question.candidate_code_language or not question.test_cases:
+            continue
+
+        existing_results = question.candidate_test_results if isinstance(question.candidate_test_results, dict) else None
+        existing_details = existing_results.get("details") if existing_results else None
+        if isinstance(existing_details, list) and len(existing_details) > 0:
+            continue
+
+        try:
+            print(f"[CODE_SCORING_SYNC] Auto-evaluating coding question {question.id} before assessment scoring")
+            await submit_code_solution(
+                CodeSubmissionRequest(
+                    attempt_id=str(attempt_id),
+                    question_id=str(question.id),
+                    language=question.candidate_code_language,
+                    code=question.candidate_code_submission,
+                    code_input=question.candidate_code_input,
+                ),
+                request=None,  # request is unused inside submit_code_solution
+                db_manager=db_manager,
+            )
+            evaluated_any = True
+        except Exception as e:
+            print(f"[CODE_SCORING_SYNC] Failed to auto-evaluate coding question {question.id}: {e}")
+
+    return evaluated_any
 
 
 @router.post("/code/submit")
@@ -6792,7 +7053,7 @@ async def submit_code_solution(
 
                     try:
                         # 3. Execution result - run code via Piston API
-                        response = await client.post(piston_url, json=payload)
+                        response = await call_piston_with_retry(client, piston_url, payload)
 
                         if response.status_code != 200:
                             failure_error = "Code execution service error"

@@ -30,6 +30,20 @@ def safe_print(message: str):
         print(safe_message)
 
 
+def strip_compensation_section(markdown: str) -> str:
+    """Remove Compensation sections from generated JD markdown."""
+    if not markdown:
+        return markdown
+
+    cleaned = re.sub(
+        r'\n?#{1,3}\s*Compensation\b[^\n]*\n(?:[^#\n][^\n]*\n?)*',
+        '\n',
+        markdown,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
 class OpenAIService:
     def __init__(self):
         self.api_key = settings.OPENAI_API_KEY
@@ -245,8 +259,8 @@ Exclude skills should be excluded or avoided in the job description.
         if _sal_match:
             _sal_inst = f"""
 **MANDATORY SALARY INCLUSION:** The user mentioned salary "{_sal_match.group(0).strip()}" in their prompt.
-You MUST include a "## Compensation" section with this salary value in the description. DO NOT SKIP THIS.
-You MUST also set salary_min and salary_max in extracted_params to the numeric value.
+Do NOT include a "## Compensation" section in the description.
+You MUST still set salary_min and salary_max in extracted_params to the numeric value.
 """
 
         user_prompt = f"""Job Title:
@@ -255,20 +269,20 @@ You MUST also set salary_min and salary_max in extracted_params to the numeric v
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
-   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum", set salary_min: 300000, salary_max: 300000
-   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum", set salary_min: 500000, salary_max: 500000
-   - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST extract them into structured salary fields only.
+   - "3 LPA" → set salary_min: 300000, salary_max: 300000
+   - "5 LPA" → set salary_min: 500000, salary_max: 500000
+   - "20,00,000 salary per annum" → set salary_min/salary_max appropriately
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
-   - If NO salary numbers in my prompt, do NOT include any salary line.
+   - Do NOT include a salary or compensation section in the markdown description.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**
 
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience years, verify your description includes Years of Experience. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -519,20 +533,48 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                     extracted_params['industry_type'] = 'others'
                     safe_print(f"[TalentFlow] JD Gen - Unknown industry_type '{raw_industry}', defaulting to 'others'")
 
-                # FALLBACK: If AI returned 'others' but JD has tech keywords, use 'information_technology'
+                # FALLBACK: If AI returned 'others', try to detect industry from title/skills before defaulting to IT
                 if extracted_params['industry_type'] == 'others':
                     skills_text = ' '.join(extracted_params.get('must_have_skills', [])).lower()
                     title_text = (extracted_params.get('title', '') or '').lower()
-                    tech_keywords = ['developer', 'engineer', 'qa', 'tester', 'testing', 'devops', 'software',
-                                     'python', 'java', 'javascript', 'react', 'angular', 'node', 'aws', 'azure',
-                                     'cloud', 'data', 'machine learning', 'ml', 'ai', 'frontend', 'backend',
-                                     'full stack', 'fullstack', 'api', 'database', 'sql', 'automation', 'selenium',
-                                     'programming', 'coding', 'agile', 'scrum', 'ci/cd', 'docker', 'kubernetes']
+                    combined = title_text + ' ' + skills_text
 
-                    has_tech = any(kw in skills_text or kw in title_text for kw in tech_keywords)
-                    if has_tech:
-                        extracted_params['industry_type'] = 'information_technology'
-                        safe_print(f"[TalentFlow] JD Gen Fallback: Changed 'others' to 'information_technology' (tech keywords detected)")
+                    # Check domain-specific industries first to avoid false IT classification
+                    domain_keywords = {
+                        'energy': ['energy', 'power plant', 'electricity', 'renewable', 'solar', 'wind turbine',
+                                   'petroleum', 'oil and gas', 'utility', 'utilities', 'grid', 'nuclear',
+                                   'hydro', 'biomass', 'energy analyst', 'power analyst'],
+                        'financial': ['finance', 'financial analyst', 'accountant', 'banking', 'investment',
+                                      'auditor', 'tax', 'treasury', 'equity', 'portfolio', 'credit analyst',
+                                      'risk analyst', 'wealth management', 'actuary'],
+                        'healthcare_and_medical': ['nurse', 'doctor', 'physician', 'clinical', 'medical',
+                                                    'hospital', 'patient', 'healthcare', 'pharmacist', 'radiology'],
+                        'manufacturing': ['manufacturing', 'production engineer', 'quality control', 'assembly',
+                                          'factory', 'plant manager', 'supply chain', 'procurement'],
+                        'oil_gas': ['oil', 'gas', 'drilling', 'reservoir', 'upstream', 'downstream',
+                                    'petroleum engineer', 'refinery', 'pipeline'],
+                    }
+                    detected = None
+                    for industry_code, kws in domain_keywords.items():
+                        if any(kw in combined for kw in kws):
+                            detected = industry_code
+                            break
+
+                    if detected:
+                        extracted_params['industry_type'] = detected
+                        safe_print(f"[TalentFlow] JD Gen Fallback: Detected domain '{detected}' from title/skills")
+                    else:
+                        # Only fall back to IT when the title itself is clearly a tech role
+                        # (avoid broad skill keywords like 'data', 'sql', 'api' that appear in all industries)
+                        it_title_keywords = ['developer', 'software engineer', 'devops', 'frontend', 'backend',
+                                             'full stack', 'fullstack', 'qa engineer', 'test engineer', 'sre',
+                                             'cloud engineer', 'data engineer', 'ml engineer', 'ai engineer',
+                                             'cyber', 'network engineer', 'systems engineer', 'it manager',
+                                             'tech lead', 'platform engineer', 'site reliability']
+                        has_it_title = any(kw in title_text for kw in it_title_keywords)
+                        if has_it_title:
+                            extracted_params['industry_type'] = 'information_technology'
+                            safe_print(f"[TalentFlow] JD Gen Fallback: Changed 'others' to 'information_technology' (IT title detected)")
             else:
                 safe_print(f"[TalentFlow] JD Gen - No industry_type extracted")
 
@@ -550,22 +592,16 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             # Also trust AI if it extracted valid salary_min/salary_max with numbers in the prompt
             ai_has_salary = extracted_params.get('salary_min') is not None or extracted_params.get('salary_max') is not None
 
+            description = result.get('description', '')
+            if description:
+                cleaned = strip_compensation_section(description)
+                if cleaned != description.strip():
+                    result['description'] = cleaned
+                    safe_print("[TalentFlow] JD Gen SALARY SANITIZATION: Stripped Compensation section from description")
+
             if not prompt_has_salary:
-                # Always strip the Compensation section from the description when no salary
-                # was in the user prompt — the AI sometimes adds placeholder text like
-                # "Rupees.1 to Rupees.2 per year" or real-looking numbers even when salary_min
-                # is null in extracted_params, so we can't rely on ai_has_salary alone.
-                description = result.get('description', '')
-                if description:
-                    cleaned = re.sub(
-                        r'\n?#{1,3}\s*Compensation\b[^\n]*\n(?:[^#\n][^\n]*\n?)*',
-                        '\n',
-                        description,
-                        flags=re.IGNORECASE,
-                    )
-                    if cleaned.strip() != description.strip():
-                        result['description'] = cleaned.strip()
-                        safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: Stripped Compensation section from description")
+                # Prevent AI from inventing structured salary values when no salary was
+                # provided in the user's prompt.
                 if ai_has_salary:
                     safe_print(f"[TalentFlow] JD Gen SALARY SANITIZATION: No salary keywords in user prompt, clearing salary_min={extracted_params.get('salary_min')} and salary_max={extracted_params.get('salary_max')}")
                     extracted_params['salary_min'] = None
@@ -749,8 +785,8 @@ Exclude skills should be excluded or avoided in the job description.
         if _sal_match:
             _sal_inst = f"""
 **MANDATORY SALARY INCLUSION:** The user mentioned salary "{_sal_match.group(0).strip()}" in their prompt.
-You MUST include a "## Compensation" section with this salary value in the description. DO NOT SKIP THIS.
-You MUST also set salary_min and salary_max in extracted_params to the numeric value.
+Do NOT include a "## Compensation" section in the description.
+You MUST still set salary_min and salary_max in extracted_params to the numeric value.
 """
 
         user_prompt = f"""Job Title:
@@ -759,20 +795,20 @@ You MUST also set salary_min and salary_max in extracted_params to the numeric v
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
-   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum", set salary_min: 300000, salary_max: 300000
-   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum", set salary_min: 500000, salary_max: 500000
-   - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST extract them into structured salary fields only.
+   - "3 LPA" → set salary_min: 300000, salary_max: 300000
+   - "5 LPA" → set salary_min: 500000, salary_max: 500000
+   - "20,00,000 salary per annum" → set salary_min/salary_max appropriately
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
-   - If NO salary numbers in my prompt, do NOT include any salary line.
+   - Do NOT include a salary or compensation section in the markdown description.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**
 
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience years, verify your description includes Years of Experience. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -1147,7 +1183,7 @@ Write a compelling paragraph about growth opportunities and company culture.
         if salary_match:
             salary_instruction = f"""
 **MANDATORY SALARY INCLUSION:** The user has mentioned salary "{salary_match.group(0).strip()}" in their prompt.
-You MUST include a "## Compensation" section with this salary value. DO NOT SKIP THIS.
+Do NOT include a "## Compensation" section in the description.
 """
 
         user_prompt = f"""Job Title: {prompt}
@@ -1155,13 +1191,13 @@ You MUST include a "## Compensation" section with this salary value. DO NOT SKIP
 IMPORTANT INSTRUCTIONS:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST include a ## Compensation section in the JD.
-   - "3 LPA" → include "**Salary:** ₹3,00,000 per annum"
-   - "5 LPA" → include "**Salary:** ₹5,00,000 per annum"
-   - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST keep them only in the structured salary fields or supplied parameters.
+   - "3 LPA" → keep it in structured salary data
+   - "5 LPA" → keep it in structured salary data
+   - "20,00,000 salary per annum" → keep it in structured salary data
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
-   - If NO salary numbers in my prompt, do NOT include any salary line.
+   - Do NOT include a salary or compensation section in the markdown description.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**"""
 
@@ -1690,21 +1726,48 @@ In Industry if no matching industry means you should return "others", and strict
                     result['industry_type'] = 'others'
                     safe_print(f"[TalentFlow] Unknown industry_type '{raw_industry}', defaulting to 'others'")
 
-                # FALLBACK: If AI returned 'others' but JD has tech keywords, use 'information_technology'
+                # FALLBACK: If AI returned 'others', try to detect industry from title/skills before defaulting to IT
                 if result['industry_type'] == 'others':
-                    # Check if must_have_skills contain tech keywords
                     skills_text = ' '.join(result.get('must_have_skills', [])).lower()
                     title_text = (result.get('title', '') or '').lower()
-                    tech_keywords = ['developer', 'engineer', 'qa', 'tester', 'testing', 'devops', 'software',
-                                     'python', 'java', 'javascript', 'react', 'angular', 'node', 'aws', 'azure',
-                                     'cloud', 'data', 'machine learning', 'ml', 'ai', 'frontend', 'backend',
-                                     'full stack', 'fullstack', 'api', 'database', 'sql', 'automation', 'selenium',
-                                     'programming', 'coding', 'agile', 'scrum', 'ci/cd', 'docker', 'kubernetes']
+                    combined = title_text + ' ' + skills_text
 
-                    has_tech = any(kw in skills_text or kw in title_text for kw in tech_keywords)
-                    if has_tech:
-                        result['industry_type'] = 'information_technology'
-                        safe_print(f"[TalentFlow] Fallback: Changed 'others' to 'information_technology' (tech keywords detected)")
+                    # Check domain-specific industries first to avoid false IT classification
+                    domain_keywords = {
+                        'energy': ['energy', 'power plant', 'electricity', 'renewable', 'solar', 'wind turbine',
+                                   'petroleum', 'oil and gas', 'utility', 'utilities', 'grid', 'nuclear',
+                                   'hydro', 'biomass', 'energy analyst', 'power analyst'],
+                        'financial': ['finance', 'financial analyst', 'accountant', 'banking', 'investment',
+                                      'auditor', 'tax', 'treasury', 'equity', 'portfolio', 'credit analyst',
+                                      'risk analyst', 'wealth management', 'actuary'],
+                        'healthcare_and_medical': ['nurse', 'doctor', 'physician', 'clinical', 'medical',
+                                                    'hospital', 'patient', 'healthcare', 'pharmacist', 'radiology'],
+                        'manufacturing': ['manufacturing', 'production engineer', 'quality control', 'assembly',
+                                          'factory', 'plant manager', 'supply chain', 'procurement'],
+                        'oil_gas': ['oil', 'gas', 'drilling', 'reservoir', 'upstream', 'downstream',
+                                    'petroleum engineer', 'refinery', 'pipeline'],
+                    }
+                    detected = None
+                    for industry_code, kws in domain_keywords.items():
+                        if any(kw in combined for kw in kws):
+                            detected = industry_code
+                            break
+
+                    if detected:
+                        result['industry_type'] = detected
+                        safe_print(f"[TalentFlow] Fallback: Detected domain '{detected}' from title/skills")
+                    else:
+                        # Only fall back to IT when the title itself is clearly a tech role
+                        # (avoid broad skill keywords like 'data', 'sql', 'api' that appear in all industries)
+                        it_title_keywords = ['developer', 'software engineer', 'devops', 'frontend', 'backend',
+                                             'full stack', 'fullstack', 'qa engineer', 'test engineer', 'sre',
+                                             'cloud engineer', 'data engineer', 'ml engineer', 'ai engineer',
+                                             'cyber', 'network engineer', 'systems engineer', 'it manager',
+                                             'tech lead', 'platform engineer', 'site reliability']
+                        has_it_title = any(kw in title_text for kw in it_title_keywords)
+                        if has_it_title:
+                            result['industry_type'] = 'information_technology'
+                            safe_print(f"[TalentFlow] Fallback: Changed 'others' to 'information_technology' (IT title detected)")
             else:
                 # Leave empty if not extracted - frontend validation will catch it
                 result['industry_type'] = ''
@@ -1850,8 +1913,8 @@ IMPORTANT: Remove any skills or requirements from the original that are NOT in t
    - DO NOT merge multiple comments into one sentence
 
 4. **SALARY:**
-   - Use ONLY the salary provided above in the SALARY section
-   - If salary is specified, include a ## Compensation section with those exact values
+   - Use ONLY the salary provided above for structured salary fields
+   - Do NOT include a Compensation section in the JD body
    - If salary is "Not specified", do NOT include any salary or compensation section
 
 5. **WRITING STYLE:**

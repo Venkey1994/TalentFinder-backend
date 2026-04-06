@@ -1,13 +1,14 @@
 """
 AI Interview Service
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from app.utils.tz import tz_now
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, text
 from decimal import Decimal
+import asyncio
 import logging
 
 from app.models.ai_interview import (
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 # Module-level cache: tracks schemas where DDL has already run
 _tables_ensured: set = set()
+# Per-schema locks to prevent concurrent DDL (deadlock source)
+_tables_ensure_locks: dict = {}
 
 
 class AIInterviewService:
@@ -91,164 +94,174 @@ class AIInterviewService:
 
     async def _ensure_tables(self):
         """Ensure AI interview tables exist in the current schema (cached per schema)."""
-        global _tables_ensured
-        try:
-            result = await self.db.execute(text("SHOW search_path"))
-            schema_key = result.scalar() or "public"
+        global _tables_ensured, _tables_ensure_locks
+        # Fast path: already done
+        result = await self.db.execute(text("SHOW search_path"))
+        schema_key = result.scalar() or "public"
+        if schema_key in _tables_ensured:
+            return
+        # Serialize DDL per schema to prevent concurrent-DDL deadlocks
+        if schema_key not in _tables_ensure_locks:
+            _tables_ensure_locks[schema_key] = asyncio.Lock()
+        async with _tables_ensure_locks[schema_key]:
+            # Re-check after acquiring lock (another coroutine may have finished)
             if schema_key in _tables_ensured:
                 return
-            # Run DDL only once per schema per server lifetime
-            await self.db.execute(text(
-                "CREATE TABLE IF NOT EXISTS ai_interview_sessions ("
-                "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
-                "tenant_id UUID NOT NULL,"
-                "jd_id UUID,"
-                "resume_id UUID,"
-                "jd_title VARCHAR(255),"
-                "jd_experience_level VARCHAR(50),"
-                "jd_must_have_skills JSONB,"
-                "rounds_config JSONB,"
-                "candidate_name VARCHAR(255),"
-                "candidate_email VARCHAR(255),"
-                "config_id UUID,"
-                "position VARCHAR(255),"
-                "interview_type VARCHAR(50) DEFAULT 'technical',"
-                "duration_minutes INTEGER DEFAULT 30,"
-                "total_questions INTEGER DEFAULT 15,"
-                "status VARCHAR(50) DEFAULT 'draft',"
-                "interview_token UUID DEFAULT gen_random_uuid(),"
-                "interview_link TEXT,"
-                "consent_video BOOLEAN DEFAULT FALSE,"
-                "consent_audio BOOLEAN DEFAULT FALSE,"
-                "consent_biometric BOOLEAN DEFAULT FALSE,"
-                "consent_ai_analysis BOOLEAN DEFAULT FALSE,"
-                "consent_terms BOOLEAN DEFAULT FALSE,"
-                "consent_accepted_at TIMESTAMP,"
-                "consent_ip VARCHAR(50),"
-                "system_check_passed BOOLEAN DEFAULT FALSE,"
-                "system_check_results JSONB DEFAULT '{}'::jsonb,"
-                "recording_enabled BOOLEAN DEFAULT TRUE,"
-                "send_email_reminder BOOLEAN DEFAULT TRUE,"
-                "enable_ai_analysis BOOLEAN DEFAULT TRUE,"
-                "ai_voice_language VARCHAR(50) DEFAULT 'English (US)',"
-                "custom_questions JSONB DEFAULT '[]'::jsonb,"
-                "special_instructions TEXT,"
-                "score DECIMAL(5,2),"
-                "ai_evaluation JSONB DEFAULT '{}'::jsonb,"
-                "conversation_transcript JSONB DEFAULT '[]'::jsonb,"
-                "recording_file_path TEXT,"
-                "recording_duration_seconds INTEGER,"
-                "invitation_sent BOOLEAN DEFAULT FALSE,"
-                "reminder_sent_at TIMESTAMP,"
-                "created_by UUID NOT NULL,"
-                "scheduled_at TIMESTAMP,"
-                "started_at TIMESTAMP,"
-                "completed_at TIMESTAMP,"
-                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
-                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            ))
-            await self.db.execute(text(
-                "CREATE TABLE IF NOT EXISTS ai_interview_invitations ("
-                "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
-                "session_id UUID NOT NULL,"
-                "tenant_id UUID NOT NULL,"
-                "candidate_name VARCHAR(255) NOT NULL,"
-                "candidate_email VARCHAR(255) NOT NULL,"
-                "email_sent BOOLEAN DEFAULT FALSE,"
-                "email_sent_at TIMESTAMP,"
-                "sent_by UUID,"
-                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            ))
-            await self.db.execute(text(
-                "CREATE TABLE IF NOT EXISTS ai_interview_settings ("
-                "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
-                "tenant_id UUID NOT NULL UNIQUE,"
-                "default_duration INTEGER DEFAULT 30,"
-                "ai_voice_language VARCHAR(50) DEFAULT 'English (US)',"
-                "auto_record BOOLEAN DEFAULT TRUE,"
-                "send_reminders BOOLEAN DEFAULT TRUE,"
-                "ai_sentiment_analysis BOOLEAN DEFAULT TRUE,"
-                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
-                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            ))
-            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant ON ai_interview_sessions(tenant_id)"))
-            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session ON ai_interview_invitations(session_id)"))
-            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_tenant ON ai_interview_invitations(tenant_id)"))
-            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant ON ai_interview_settings(tenant_id)"))
-            # Version history table
-            await self.db.execute(text(
-                "CREATE TABLE IF NOT EXISTS ai_interview_version_history ("
-                "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
-                "config_id UUID NOT NULL REFERENCES ai_interview_sessions(id) ON DELETE CASCADE,"
-                "version INTEGER NOT NULL,"
-                "jd_id UUID,"
-                "jd_title VARCHAR(255),"
-                "position VARCHAR(255),"
-                "interview_type VARCHAR(50),"
-                "duration_minutes INTEGER,"
-                "total_questions INTEGER,"
-                "rounds_config JSONB,"
-                "recording_enabled BOOLEAN,"
-                "ai_voice_language VARCHAR(50),"
-                "custom_questions JSONB,"
-                "special_instructions TEXT,"
-                "status VARCHAR(50),"
-                "changed_by UUID,"
-                "changed_by_name VARCHAR(255),"
-                "change_summary VARCHAR(500),"
-                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-            ))
-            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_version_history_config ON ai_interview_version_history(config_id)"))
-            # Add version column to sessions
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
-            # Add new columns for JD link + rounds config (idempotent)
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_id UUID"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS rounds_config JSONB"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255)"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_location VARCHAR(255)"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_description TEXT"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
-            # Proctoring columns
-            # Introduction video column
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS introduction_video_url VARCHAR(500)"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
-            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE"))
-            # Make candidate fields nullable for config-first flow (safe — uses PL/pgSQL to ignore errors)
-            await self.db.execute(text("""
-                DO $$ BEGIN
-                    ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_name DROP NOT NULL;
-                EXCEPTION WHEN OTHERS THEN NULL;
-                END $$
-            """))
-            await self.db.execute(text("""
-                DO $$ BEGIN
-                    ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_email DROP NOT NULL;
-                EXCEPTION WHEN OTHERS THEN NULL;
-                END $$
-            """))
-            await self.db.execute(text("""
-                DO $$ BEGIN
-                    ALTER TABLE ai_interview_sessions ALTER COLUMN position DROP NOT NULL;
-                EXCEPTION WHEN OTHERS THEN NULL;
-                END $$
-            """))
-            # Commit DDL — PostgreSQL DDL is transactional, so without commit
-            # the tables are rolled back when the session closes (e.g., read-only GET requests)
-            await self.db.commit()
-            _tables_ensured.add(schema_key)
-        except Exception as e:
-            _tables_ensured.discard(schema_key)
-            logger.warning(f"AI Interview table auto-create: {e}")
             try:
-                await self.db.rollback()
-            except Exception:
-                pass
+                # Run DDL only once per schema per server lifetime
+                await self.db.execute(text(
+                    "CREATE TABLE IF NOT EXISTS ai_interview_sessions ("
+                    "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
+                    "tenant_id UUID NOT NULL,"
+                    "jd_id UUID,"
+                    "resume_id UUID,"
+                    "jd_title VARCHAR(255),"
+                    "jd_experience_level VARCHAR(50),"
+                    "jd_must_have_skills JSONB,"
+                    "rounds_config JSONB,"
+                    "candidate_name VARCHAR(255),"
+                    "candidate_email VARCHAR(255),"
+                    "config_id UUID,"
+                    "position VARCHAR(255),"
+                    "interview_type VARCHAR(50) DEFAULT 'technical',"
+                    "duration_minutes INTEGER DEFAULT 30,"
+                    "total_questions INTEGER DEFAULT 15,"
+                    "status VARCHAR(50) DEFAULT 'draft',"
+                    "interview_token UUID DEFAULT gen_random_uuid(),"
+                    "interview_link TEXT,"
+                    "consent_video BOOLEAN DEFAULT FALSE,"
+                    "consent_audio BOOLEAN DEFAULT FALSE,"
+                    "consent_biometric BOOLEAN DEFAULT FALSE,"
+                    "consent_ai_analysis BOOLEAN DEFAULT FALSE,"
+                    "consent_terms BOOLEAN DEFAULT FALSE,"
+                    "consent_accepted_at TIMESTAMP,"
+                    "consent_ip VARCHAR(50),"
+                    "system_check_passed BOOLEAN DEFAULT FALSE,"
+                    "system_check_results JSONB DEFAULT '{}'::jsonb,"
+                    "recording_enabled BOOLEAN DEFAULT TRUE,"
+                    "send_email_reminder BOOLEAN DEFAULT TRUE,"
+                    "enable_ai_analysis BOOLEAN DEFAULT TRUE,"
+                    "ai_voice_language VARCHAR(50) DEFAULT 'English (US)',"
+                    "custom_questions JSONB DEFAULT '[]'::jsonb,"
+                    "special_instructions TEXT,"
+                    "score DECIMAL(5,2),"
+                    "ai_evaluation JSONB DEFAULT '{}'::jsonb,"
+                    "conversation_transcript JSONB DEFAULT '[]'::jsonb,"
+                    "recording_file_path TEXT,"
+                    "recording_duration_seconds INTEGER,"
+                    "invitation_sent BOOLEAN DEFAULT FALSE,"
+                    "expires_at TIMESTAMP,"
+                    "reminder_sent_at TIMESTAMP,"
+                    "created_by UUID NOT NULL,"
+                    "scheduled_at TIMESTAMP,"
+                    "started_at TIMESTAMP,"
+                    "completed_at TIMESTAMP,"
+                    "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                ))
+                await self.db.execute(text(
+                    "CREATE TABLE IF NOT EXISTS ai_interview_invitations ("
+                    "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
+                    "session_id UUID NOT NULL,"
+                    "tenant_id UUID NOT NULL,"
+                    "candidate_name VARCHAR(255) NOT NULL,"
+                    "candidate_email VARCHAR(255) NOT NULL,"
+                    "email_sent BOOLEAN DEFAULT FALSE,"
+                    "email_sent_at TIMESTAMP,"
+                    "sent_by UUID,"
+                    "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                ))
+                await self.db.execute(text(
+                    "CREATE TABLE IF NOT EXISTS ai_interview_settings ("
+                    "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
+                    "tenant_id UUID NOT NULL UNIQUE,"
+                    "default_duration INTEGER DEFAULT 30,"
+                    "ai_voice_language VARCHAR(50) DEFAULT 'English (US)',"
+                    "auto_record BOOLEAN DEFAULT TRUE,"
+                    "send_reminders BOOLEAN DEFAULT TRUE,"
+                    "ai_sentiment_analysis BOOLEAN DEFAULT TRUE,"
+                    "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                ))
+                await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant ON ai_interview_sessions(tenant_id)"))
+                await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session ON ai_interview_invitations(session_id)"))
+                await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_tenant ON ai_interview_invitations(tenant_id)"))
+                await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant ON ai_interview_settings(tenant_id)"))
+                # Version history table
+                await self.db.execute(text(
+                    "CREATE TABLE IF NOT EXISTS ai_interview_version_history ("
+                    "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
+                    "config_id UUID NOT NULL REFERENCES ai_interview_sessions(id) ON DELETE CASCADE,"
+                    "version INTEGER NOT NULL,"
+                    "jd_id UUID,"
+                    "jd_title VARCHAR(255),"
+                    "position VARCHAR(255),"
+                    "interview_type VARCHAR(50),"
+                    "duration_minutes INTEGER,"
+                    "total_questions INTEGER,"
+                    "rounds_config JSONB,"
+                    "recording_enabled BOOLEAN,"
+                    "ai_voice_language VARCHAR(50),"
+                    "custom_questions JSONB,"
+                    "special_instructions TEXT,"
+                    "status VARCHAR(50),"
+                    "changed_by UUID,"
+                    "changed_by_name VARCHAR(255),"
+                    "change_summary VARCHAR(500),"
+                    "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                ))
+                await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_version_history_config ON ai_interview_version_history(config_id)"))
+                # Add version column to sessions
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
+                # Add new columns for JD link + rounds config (idempotent)
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_id UUID"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS rounds_config JSONB"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255)"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_location VARCHAR(255)"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_nice_to_have_skills JSONB"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_description TEXT"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
+                # Proctoring columns
+                # Introduction video column
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS introduction_video_url VARCHAR(500)"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS screen_recording_file_path TEXT"))
+                # Make candidate fields nullable for config-first flow (safe — uses PL/pgSQL to ignore errors)
+                await self.db.execute(text("""
+                    DO $$ BEGIN
+                        ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_name DROP NOT NULL;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$
+                """))
+                await self.db.execute(text("""
+                    DO $$ BEGIN
+                        ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_email DROP NOT NULL;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$
+                """))
+                await self.db.execute(text("""
+                    DO $$ BEGIN
+                        ALTER TABLE ai_interview_sessions ALTER COLUMN position DROP NOT NULL;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$
+                """))
+                # Commit DDL — PostgreSQL DDL is transactional, so without commit
+                # the tables are rolled back when the session closes (e.g., read-only GET requests)
+                await self.db.commit()
+                _tables_ensured.add(schema_key)
+            except Exception as e:
+                _tables_ensured.discard(schema_key)
+                logger.warning(f"AI Interview table auto-create: {e}")
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
 
     async def list_interviews(
         self,
@@ -571,13 +584,24 @@ class AIInterviewService:
         if not interview:
             return []
 
+        from app.services.candidate import get_or_create_candidate
         invitations = []
         for candidate in candidates:
+            c_email = candidate.get("email", candidate.get("candidate_email", ""))
+            c_name  = candidate.get("fullName", candidate.get("candidate_name", ""))
+            candidate_record, _ = await get_or_create_candidate(
+                db=self.db,
+                tenant_id=tenant_id,
+                email=c_email,
+                name=c_name,
+                first_seen_in="ai_interview_invite",
+            )
             invitation = AIInterviewInvitation(
                 session_id=interview_id,
                 tenant_id=tenant_id,
-                candidate_name=candidate.get("fullName", candidate.get("candidate_name", "")),
-                candidate_email=candidate.get("email", candidate.get("candidate_email", "")),
+                candidate_name=c_name,
+                candidate_email=c_email,
+                candidate_id=candidate_record.id,
                 sent_by=user_id,
                 email_sent=True,
                 email_sent_at=tz_now(),
@@ -1143,6 +1167,7 @@ class AIInterviewService:
         custom_message: Optional[str] = None,
         base_url: Optional[str] = None,
         resume_id: Optional[UUID] = None,
+        expiry_days: int = 7,
     ) -> AIInterviewSession:
         """Create a new interview session for a candidate from a published config."""
         config = await self.get_by_id(config_id, tenant_id)
@@ -1181,6 +1206,16 @@ class AIInterviewService:
         if scheduled_at and hasattr(scheduled_at, 'tzinfo') and scheduled_at.tzinfo is not None:
             scheduled_at = scheduled_at.replace(tzinfo=None)
 
+        # Get or create global Candidate record — assigns CID if new
+        from app.services.candidate import get_or_create_candidate
+        candidate_record, _ = await get_or_create_candidate(
+            db=self.db,
+            tenant_id=tenant_id,
+            email=candidate_email,
+            name=candidate_name,
+            first_seen_in="ai_interview_invite",
+        )
+
         # Create child session copying config fields
         session = AIInterviewSession(
             tenant_id=tenant_id,
@@ -1188,6 +1223,7 @@ class AIInterviewService:
             config_id=config_id,
             jd_id=config.jd_id,
             resume_id=resume_id,
+            candidate_id=candidate_record.id,
             jd_title=config.jd_title,
             jd_experience_level=config.jd_experience_level,
             jd_location=getattr(config, 'jd_location', None),
@@ -1213,6 +1249,7 @@ class AIInterviewService:
             interview_link=f"/ai-interview/{token}",
             status=AIInterviewStatus.INVITED,
             invitation_sent=True,
+            expires_at=tz_now() + timedelta(days=expiry_days) if expiry_days > 0 else None,
         )
         self.db.add(session)
         await self.db.commit()
@@ -1234,7 +1271,27 @@ class AIInterviewService:
         except Exception as e:
             logger.error(f"Failed to send AI interview invite email to {candidate_email}: {e}")
 
+        # Attach CID to the newly created session so the response includes it
+        await self._attach_candidate_cids([session])
         return session
+
+    async def _attach_candidate_cids(self, sessions: list) -> None:
+        """
+        Batch-fetch candidate CIDs from the candidates table and attach as
+        `candidate_cid` on each session object (stored in __dict__ so that
+        Pydantic from_attributes serialisation picks it up).
+        Uses a single IN query — no N+1.
+        """
+        from app.models.candidate import Candidate
+        ids = [s.candidate_id for s in sessions if s.candidate_id]
+        if not ids:
+            return
+        rows = await self.db.execute(
+            select(Candidate.id, Candidate.cid).where(Candidate.id.in_(ids))
+        )
+        cid_map = {str(row.id): row.cid for row in rows.fetchall()}
+        for s in sessions:
+            s.__dict__["candidate_cid"] = cid_map.get(str(s.candidate_id)) if s.candidate_id else None
 
     async def get_config_invitations(
         self,
@@ -1250,7 +1307,9 @@ class AIInterviewService:
                 )
             ).order_by(AIInterviewSession.created_at.desc())
         )
-        return list(result.scalars().all())
+        sessions = list(result.scalars().all())
+        await self._attach_candidate_cids(sessions)
+        return sessions
 
     async def list_published_jds(self, tenant_id: UUID) -> List[Dict[str, Any]]:
         """List published JDs for interview creation."""

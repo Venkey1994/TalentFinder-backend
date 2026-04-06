@@ -318,12 +318,19 @@ async def create_table_from_model(
     create_sql = generate_create_table_sql(model_class, schema_name)
 
     if not dry_run:
+        sp = f"sp_create_{table_name}"
         try:
+            await conn.execute(text(f"SAVEPOINT {sp}"))
             await conn.execute(text(create_sql))
+            await conn.execute(text(f"RELEASE SAVEPOINT {sp}"))
             logger.info(f"[AUTO-SYNC] Created table: {table_name}")
         except Exception as e:
-            logger.error(f"[AUTO-SYNC] Failed to create table {table_name}: {e}")
-            # Log the SQL for debugging
+            # Roll back to savepoint so the transaction stays usable for subsequent tables
+            try:
+                await conn.execute(text(f"ROLLBACK TO SAVEPOINT {sp}"))
+            except Exception:
+                pass
+            logger.warning(f"[AUTO-SYNC] Warning: CREATE TABLE failed (non-fatal): {e}")
             logger.debug(f"[AUTO-SYNC] Failed SQL: {create_sql}")
             return None
 
@@ -393,11 +400,18 @@ async def sync_model_to_database(
         result['alter_statements'].append(stmt)
 
         if not dry_run:
+            sp = f"sp_alter_{table_name}_{col_name}"
             try:
+                await conn.execute(text(f"SAVEPOINT {sp}"))
                 await conn.execute(text(stmt))
+                await conn.execute(text(f"RELEASE SAVEPOINT {sp}"))
                 result['columns_added'].append(col_name)
                 logger.info(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
             except Exception as e:
+                try:
+                    await conn.execute(text(f"ROLLBACK TO SAVEPOINT {sp}"))
+                except Exception:
+                    pass
                 logger.warning(f"[AUTO-SYNC] Failed to add {table_name}.{col_name}: {e}")
 
     return result
@@ -433,6 +447,16 @@ async def sync_all_models(
         'total_tables_created': 0,
         'total_columns_added': 0
     }
+
+    if not dry_run:
+        # Ensure gen_random_uuid() is available (built-in on PG13+; requires pgcrypto on older versions)
+        try:
+            await conn.execute(text(
+                "DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS pgcrypto; "
+                "EXCEPTION WHEN OTHERS THEN NULL; END $$"
+            ))
+        except Exception:
+            pass
 
     for model in models:
         if not hasattr(model, '__tablename__'):

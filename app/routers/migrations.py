@@ -2115,6 +2115,7 @@ MIGRATION_TABLES = {
             copy_paste_count INTEGER DEFAULT 0,
             proctoring_violations JSONB DEFAULT '[]',
             unit_consumed BOOLEAN DEFAULT FALSE,
+            expires_at TIMESTAMP,
             reminder_sent_at TIMESTAMP,
             display_id VARCHAR(20),
             jd_version INTEGER,
@@ -3674,6 +3675,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0;
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]';
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
                         ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMP;
                         CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_display_id ON ai_interview_sessions(display_id);
 

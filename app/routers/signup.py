@@ -1637,10 +1637,10 @@ async def process_signup_payment(
                                 (id, tenant_id, invoice_number, external_transaction_id, razorpay_order_id,
                                  transaction_type, status, amount, total_amount, currency,
                                  plan_id, plan_name, billing_interval, description, transaction_date, created_at, updated_at)
-                                VALUES (gen_random_uuid(), :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
+                                VALUES (:id, :tid, :inv, :ext, :oid, 'subscription', 'payment_completed',
                                         :amount, :amount, :currency, :plan_id, :plan_name, :interval, :desc, :now, :now, :now)
                                 RETURNING id"""),
-                            {"tid": tenant_uuid, "inv": invoice_number, "ext": razorpay_payment_id,
+                            {"id": uuid_module.uuid4(), "tid": tenant_uuid, "inv": invoice_number, "ext": razorpay_payment_id,
                              "oid": razorpay_order_id, "amount": total_amount,
                              "currency": plan_data.get("currency", "INR"),
                              "plan_id": plan_id, "plan_name": plan_data.get("plan_name"),
@@ -2174,11 +2174,11 @@ async def process_signup_payment(
                                  total_amount, plan_id, plan_name, billing_interval,
                                  billing_period_start, billing_period_end, payment_method,
                                  description, extra_data, transaction_date, created_at, updated_at)
-                                VALUES (gen_random_uuid(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                VALUES (:id, :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
                                  'subscription', 'paid', :amount, :currency, 0, 0, :total_amount, :plan_id, :plan_name,
                                  :billing_interval, :billing_period_start, :billing_period_end, 'card',
                                  :description, :extra_data, :transaction_date, :now, :now)"""),
-                            {"tenant_id": tenant_uuid, "invoice_number": invoice_number,
+                            {"id": billing_uuid.uuid4(), "tenant_id": tenant_uuid, "invoice_number": invoice_number,
                              "transaction_id": f"txn_{billing_uuid.uuid4().hex[:16]}", "external_transaction_id": payment_ref,
                              "amount": total_amount, "currency": plan_data.get("currency", "INR"), "total_amount": total_amount,
                              "plan_id": plan_id, "plan_name": plan_data.get("plan_name"), "billing_interval": billing_interval,

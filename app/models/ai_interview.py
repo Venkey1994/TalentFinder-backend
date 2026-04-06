@@ -47,6 +47,9 @@ class AIInterviewSession(Base):
     # JD link (optional for backward compat)
     jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="SET NULL"), nullable=True)
 
+    # Global Candidate ID — FK to candidates table (assigned on invite)
+    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+
     # Candidate resume link (optional — lookup by email if not set)
     resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
 
@@ -123,6 +126,7 @@ class AIInterviewSession(Base):
     # AI Engine results
     conversation_transcript = Column(JSONB, default=list)
     recording_file_path = Column(Text)
+    screen_recording_file_path = Column(Text)
     recording_duration_seconds = Column(Integer)
 
     # Proctoring tracking
@@ -135,6 +139,7 @@ class AIInterviewSession(Base):
 
     # Invitation tracking
     invitation_sent = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=True)
     reminder_sent_at = Column(DateTime)
 
     # Metadata
@@ -160,6 +165,9 @@ class AIInterviewInvitation(Base):
 
     candidate_name = Column(String(255), nullable=False)
     candidate_email = Column(String(255), nullable=False)
+
+    # Global Candidate ID — FK to candidates table (assigned on invite)
+    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
 
     email_sent = Column(Boolean, default=False)
     email_sent_at = Column(DateTime)

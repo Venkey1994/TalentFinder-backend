@@ -53,6 +53,9 @@ class Resume(Base):
     uploaded_by = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
     folder_id = Column(UUID(as_uuid=True), ForeignKey("folders.id", ondelete="SET NULL"))
 
+    # Global Candidate ID — FK to candidates table (nullable: set if email matched)
+    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+
     # Candidate Info (parsed from resume)
     candidate_name = Column(String(255))
     candidate_email = Column(String(255))

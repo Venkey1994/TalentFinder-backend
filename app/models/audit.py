@@ -310,6 +310,7 @@ class AuditLog(Base):
     # Related entities
     entity_type = Column(String(50))
     entity_id = Column(String(100))  # Human-readable display ID (e.g. REC-221, INV-REC-221, BATCH-9001)
+    candidate_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # Global candidate FK (no FK constraint — candidates table lives in tenant schema)
 
     # Details
     details = Column(JSONB, default={})

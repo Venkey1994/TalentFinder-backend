@@ -2,6 +2,7 @@
 Notification Service - Business logic for notifications
 """
 import json
+import uuid as uuid_module
 from datetime import datetime, timedelta
 from app.utils.tz import tz_now, TIMEZONE
 from typing import Optional, List, Dict, Any, Tuple
@@ -86,13 +87,14 @@ class NotificationService:
                     action_label, action_url, entity_type, entity_id,
                     extra_data, expires_at
                 ) VALUES (
-                    gen_random_uuid(), :tenant_id, :user_id, :type, :category, :title, :message,
+                    :id, :tenant_id, :user_id, :type, :category, :title, :message,
                     :action_label, :action_url, :entity_type, :entity_id,
                     :extra_data, :expires_at
                 )
                 RETURNING id
             """),
             {
+                "id": uuid_module.uuid4(),
                 "tenant_id": tenant_id,
                 "user_id": user_id,
                 "type": type,
@@ -134,11 +136,12 @@ class NotificationService:
                         id, tenant_id, user_id, type, category, title, message,
                         action_label, action_url, entity_type, entity_id, extra_data
                     ) VALUES (
-                        gen_random_uuid(), :tenant_id, :user_id, :type, :category, :title, :message,
+                        :id, :tenant_id, :user_id, :type, :category, :title, :message,
                         :action_label, :action_url, :entity_type, :entity_id, :extra_data
                     )
                 """),
                 {
+                    "id": uuid_module.uuid4(),
                     "tenant_id": tenant_id,
                     "user_id": user_id,
                     "type": type,

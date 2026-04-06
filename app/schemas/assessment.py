@@ -331,6 +331,14 @@ class AssessmentResultsListResponse(BaseModel):
 
 # ==================== NEW API SCHEMAS ====================
 
+class InvitationQuotaStats(BaseModel):
+    """Quota stats for invitation tracking — shown in Share modal"""
+    total_quota: int = 0    # Total allocated quota units
+    consumed: int = 0       # Units permanently deducted (candidate attended)
+    pending: int = 0        # Units held by active invitations (sent, not yet attended, not expired)
+    available: int = 0      # Slots free to invite new candidates (total_quota - consumed - pending)
+
+
 # 1. Stats Summary Schema
 class AssessmentStatsResponse(BaseModel):
     """Dashboard stats for assessments"""

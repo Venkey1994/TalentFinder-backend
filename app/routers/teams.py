@@ -618,10 +618,11 @@ async def create_team(
         result = await db.execute(
             text("""
                 INSERT INTO teams (id, tenant_id, name, description, team_lead_id, created_by, is_active, created_at, updated_at)
-                VALUES (gen_random_uuid(), :tenant_id, :name, :description, :team_lead_id, :created_by, true, NOW(), NOW())
+                VALUES (:id, :tenant_id, :name, :description, :team_lead_id, :created_by, true, NOW(), NOW())
                 RETURNING id, tenant_id, name, description, team_lead_id, is_active, created_by, created_at, updated_at
             """),
             {
+                "id": uuid4(),
                 "tenant_id": current_user.tenant_id,
                 "name": request.name,
                 "description": request.description,

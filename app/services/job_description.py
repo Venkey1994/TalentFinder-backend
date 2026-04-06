@@ -111,11 +111,12 @@ class JDService:
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
         """Get locations for a JD separately to avoid FK issues with schema isolation."""
+        from sqlalchemy.exc import ProgrammingError
         try:
             query = select(JDLocation).where(JDLocation.jd_id == jd_id)
             result = await self.db.execute(query)
             return list(result.scalars().all())
-        except Exception:
+        except ProgrammingError:
             # Return empty list if jd_locations table doesn't exist yet
             return []
 
@@ -504,6 +505,11 @@ class JDService:
 
         # Debug: Log final state of mandatory flags on JD object
         print(f"[DEBUG] FINAL JD mandatory flags after update: experience_mandatory={getattr(jd, 'experience_mandatory', 'NOT_FOUND')}, education_mandatory={getattr(jd, 'education_mandatory', 'NOT_FOUND')}, industry_mandatory={getattr(jd, 'industry_mandatory', 'NOT_FOUND')}, location_mandatory={getattr(jd, 'location_mandatory', 'NOT_FOUND')}")
+
+        # Flush the dirty JD object explicitly so a lock timeout surfaces here
+        # as a clear exception, rather than being silently swallowed by
+        # _get_jd_locations' except-block when autoflush fires during its SELECT.
+        await self.db.flush()
 
         # Update locations if provided
         if new_locations is not None:

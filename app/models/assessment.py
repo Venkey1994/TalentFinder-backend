@@ -337,7 +337,11 @@ class AssessmentInvitation(Base):
     # Error tracking
     errors = Column(JSONB, default=[])
 
-    # Candidate Display ID (auto-incrementing per tenant, assigned on STARTED)
+    # Global Candidate ID — FK to candidates table (assigned on invite)
+    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    # Candidate Display ID — now stores the global CID (e.g. "CID-0001") from candidates.cid
+    # candidate_seq_no mirrors candidates.cid_seq_no (kept for backward compat queries)
     candidate_seq_no = Column(Integer, nullable=True)
     candidate_display_id = Column(String(20), nullable=True)
 

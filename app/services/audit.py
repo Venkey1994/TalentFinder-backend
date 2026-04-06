@@ -585,6 +585,7 @@ class AuditService:
         error_origin: Optional[str] = "NONE",
         error_code: Optional[str] = None,
         refund_flag: Optional[str] = "NO",
+        candidate_id: Optional[UUID] = None,
     ) -> AuditLog:
         """
         Log an audit action using raw SQL for schema isolation compatibility.
@@ -685,7 +686,7 @@ class AuditService:
                 details, ip_address, user_agent, units_consumed, unit_type, category,
                 actor_role, module_type, session_start_time, interruption_time,
                 session_end_time, total_session_duration, error_origin, error_code,
-                refund_flag, created_at
+                refund_flag, candidate_id, created_at
             ) VALUES (
                 CAST(:audit_id AS uuid),
                 CAST(:tenant_id AS uuid),
@@ -708,6 +709,7 @@ class AuditService:
                 :error_origin,
                 :error_code,
                 :refund_flag,
+                CAST(:candidate_id AS uuid),
                 :created_at
             )
         """)
@@ -733,6 +735,7 @@ class AuditService:
             "error_origin": error_origin or "NONE",
             "error_code": error_code,
             "refund_flag": refund_flag or "NO",
+            "candidate_id": str(candidate_id) if candidate_id else None,
             "created_at": tz_now(),
         }
 
@@ -912,13 +915,15 @@ class AuditService:
                        a.session_end_time, a.total_session_duration, a.error_origin, a.error_code, a.refund_flag"""
 
         if has_ucl_table:
-            # Join with unit_consumption_logs to get balance_before, balance_after, status
+            # Join with unit_consumption_logs and candidates to get balance/CID data
             query_sql = f"""
                 SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
                        a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
-                       c.status as consumption_status, c.balance_before, c.balance_after{ac2_cols}
+                       c.status as consumption_status, c.balance_before, c.balance_after,
+                       cand.cid as candidate_cid{ac2_cols}
                 FROM audit_logs a
                 LEFT JOIN unit_consumption_logs c ON c.audit_log_id = a.id
+                LEFT JOIN candidates cand ON cand.id = a.candidate_id
                 WHERE {where_clause}
                 ORDER BY a.created_at DESC
                 LIMIT :limit OFFSET :offset
@@ -931,8 +936,10 @@ class AuditService:
             query_sql_simple = f"""
                 SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
                        a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
-                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after{ac2_cols}
+                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after,
+                       cand.cid as candidate_cid{ac2_cols}
                 FROM audit_logs a
+                LEFT JOIN candidates cand ON cand.id = a.candidate_id
                 WHERE {where_clause}
                 ORDER BY a.created_at DESC
                 LIMIT :limit OFFSET :offset
@@ -1003,6 +1010,7 @@ class AuditService:
                 "error_origin": getattr(log, 'error_origin', 'NONE'),
                 "error_code": getattr(log, 'error_code', None),
                 "refund_flag": getattr(log, 'refund_flag', 'NO'),
+                "candidate_cid": getattr(log, 'candidate_cid', None),
                 "created_at": log.created_at.isoformat() if log.created_at else None,
             })
 
@@ -1453,6 +1461,7 @@ async def log_audit(
     error_origin: Optional[str] = "NONE",
     error_code: Optional[str] = None,
     refund_flag: Optional[str] = "NO",
+    candidate_id: Optional[UUID] = None,
 ) -> AuditLog:
     """
     Convenience function to log an audit action.
@@ -1484,4 +1493,5 @@ async def log_audit(
         error_origin=error_origin,
         error_code=error_code,
         refund_flag=refund_flag,
+        candidate_id=candidate_id,
     )

@@ -3,6 +3,7 @@ AI Interview Router
 """
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, UploadFile, File
 from fastapi.responses import FileResponse, Response as RawResponse
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from uuid import UUID, uuid4
@@ -19,6 +20,7 @@ from app.schemas.ai_interview import (
     AIInterviewResponse,
     AIInterviewListResponse,
     AIInterviewStatsResponse,
+    AIInterviewInvitationQuotaStats,
     SendInviteRequest,
     ConsentRequest,
     SystemCheckRequest,
@@ -57,13 +59,17 @@ async def _resolve_user_names(db: AsyncSession, user_ids: list) -> dict:
         return {}
 
 
-def _enrich_config(config, user_names: dict) -> dict:
+def _enrich_config(config, user_names: dict, invitations_count: Optional[int] = None) -> dict:
     """Convert an ORM config to a dict with created_by_name and recording_url injected."""
     data = AIInterviewResponse.model_validate(config).model_dump()
     cby = config.created_by
     data["created_by_name"] = user_names.get(str(cby)) if cby else None
     if config.recording_file_path:
         data["recording_url"] = f"/api/v1/ai-interview/{config.id}/recording"
+    if getattr(config, 'screen_recording_file_path', None):
+        data["screen_recording_url"] = f"/api/v1/ai-interview/{config.id}/screen-recording"
+    if invitations_count is not None:
+        data["invitations_count"] = invitations_count
     return data
 
 
@@ -106,6 +112,97 @@ async def get_stats(
     except Exception as e:
         logger.error(f"[AI Interview] get_stats error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/invitation-stats", response_model=AIInterviewInvitationQuotaStats)
+async def get_invitation_quota_stats(
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Returns invitation quota breakdown for the tenant's AI Interview units:
+    - consumed: units permanently deducted (candidates who attended)
+    - pending:  units held by active invitations (invited, not yet attended, link not expired)
+    - available: total_quota - consumed - pending (slots free for new invites)
+    """
+    from sqlalchemy import select, func, or_
+    from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
+    from app.services.usage_tracking import check_quota_external
+
+    # Units permanently consumed (candidates who actually attended)
+    consumed_result = await db.execute(
+        select(func.count(AIInterviewSession.id))
+        .where(
+            AIInterviewSession.tenant_id == current_user.tenant_id,
+            AIInterviewSession.unit_consumed == True,
+            AIInterviewSession.config_id != None,
+        )
+    )
+    consumed = int(consumed_result.scalar() or 0)
+
+    # Active pending: invited but not yet consumed, link not expired
+    pending_statuses = [
+        AIInterviewStatus.INVITED,
+        AIInterviewStatus.CONSENT_PENDING,
+        AIInterviewStatus.SYSTEM_CHECK,
+    ]
+    pending_result = await db.execute(
+        select(func.count(AIInterviewSession.id))
+        .where(
+            AIInterviewSession.tenant_id == current_user.tenant_id,
+            AIInterviewSession.unit_consumed == False,
+            AIInterviewSession.config_id != None,
+            AIInterviewSession.invitation_sent == True,
+            AIInterviewSession.status.in_(pending_statuses),
+            or_(
+                AIInterviewSession.expires_at == None,
+                AIInterviewSession.expires_at > tz_now(),
+            ),
+        )
+    )
+    pending = int(pending_result.scalar() or 0)
+
+    # Total quota from external admin API
+    # Formula matches Usage & Quotas page:
+    #   total_purchased = plan.limit + addon.total_purchased
+    #   api_used        = subscription.used  (tracks ALL usage: plan + addon)
+    #   true_remaining  = total_purchased - api_used
+    #   available       = true_remaining - pending
+    try:
+        quota_result = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AIU",
+            amount=1,
+        )
+        is_unlimited = quota_result.get("is_unlimited", False)
+        raw_remaining = quota_result.get("total_remaining", quota_result.get("remaining", 0))
+        if is_unlimited or raw_remaining == -1:
+            total_quota = 999999
+            consumed = consumed  # keep local DB value as informational
+            available = 999999
+        else:
+            plan_limit = max(0, int(float(quota_result.get("limit", 0))))
+            addon_info = quota_result.get("addon", {})
+            addon_purchased = max(0, int(float(addon_info.get("total_purchased", 0))))
+            total_purchased = plan_limit + addon_purchased   # e.g. 2 + 110 = 112
+
+            api_used = max(0, int(float(quota_result.get("used", 0))))  # subscription.used = all deductions
+
+            true_remaining = max(0, total_purchased - api_used)  # e.g. 112 - 49 = 63 (matches Usage & Quotas)
+
+            total_quota = total_purchased           # show full allocation
+            consumed = api_used                     # use API's deducted count (matches Usage & Quotas)
+            available = max(0, true_remaining - pending)
+    except Exception:
+        total_quota = 0
+        available = 0
+
+    return AIInterviewInvitationQuotaStats(
+        total_quota=total_quota,
+        consumed=consumed,
+        pending=pending,
+        available=available,
+    )
 
 
 @router.get("/settings", response_model=AIInterviewSettingsResponse)
@@ -422,7 +519,18 @@ async def list_configs(
         # Resolve created_by_name for all configs
         user_ids = list({c.created_by for c in configs if c.created_by})
         user_names = await _resolve_user_names(db, user_ids)
-        enriched = [_enrich_config(c, user_names) for c in configs]
+        # Batch-fetch invitation counts for all configs in one query
+        config_ids = [c.id for c in configs]
+        inv_counts: dict = {}
+        if config_ids:
+            from app.models.ai_interview import AIInterviewSession as _AIS  # noqa: local import avoids circular
+            count_rows = await db.execute(
+                select(_AIS.config_id, func.count(_AIS.id).label("cnt"))
+                .where(_AIS.config_id.in_(config_ids))
+                .group_by(_AIS.config_id)
+            )
+            inv_counts = {str(row.config_id): row.cnt for row in count_rows}
+        enriched = [_enrich_config(c, user_names, inv_counts.get(str(c.id), 0)) for c in configs]
         return AIInterviewListResponse(
             items=enriched,
             total=total,
@@ -787,6 +895,78 @@ async def get_interview_recording(
     )
 
 
+@router.get("/{interview_id}/identity-photo")
+async def get_identity_photo(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Serve the candidate identity photo for recruiter review."""
+    from app.config import settings
+
+    service = AIInterviewService(db)
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    if not interview.identity_photo_path:
+        raise HTTPException(status_code=404, detail="No identity photo available")
+
+    file_path = interview.identity_photo_path
+    if not os.path.isabs(file_path):
+        file_path = os.path.join(settings.UPLOAD_DIR, file_path)
+
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Identity photo not found on disk")
+
+    # Determine media type from extension
+    ext = os.path.splitext(file_path)[1].lower()
+    media_type = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png" if ext == ".png" else "image/jpeg"
+
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        headers={"Content-Disposition": "inline", "Cache-Control": "private, max-age=3600"},
+    )
+
+
+@router.get("/{interview_id}/screen-recording")
+async def get_screen_recording(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Stream the interview screen recording (WebM video)."""
+    from app.config import settings
+
+    service = AIInterviewService(db)
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    if not getattr(interview, 'screen_recording_file_path', None):
+        raise HTTPException(status_code=404, detail="No screen recording available")
+
+    file_path = interview.screen_recording_file_path
+    if not os.path.isabs(file_path):
+        file_path = os.path.join(settings.UPLOAD_DIR, file_path)
+
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Screen recording file not found on disk")
+
+    return FileResponse(
+        file_path,
+        media_type="video/webm",
+        headers={
+            "Content-Disposition": "inline",
+            "Content-Type": "video/webm",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(os.path.getsize(file_path)),
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
 @router.put("/{interview_id}", response_model=AIInterviewResponse)
 async def update_interview(
     interview_id: UUID,
@@ -903,6 +1083,7 @@ async def invite_candidate_from_config(
             custom_message=data.custom_message,
             base_url=data.base_url,
             resume_id=data.resume_id,
+            expiry_days=data.expiry_days if data.expiry_days is not None else 7,
         )
         try:
             from sqlalchemy import select as _select
@@ -935,6 +1116,7 @@ async def invite_candidate_from_config(
                 user_agent=http_request.headers.get("user-agent"),
                 actor_role=current_user.role,
                 auto_commit=True,
+                candidate_id=session.candidate_id,
             )
         except Exception:
             pass
@@ -1236,6 +1418,7 @@ async def complete_interview(
                 details={"status": "completed", "score": data.score},
                 actor_role=current_user.role,
                 session_end_time=tz_now(),
+                candidate_id=interview.candidate_id,
             )
         except Exception:
             pass
@@ -1281,6 +1464,7 @@ async def cancel_interview(
                 actor_role=current_user.role,
                 session_end_time=tz_now(),
                 interruption_time=tz_now(),
+                candidate_id=interview.candidate_id,
             )
         except Exception:
             pass

@@ -165,14 +165,21 @@ class AIInterviewResponse(BaseModel):
     ai_evaluation: Optional[dict] = None
     conversation_transcript: Optional[list] = None
     recording_file_path: Optional[str] = None
+    screen_recording_file_path: Optional[str] = None
     recording_url: Optional[str] = None
+    screen_recording_url: Optional[str] = None
     recording_duration_seconds: Optional[int] = None
     introduction_video_url: Optional[str] = None
     # Proctoring
     tab_switch_count: Optional[int] = 0
     copy_paste_count: Optional[int] = 0
     proctoring_violations: Optional[list] = None
+    # Identity verification
+    identity_name: Optional[str] = None
+    identity_verified: bool = False
+    identity_photo_path: Optional[str] = None
     invitation_sent: bool = False
+    invitations_count: Optional[int] = None
     created_by: UUID
     created_by_name: Optional[str] = None
     scheduled_at: Optional[datetime] = None
@@ -180,6 +187,10 @@ class AIInterviewResponse(BaseModel):
     completed_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+    # Global candidate identity — populated by service layer via join with candidates table
+    candidate_id: Optional[UUID] = None
+    candidate_cid: Optional[str] = None   # e.g. "CID-0001"
 
     class Config:
         from_attributes = True
@@ -191,6 +202,14 @@ class AIInterviewListResponse(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class AIInterviewInvitationQuotaStats(BaseModel):
+    """Quota stats for AI interview invitation tracking — shown in Share modal"""
+    total_quota: int = 0    # Total allocated AIU quota
+    consumed: int = 0       # Units permanently deducted (candidate attended)
+    pending: int = 0        # Units held by active invitations (sent, not yet attended, not expired)
+    available: int = 0      # Slots free to invite new candidates (total_quota - consumed - pending)
 
 
 class AIInterviewStatsResponse(BaseModel):

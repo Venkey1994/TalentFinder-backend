@@ -34,20 +34,16 @@ from app.services.jd_analyzer import JDAnalyzerService
 
 async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID, assessment_id: UUID) -> Tuple[int, str]:
     """
-    Generate the next candidate display ID (CID-01, CID-02, ...) scoped per assessment.
-    Uses pg_advisory_xact_lock to prevent race conditions.
+    Deprecated shim — kept so existing call-sites in candidate.py (router) continue
+    to compile without changes.  New code should call get_or_create_candidate()
+    directly and read candidate.cid / candidate.cid_seq_no.
+
+    This function now delegates to the global CID service instead of generating
+    a per-assessment sequence number.  The assessment_id parameter is ignored.
     """
-    lock_key = abs(hash(str(tenant_id) + str(assessment_id))) % (2**31)
-    await db.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
-    result = await db.execute(
-        select(func.coalesce(func.max(AssessmentInvitation.candidate_seq_no), 0))
-        .where(
-            AssessmentInvitation.tenant_id == tenant_id,
-            AssessmentInvitation.assessment_id == assessment_id,
-        )
-    )
-    next_seq = result.scalar() + 1
-    return next_seq, f"CID-{next_seq:02d}"
+    from app.services.candidate import _next_global_cid_seq
+    seq = await _next_global_cid_seq(db, tenant_id)
+    return seq, f"CID-{seq:04d}"
 
 
 class AssessmentService:
@@ -912,6 +908,10 @@ class AssessmentService:
     ) -> AssessmentInvitation:
         from app.services.email import send_assessment_invitation_email
 
+        candidate_email = candidate_email.lower().strip()
+        candidate_name = candidate_name.strip()
+        expiry_days = 1 if expiry_days is None else int(expiry_days)
+
         # AS-19: Check for duplicate invitations
         # Prevent inviting the same candidate to the same assessment twice
         if not allow_duplicate:
@@ -919,7 +919,7 @@ class AssessmentService:
                 select(AssessmentInvitation).where(
                     and_(
                         AssessmentInvitation.assessment_id == assessment_id,
-                        AssessmentInvitation.candidate_email == candidate_email.lower().strip(),
+                        AssessmentInvitation.candidate_email == candidate_email,
                         AssessmentInvitation.tenant_id == tenant_id,
                         # Only block if invitation is still active (not expired or failed)
                         AssessmentInvitation.status.in_([
@@ -941,74 +941,115 @@ class AssessmentService:
                     f"Use 'allow_duplicate=True' to send another invitation."
                 )
 
-        token = str(uuid4())
-        # Use expiry_days parameter (0 means no expiry)
+        token = uuid4()
         expires_at = None if expiry_days == 0 else tz_now() + timedelta(days=expiry_days)
 
-        # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
 
-        # Build invitation link with candidate name and role params for validation
         from urllib.parse import quote
         jd_title = assessment.job_description.title if assessment and assessment.job_description else ""
         encoded_name = quote(candidate_name.strip(), safe='')
         encoded_role = quote(jd_title.strip(), safe='') if jd_title else ""
+        token_str = str(token)
         if encoded_name and encoded_role:
-            invitation_link = f"/assessment/take/{token}?c={encoded_name}&r={encoded_role}"
+            invitation_link = f"/assessment/take/{token_str}?c={encoded_name}&r={encoded_role}"
         elif encoded_name:
-            invitation_link = f"/assessment/take/{token}?c={encoded_name}"
+            invitation_link = f"/assessment/take/{token_str}?c={encoded_name}"
         else:
-            invitation_link = f"/assessment/take/{token}"
+            invitation_link = f"/assessment/take/{token_str}"
 
-        # Remove "- Version X" from title for email display
+        from app.services.candidate import get_or_create_candidate
+        candidate_record = None
+        candidate_seq_no = None
+        candidate_display_id = None
+
+        try:
+            candidate_record, _ = await get_or_create_candidate(
+                db=self.db,
+                tenant_id=tenant_id,
+                email=candidate_email,
+                name=candidate_name,
+                phone=candidate_phone,
+                first_seen_in="assessment_invite",
+            )
+            candidate_seq_no = candidate_record.cid_seq_no
+            candidate_display_id = candidate_record.cid
+        except Exception as candidate_err:
+            error_text = str(candidate_err).lower()
+            missing_candidate_infra = (
+                "candidates" in error_text
+                or "entity_display_id_sequences" in error_text
+                or "undefinedtable" in error_text
+                or "undefinedcolumn" in error_text
+            )
+            if not missing_candidate_infra:
+                raise
+            await self.db.rollback()
+            print(
+                "[ASSESSMENT] Candidate/CID infrastructure unavailable during invite; "
+                f"continuing without candidate linkage for {candidate_email}: {candidate_err}"
+            )
+
+        try:
+            invitation = AssessmentInvitation(
+                assessment_id=assessment_id,
+                tenant_id=tenant_id,
+                invited_by=invited_by,
+                candidate_name=candidate_name,
+                candidate_email=candidate_email,
+                candidate_phone=candidate_phone,
+                invite_source=invite_source or "Manual",
+                resume_id=resume_id,
+                invitation_token=token,
+                invitation_link=invitation_link,
+                expires_at=expires_at,
+                status=InvitationStatus.PENDING,
+                sent_at=None,
+                candidate_id=candidate_record.id if candidate_record else None,
+                candidate_seq_no=candidate_seq_no,
+                candidate_display_id=candidate_display_id,
+            )
+            self.db.add(invitation)
+            await self.db.flush()
+            await self.db.commit()
+            await self.db.refresh(invitation)
+        except Exception:
+            await self.db.rollback()
+            raise
+
         import re
         assessment_title_for_email = re.sub(r' - Version \d+$', '', assessment_title)
 
-        # Send invitation email first
         from app.config import settings as _settings
-        success, message = send_assessment_invitation_email(
-            to_email=candidate_email,
-            candidate_name=candidate_name,
-            assessment_title=assessment_title_for_email,
-            invitation_link=invitation_link,
-            expires_at=expires_at,
-            frontend_url=frontend_url,
-            custom_message=custom_message,  # Pass custom message
-            assessment_duration=f"{assessment.duration_minutes} minutes" if assessment else None,
-            question_count=None,  # Will be calculated by email function from assessment
-            invitation_token=token,
-            backend_url=_settings.BACKEND_URL or "http://localhost:8000",
-        )
-
-        # Generate candidate display ID (sequential per assessment, e.g. CID-01, CID-02, ...)
-        seq_no, display_id = await generate_candidate_display_id(self.db, tenant_id, assessment_id)
-
-        # Create invitation with all fields set at once
-        # Normalize email to lowercase for consistent duplicate checking
-        invitation = AssessmentInvitation(
-            assessment_id=assessment_id,
-            tenant_id=tenant_id,
-            invited_by=invited_by,
-            candidate_name=candidate_name,
-            candidate_email=candidate_email.lower().strip(),
-            candidate_phone=candidate_phone,
-            invite_source=invite_source or "Manual",  # Default to "Manual" if not specified
-            resume_id=resume_id,
-            invitation_token=token,
-            invitation_link=invitation_link,
-            expires_at=expires_at,
-            status=InvitationStatus.SENT if success else InvitationStatus.PENDING,
-            sent_at=tz_now() if success else None,
-            candidate_seq_no=seq_no,
-            candidate_display_id=display_id,
-        )
-        self.db.add(invitation)
-        await self.db.flush()
-        await self.db.commit()
+        try:
+            success, message = send_assessment_invitation_email(
+                to_email=candidate_email,
+                candidate_name=candidate_name,
+                assessment_title=assessment_title_for_email,
+                invitation_link=invitation_link,
+                expires_at=expires_at,
+                frontend_url=frontend_url,
+                custom_message=custom_message,
+                assessment_duration=f"{assessment.duration_minutes} minutes" if assessment else None,
+                question_count=None,
+                invitation_token=token,
+                backend_url=_settings.BACKEND_URL or "http://localhost:8000",
+            )
+        except Exception as email_err:
+            success = False
+            message = str(email_err)
 
         if success:
-            print(f"[ASSESSMENT] Invitation email sent to {candidate_email}")
+            try:
+                invitation.status = InvitationStatus.SENT
+                invitation.sent_at = tz_now()
+                await self.db.commit()
+                await self.db.refresh(invitation)
+                print(f"[ASSESSMENT] Invitation email sent to {candidate_email}")
+            except Exception:
+                await self.db.rollback()
+                print(f"[ASSESSMENT] Invitation created but failed to update SENT status for {candidate_email}")
         else:
             print(f"[ASSESSMENT] Failed to send invitation email: {message}")
 
@@ -1097,11 +1138,15 @@ class AssessmentService:
         self, token: str
     ) -> Optional[AssessmentInvitation]:
         from sqlalchemy import or_
+        try:
+            token_uuid = UUID(str(token))
+        except (TypeError, ValueError):
+            return None
         result = await self.db.execute(
             select(AssessmentInvitation)
             .options(selectinload(AssessmentInvitation.assessment))
             .where(
-                AssessmentInvitation.invitation_token == token,
+                AssessmentInvitation.invitation_token == token_uuid,
                 or_(
                     AssessmentInvitation.expires_at.is_(None),  # No expiry
                     AssessmentInvitation.expires_at > tz_now()  # Not yet expired

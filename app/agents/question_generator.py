@@ -113,19 +113,21 @@ TECHNICAL ROUND — RECRUITER PROVIDED EXPLICIT TOPICS:
 {topics_str}
 
 MANDATORY RULES:
-1. EVERY topic listed above MUST have AT LEAST ONE dedicated question — no exceptions.
+1. Include a meaningful subset of questions from the explicit topics above. Aim for about 1-2 questions
+   across these recruiter-provided topics when the round has enough capacity. Do NOT make the whole
+   technical round about only these topics unless the recruiter explicitly requested topic-only coverage.
 2. Frame every question in the context of the JD role (title, responsibilities, domain).
    e.g. for a "Java Developer" role with topics [CSS, HTML] — ask how CSS specificity
    affects component styling in a Java-based web app, not generic "What is CSS?".
-3. After guaranteeing one question per topic, use remaining time for additional questions
-   derived from the JD skills, role context, and related technologies as needed.
+3. Use the remaining technical questions for broader JD skills, role context, related technologies,
+   scenario-based problem solving, and adjacent concepts that fit the configured assessment scope.
 4. THESE TOPICS ARE FOR THE TECHNICAL ROUND ONLY — do NOT use them in the Coding Round.
 
 PER-TOPIC TIME BUDGET ({tech_time} min ÷ {topic_count} topics ≈ {per_topic_time} min each):
 {topic_budget_str}
 
-Distribute questions so every topic is covered. Remaining budget after covering all topics
-can be used for JD-context questions (role skills, domain knowledge, scenario-based).
+Treat these topics as priority guidance, not exclusive scope. Use some of them directly, then use the
+remaining budget for JD-context questions (role skills, domain knowledge, scenario-based).
 
 ROUND BOUNDARY — STRICTLY ENFORCED:
   Technical Round → theory, concepts, scenarios, MCQs grounded in the JD role context.
@@ -288,9 +290,10 @@ QUALITY RULES
 8. MANDATORY COVERAGE: Before finalising, cross-check every skill/cluster in the MANDATORY COVERAGE PLAN against your generated questions. Every entry must map to at least one question. Add extra questions if any skill/cluster is missing — do NOT submit an incomplete assessment.
 
 TECHNICAL TOPICS
-- If suggested_topics has specific technologies (React, AWS, Python, etc.) — use ONLY those.
-  Every topic MUST have at least one question. Distribute questions proportionally across all topics
-  using the per-topic time budgets from the MANDATORY COVERAGE PLAN above.
+- If suggested_topics has specific technologies (React, AWS, Python, etc.) — treat them as priority
+  guidance, not exclusive scope. Include a meaningful subset of questions from those topics, usually
+  about 1-2 questions in total when the round has enough capacity, then use the remaining questions
+  for broader JD-aligned skills and role-context coverage.
 - If suggested_topics is empty or generic — derive from JD required_skills / preferred_skills.
 - Each question must be directly and specifically about its assigned topic — not just "related" to it.
 - Technical topics apply to the Technical Round ONLY. They must NEVER appear as a coding problem.
@@ -1098,7 +1101,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
                 print(f"[TOPIC_DEBUG] 7️⃣ Fallback to generic topics: {tech_topics}")
         else:
             # ✅ EXPLICIT TOPICS PROVIDED - Use them directly, NO fallback
-            print(f"[TOPIC_DEBUG] ✅ EXPLICIT TOPICS PROVIDED by recruiter - using ONLY these topics")
+            print(f"[TOPIC_DEBUG] ✅ EXPLICIT TOPICS PROVIDED by recruiter - using them as priority guidance, not exclusive scope")
             print(f"[TOPIC_DEBUG] 🚫 NO FALLBACK to JD skills - recruiter's choice takes priority")
 
         print(f"[TOPIC_DEBUG] ✅ FINAL Technical topics being sent to AI: {tech_topics}")

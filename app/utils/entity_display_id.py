@@ -190,6 +190,19 @@ async def _lookup_assessment_seq(db, entity_uuid: str) -> Optional[int]:
         return None
 
 
+async def _lookup_candidate_cid(db, entity_uuid: str) -> Optional[str]:
+    """Try to fetch a candidate's global CID by their UUID."""
+    from sqlalchemy import text
+    try:
+        row = (await db.execute(
+            text("SELECT cid FROM candidates WHERE id = CAST(:uid AS uuid)"),
+            {"uid": entity_uuid},
+        )).fetchone()
+        return row[0] if row and row[0] else None
+    except Exception:
+        return None
+
+
 async def _lookup_ai_interview_display_id(db, entity_uuid: str) -> Optional[str]:
     """Try to fetch an AI interview session's display_id by its UUID."""
     from sqlalchemy import text
@@ -303,6 +316,17 @@ async def build_audit_entity_id(
         prefix = ENTITY_PREFIXES.get(et, "AIU")
         seq = await _next_seq(db, tenant_id, prefix)
         return f"{prefix}-{seq}"
+
+    # ------------------------------------------------------------------ #
+    # CANDIDATE (global CID — must be before generic counter fallback)
+    # ------------------------------------------------------------------ #
+    if et == "candidate":
+        if entity_uuid:
+            found = await _lookup_candidate_cid(db, entity_uuid)
+            if found:
+                return found
+        # Do not fall back to counter — CID must always come from candidates table
+        return None
 
     # ------------------------------------------------------------------ #
     # All other entity types — counter-based

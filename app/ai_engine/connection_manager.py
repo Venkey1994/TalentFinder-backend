@@ -1006,6 +1006,9 @@ class InterviewSession:
             # Build a pattern: word boundary for alphanumeric skills,
             # looser match for skills containing special chars (C#, C++, .NET)
             has_special = bool(_re.search(r'[^a-z0-9 ]', skill_lower))
+            # Pure-uppercase tech acronyms (SQL, CSS, PHP, API …) also do a
+            # substring-within-word check so "SQL" matches "MySQL" / "PostgreSQL".
+            is_acronym = skill.isupper() and len(skill) >= 2 and ' ' not in skill
             if has_special:
                 # Escape and do a simple case-insensitive substring check
                 escaped = _re.escape(skill_lower)
@@ -1013,6 +1016,11 @@ class InterviewSession:
             elif ' ' in skill_lower:
                 # Multi-word: substring match is fine (already specific enough)
                 match = skill_lower in text_lower
+            elif is_acronym:
+                # All-caps acronym: word-boundary first, then substring fallback.
+                # Catches "SQL" in "MySQL", "PostgreSQL"; "CSS" in "CSS3", etc.
+                pattern = r'\b' + _re.escape(skill_lower) + r'\b'
+                match = bool(_re.search(pattern, text_lower)) or (skill_lower in text_lower)
             else:
                 # Single word: require word boundary so "go" doesn't hit "good"
                 pattern = r'\b' + _re.escape(skill_lower) + r'\b'

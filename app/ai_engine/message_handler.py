@@ -596,19 +596,23 @@ class MessageHandler:
                     self.session.mark_skill_covered(topic, level=level)
 
             # ── Step A (multi-skill): scan answer text for any tracked skills ──
-            # Req 9 — bump coverage for every skill mentioned, not just the primary topic
-            mentioned_skills = self.session.detect_mentioned_skills(answer)
-            for skill_name, current_level in mentioned_skills:
-                if skill_name == topic:
-                    continue  # already handled above with evaluator score
-                # Only upgrade coverage, never downgrade
-                upgrade_map = {
-                    "not_started": "low",
-                    "low": "medium",
-                }
-                if current_level in upgrade_map:
-                    self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
-                    print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
+            # Req 9 — bump coverage for every skill mentioned, not just the primary topic.
+            # Flexible mode only — fixed/timed mode relies solely on the evaluator score
+            # to update coverage; passive mentions must not affect fixed-mode coverage.
+            mentioned_skills = []
+            if self.session.is_flexible:
+                mentioned_skills = self.session.detect_mentioned_skills(answer)
+                for skill_name, current_level in mentioned_skills:
+                    if skill_name == topic:
+                        continue  # already handled above with evaluator score
+                    # Only upgrade coverage, never downgrade
+                    upgrade_map = {
+                        "not_started": "low",
+                        "low": "medium",
+                    }
+                    if current_level in upgrade_map:
+                        self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
+                        print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
 
             # ── Step A1 (flexible only): Follow-up response transition logic ─────
             # When a follow-up hint was previously injected for a specific skill,
@@ -715,8 +719,10 @@ class MessageHandler:
                         self.session.flexible_followup_type = "misaligned"
                         print(f"[FlexibleMode][Misaligned] Detected for topic: {topic} (alignment={_alignment})")
 
-                    elif not _skip_followup and not _is_complete and score <= 2:
-                        # Incomplete response — candidate gave a partial answer with low score
+                    elif not _skip_followup and not _is_complete and score <= 3:
+                        # Incomplete response — candidate gave a partial or shallow answer.
+                        # score 1-2: mention-only / shallow → always needs follow-up.
+                        # score 3: adequate but LLM flagged missing aspects → targeted follow-up.
                         self.session.add_system_message(
                             build_flexible_incomplete_message(topic, _missing_aspects)
                         )
@@ -819,16 +825,18 @@ class MessageHandler:
                                 print(f"[FlexibleMode][DeepDive] Skipped — already deep-dived: {_dd_matched}")
 
             # ── Step B: Detect cross-cluster skills (Req 10) ─────────────────
-            # Skills mentioned that belong to a DIFFERENT round than the current one
+            # Skills mentioned that belong to a DIFFERENT round than the current one.
+            # Flexible mode only — fixed/timed mode must not inject cross-cluster hints
+            # as it would disrupt the structured question schedule.
             cross_cluster_candidates = []
-            if mentioned_skills and self.session.current_round_index >= 0 and self.session.round_budgets:
+            if self.session.is_flexible and mentioned_skills and self.session.current_round_index >= 0 and self.session.round_budgets:
                 current_round = self.session.round_budgets[self.session.current_round_index]
                 current_round_skills = set(
                     (current_round.get("jd_skills") or []) + (current_round.get("custom_skills") or [])
                 )
                 for skill_name, _level in mentioned_skills:
                     if skill_name not in current_round_skills:
-                        # It's from a different cluster — check if it still needs coverage
+                        # It's from a different round — check if it still needs coverage
                         latest_level = self.session.skill_coverage_map.get(skill_name, "not_started")
                         if latest_level in ("not_started", "low", "medium"):
                             cross_cluster_candidates.append((skill_name, latest_level))
@@ -855,6 +863,8 @@ class MessageHandler:
             # ── Step C: Optional conditional follow-up hint (Req 11) ─────────
             # Inject a soft [SYSTEM] suggestion if Linda hasn't already done a
             # follow-up this question, and there are cross-cluster skills worth exploring.
+            # Flexible mode only — cross_cluster_candidates is always [] in fixed mode
+            # (Step B is guarded), so this block naturally never fires for fixed mode.
             if (
                 cross_cluster_candidates
                 and not self.session.follow_up_triggered_this_question
@@ -1458,6 +1468,15 @@ class MessageHandler:
                 "Do NOT mention or acknowledge the previous section. "
                 "Do NOT say 'no problem' or refer to the skip. "
                 "Start the new section naturally."
+            )
+        elif self.session.timed_mode and source == "candidate":
+            # Candidate pressed Next — go directly to the next question, no preamble
+            skip_msg = (
+                "[SYSTEM] The candidate chose to move on. "
+                "Ask your next question IMMEDIATELY. "
+                "Do NOT say 'no problem', 'sure', 'of course', or any transition phrase. "
+                "Do NOT re-introduce yourself or greet again. "
+                "Just ask the next question directly."
             )
         elif self.session.timed_mode:
             skip_msg = (
@@ -2432,12 +2451,13 @@ class MessageHandler:
                     if sl in kl or kl in sl:
                         return v
                 # Flexible mode: fall back to coverage-level score for unevaluated skills.
-                # Values aligned with spec bands: Low=2-4, Medium=5-7, High=8-10.
+                # Values aligned with spec bands: Not Covered=0, Low=2-4, Medium=5-7, High=8-10.
+                # not_started → 0.0 so the skill contributes 0 to the cluster average
+                # (spec AC3: "Not Covered = 0" must be included in cluster avg, not excluded).
                 if session.is_flexible:
-                    _cov_score = {"covered": 8.5, "medium": 6.0, "low": 3.0}
+                    _cov_score = {"covered": 8.5, "medium": 6.0, "low": 3.0, "not_started": 0.0}
                     cov_level = session.skill_coverage_map.get(skill, "not_started")
-                    if cov_level in _cov_score:
-                        return _cov_score[cov_level]
+                    return _cov_score.get(cov_level, 0.0)
                 return None
 
             def _to_band(s010: float) -> str:
@@ -2477,31 +2497,75 @@ class MessageHandler:
                 Each entry: {cluster_name, priority, weight (%), band_score (0-100),
                              band, skill_scores, evaluated, total, _c_score (0-10)}
                 """
+                def _skill_band(sk: str, sc) -> str:
+                    """Return display band for a skill.
+
+                    Flexible mode: score=0 from _lookup_skill_010 means the skill
+                    was never covered (not_started). Show "Not Covered" instead of
+                    "Weak" so recruiters see the correct label (AC spec: Not Covered=0).
+                    Fixed/timed mode: None → "Not Evaluated", otherwise standard band.
+                    """
+                    if sc is None:
+                        return "Not Evaluated"
+                    if session.is_flexible and sc == 0.0:
+                        cov = session.skill_coverage_map.get(sk, "not_started")
+                        if cov == "not_started":
+                            return "Not Covered"
+                    return _to_band(sc)
+
+                def _cluster_note(rows: list, c_name: str) -> str:
+                    """Generate a one-line explainability note for the cluster (flexible mode, AC10).
+
+                    Reports how many skills were covered, lists not-covered skills, and
+                    shows the top-scored skill so the recruiter understands the cluster score.
+                    Fixed/timed mode: returns "" (no per-skill notes in that mode either).
+                    """
+                    if not session.is_flexible:
+                        return ""
+                    actually_scored = [r for r in rows if r.get("score") is not None and r["score"] > 0]
+                    not_covered = [r["skill"] for r in rows if r.get("band") == "Not Covered"]
+                    if not actually_scored:
+                        return f"No skills evaluated in '{c_name}'."
+                    top = max(actually_scored, key=lambda r: r["score"])
+                    note = f"{len(actually_scored)}/{len(rows)} skills covered"
+                    note += f"; highest: {top['skill']} ({top['score']}%)"
+                    if not_covered:
+                        note += f". Not covered: {', '.join(not_covered)}"
+                    return note + "."
+
                 if clusters_cfg:
                     entries = []
                     for c in clusters_cfg:
                         c_skills = c.get("skills") or []
                         rows = []
                         for sk in c_skills:
-                            sc = _lookup_skill_010(sk)  # 0-10 or None
+                            sc = _lookup_skill_010(sk)  # 0-10, or 0.0 for not_started (flex), or None (fixed)
                             rows.append({
                                 "skill": sk,
-                                # store 0-100 for display; None = not evaluated (skip from avg)
+                                # store 0-100 for display; None = not evaluated (fixed mode only)
                                 "score": round(sc * 10, 1) if sc is not None else None,
-                                "band": _to_band(sc) if sc is not None else "Not Evaluated",
-                                # score reasoning for recruiter explainability (flexible mode)
+                                "band": _skill_band(sk, sc),
+                                # score reasoning for recruiter explainability (flexible mode, AC10)
                                 "note": _find_skill_note(sk),
                             })
+                        # All non-None scores contribute to cluster avg (includes 0 for not_started in flex)
                         asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
                         c_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
+                        # evaluated = skills with an actual score > 0 (not-covered skills excluded from count)
+                        eval_count = sum(
+                            1 for r in rows
+                            if r["score"] is not None and (r["score"] > 0 or not session.is_flexible)
+                        )
+                        c_note = _cluster_note(rows, c.get("name", ""))
                         entries.append({
                             "cluster_name": c.get("name", ""),
                             "priority": int(c.get("priority", 1)),
                             "band_score": round(c_score * 10, 1) if c_score is not None else None,
                             "band": _to_band(c_score) if c_score is not None else "Not Covered",
                             "skill_scores": rows,
-                            "evaluated": len(asked_010),
+                            "evaluated": eval_count,
                             "total": len(c_skills),
+                            "cluster_note": c_note,
                             "_c_score": c_score,
                         })
                     # Weight = priority / sum(priorities) — evaluated clusters only
@@ -2522,11 +2586,16 @@ class MessageHandler:
                         rows.append({
                             "skill": sk,
                             "score": round(sc * 10, 1) if sc is not None else None,
-                            "band": _to_band(sc) if sc is not None else "Not Evaluated",
+                            "band": _skill_band(sk, sc),
                             "note": _find_skill_note(sk),
                         })
                     asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
                     sec_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
+                    eval_count = sum(
+                        1 for r in rows
+                        if r["score"] is not None and (r["score"] > 0 or not session.is_flexible)
+                    )
+                    c_note = _cluster_note(rows, "All Skills")
                     entries = [{
                         "cluster_name": "All Skills",
                         "priority": 1,
@@ -2534,8 +2603,9 @@ class MessageHandler:
                         "band_score": round(sec_score * 10, 1) if sec_score is not None else None,
                         "band": _to_band(sec_score) if sec_score is not None else "Not Covered",
                         "skill_scores": rows,
-                        "evaluated": len(asked_010),
+                        "evaluated": eval_count,
                         "total": len(fallback_skills),
+                        "cluster_note": c_note,
                         "_c_score": sec_score,
                     }]
                 return sec_score, entries
@@ -2598,6 +2668,25 @@ class MessageHandler:
                 for cat, res in _section_results.items()
             }
 
+            # Step 4a: Final score reasoning (flexible mode, AC10 — Score Explainability).
+            # Generates a human-readable explanation of how capability_score was derived.
+            # Fixed/timed mode: omitted (no per-skill notes in that mode either).
+            if session.is_flexible:
+                _reasoning_parts = []
+                for cat, res in _section_results.items():
+                    if res["pct"] > 0:
+                        s_str = f"{round(res['score_010'] * 10, 1)}" if res["score_010"] is not None else "N/A"
+                        _reasoning_parts.append(
+                            f"{res['name']} ({res['pct']}% weight) = {s_str}/100"
+                        )
+                capability_score_reasoning = (
+                    "Final score = weighted average: "
+                    + "; ".join(_reasoning_parts)
+                    + f" → {capability_score}/100"
+                ) if _reasoning_parts else ""
+            else:
+                capability_score_reasoning = ""
+
             # Use capability_score as main score when round_scores are unavailable
             if capability_score > 0 and avg_score == 0:
                 avg_score = capability_score
@@ -2628,6 +2717,7 @@ class MessageHandler:
                 "cluster_insights": cluster_insights if cluster_insights else None,
                 "section_scores": section_scores_summary if section_scores_summary else None,
                 "capability_score": capability_score if capability_score > 0 else None,
+                "capability_score_reasoning": capability_score_reasoning or None,
                 "question_history": session.question_history if session.question_history else None,
                 "proctoring_summary": {
                     "risk_level": _risk_level,
@@ -2678,6 +2768,12 @@ class MessageHandler:
                 _session_end = tz_now()
                 _duration_minutes = round(session.get_elapsed_minutes(), 1)
                 try:
+                    from sqlalchemy import text as _sql_text
+                    _cid_row = (await db.execute(
+                        _sql_text("SELECT candidate_id FROM ai_interview_sessions WHERE id = CAST(:id AS uuid)"),
+                        {"id": session.interview_id},
+                    )).fetchone()
+                    _candidate_id = _cid_row[0] if _cid_row else None
                     await log_audit(
                         db=db,
                         tenant_id=UUID(session.tenant_id),
@@ -2701,6 +2797,7 @@ class MessageHandler:
                         refund_flag="NO",
                         ip_address=None,
                         auto_commit=True,
+                        candidate_id=_candidate_id,
                     )
                 except Exception as _audit_err:
                     print(f"[Save] Audit log error (non-fatal): {_audit_err}")

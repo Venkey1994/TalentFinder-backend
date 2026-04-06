@@ -9,6 +9,7 @@ Flow:
   → all retries fail: billing = 'activation_failed' + email user + admin alert
 """
 import json
+from uuid import uuid4
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -128,12 +129,13 @@ def retry_payment_activation_task(
                         id, tenant_id, user_id, action, entity_type, entity_id,
                         details, actor_role, error_origin, refund_flag, created_at
                     ) VALUES (
-                        gen_random_uuid(), :tenant_id, :user_id, :action,
+                        :id, :tenant_id, :user_id, :action,
                         :entity_type, :entity_id, :details::jsonb,
                         'tenant_admin', 'NONE', 'NO', :now
                     )
                 """),
                 {
+                    "id": str(uuid4()),
                     "tenant_id": tenant_id,
                     "user_id": str(_audit_user_id) if _audit_user_id else None,
                     "action": _audit_action,

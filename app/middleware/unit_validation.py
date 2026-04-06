@@ -4,7 +4,7 @@ Pre-action validation decorator and helpers for unit-consuming operations
 """
 from functools import wraps
 from typing import Callable, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -852,12 +852,13 @@ async def log_assessment_attempt(
                     user_id, candidate_id, entity_type, entity_id, entity_name,
                     failure_reason, created_at
                 ) VALUES (
-                    gen_random_uuid(), :tenant_id, 'AS', :units_consumed, :status,
+                    :id, :tenant_id, 'AS', :units_consumed, :status,
                     :user_id, :candidate_id, 'assessment_attempt', :entity_id, :entity_name,
                     :failure_reason, :created_at
                 )
             """),
             {
+                "id": uuid4(),
                 "tenant_id": tenant_id,
                 "units_consumed": units_consumed,
                 "status": assessment_status,
@@ -925,12 +926,13 @@ async def log_scoring_log_access(
                     balance_before, balance_after, actor_type, actor_id,
                     reason, notes, reference_type, created_at
                 ) VALUES (
-                    gen_random_uuid(), :tenant_id, 'RS', 'DATA_ACCESS', 0,
+                    :id, :tenant_id, 'RS', 'DATA_ACCESS', 0,
                     0, 0, 'USER', :user_id,
                     :reason, :notes, 'scoring_log_access', :created_at
                 )
             """),
             {
+                "id": uuid4(),
                 "tenant_id": tenant_id,
                 "user_id": user_id,
                 "reason": f"Scoring log {action}",

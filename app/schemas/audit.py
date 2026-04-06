@@ -330,6 +330,7 @@ class AuditLogResponse(BaseModel):
     error_origin: Optional[str] = "NONE"
     error_code: Optional[str] = None
     refund_flag: Optional[str] = "NO"
+    candidate_cid: Optional[str] = None
     created_at: Optional[str] = None
 
     class Config:

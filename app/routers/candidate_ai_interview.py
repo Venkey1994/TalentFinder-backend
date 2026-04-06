@@ -504,6 +504,7 @@ async def start_interview(token: str):
                 auto_commit=True,
                 actor_role="candidate",
                 session_start_time=tz_now(),
+                candidate_id=result.candidate_id,
             )
         except Exception:
             pass
@@ -677,6 +678,56 @@ async def upload_recording(token: str, file: UploadFile = File(...)):
         await db.commit()
 
         return {"message": "Recording uploaded", "path": relative_path}
+
+
+@router.post("/ai-interview/{token}/upload-screen-recording")
+async def upload_screen_recording(token: str, file: UploadFile = File(...)):
+    """Upload screen recording video (public, candidate upload)."""
+    tenant_info = await find_ai_interview_tenant(token)
+    if not tenant_info:
+        raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    db_name, schema_name, db_host, db_port = tenant_info
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        db_name, schema_name, db_host, db_port,
+        "SCHEMA" if schema_name else "DATABASE",
+    ) as db:
+        service = AIInterviewService(db)
+        interview = await service.get_by_token(UUID(token))
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+
+        if not getattr(interview, 'recording_enabled', True):
+            raise HTTPException(status_code=403, detail="Recording is disabled for this interview")
+
+        from app.config import settings
+        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(interview.tenant_id), "screen")
+        os.makedirs(tenant_upload_dir, exist_ok=True)
+
+        file_id = str(uuid4())
+        ext = os.path.splitext(file.filename or "screen.webm")[1] or ".webm"
+        file_path = os.path.join(tenant_upload_dir, f"{file_id}{ext}")
+
+        with open(file_path, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)  # 1 MB chunks
+                if not chunk:
+                    break
+                f.write(chunk)
+
+        relative_path = f"{interview.tenant_id}/screen/{file_id}{ext}"
+        await db.execute(
+            text(
+                "UPDATE ai_interview_sessions "
+                "SET screen_recording_file_path = :path "
+                "WHERE id = :id"
+            ),
+            {"path": relative_path, "id": str(interview.id)},
+        )
+        await db.commit()
+
+        return {"message": "Screen recording uploaded", "path": relative_path}
 
 
 @router.get("/ai-interview/{token}/intro-video")
