@@ -6,6 +6,7 @@ The agent THINKS, REASONS, and makes ALL decisions based on context analysis.
 NO hardcoded values, NO static tables - pure autonomous intelligence.
 """
 import json
+import math
 import re
 import uuid
 from typing import Dict, List, Any, Optional
@@ -477,7 +478,7 @@ Generate the assessment now."""
             # Validate and fix MCQ questions
             result = self._validate_and_fix_questions(result)
             result = self._ensure_uuids(result)
-            result = self._ensure_time_allocation(result)
+            result = self._ensure_time_allocation(result, context)
 
             # Log the agent's autonomous reasoning
             if "autonomous_reasoning" in result:
@@ -979,34 +980,152 @@ RULES:
 
         return json_str
 
-    def _ensure_time_allocation(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        """Ensure every question has a time_minutes field based on question type."""
-        # Default time per question type
-        TIME_DEFAULTS = {
-            'single_choice': 1,
-            'multiple_choice': 1,
-            'behavioral': 3,
-            'scenario': 3,
-            'conceptual': 3,
-            'coding': 5,
+    def _time_defaults(self) -> Dict[str, int]:
+        return {
+            "single_choice": 1,
+            "multiple_choice": 1,
+            "behavioral": 3,
+            "scenario": 3,
+            "conceptual": 3,
+            "coding": 5,
         }
 
-        total_time = 0
-        for round_data in result.get("rounds", []):
-            round_time = 0
-            for question in round_data.get("questions", []):
-                q_type = question.get("question_type", "behavioral")
-                if not question.get("time_minutes"):
-                    question["time_minutes"] = TIME_DEFAULTS.get(q_type, 3)
-                round_time += question["time_minutes"]
-            round_data["round_time_minutes"] = round_time
-            total_time += round_time
+    def _get_question_min_time(self, question: Dict[str, Any]) -> int:
+        q_type = (question.get("question_type") or "behavioral").lower()
+        return self._time_defaults().get(q_type, 3)
 
+    def _build_round_time_targets(self, context: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, int]:
+        assessment_config = context.get("assessment_config", {})
+        configured_rounds = assessment_config.get("rounds", []) or []
+        total_duration = int(assessment_config.get("total_duration_minutes", 30) or 30)
+
+        active_rounds = []
+        for round_cfg in configured_rounds:
+            if not isinstance(round_cfg, dict):
+                continue
+            round_type = (round_cfg.get("type") or round_cfg.get("round_type") or "").lower()
+            weight = float(round_cfg.get("weightage_percent") or round_cfg.get("percentage") or 0)
+            if not round_type or not round_cfg.get("enabled", True) or weight <= 0:
+                continue
+            exact_minutes = total_duration * weight / 100
+            base_minutes = int(math.floor(exact_minutes))
+            active_rounds.append(
+                {
+                    "round_type": round_type,
+                    "minutes": base_minutes,
+                    "remainder": exact_minutes - base_minutes,
+                }
+            )
+
+        if not active_rounds:
+            inferred_rounds = []
+            for round_data in result.get("rounds", []):
+                round_type = (round_data.get("round_type") or round_data.get("type") or "").lower()
+                if round_type:
+                    inferred_rounds.append(round_type)
+            if not inferred_rounds:
+                return {}
+            even_share = total_duration // len(inferred_rounds)
+            targets = {round_type: even_share for round_type in inferred_rounds}
+            leftover = total_duration - sum(targets.values())
+            for round_type in inferred_rounds[:leftover]:
+                targets[round_type] += 1
+            return targets
+
+        allocated = sum(item["minutes"] for item in active_rounds)
+        leftover = max(0, total_duration - allocated)
+        for item in sorted(active_rounds, key=lambda x: x["remainder"], reverse=True)[:leftover]:
+            item["minutes"] += 1
+        return {item["round_type"]: item["minutes"] for item in active_rounds}
+
+    def _rebalance_round_to_target(self, round_data: Dict[str, Any], target_minutes: int) -> int:
+        questions = round_data.get("questions", []) or []
+        if not questions:
+            round_data["round_time_minutes"] = 0
+            round_data["target_round_time_minutes"] = max(0, target_minutes)
+            round_data["unused_time_minutes"] = max(0, target_minutes)
+            round_data["time_allocation_status"] = "empty_round"
+            return 0
+
+        for question in questions:
+            min_time = self._get_question_min_time(question)
+            try:
+                current_time = int(question.get("time_minutes") or 0)
+            except (TypeError, ValueError):
+                current_time = 0
+            question["time_minutes"] = max(min_time, current_time)
+
+        current_total = sum(int(q.get("time_minutes") or 0) for q in questions)
+        if target_minutes > current_total:
+            slack = target_minutes - current_total
+            preferred_questions = [
+                q for q in questions
+                if (q.get("question_type") or "").lower() in {"behavioral", "scenario", "conceptual", "coding"}
+            ] or questions
+            index = 0
+            while slack > 0 and preferred_questions:
+                preferred_questions[index % len(preferred_questions)]["time_minutes"] += 1
+                slack -= 1
+                index += 1
+        elif target_minutes < current_total:
+            excess = current_total - target_minutes
+            adjustable_questions = sorted(
+                questions,
+                key=lambda q: int(q.get("time_minutes") or 0) - self._get_question_min_time(q),
+                reverse=True,
+            )
+            for question in adjustable_questions:
+                if excess <= 0:
+                    break
+                min_time = self._get_question_min_time(question)
+                current_time = int(question.get("time_minutes") or 0)
+                reducible = max(0, current_time - min_time)
+                if reducible <= 0:
+                    continue
+                reduction = min(reducible, excess)
+                question["time_minutes"] = current_time - reduction
+                excess -= reduction
+
+        final_total = sum(int(q.get("time_minutes") or 0) for q in questions)
+        round_data["round_time_minutes"] = final_total
+        round_data["target_round_time_minutes"] = max(0, target_minutes)
+        round_data["unused_time_minutes"] = max(0, target_minutes - final_total)
+        if final_total == target_minutes:
+            round_data["time_allocation_status"] = "optimized"
+        elif final_total < target_minutes:
+            round_data["time_allocation_status"] = "under_allocated"
+        else:
+            round_data["time_allocation_status"] = "over_allocated"
+        return final_total
+
+    def _ensure_time_allocation(self, result: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        """Ensure every question has a time_minutes field and rebalance rounds to the configured budget."""
+        total_time = 0
+        round_targets = self._build_round_time_targets(context, result)
+
+        for round_data in result.get("rounds", []):
+            round_type = (round_data.get("round_type") or round_data.get("type") or "").lower()
+            target_minutes = round_targets.get(round_type)
+            if target_minutes is None:
+                target_minutes = sum(
+                    self._get_question_min_time(question)
+                    for question in (round_data.get("questions", []) or [])
+                )
+            total_time += self._rebalance_round_to_target(round_data, target_minutes)
+
+        target_total = sum(round_targets.values()) if round_targets else total_time
         result["total_time_minutes"] = total_time
+        result["target_total_time_minutes"] = target_total
+        result["unused_time_minutes"] = max(0, target_total - total_time)
+        result["time_optimization_status"] = "optimized" if total_time == target_total else "adjusted"
         print(f"[AUTONOMOUS_AGENT] Time allocation: {total_time} minutes total across all rounds")
         for round_data in result.get("rounds", []):
             q_count = len(round_data.get("questions", []))
-            print(f"  - {round_data.get('round_name', 'Unknown')}: {round_data.get('round_time_minutes', 0)} min, {q_count} questions")
+            print(
+                f"  - {round_data.get('round_name', 'Unknown')}: "
+                f"{round_data.get('round_time_minutes', 0)} min "
+                f"(target {round_data.get('target_round_time_minutes', 0)}), {q_count} questions"
+            )
 
         return result
 

@@ -116,6 +116,8 @@ class CandidateInterviewInfo(BaseModel):
     identity_name: Optional[str] = None
     # Interview mode: 'fixed' (per-question timer) | 'flexible' (global timer only)
     interview_mode: Optional[str] = None
+    # Proctoring
+    copy_paste_blocking: Optional[bool] = True
 
     class Config:
         from_attributes = True
@@ -216,6 +218,22 @@ async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
         except Exception as e:
             logger.debug(f"[CANDIDATE-AI] Failed to fetch JD {jd_id}: {e}")
 
+    # Fetch proctoring settings for copy-paste blocking flag
+    copy_paste_blocking = True  # default on
+    if db:
+        try:
+            from app.models.assessment import ProctoringSettings
+            ps_result = await db.execute(
+                select(ProctoringSettings).where(
+                    ProctoringSettings.tenant_id == getattr(interview, 'tenant_id', None)
+                )
+            )
+            ps = ps_result.scalar_one_or_none()
+            if ps is not None:
+                copy_paste_blocking = bool(ps.copy_paste_blocking)
+        except Exception as e:
+            logger.debug(f"[CANDIDATE-AI] Failed to fetch proctoring settings: {e}")
+
     return CandidateInterviewInfo(
         id=str(interview.id),
         candidate_name=interview.candidate_name or "",
@@ -236,6 +254,7 @@ async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
         identity_verified=getattr(interview, 'identity_verified', False) or False,
         identity_name=getattr(interview, 'identity_name', None),
         interview_mode=_parse_interview_mode(interview.special_instructions),
+        copy_paste_blocking=copy_paste_blocking,
         **jd_data,
     )
 

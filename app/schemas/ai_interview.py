@@ -170,6 +170,7 @@ class AIInterviewResponse(BaseModel):
     special_instructions: Optional[str] = None
     score: Optional[Decimal] = None
     ai_evaluation: Optional[dict] = None
+    coverage_events: Optional[list] = None
     conversation_transcript: Optional[list] = None
     recording_file_path: Optional[str] = None
     screen_recording_file_path: Optional[str] = None
@@ -259,6 +260,10 @@ class SystemCheckRequest(BaseModel):
 class CompleteInterviewRequest(BaseModel):
     score: Optional[float] = None
     ai_evaluation: Optional[dict] = None
+
+
+class AppendCoverageEventsRequest(BaseModel):
+    events: list  # List of coverage event dicts to append
 
 
 class AIInterviewSettingsResponse(BaseModel):

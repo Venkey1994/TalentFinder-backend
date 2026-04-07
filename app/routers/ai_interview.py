@@ -25,6 +25,7 @@ from app.schemas.ai_interview import (
     ConsentRequest,
     SystemCheckRequest,
     CompleteInterviewRequest,
+    AppendCoverageEventsRequest,
     AIInterviewSettingsResponse,
     AIInterviewSettingsUpdate,
     TopicSuggestionRequest,
@@ -1020,6 +1021,25 @@ async def update_interview(
         )
     except Exception:
         pass
+    return interview
+
+
+@router.post("/{interview_id}/coverage-events", response_model=AIInterviewResponse)
+async def append_coverage_events(
+    interview_id: UUID,
+    data: AppendCoverageEventsRequest,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Append live coverage activity events to a session for persistent post-completion display."""
+    service = AIInterviewService(db)
+    interview = await service.append_coverage_events(
+        interview_id=interview_id,
+        tenant_id=current_user.tenant_id,
+        events=data.events,
+    )
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
     return interview
 
 

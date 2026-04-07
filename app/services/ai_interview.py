@@ -563,6 +563,22 @@ class AIInterviewService:
 
         return interview
 
+    async def append_coverage_events(
+        self,
+        interview_id: UUID,
+        tenant_id: UUID,
+        events: list,
+    ) -> Optional[AIInterviewSession]:
+        interview = await self.get_by_id(interview_id, tenant_id)
+        if not interview:
+            return None
+        existing = list(interview.coverage_events or [])
+        existing.extend(events)
+        interview.coverage_events = existing
+        interview.updated_at = tz_now()
+        await self.db.commit()
+        return interview
+
     async def delete(self, interview_id: UUID, tenant_id: UUID) -> bool:
         interview = await self.get_by_id(interview_id, tenant_id)
         if not interview:

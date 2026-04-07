@@ -1575,8 +1575,11 @@ class MessageHandler:
             )
         self.session.add_system_message(skip_msg)
 
-        # Use a neutral placeholder transcript so _process_llm picks it up
-        skip_text = "[skip]"
+        # Use a neutral placeholder transcript so _process_llm picks it up.
+        # NOTE: must NOT use bracket notation like "[skip]" — the Whisper hallucination
+        # filter matches r'(\[[^\]]+\])' and silently drops it, causing the pipeline to
+        # send audio_end without _speak() and freezing the interview after timer expiry.
+        skip_text = "skip"
         await self.transcript_queue.put({"text": skip_text, "is_final": True})
         await self.transcript_queue.put({"done": True})
 
@@ -2187,6 +2190,8 @@ class MessageHandler:
         else:
             await self.send_json({"type": "audio_end"})
             await self.send_json({"type": "speaking_ended"})
+            if self.on_speaking_done and not self.session.closing_initiated:
+                asyncio.create_task(self.on_speaking_done())
 
         # If interview is closing, send final event and save results
         if self.session.closing_initiated:
@@ -3037,6 +3042,7 @@ class MessageHandler:
                 "disconnect_reason": "client_disconnected",
                 "sentiment_summary": session.get_sentiment_averages() or None,
                 "sentiment_timeline": session.get_sentiment_timeline() or None,
+                "question_history": session.question_history if session.question_history else None,
                 "total_questions": session.question_count,
                 "duration_minutes": round(session.get_elapsed_minutes(), 1),
                 "skill_coverage_map": session.skill_coverage_map or None,

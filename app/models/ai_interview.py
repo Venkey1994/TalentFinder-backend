@@ -123,6 +123,9 @@ class AIInterviewSession(Base):
     score = Column(DECIMAL(5, 2))
     ai_evaluation = Column(JSONB, default=dict)
 
+    # Live coverage activity log — appended in real-time during interview, persisted for post-completion view
+    coverage_events = Column(JSONB, default=list)
+
     # AI Engine results
     conversation_transcript = Column(JSONB, default=list)
     recording_file_path = Column(Text)

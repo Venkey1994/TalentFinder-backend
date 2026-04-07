@@ -1819,8 +1819,10 @@ class AssessmentAccessDeniedException(HTTPException):
         )
 
 
-def require_assessment_access(
+async def require_assessment_access(
+    request: Request,
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
     """
     Dependency to require assessment access - only Recruiter and Tenant Admin.
@@ -1837,6 +1839,18 @@ def require_assessment_access(
         return current_user
 
     # Block all other roles
+    try:
+        await log_permission_denied_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            permission="assessment_access",
+            request_path=str(request.url.path),
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
     raise AssessmentAccessDeniedException(role=role)
 
 

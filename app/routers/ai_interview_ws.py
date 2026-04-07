@@ -709,23 +709,26 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 # the remaining candidate window.
                 NUDGE_SILENCE_SECONDS = 25   # Phase 0: "Are you there?" TTS (only if silent)
                 NUDGE_SYSTEM_SECONDS = 45    # Phase 1: system message nudge (only if silent)
+                MIN_NUDGE_DELAY = 12         # Always wait at least 12s after Linda finishes
 
-                # Phase 0 — fire only if there's still time before the phase 0 mark
-                phase0_delay = max(0, NUDGE_SILENCE_SECONDS - linda_spoke)
-                if phase0_delay > 0:
-                    await asyncio.sleep(phase0_delay)
-                    if session.closing_initiated:
-                        return
-                    if not session.question_candidate_responded:
-                        print(f"[Timed] Silence at {linda_spoke + phase0_delay:.0f}s total — session {session_id}")
-                        await handler.send_json({
-                            "type": "silence_detected",
-                            "seconds_elapsed": linda_spoke + phase0_delay,
-                        })
-                        await handler._speak(
-                            "Are you still there? Take your time — share whatever comes to mind, "
-                            "or say 'skip' to move on to the next question."
-                        )
+                # Phase 0 — always enforce a minimum wait so candidates aren't nudged
+                # immediately when Linda's question was long (> 25s).
+                # Without the minimum, phase0_delay = max(0, 25 - 30) = 0 and the sleep
+                # is skipped entirely, firing "Are you there?" within ~2s of Linda stopping.
+                phase0_delay = max(MIN_NUDGE_DELAY, NUDGE_SILENCE_SECONDS - linda_spoke)
+                await asyncio.sleep(phase0_delay)
+                if session.closing_initiated:
+                    return
+                if not session.question_candidate_responded:
+                    print(f"[Timed] Silence at {linda_spoke + phase0_delay:.0f}s total — session {session_id}")
+                    await handler.send_json({
+                        "type": "silence_detected",
+                        "seconds_elapsed": linda_spoke + phase0_delay,
+                    })
+                    await handler._speak(
+                        "Are you still there? Take your time — share whatever comes to mind, "
+                        "or say 'skip' to move on to the next question."
+                    )
                 if session.closing_initiated:
                     return
 
@@ -916,6 +919,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
                 elif msg_type == "speech_started":
                     # Candidate's first actual speech detected — reset timer to full duration
+                    # and suppress silence nudges immediately (don't wait for end_turn).
+                    session.question_candidate_responded = True
                     await _restart_question_timer_on_speech()
 
                 elif msg_type == "proctor_alert":

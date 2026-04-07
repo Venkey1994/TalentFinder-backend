@@ -26,9 +26,11 @@ from app.models.assessment import (
     AssessmentStatus,
     InvitationStatus,
     RefundStatus,
+    UNIT_REVERSAL_ELIGIBLE_SYSTEM_CODES,
 )
 from app.models.job_description import JobDescription
 from app.models.user import User
+from app.models.unit_pool import UnitConsumptionLog, ConsumptionStatus
 from app.services.jd_analyzer import JDAnalyzerService
 
 
@@ -83,6 +85,96 @@ class AssessmentService:
                     continue
                 raise
         raise last_exception
+
+    async def _get_latest_attempt_for_invitation(self, invitation_id: UUID) -> Optional[AssessmentAttempt]:
+        result = await self.db.execute(
+            select(AssessmentAttempt)
+            .where(AssessmentAttempt.invitation_id == invitation_id)
+            .order_by(AssessmentAttempt.created_at.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    async def _require_verified_system_failure_for_refund(self, invitation: AssessmentInvitation) -> AssessmentAttempt:
+        latest_attempt = await self._get_latest_attempt_for_invitation(invitation.id)
+        if not latest_attempt:
+            raise ValueError("Refund is allowed only for a verified system failure. No assessment attempt record was found.")
+
+        termination_code = (latest_attempt.termination_code or "").strip().upper()
+        termination_side = (latest_attempt.termination_side or "").strip().lower()
+        valid_system_codes = {code.value for code in UNIT_REVERSAL_ELIGIBLE_SYSTEM_CODES}
+
+        if termination_side != "system" or termination_code not in valid_system_codes:
+            raise ValueError(
+                "Refund is allowed only for verified platform crash, session initialization failure, "
+                "infrastructure failure, or internal timeout. "
+                "This assessment does not have an eligible verified system-side termination."
+            )
+
+        return latest_attempt
+
+    async def _get_original_consumption_log_for_refund(
+        self,
+        invitation: AssessmentInvitation,
+        latest_attempt: Optional[AssessmentAttempt] = None,
+    ) -> UnitConsumptionLog:
+        if latest_attempt and latest_attempt.id:
+            direct_result = await self.db.execute(
+                select(UnitConsumptionLog)
+                .where(
+                    UnitConsumptionLog.tenant_id == invitation.tenant_id,
+                    UnitConsumptionLog.unit_type == "AS",
+                    UnitConsumptionLog.status == ConsumptionStatus.SUCCESS.value,
+                    UnitConsumptionLog.entity_type == "assessment_attempt",
+                    UnitConsumptionLog.entity_id == latest_attempt.id,
+                )
+                .order_by(UnitConsumptionLog.created_at.desc())
+                .limit(1)
+            )
+            direct_log = direct_result.scalar_one_or_none()
+            if direct_log:
+                return direct_log
+
+        fallback_conditions = [
+            UnitConsumptionLog.tenant_id == invitation.tenant_id,
+            UnitConsumptionLog.unit_type == "AS",
+            UnitConsumptionLog.status == ConsumptionStatus.SUCCESS.value,
+        ]
+
+        entity_matchers = []
+        if latest_attempt and latest_attempt.id:
+            entity_matchers.append(
+                and_(
+                    UnitConsumptionLog.entity_type == "assessment_attempt",
+                    UnitConsumptionLog.entity_id == latest_attempt.id,
+                )
+            )
+        if invitation.assessment_id:
+            entity_matchers.append(
+                and_(
+                    UnitConsumptionLog.entity_type == "assessment",
+                    UnitConsumptionLog.entity_id == invitation.assessment_id,
+                )
+            )
+        if entity_matchers:
+            fallback_conditions.append(or_(*entity_matchers))
+
+        if invitation.candidate_id:
+            fallback_conditions.append(UnitConsumptionLog.candidate_id == invitation.candidate_id)
+
+        fallback_result = await self.db.execute(
+            select(UnitConsumptionLog)
+            .where(*fallback_conditions)
+            .order_by(UnitConsumptionLog.created_at.desc())
+            .limit(1)
+        )
+        fallback_log = fallback_result.scalar_one_or_none()
+        if fallback_log:
+            return fallback_log
+
+        raise ValueError(
+            "Refund cannot be approved because the original assessment unit deduction log could not be found."
+        )
 
     async def get_assessment_by_id(
         self, assessment_id: UUID, tenant_id: UUID
@@ -3034,7 +3126,7 @@ class AssessmentService:
     async def request_refund(
         self, invitation_id: UUID, tenant_id: UUID, user_id: UUID, reason: str
     ) -> Optional[AssessmentInvitation]:
-        """Request a refund for a failed assessment."""
+        """Request a refund only for a verified system-failure assessment."""
         query = select(AssessmentInvitation).where(AssessmentInvitation.id == invitation_id)
         if not self.skip_tenant_filter:
             query = query.where(AssessmentInvitation.tenant_id == tenant_id)
@@ -3045,7 +3137,8 @@ class AssessmentService:
         if not invitation:
             return None
 
-        # Can only request refund for failed assessments with consumed units
+        # Refunds are allowed only for failed assessments with consumed units
+        # and verified system-side failure evidence on the latest attempt.
         if invitation.status != InvitationStatus.FAILED:
             raise ValueError("Refund can only be requested for failed assessments")
 
@@ -3054,6 +3147,8 @@ class AssessmentService:
 
         if invitation.refund_status != RefundStatus.NONE:
             raise ValueError(f"Refund already {invitation.refund_status.value}")
+
+        await self._require_verified_system_failure_for_refund(invitation)
 
         invitation.refund_status = RefundStatus.REQUESTED
         invitation.refund_reason = reason
@@ -3084,6 +3179,11 @@ class AssessmentService:
         units_restored = 0
 
         if action == "approve":
+            latest_attempt = await self._require_verified_system_failure_for_refund(invitation)
+            original_consumption_log = await self._get_original_consumption_log_for_refund(
+                invitation,
+                latest_attempt=latest_attempt,
+            )
             invitation.refund_status = RefundStatus.APPROVED
             invitation.refund_processed_by = user_id
             invitation.refund_processed_at = tz_now()
@@ -3108,6 +3208,12 @@ class AssessmentService:
                         reason="Manual refund approved",
                         entity_type="assessment_invitation",
                         entity_id=invitation.id,
+                        reference_type="unit_consumption_log",
+                        reference_id=str(original_consumption_log.id),
+                        notes=(
+                            f"Refund linked to original deduction log {original_consumption_log.id} "
+                            f"for assessment invitation {invitation.id}"
+                        ),
                     )
 
                 # Sync refund with external quota API

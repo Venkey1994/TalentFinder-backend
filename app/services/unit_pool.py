@@ -1577,6 +1577,9 @@ class UnitPoolService:
         reason: str,
         entity_type: Optional[str] = None,
         entity_id: Optional[UUID] = None,
+        reference_type: Optional[str] = None,
+        reference_id: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> float:
         """
         Refund units back to the pool (e.g., for failed operations).
@@ -1588,6 +1591,27 @@ class UnitPoolService:
 
         if not pool:
             raise UnitPoolError(f"No unit pool found for tenant {tenant_id}, type {unit_type}")
+
+        effective_reference_type = reference_type or entity_type
+        effective_reference_id = reference_id or (str(entity_id) if entity_id else None)
+
+        # Hard idempotency guard: the same original deduction log must never be refunded twice.
+        if effective_reference_type == "unit_consumption_log" and effective_reference_id:
+            existing_refund = await self.db.execute(
+                select(UnitAdjustmentLog.id).where(
+                    and_(
+                        UnitAdjustmentLog.tenant_id == tenant_id,
+                        UnitAdjustmentLog.unit_type == unit_type,
+                        UnitAdjustmentLog.action_type == UnitActionType.REFUND.value,
+                        UnitAdjustmentLog.reference_type == effective_reference_type,
+                        UnitAdjustmentLog.reference_id == effective_reference_id,
+                    )
+                ).limit(1)
+            )
+            if existing_refund.scalar_one_or_none():
+                raise UnitPoolError(
+                    f"Duplicate refund blocked for original deduction log {effective_reference_id}"
+                )
 
         balance_before = pool.available_units
         pool.available_units += units
@@ -1605,8 +1629,9 @@ class UnitPoolService:
             actor_type="SYSTEM",
             actor_id=user_id,
             reason=reason,
-            reference_type=entity_type,
-            reference_id=str(entity_id) if entity_id else None,
+            notes=notes,
+            reference_type=effective_reference_type,
+            reference_id=effective_reference_id,
         )
 
         await self.db.commit()

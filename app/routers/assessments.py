@@ -1035,11 +1035,12 @@ async def request_refund(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Request a refund for a failed assessment.
+    Request a refund for a failed assessment caused by a verified system failure.
 
     Requirements:
     - Assessment must have status 'failed'
     - Unit must have been consumed
+    - Latest attempt must have a verified system-side termination
     - No existing refund request
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
@@ -1087,6 +1088,9 @@ async def process_refund(
     Actions:
     - 'approve': Restores 1 assessment unit to tenant quota
     - 'reject': Requires rejection_reason
+
+    Approval is allowed only when the invitation has verified system-failure evidence
+    on its latest assessment attempt.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 

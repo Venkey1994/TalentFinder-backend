@@ -55,6 +55,10 @@ class TerminationCode(str, enum.Enum):
     TENANT_DEVICE_FAILURE       = "TENANT_DEVICE_FAILURE"
 
     # System-side — refund / no charge
+    SYSTEM_PLATFORM_CRASH               = "SYSTEM_PLATFORM_CRASH"
+    SYSTEM_SESSION_INITIALIZATION_FAILURE = "SYSTEM_SESSION_INITIALIZATION_FAILURE"
+    SYSTEM_INFRASTRUCTURE_FAILURE       = "SYSTEM_INFRASTRUCTURE_FAILURE"
+    SYSTEM_INTERNAL_TIMEOUT             = "SYSTEM_INTERNAL_TIMEOUT"
     SYSTEM_SERVER_ERROR         = "SYSTEM_SERVER_ERROR"
     SYSTEM_DATABASE_FAILURE     = "SYSTEM_DATABASE_FAILURE"
     SYSTEM_QUEUE_FAILURE        = "SYSTEM_QUEUE_FAILURE"
@@ -74,12 +78,28 @@ TENANT_SIDE_CODES = {
 
 # Codes that belong to the system side (platform infrastructure caused)
 SYSTEM_SIDE_CODES = {
+    TerminationCode.SYSTEM_PLATFORM_CRASH,
+    TerminationCode.SYSTEM_SESSION_INITIALIZATION_FAILURE,
+    TerminationCode.SYSTEM_INFRASTRUCTURE_FAILURE,
+    TerminationCode.SYSTEM_INTERNAL_TIMEOUT,
     TerminationCode.SYSTEM_SERVER_ERROR,
     TerminationCode.SYSTEM_DATABASE_FAILURE,
     TerminationCode.SYSTEM_QUEUE_FAILURE,
     TerminationCode.SYSTEM_PROVIDER_API_ERROR,
     TerminationCode.SYSTEM_EVALUATION_FAILURE,
     TerminationCode.SYSTEM_UNEXPECTED_EXCEPTION,
+}
+
+# Strict unit-reversal policy: only these verified failure classes may restore AS units.
+# Legacy infra-related codes are kept for backward compatibility with already-recorded attempts.
+UNIT_REVERSAL_ELIGIBLE_SYSTEM_CODES = {
+    TerminationCode.SYSTEM_PLATFORM_CRASH,
+    TerminationCode.SYSTEM_SESSION_INITIALIZATION_FAILURE,
+    TerminationCode.SYSTEM_INFRASTRUCTURE_FAILURE,
+    TerminationCode.SYSTEM_INTERNAL_TIMEOUT,
+    TerminationCode.SYSTEM_SERVER_ERROR,
+    TerminationCode.SYSTEM_DATABASE_FAILURE,
+    TerminationCode.SYSTEM_QUEUE_FAILURE,
 }
 
 

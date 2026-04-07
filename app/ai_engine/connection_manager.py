@@ -272,7 +272,8 @@ class InterviewSession:
         if not self._greeting_delivered:
             # First assistant message is the greeting — don't count it
             self._greeting_delivered = True
-        else:
+        elif not self.closing_initiated:
+            # Don't count the closing farewell as a question
             self.question_count += 1
             self.round_question_count += 1
 
@@ -1419,13 +1420,6 @@ class InterviewSession:
             # the transitions; closing will fire on the next turn once _all_rounds_completed.
             if self.has_rounds() and not self._all_rounds_completed:
                 return None
-            # Timed mode: don't close before the full duration has elapsed.
-            # Candidates who answer quickly exhaust 15 questions well under 30 min
-            # — keep the interview open until time expires.
-            if self.timed_mode and not self.is_flexible:
-                elapsed = self.get_elapsed_minutes()
-                if elapsed < self.max_duration_minutes:
-                    return None
             return f"max_questions: {self.max_questions}"
 
         # Hard time limit (skip for flexible mode — no time restriction)
