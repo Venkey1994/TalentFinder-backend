@@ -238,6 +238,28 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     "job_level": experience_level,
                 }
 
+            # Step 4b: Check for prior partial session to resume
+            prior_conversation = None
+            prior_question_count = 0
+            is_resuming = False
+            try:
+                raw_transcript = getattr(interview, "conversation_transcript", None)
+                raw_eval = getattr(interview, "ai_evaluation", None)
+                _is_partial = False
+                if raw_eval:
+                    _ev = raw_eval if isinstance(raw_eval, dict) else json.loads(raw_eval)
+                    _is_partial = bool(_ev.get("partial"))
+                if _is_partial and raw_transcript:
+                    _parsed = raw_transcript if isinstance(raw_transcript, list) else json.loads(raw_transcript)
+                    if _parsed and isinstance(_parsed, list) and len(_parsed) >= 2:
+                        prior_conversation = _parsed
+                        # Each user message = one answered question
+                        prior_question_count = sum(1 for m in _parsed if m.get("role") == "user")
+                        is_resuming = True
+                        logger.info(f"[AI-WS] Resuming session: {prior_question_count} prior turns")
+            except Exception as _e:
+                logger.warning(f"[AI-WS] Could not load prior transcript: {_e}")
+
     except Exception as e:
         logger.error(f"[AI-WS] Error loading interview: {e}")
         await websocket.close(code=4500, reason="Server error")
@@ -317,6 +339,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         candidate_name=candidate_name,
         candidate_email=candidate_email,
         candidate_skills=candidate_skills,
+        prior_conversation=prior_conversation,
+        prior_question_count=prior_question_count,
     )
 
     # Set timed_mode BEFORE initialize_round_budgets — the function uses it
@@ -359,6 +383,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         whisper_language=whisper_language,
         allowed_languages=available_languages,
     )
+    handler.connection_manager = manager  # for monitor broadcast
 
     question_timer_task = None
     _session_error = False  # True if an unexpected exception caused early exit
@@ -452,8 +477,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                                 f"5. PRIORITY — These must-have skills are still not covered: {skills_str}. "
                                 f"Ask ONE short direct question about the most critical skill, then move on."
                             )
-                        # AC5: HR compression
-                        if not session._flex_hr_triggered and session.round_budgets:
+                        # AC5: HR compression — always include if HR round not yet completed,
+                        # even if the early HR trigger already fired (Linda may not have
+                        # reached HR yet despite the earlier URGENT prompt).
+                        if session.round_budgets:
                             hr_rounds = [
                                 b for b in session.round_budgets
                                 if b.get("type") == "hr" and not b.get("completed")
@@ -578,8 +605,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                             f"Ask ONE short direct question about the most critical skill, then move on."
                         )
 
-                    # HR compression: force if not yet triggered at this point
-                    if not session._flex_hr_triggered and session.round_budgets:
+                    # HR compression: always include if HR round not yet completed,
+                    # even if early HR trigger already fired (Linda may not have reached
+                    # HR yet despite the earlier URGENT prompt).
+                    if session.round_budgets:
                         hr_rounds = [
                             b for b in session.round_budgets
                             if b.get("type") == "hr" and not b.get("completed")
@@ -811,8 +840,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Wire the on_speaking_done callback now that all closures are defined
         handler.on_speaking_done = _start_question_timer
 
-        # Step 11: Send agent-generated greeting (via LLM + TTS)
-        await handler.send_greeting()
+        # Step 11: Send greeting or resume notification
+        if is_resuming:
+            await handler.send_resume_continuation(prior_question_count)
+        else:
+            await handler.send_greeting()
 
         # Send initial skill coverage so the frontend panel appears immediately
         # (both timed and flexible modes track skills)
@@ -941,3 +973,121 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             pass  # Already closed by client
         await manager.remove_session(session_id)
         print(f"[AI-WS] Session cleaned up: {session_id}")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Recruiter monitor WebSocket — real-time skill coverage + status updates
+# ──────────────────────────────────────────────────────────────────────────────
+
+@router.websocket("/ws/ai-interview/{interview_id}/monitor")
+async def ai_interview_monitor_websocket(
+    websocket: WebSocket,
+    interview_id: str,
+):
+    """
+    Recruiter-side monitor WebSocket.
+
+    Authentication: pass the recruiter JWT as ?token=<jwt> query param.
+    Once connected, the server pushes:
+      - initial skill_coverage snapshot (if interview in_progress)
+      - skill_coverage_update  on every evaluator turn
+      - interview_closing / interview_complete / interview_ended on status change
+      - ping every 25 s (keep-alive)
+    """
+    from jose import jwt as _jwt, JWTError
+    from app.config import settings as _settings
+
+    # ── 1. Authenticate recruiter via JWT query param ──
+    token = websocket.query_params.get("token")
+    if not token:
+        await websocket.close(code=4001, reason="Missing auth token")
+        return
+
+    try:
+        payload = _jwt.decode(token, _settings.JWT_SECRET_KEY, algorithms=[_settings.JWT_ALGORITHM])
+        tenant_id = payload.get("tenant_id")
+        db_name = payload.get("db_name")
+        schema_name = payload.get("schema_name") or ""
+        db_host = payload.get("db_host") or _settings.DATABASE_HOST
+        db_port = int(payload.get("db_port") or _settings.DATABASE_PORT)
+        isolation_type = payload.get("isolation_type") or "DATABASE"
+        if not tenant_id or not db_name:
+            raise ValueError("Missing tenant_id or db_name in token")
+    except (JWTError, Exception) as e:
+        await websocket.close(code=4003, reason=f"Invalid token: {e}")
+        return
+
+    # ── 2. Verify the interview belongs to this tenant ──
+    try:
+        interview_uuid = UUID(interview_id)
+    except ValueError:
+        await websocket.close(code=4004, reason="Invalid interview ID")
+        return
+
+    try:
+        from app.tenant_db import TenantDatabaseManager as _TDB
+        async with _TDB.get_tenant_session_with_schema(
+            db_name, schema_name, db_host, db_port, isolation_type,
+        ) as db:
+            row = (await db.execute(
+                text("SELECT id, status, ai_evaluation FROM ai_interview_sessions WHERE id = :id"),
+                {"id": str(interview_uuid)},
+            )).fetchone()
+
+        if not row:
+            await websocket.close(code=4004, reason="Interview not found")
+            return
+
+        db_status = row[1]
+        db_ai_eval = row[2] or {}
+
+    except Exception as e:
+        await websocket.close(code=4500, reason=f"Server error: {e}")
+        return
+
+    # ── 3. Accept and register ──
+    await websocket.accept()
+    await manager.register_monitor(interview_id, websocket)
+    print(f"[Monitor-WS] Recruiter connected — interview={interview_id}, status={db_status}")
+
+    try:
+        # ── 4. Send immediate snapshot ──
+        await websocket.send_json({"type": "connected", "status": db_status})
+
+        # If in_progress and skill_coverage_map exists, push current snapshot
+        cov_map: dict = db_ai_eval.get("skill_coverage_map") or {}
+        if db_status == "in_progress" and cov_map:
+            snapshot = {
+                "type": "skill_coverage_update",
+                "round": db_ai_eval.get("current_round", ""),
+                "round_name": db_ai_eval.get("current_round_name", ""),
+                "covered":        [s for s, lvl in cov_map.items() if lvl == "covered"],
+                "medium_covered": [s for s, lvl in cov_map.items() if lvl == "medium"],
+                "low_covered":    [s for s, lvl in cov_map.items() if lvl == "low"],
+                "uncovered":      [s for s, lvl in cov_map.items() if not lvl or lvl == "not_started"],
+                "nice_to_have_skills": [],
+                "total_questions": db_ai_eval.get("total_questions") or 0,
+                "questions_asked": db_ai_eval.get("total_questions") or 0,
+            }
+            await websocket.send_json(snapshot)
+
+        # ── 5. Keep-alive ping loop — break on disconnect ──
+        ping_interval = 25
+        elapsed = 0
+        while True:
+            await asyncio.sleep(1)
+            elapsed += 1
+            if elapsed >= ping_interval:
+                elapsed = 0
+                try:
+                    await websocket.send_json({"type": "ping"})
+                except Exception:
+                    break
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        print(f"[Monitor-WS] Error: {e}")
+    finally:
+        await manager.unregister_monitor(interview_id, websocket)
+        print(f"[Monitor-WS] Recruiter disconnected — interview={interview_id}")

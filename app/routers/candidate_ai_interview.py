@@ -143,6 +143,7 @@ class CandidateSystemCheckRequest(BaseModel):
     audio_level_db: Optional[float] = None
     network_latency_ms: Optional[float] = None
     network_latency_variance_ms: Optional[float] = None
+    internet_speed_mbps: Optional[float] = None
     ai_engine_latency_ms: Optional[float] = None
 
 

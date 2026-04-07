@@ -3564,15 +3564,6 @@ async def get_result_details(
     questions = questions_result.scalars().all()
     response_round_scores = assessment_result.round_scores if assessment_result and isinstance(assessment_result.round_scores, list) else []
 
-    if assessment_result:
-        authoritative_round_scores = build_authoritative_round_scores_from_questions(
-            assessment,
-            questions,
-            assessment_result.round_scores if isinstance(assessment_result.round_scores, list) else [],
-        )
-        if authoritative_round_scores:
-            response_round_scores = authoritative_round_scores
-
     # DEBUG: Log question feedback data
     print(f"[DEBUG-RESULTS] Total questions: {len(questions)}")
     for i, q in enumerate(questions[:3]):  # Log first 3 questions
@@ -3743,6 +3734,18 @@ async def get_result_details(
                 candidate_test_results = dict(candidate_test_results)
                 candidate_test_results["details"] = enriched_details
 
+            if not feedback_text:
+                feedback_text = (
+                    candidate_test_results.get("summary")
+                    or ("Code submission exists, but judged test-case results are missing. Rescore required." if q.candidate_code_submission else "No code submitted.")
+                )
+            if not feedback_strengths:
+                feedback_strengths = candidate_test_results.get("strengths", []) or []
+            if not feedback_improvements:
+                feedback_improvements = candidate_test_results.get("improvements", []) or []
+        elif q.question_type == "coding" and q.candidate_code_submission and not feedback_text:
+            feedback_text = "Code submission exists, but judged test-case results are missing. Rescore required."
+
         question_evaluations.append({
             "question_id": str(q.id),
             "round_type": q.round_type,
@@ -3781,6 +3784,31 @@ async def get_result_details(
 
     if assessment_result:
         stored_round_scores = response_round_scores or []
+        stored_round_map = {
+            str(item.get("round_type")): item
+            for item in stored_round_scores
+            if isinstance(item, dict) and item.get("round_type")
+        }
+        stored_round_field_map = {
+            "hr": {
+                "score": assessment_result.hr_score,
+                "weightage": assessment_result.hr_weightage,
+                "questions_total": assessment_result.hr_questions_total,
+                "questions_correct": assessment_result.hr_questions_correct,
+            },
+            "technical": {
+                "score": assessment_result.technical_score,
+                "weightage": assessment_result.technical_weightage,
+                "questions_total": assessment_result.technical_questions_total,
+                "questions_correct": assessment_result.technical_questions_correct,
+            },
+            "coding": {
+                "score": assessment_result.coding_score,
+                "weightage": assessment_result.coding_weightage,
+                "questions_total": assessment_result.coding_questions_total,
+                "questions_correct": assessment_result.coding_tests_passed,
+            },
+        }
         if isinstance(stored_round_scores, list):
             for stored_round in stored_round_scores:
                 if not isinstance(stored_round, dict):
@@ -3788,36 +3816,48 @@ async def get_result_details(
                 round_type = stored_round.get("round_type")
                 if not round_type or not enabled_rounds.get(round_type):
                     continue
+                field_round = stored_round_field_map.get(round_type, {})
+                stored_score = field_round.get("score")
+                stored_weightage = field_round.get("weightage")
+                stored_questions_total = field_round.get("questions_total")
+                stored_questions_correct = field_round.get("questions_correct")
                 round_scores.append({
                     "round_type": round_type,
-                    "questions_total": int(stored_round.get("questions_total") or question_counts_by_round.get(round_type, 0) or 0),
-                    "questions_correct": int(stored_round.get("questions_correct") or stored_round.get("coding_tests_passed") or 0),
-                    "raw_score": float(stored_round.get("raw_score") or 0.0),
-                    "weighted_score": float(stored_round.get("weighted_score") or 0.0),
-                    "weightage_percent": float(stored_round.get("weightage_percent") or 0.0),
+                    "questions_total": int(
+                        stored_questions_total
+                        if stored_questions_total is not None
+                        else (stored_round.get("questions_total") or question_counts_by_round.get(round_type, 0) or 0)
+                    ),
+                    "questions_correct": int(
+                        stored_questions_correct
+                        if stored_questions_correct is not None
+                        else (stored_round.get("questions_correct") or stored_round.get("coding_tests_passed") or 0)
+                    ),
+                    "raw_score": float(
+                        stored_score
+                        if stored_score is not None
+                        else (stored_round.get("raw_score") or 0.0)
+                    ),
+                    "weighted_score": (
+                        (
+                            float(stored_score)
+                            * float(
+                                stored_weightage
+                                if stored_weightage is not None
+                                else (stored_round.get("weightage_percent") or 0.0)
+                            )
+                        ) / 100.0
+                        if stored_score is not None
+                        else float(stored_round.get("weighted_score") or 0.0)
+                    ),
+                    "weightage_percent": float(
+                        stored_weightage
+                        if stored_weightage is not None
+                        else (stored_round.get("weightage_percent") or 0.0)
+                    ),
                 })
 
         if not round_scores:
-            stored_round_field_map = {
-                "hr": {
-                    "score": assessment_result.hr_score,
-                    "weightage": assessment_result.hr_weightage,
-                    "questions_total": assessment_result.hr_questions_total,
-                    "questions_correct": assessment_result.hr_questions_correct,
-                },
-                "technical": {
-                    "score": assessment_result.technical_score,
-                    "weightage": assessment_result.technical_weightage,
-                    "questions_total": assessment_result.technical_questions_total,
-                    "questions_correct": assessment_result.technical_questions_correct,
-                },
-                "coding": {
-                    "score": assessment_result.coding_score,
-                    "weightage": assessment_result.coding_weightage,
-                    "questions_total": assessment_result.coding_questions_total,
-                    "questions_correct": assessment_result.coding_tests_passed,
-                },
-            }
             for round_type in ["hr", "technical", "coding"]:
                 if not enabled_rounds.get(round_type):
                     continue

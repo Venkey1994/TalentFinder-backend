@@ -338,7 +338,7 @@ class AssessmentInvitation(Base):
     errors = Column(JSONB, default=[])
 
     # Global Candidate ID — FK to candidates table (assigned on invite)
-    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+    candidate_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # no ORM FK — candidates table lives in tenant schema
 
     # Candidate Display ID — now stores the global CID (e.g. "CID-0001") from candidates.cid
     # candidate_seq_no mirrors candidates.cid_seq_no (kept for backward compat queries)

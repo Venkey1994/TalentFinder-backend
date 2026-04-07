@@ -447,8 +447,8 @@ async def get_user_settings(
             else:
                 # Create default settings
                 insert_sql = text("""
-                    INSERT INTO user_settings (user_id)
-                    VALUES (:user_id)
+                    INSERT INTO user_settings (id, user_id)
+                    VALUES (gen_random_uuid(), :user_id)
                     RETURNING id, user_id, created_at, updated_at
                 """)
                 result = await tenant_db.execute(insert_sql, {"user_id": current_user.id})
@@ -542,8 +542,8 @@ async def update_user_settings(
 
             # Use upsert
             sql = text(f"""
-                INSERT INTO user_settings ({', '.join(insert_columns)})
-                VALUES ({', '.join(insert_values)})
+                INSERT INTO user_settings (id, {', '.join(insert_columns)})
+                VALUES (gen_random_uuid(), {', '.join(insert_values)})
                 ON CONFLICT (user_id) DO UPDATE SET
                     {', '.join(update_fields)}
                 RETURNING id, user_id, email_new_applicant, email_assessment_complete,

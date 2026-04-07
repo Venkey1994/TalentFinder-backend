@@ -2727,6 +2727,35 @@ class TenantDatabaseManager:
         try:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
+            # Self-healing: ensure gen_random_uuid() is available before CREATE TABLE.
+            # Every table uses DEFAULT gen_random_uuid() — silently fails without pgcrypto
+            # on PostgreSQL < 13. Auto-install extensions and verify before proceeding.
+            try:
+                async with engine.connect() as _chk:
+                    await _chk.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    await _chk.execute(text("SELECT gen_random_uuid()"))
+            except Exception:
+                print(f"[AUTO-MIGRATION] ⚠️  gen_random_uuid() unavailable in {database_name} — self-healing...")
+                _healed = False
+                try:
+                    async with engine.begin() as _fix:
+                        await _fix.execute(text("CREATE SCHEMA IF NOT EXISTS public"))
+                        await _fix.execute(text("SET search_path TO public"))
+                        for _ext in ["pgcrypto", '"uuid-ossp"']:
+                            try:
+                                await _fix.execute(text(f"CREATE EXTENSION IF NOT EXISTS {_ext} SCHEMA public"))
+                            except Exception as _ext_err:
+                                print(f"[AUTO-MIGRATION] ⚠️  Extension {_ext}: {_ext_err}")
+                    # Verify the fix worked
+                    async with engine.connect() as _chk2:
+                        await _chk2.execute(text(f'SET search_path TO "{schema_name}", public'))
+                        await _chk2.execute(text("SELECT gen_random_uuid()"))
+                    _healed = True
+                    print(f"[AUTO-MIGRATION] ✅ gen_random_uuid() self-healed in {database_name}")
+                except Exception as _heal_err:
+                    print(f"[AUTO-MIGRATION] ❌ Self-heal failed for {database_name}: {_heal_err}. "
+                          f"Run manually: CREATE EXTENSION pgcrypto; in the database.")
+
             # DDL: Run each statement in its own transaction so AccessExclusiveLock
             # is held for only one statement at a time (milliseconds), preventing
             # concurrent auth queries from hitting lock_timeout.

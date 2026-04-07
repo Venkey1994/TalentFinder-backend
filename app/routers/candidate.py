@@ -33,8 +33,9 @@ from app.models.assessment import (
     ProctoringSettings,
 )
 from app.models.job_description import JobDescription
+from app.models.tenant import Tenant
 from app.tenant_db import TenantDatabaseManager
-from app.database import get_db
+from app.database import get_db, AsyncSessionLocal
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_client_ip
@@ -62,6 +63,132 @@ PISTON_MAX_RETRIES = 2
 PISTON_RETRY_DELAYS_SECONDS = [1.0, 2.0]
 _syntax_validation_cache: Dict[str, Tuple[datetime, Tuple[bool, Optional[str]]]] = {}
 _code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
+HEARTBEAT_PAUSE_TIMEOUT_SECONDS = 25
+
+
+def _get_recovery_state(attempt: AssessmentAttempt) -> Dict[str, Any]:
+    browser_info = attempt.browser_info if isinstance(attempt.browser_info, dict) else {}
+    recovery = browser_info.get("_recovery")
+    if not isinstance(recovery, dict):
+        recovery = {}
+    recovery.setdefault("is_paused", False)
+    recovery.setdefault("paused_total_seconds", 0)
+    return recovery
+
+
+def _set_recovery_state(attempt: AssessmentAttempt, **updates: Any) -> Dict[str, Any]:
+    browser_info = dict(attempt.browser_info or {})
+    recovery = dict(browser_info.get("_recovery") or {})
+    recovery.update(updates)
+    browser_info["_recovery"] = recovery
+    attempt.browser_info = browser_info
+    flag_modified(attempt, "browser_info")
+    return recovery
+
+
+def _parse_recovery_timestamp(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _pause_attempt(attempt: AssessmentAttempt, pause_started_at: datetime, reason: str) -> None:
+    recovery = _get_recovery_state(attempt)
+    if recovery.get("is_paused"):
+        return
+    _set_recovery_state(
+        attempt,
+        is_paused=True,
+        pause_started_at=pause_started_at.isoformat(),
+        pause_reason=reason,
+    )
+
+
+def _resume_attempt(attempt: AssessmentAttempt, resumed_at: datetime, reason: str = "reconnected") -> None:
+    recovery = _get_recovery_state(attempt)
+    pause_started_at = _parse_recovery_timestamp(recovery.get("pause_started_at"))
+    paused_total_seconds = int(recovery.get("paused_total_seconds") or 0)
+    if pause_started_at:
+        paused_total_seconds += max(0, int((resumed_at - pause_started_at).total_seconds()))
+    _set_recovery_state(
+        attempt,
+        is_paused=False,
+        pause_started_at=None,
+        pause_reason=reason,
+        paused_total_seconds=paused_total_seconds,
+    )
+    attempt.resumed_count = (attempt.resumed_count or 0) + 1
+
+
+def _get_effective_elapsed_seconds(attempt: AssessmentAttempt, now: Optional[datetime] = None) -> int:
+    if not attempt.started_at:
+        return 0
+    current_time = now or tz_now()
+    recovery = _get_recovery_state(attempt)
+    paused_total_seconds = int(recovery.get("paused_total_seconds") or 0)
+    if recovery.get("is_paused"):
+        pause_started_at = _parse_recovery_timestamp(recovery.get("pause_started_at"))
+        if pause_started_at:
+            paused_total_seconds += max(0, int((current_time - pause_started_at).total_seconds()))
+    raw_elapsed = int((current_time - attempt.started_at).total_seconds())
+    return max(0, raw_elapsed - paused_total_seconds)
+
+
+def _get_time_remaining_seconds(
+    attempt: AssessmentAttempt,
+    duration_minutes: int,
+    now: Optional[datetime] = None,
+) -> int:
+    total_seconds = max(0, int(duration_minutes or 0) * 60)
+    effective_elapsed = _get_effective_elapsed_seconds(attempt, now=now)
+    return max(0, total_seconds - effective_elapsed)
+
+
+def _get_incoming_session_token(request: Request) -> Optional[str]:
+    token = request.headers.get("X-Session-Token")
+    if token is None:
+        return None
+    token = token.strip()
+    return token or None
+
+
+def _sync_attempt_pause_state(
+    attempt: AssessmentAttempt,
+    now: Optional[datetime] = None,
+    *,
+    incoming_session_token: Optional[str] = None,
+    auto_resume: bool = False,
+) -> Dict[str, Any]:
+    current_time = now or tz_now()
+    recovery = _get_recovery_state(attempt)
+
+    if attempt.started_at and attempt.status == "in_progress" and not recovery.get("is_paused") and attempt.last_heartbeat:
+        pause_started_at = attempt.last_heartbeat + timedelta(seconds=HEARTBEAT_PAUSE_TIMEOUT_SECONDS)
+        if current_time > pause_started_at:
+            _pause_attempt(attempt, pause_started_at, "heartbeat_timeout")
+            recovery = _get_recovery_state(attempt)
+
+    if (
+        auto_resume
+        and attempt.started_at
+        and attempt.status == "in_progress"
+        and recovery.get("is_paused")
+        and incoming_session_token
+        and attempt.session_token
+        and incoming_session_token == attempt.session_token
+    ):
+        _resume_attempt(attempt, current_time, "reconnected")
+        attempt.last_heartbeat = current_time
+        recovery = _get_recovery_state(attempt)
+
+    return recovery
 
 
 # ==================== COMPILER AVAILABILITY ====================
@@ -218,6 +345,9 @@ class AssessmentInfoResponse(BaseModel):
     message: str  # ADDED - was missing!
     session_token: Optional[str] = None  # Return session token for page refresh support
     proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring settings for resume path
+    time_remaining_seconds: Optional[int] = None
+    is_paused: bool = False
+    pause_reason: Optional[str] = None
 
 
 class ConsentRequest(BaseModel):
@@ -237,6 +367,12 @@ class SystemCheckRequest(BaseModel):
     browser_info: Optional[Dict[str, Any]] = None
 
 
+class PauseAssessmentRequest(BaseModel):
+    """Explicit client pause signal for reload/error/network recovery."""
+    session_token: Optional[str] = None
+    reason: str = "client_pause"
+
+
 class StartAssessmentResponse(BaseModel):
     """Response after starting assessment - matches frontend interface"""
     attempt_id: str
@@ -247,6 +383,8 @@ class StartAssessmentResponse(BaseModel):
     message: str = "Assessment started successfully"
     session_token: Optional[str] = None  # Unique session token for single-session enforcement
     proctoring_settings: Optional[Dict[str, Any]] = None  # Tenant proctoring feature flags
+    time_remaining_seconds: Optional[int] = None
+    is_paused: bool = False
 
 
 class ExitAssessmentResponse(BaseModel):
@@ -464,6 +602,11 @@ class QuestionEvaluationResponse(BaseModel):
     candidate_answer_text: Optional[str] = None
     candidate_selected_options: Optional[List[str]] = None
     candidate_code_submission: Optional[str] = None
+    candidate_code_input: Optional[str] = None
+    candidate_code_execution_status: Optional[str] = None
+    candidate_code_execution_output: Optional[str] = None
+    candidate_code_execution_error: Optional[str] = None
+    candidate_test_results: Optional[Dict[str, Any]] = None
     # Correct answer (for MCQ)
     correct_answer: Optional[List[str]] = None
     # Options (for MCQ - to show option text)
@@ -620,7 +763,13 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[SCORING]   Answer: {(q.candidate_answer_text or 'N/A')[:100]}...")
                 print(f"[SCORING]   Round: {q.round_type}, Type: {q.question_type}")
 
-            if await ensure_coding_test_results_for_scoring(TenantDatabaseManager(), attempt.id, quiz_answers):
+            tenant_context = await get_tenant_connection_context_by_tenant_id(attempt.invitation.tenant_id)
+            if await ensure_coding_test_results_for_scoring(
+                TenantDatabaseManager(),
+                attempt.id,
+                quiz_answers,
+                tenant_context=tenant_context,
+            ):
                 refreshed_questions = await db.execute(
                     select(AssessmentQuizAns)
                     .where(AssessmentQuizAns.attempt_id == attempt.id)
@@ -1017,20 +1166,8 @@ async def find_invitation_tenant(token: str):
         """Search all schemas in one database using UNION ALL query"""
         db_name, db_host, db_port = key
         try:
-            schema_queries = []
-            for t in group_tenants:
-                schema = t.schema_name or "public"
-                schema_queries.append(
-                    f"SELECT '{t.database_name}' as db_name, '{t.schema_name or ''}' as schema_name, "
-                    f"'{t.database_host or ''}' as db_host, '{t.database_port or ''}' as db_port "
-                    f"FROM \"{schema}\".assessment_invitations "
-                    f"WHERE invitation_token = CAST(:token AS uuid)"
-                )
-
-            if not schema_queries:
+            if not group_tenants:
                 return None
-
-            union_sql = " UNION ALL ".join(schema_queries) + " LIMIT 1"
 
             first_tenant = group_tenants[0]
             async with TenantDatabaseManager.get_tenant_session_with_schema(
@@ -1040,6 +1177,34 @@ async def find_invitation_tenant(token: str):
                 first_tenant.database_port,
                 "SCHEMA" if first_tenant.schema_name else "DATABASE",
             ) as tenant_db:
+                # Pre-filter to only schemas that have the assessment_invitations table
+                all_schemas = [t.schema_name or "public" for t in group_tenants]
+                exists_result = await tenant_db.execute(
+                    text(
+                        "SELECT table_schema FROM information_schema.tables "
+                        "WHERE table_name = 'assessment_invitations' "
+                        "AND table_schema = ANY(:schemas)"
+                    ),
+                    {"schemas": all_schemas},
+                )
+                valid_schemas = {row[0] for row in exists_result.fetchall()}
+
+                schema_queries = []
+                for t in group_tenants:
+                    schema = t.schema_name or "public"
+                    if schema not in valid_schemas:
+                        continue
+                    schema_queries.append(
+                        f"SELECT '{t.database_name}' as db_name, '{t.schema_name or ''}' as schema_name, "
+                        f"'{t.database_host or ''}' as db_host, '{t.database_port or ''}' as db_port "
+                        f"FROM \"{schema}\".assessment_invitations "
+                        f"WHERE invitation_token = CAST(:token AS uuid)"
+                    )
+
+                if not schema_queries:
+                    return None
+
+                union_sql = " UNION ALL ".join(schema_queries) + " LIMIT 1"
                 check_result = await tenant_db.execute(text(union_sql), {"token": str(token_uuid)})
                 row = check_result.fetchone()
                 if row:
@@ -1088,6 +1253,28 @@ async def find_invitation_tenant(token: str):
     return None
 
 
+async def get_tenant_connection_context_by_tenant_id(
+    tenant_id: UUID,
+) -> Optional[Tuple[str, Optional[str], Optional[str], Optional[int], str]]:
+    """Resolve tenant DB connection details from the landlord DB."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Tenant).where(Tenant.id == tenant_id)
+        )
+        tenant = result.scalar_one_or_none()
+        if not tenant or not tenant.database_name:
+            return None
+
+        isolation_type = tenant.isolation_type or "DATABASE"
+        return (
+            tenant.database_name,
+            tenant.schema_name,
+            tenant.database_host,
+            tenant.database_port,
+            isolation_type,
+        )
+
+
 # Pydantic models for identity verification
 class IdentityVerificationRequest(BaseModel):
     candidate_email: str
@@ -1124,6 +1311,7 @@ async def verify_candidate_identity(
     isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
 
     try:
+        incoming_session_token = _get_incoming_session_token(request)
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -1251,6 +1439,16 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
+            now = tz_now()
+            recovery = None
+            if attempt:
+                recovery = _sync_attempt_pause_state(
+                    attempt,
+                    now,
+                    incoming_session_token=incoming_session_token,
+                    auto_resume=True,
+                )
+                await db.commit()
 
             # Determine attempt status
             attempt_id = str(attempt.id) if attempt else None
@@ -1275,6 +1473,15 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             existing_session_token = invitation.session_token if attempt_status == "in_progress" else None
             if existing_session_token:
                 print(f"[SESSION-INFO] Returning existing session token for in-progress assessment")
+            time_remaining_seconds = None
+            is_paused = bool(recovery.get("is_paused")) if recovery else False
+            pause_reason = recovery.get("pause_reason") if recovery else None
+            if attempt and attempt.started_at and not attempt.completed_at:
+                time_remaining_seconds = _get_time_remaining_seconds(
+                    attempt,
+                    assessment.duration_minutes if assessment else 0,
+                    now=now,
+                )
             # ========== END SINGLE SESSION SUPPORT ==========
 
             # Check if attempt has questions (for proper resume detection)
@@ -1470,6 +1677,9 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 message=message,  # CRITICAL - was missing!
                 session_token=existing_session_token,  # Return for page refresh support
                 proctoring_settings=proctoring_info_dict,
+                time_remaining_seconds=time_remaining_seconds,
+                is_paused=is_paused,
+                pause_reason=pause_reason,
             )
 
     except HTTPException:
@@ -1504,6 +1714,7 @@ async def save_hr_answers(
         isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
 
     try:
+        incoming_session_token = _get_incoming_session_token(request)
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -1651,6 +1862,7 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
         )
 
     try:
+        incoming_session_token = _get_incoming_session_token(request)
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -1661,6 +1873,7 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             # Find invitation
             result = await db.execute(
                 select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
                 .where(AssessmentInvitation.invitation_token == token)
             )
             invitation = result.scalar_one_or_none()
@@ -1675,8 +1888,6 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             # Get client info for consent logging
             ip_address = consent.ip_address or (get_client_ip(request))
             user_agent = request.headers.get("User-Agent", "unknown")
-            incoming_session_token = request.headers.get("X-Session-Token")
-
             # ==========================================
             # SINGLE SESSION ENFORCEMENT (at consent level)
             # Block if another device/browser already accepted consent
@@ -1805,6 +2016,7 @@ async def submit_system_check(token: str, check: SystemCheckRequest, request: Re
             # Find invitation
             result = await db.execute(
                 select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
                 .where(AssessmentInvitation.invitation_token == token)
             )
             invitation = result.scalar_one_or_none()
@@ -2506,6 +2718,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
     AS-20: This endpoint is for candidates only.
     """
     print(f"[DEBUG] start_assessment called for token: {token[:10]}...")
+    incoming_session_token = _get_incoming_session_token(request)
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -2578,6 +2791,14 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
+            now = tz_now()
+            if attempt:
+                _sync_attempt_pause_state(
+                    attempt,
+                    now,
+                    incoming_session_token=incoming_session_token,
+                    auto_resume=True,
+                )
 
             if not attempt:
                 raise HTTPException(
@@ -2636,8 +2857,6 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             import secrets
             current_user_agent = request.headers.get("user-agent", "")[:500]
             current_ip = get_client_ip(request)
-            incoming_session_token = request.headers.get("X-Session-Token")
-
             # DEBUG: Log session state for troubleshooting
             print(f"[SESSION-DEBUG] Attempt status: {attempt.status}")
             print(f"[SESSION-DEBUG] Attempt session_token exists: {bool(attempt.session_token)}")
@@ -2718,6 +2937,13 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 attempt.ip_address = current_ip
                 attempt.user_agent = current_user_agent
                 attempt.session_token = new_session_token
+                _set_recovery_state(
+                    attempt,
+                    is_paused=False,
+                    pause_started_at=None,
+                    pause_reason=None,
+                    paused_total_seconds=int(_get_recovery_state(attempt).get("paused_total_seconds") or 0),
+                )
                 print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
                 # Determine first timed round. HR is handled separately before timed assessment.
@@ -3049,6 +3275,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         message="Resuming assessment",
                         session_token=attempt.session_token,  # Return existing session token for resume
                         proctoring_settings=proctoring_settings_dict,
+                        time_remaining_seconds=_get_time_remaining_seconds(
+                            attempt,
+                            invitation.assessment.duration_minutes,
+                            now=tz_now(),
+                        ),
+                        is_paused=bool(_get_recovery_state(attempt).get("is_paused")),
                     )
                 else:
                     # Attempt exists but no questions - reset and regenerate
@@ -3093,6 +3325,13 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             attempt.user_agent = current_user_agent
             attempt.session_token = new_session_token
             attempt.round_start_times = {first_round: tz_now().isoformat()}
+            _set_recovery_state(
+                attempt,
+                is_paused=False,
+                pause_started_at=None,
+                pause_reason=None,
+                paused_total_seconds=0,
+            )
             print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
             # Update invitation status
@@ -3406,6 +3645,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 message="Assessment started successfully" if first_question_response else "No questions generated",
                 session_token=new_session_token,
                 proctoring_settings=proctoring_settings_dict,
+                time_remaining_seconds=_get_time_remaining_seconds(
+                    attempt,
+                    assessment.duration_minutes,
+                    now=tz_now(),
+                ),
+                is_paused=False,
             )
 
     except HTTPException:
@@ -3422,6 +3667,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
     Supports navigation to specific question via question_number query param.
     AS-20: This endpoint is for candidates only.
     """
+    incoming_session_token = _get_incoming_session_token(request)
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3474,10 +3720,21 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
             if not attempt or not attempt.started_at:
                 raise HTTPException(status_code=400, detail="Assessment not started")
 
+            _sync_attempt_pause_state(
+                attempt,
+                tz_now(),
+                incoming_session_token=incoming_session_token,
+                auto_resume=True,
+            )
+            await db.commit()
+
             # Check if time expired (but allow navigation for review if not completed)
-            elapsed = (tz_now() - attempt.started_at).total_seconds()
-            total_seconds = invitation.assessment.duration_minutes * 60
-            if elapsed >= total_seconds and not attempt.completed_at:
+            remaining = _get_time_remaining_seconds(
+                attempt,
+                invitation.assessment.duration_minutes,
+                now=tz_now(),
+            )
+            if remaining <= 0 and not attempt.completed_at:
                 raise HTTPException(status_code=400, detail="Assessment time expired")
 
             # Build allowed round types based on enabled sections
@@ -3634,6 +3891,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
     Submit answer for current question and get next question.
     AS-20: This endpoint is for candidates only.
     """
+    incoming_session_token = _get_incoming_session_token(request)
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3677,6 +3935,21 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             if not attempt or not attempt.started_at:
                 raise HTTPException(status_code=400, detail="Assessment not started")
+
+            _sync_attempt_pause_state(
+                attempt,
+                tz_now(),
+                incoming_session_token=incoming_session_token,
+                auto_resume=True,
+            )
+            await db.commit()
+
+            if _get_time_remaining_seconds(
+                attempt,
+                invitation.assessment.duration_minutes,
+                now=tz_now(),
+            ) <= 0 and not attempt.completed_at:
+                raise HTTPException(status_code=400, detail="Assessment time expired")
 
             # Find the question
             question_result = await db.execute(
@@ -4030,17 +4303,20 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                                     points_earned=points_earned,
                                     points_total=points_total,
                                 )
-                                question.candidate_test_results = {
-                                    "passed": tests_passed,
-                                    "failed": len(test_cases) - tests_passed,
-                                    "total": len(test_cases),
-                                    "points_earned": points_earned,
-                                    "points_total": points_total,
-                                    "score_percentage": round(score_pct, 2),
-                                    "syntax_valid": syntax_valid,
-                                    "execution_status": execution_status,
-                                    "details": stored_details
-                                }
+                                apply_coding_judgement_to_question(
+                                    question,
+                                    code_submission=code_sub,
+                                    language=code_lang,
+                                    code_input=answer.code_input,
+                                    syntax_valid=syntax_valid,
+                                    execution_status=execution_status,
+                                    test_results=test_results,
+                                    stored_test_result_details=stored_details,
+                                    tests_passed=tests_passed,
+                                    points_earned=points_earned,
+                                    points_total=points_total,
+                                    lock_answer=should_lock,
+                                )
                                 print(f"[CANDIDATE] Auto-evaluated coding Q{question.id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_pct, 1)}%)")
                         except Exception as eval_err:
                             print(f"[CANDIDATE] Error auto-evaluating coding question: {eval_err}")
@@ -4520,7 +4796,12 @@ async def run_background_scoring(
 
         if needs_coding_eval_sync:
             sync_db_manager = TenantDatabaseManager()
-            await ensure_coding_test_results_for_scoring(sync_db_manager, attempt_id, quiz_answers)
+            await ensure_coding_test_results_for_scoring(
+                sync_db_manager,
+                attempt_id,
+                quiz_answers,
+                tenant_context=(tenant_db_name, tenant_schema, tenant_host, tenant_port, isolation_type),
+            )
 
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 tenant_db_name,
@@ -4549,6 +4830,25 @@ async def run_background_scoring(
                     .where(Assessment.id == assessment_id)
                 )
                 assessment = assessment_result.unique().scalar_one_or_none()
+
+                missing_coding_results = [
+                    str(q.id)
+                    for q in quiz_answers
+                    if q.question_type == "coding"
+                    and q.candidate_code_submission
+                    and q.candidate_code_language
+                    and q.test_cases
+                    and not (
+                        isinstance(q.candidate_test_results, dict)
+                        and isinstance(q.candidate_test_results.get("details"), list)
+                        and len(q.candidate_test_results.get("details")) > 0
+                    )
+                ]
+                if missing_coding_results:
+                    raise RuntimeError(
+                        "Coding testcase evaluation results are still missing after sync "
+                        f"for questions: {', '.join(missing_coding_results)}"
+                    )
 
         # Build inputs for scoring agent — capture everything needed before closing session
         scoring_input = build_scoring_input(attempt, quiz_answers)
@@ -4956,7 +5256,7 @@ async def run_background_scoring(
                     error_result = AssessmentResult(
                         attempt_id=attempt_id,
                         overall_score=None,  # NULL - no automated score assigned
-                        pass_status="pending_manual_review",  # Requires human review
+                        pass_status="error",  # Requires human review; column max length is 10
                         passing_threshold=70,
                         round_scores=[],
                         candidate_insights={
@@ -4966,7 +5266,7 @@ async def run_background_scoring(
                             "status": "manual_review_required",
                             "error_details": str(scoring_error)[:500],
                         },
-                        hiring_recommendation="pending_manual_review",
+                        hiring_recommendation="pending_review",
                         recommendation_reason="Automated scoring could not complete after multiple attempts. Human review is required to evaluate this candidate's submission accurately.",
                         summary="Requires manual review - automated scoring unavailable",
                     )
@@ -5112,8 +5412,10 @@ async def exit_assessment(
         if not attempt.exited_at:
             attempt.exited_at = tz_now()
             if attempt.started_at:
-                time_spent = (attempt.exited_at - attempt.started_at).total_seconds()
-                attempt.time_spent_seconds = int(time_spent)
+                attempt.time_spent_seconds = _get_effective_elapsed_seconds(
+                    attempt,
+                    now=attempt.exited_at,
+                )
 
         # Record termination code & side on the attempt row
         if parsed_code:
@@ -5276,7 +5578,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             now = tz_now()
             attempt.completed_at = now
             if attempt.started_at:
-                attempt.time_spent_seconds = int((now - attempt.started_at).total_seconds())
+                attempt.time_spent_seconds = _get_effective_elapsed_seconds(attempt, now=now)
                 print(f"[UNIT-TRACKING] Time calculation:")
                 print(f"  - Started at: {attempt.started_at}")
                 print(f"  - Completed at: {now}")
@@ -5379,6 +5681,81 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
         raise
     except Exception as e:
         print(f"[CANDIDATE] Error completing assessment: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/pause")
+async def pause_assessment(
+    token: str,
+    payload: PauseAssessmentRequest,
+    request: Request,
+    _: None = Depends(block_authenticated_admin_recruiter),
+):
+    """
+    Explicitly pause an in-progress assessment for client-recoverable failures.
+    Used by beforeunload/error recovery/offline handlers to preserve server-authoritative time.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+            if not attempt or not attempt.started_at or attempt.completed_at:
+                return {"success": True, "paused": False, "reason": "no_active_attempt"}
+
+            if attempt.session_token and payload.session_token and payload.session_token != attempt.session_token:
+                raise HTTPException(status_code=403, detail="Session token mismatch")
+
+            pause_time = tz_now()
+            _pause_attempt(attempt, pause_time, payload.reason or "client_pause")
+            attempt.last_heartbeat = pause_time
+            await db.commit()
+
+            return {
+                "success": True,
+                "paused": True,
+                "reason": payload.reason or "client_pause",
+                "time_remaining_seconds": _get_time_remaining_seconds(
+                    attempt,
+                    invitation.assessment.duration_minutes if invitation.assessment else 0,
+                    now=pause_time,
+                ),
+            }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error pausing assessment: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -5580,6 +5957,11 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     candidate_answer_text=q.candidate_answer_text,
                     candidate_selected_options=q.candidate_selected_options,
                     candidate_code_submission=q.candidate_code_submission,
+                    candidate_code_input=q.candidate_code_input,
+                    candidate_code_execution_status=q.candidate_code_execution_status,
+                    candidate_code_execution_output=q.candidate_code_execution_output,
+                    candidate_code_execution_error=q.candidate_code_execution_error,
+                    candidate_test_results=q.candidate_test_results,
                     # Correct answer and options for MCQ
                     correct_answer=correct_ans,
                     options=q.options,
@@ -5715,6 +6097,7 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
         port_int = None
 
     try:
+        incoming_session_token = _get_incoming_session_token(request)
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -5744,6 +6127,13 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
 
             if not attempt:
                 return {"success": False, "reason": "No active attempt"}
+
+            recovery = _sync_attempt_pause_state(
+                attempt,
+                tz_now(),
+                incoming_session_token=incoming_session_token,
+                auto_resume=True,
+            )
 
             # Update heartbeat
             attempt.last_heartbeat = tz_now()
@@ -5781,9 +6171,11 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
 
             # Calculate remaining time
             if attempt.started_at:
-                elapsed = (tz_now() - attempt.started_at).total_seconds()
-                total_seconds = invitation.assessment.duration_minutes * 60
-                remaining = max(0, total_seconds - elapsed)
+                remaining = _get_time_remaining_seconds(
+                    attempt,
+                    invitation.assessment.duration_minutes,
+                    now=tz_now(),
+                )
             else:
                 remaining = 0
 
@@ -5791,6 +6183,8 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                 "success": True,
                 "time_remaining_seconds": int(remaining),
                 "tab_switch_count": attempt.tab_switch_count,
+                "is_paused": bool(recovery.get("is_paused")),
+                "pause_reason": recovery.get("pause_reason"),
             }
 
     except HTTPException:
@@ -6268,19 +6662,242 @@ def calculate_coding_score_percentage(
     points_total: float,
 ) -> float:
     """
-    Match the coding rubric used by the scoring agent:
-    - Syntax: 3 marks
-    - Execution: 3 marks (or 1 mark for runtime_error if some tests passed)
-    - Output correctness: 4 marks proportional to output match
+    Convert the judged coding marks breakdown into a percentage.
     """
-    syntax_marks = 3 if syntax_valid else 0
+    breakdown = build_coding_marks_breakdown(
+        syntax_valid=syntax_valid,
+        execution_status=execution_status,
+        tests_passed=tests_passed,
+        points_earned=points_earned,
+        points_total=points_total,
+    )
+    return round((breakdown["total_marks"] / 10) * 100, 2)
 
-    if execution_status == "success":
-        execution_marks = 3
-    elif execution_status == "runtime_error":
-        execution_marks = 1 if tests_passed > 0 else 0
+
+def build_coding_marks_breakdown(
+    *,
+    syntax_valid: bool,
+    execution_status: str,
+    tests_passed: int,
+    points_earned: float,
+    points_total: float,
+) -> Dict[str, Any]:
+    """
+    Authoritative judged coding rubric.
+
+    The final score must be driven by question-specific judged test cases.
+    Syntax/execution are diagnostic components, but they never award marks on
+    their own when the solution fails every judged test case.
+    """
+    syntax_full = 3.0
+    execution_full = 3.0
+    output_full = 4.0
+
+    if points_total > 0:
+        output_rate = max(0.0, min(float(points_earned) / float(points_total), 1.0))
     else:
-        execution_marks = 0
+        output_rate = 0.0
+
+    has_any_correct_output = output_rate > 0 or tests_passed > 0
+    syntax_marks = syntax_full if syntax_valid and has_any_correct_output else 0.0
+
+    if has_any_correct_output and execution_status == "success":
+        execution_marks = execution_full
+    elif has_any_correct_output and execution_status == "runtime_error":
+        execution_marks = 1.0
+    else:
+        execution_marks = 0.0
+
+    output_marks = round(output_rate * output_full, 2)
+    total_marks = round(min(10.0, syntax_marks + execution_marks + output_marks), 2)
+
+    return {
+        "syntax": {
+            "earned": round(syntax_marks, 2),
+            "total": syntax_full,
+            "status": "pass" if syntax_valid else "fail",
+            "reason": (
+                "Code compiled successfully and contributed to a judged solution."
+                if syntax_marks > 0
+                else ("Code compiled, but it did not pass any judged test case." if syntax_valid else "Code did not compile successfully.")
+            ),
+        },
+        "execution": {
+            "earned": round(execution_marks, 2),
+            "total": execution_full,
+            "status": execution_status,
+            "reason": (
+                "Code executed successfully for judged test cases."
+                if execution_marks == execution_full
+                else ("Execution reached some judged test cases but had runtime issues." if execution_marks > 0 else "No execution credit awarded from judged test-case results.")
+            ),
+        },
+        "output": {
+            "earned": round(output_marks, 2),
+            "total": output_full,
+            "status": "pass" if output_rate >= 1 else ("partial" if output_rate > 0 else "fail"),
+            "reason": (
+                f"{tests_passed} judged test case(s) passed."
+                if output_rate > 0
+                else "The solution did not match the expected output for any judged test case."
+            ),
+        },
+        "total_marks": total_marks,
+    }
+
+
+def build_coding_feedback_payload(
+    *,
+    syntax_valid: bool,
+    execution_status: str,
+    tests_passed: int,
+    tests_total: int,
+    points_earned: float,
+    points_total: float,
+    score_percentage: float,
+    marks_breakdown: Dict[str, Any],
+    test_results: List[TestCaseResult],
+) -> Dict[str, Any]:
+    visible_failures = [
+        tr for tr in (test_results or [])
+        if not tr.passed and not tr.is_hidden
+    ]
+    first_failure = visible_failures[0] if visible_failures else None
+
+    if not syntax_valid:
+        summary = "Code did not compile successfully, so no judged test case passed."
+    elif tests_passed <= 0:
+        summary = "Code compiled and may have produced run output, but it failed all judged test cases, so no marks were awarded."
+    elif tests_passed == tests_total and tests_total > 0:
+        summary = "Code passed all judged test cases."
+    else:
+        summary = f"Code passed {tests_passed} of {tests_total} judged test cases."
+
+    strengths: List[str] = []
+    improvements: List[str] = []
+
+    if syntax_valid:
+        strengths.append("Code compiled successfully.")
+    if execution_status == "success":
+        strengths.append("Code executed successfully for judged evaluation.")
+    if tests_passed > 0:
+        strengths.append(f"Passed {tests_passed} judged test case(s).")
+
+    if first_failure and first_failure.error:
+        improvements.append(first_failure.error)
+    if first_failure and first_failure.improvement_hint:
+        improvements.append(first_failure.improvement_hint)
+    if tests_passed <= 0 and syntax_valid:
+        improvements.append("Review the problem-specific logic against the expected test-case outputs.")
+    if not syntax_valid:
+        improvements.append("Fix the syntax/compile errors before submitting.")
+
+    unique_improvements: List[str] = []
+    for item in improvements:
+        if item and item not in unique_improvements:
+            unique_improvements.append(item)
+
+    return {
+        "summary": summary,
+        "marks_breakdown": marks_breakdown,
+        "judged_tests": {
+            "passed": tests_passed,
+            "total": tests_total,
+            "testcase_points_earned": round(points_earned, 2),
+            "testcase_points_total": round(points_total, 2),
+            "score_percentage": round(score_percentage, 2),
+        },
+        "strengths": strengths,
+        "improvements": unique_improvements,
+    }
+
+
+def apply_coding_judgement_to_question(
+    question: AssessmentQuizAns,
+    *,
+    code_submission: str,
+    language: str,
+    code_input: Optional[str],
+    syntax_valid: bool,
+    execution_status: str,
+    test_results: List[TestCaseResult],
+    stored_test_result_details: List[Dict[str, Any]],
+    tests_passed: int,
+    points_earned: float,
+    points_total: float,
+    lock_answer: bool,
+) -> Dict[str, Any]:
+    score_percentage = calculate_coding_score_percentage(
+        syntax_valid=syntax_valid,
+        execution_status=execution_status,
+        tests_passed=tests_passed,
+        points_earned=points_earned,
+        points_total=points_total,
+    )
+    marks_breakdown = build_coding_marks_breakdown(
+        syntax_valid=syntax_valid,
+        execution_status=execution_status,
+        tests_passed=tests_passed,
+        points_earned=points_earned,
+        points_total=points_total,
+    )
+    question_points_total = float(question.points or 10)
+    question_points_earned = round((score_percentage / 100.0) * question_points_total, 2)
+    feedback_payload = build_coding_feedback_payload(
+        syntax_valid=syntax_valid,
+        execution_status=execution_status,
+        tests_passed=tests_passed,
+        tests_total=len(test_results),
+        points_earned=points_earned,
+        points_total=points_total,
+        score_percentage=score_percentage,
+        marks_breakdown=marks_breakdown,
+        test_results=test_results,
+    )
+
+    question.candidate_code_submission = code_submission
+    question.candidate_code_language = language
+    question.candidate_code_input = code_input
+    question.candidate_code_execution_status = execution_status
+    question.candidate_code_execution_output = build_execution_log_summary(test_results)
+    question.candidate_code_execution_error = next((tr.error for tr in test_results if tr.error), None)
+    question.candidate_test_results = {
+        "passed": tests_passed,
+        "failed": len(test_results) - tests_passed,
+        "total": len(test_results),
+        "points_earned": round(points_earned, 2),
+        "points_total": round(points_total, 2),
+        "testcase_points_earned": round(points_earned, 2),
+        "testcase_points_total": round(points_total, 2),
+        "question_points_earned": question_points_earned,
+        "question_points_total": question_points_total,
+        "score_percentage": round(score_percentage, 2),
+        "syntax_valid": syntax_valid,
+        "execution_status": execution_status,
+        "marks_breakdown": marks_breakdown,
+        "summary": feedback_payload["summary"],
+        "strengths": feedback_payload["strengths"],
+        "improvements": feedback_payload["improvements"],
+        "details": stored_test_result_details,
+    }
+    question.score = round(score_percentage, 2)
+    question.points_earned = question_points_earned
+    question.is_correct = score_percentage >= 70
+    question.feedback = json.dumps(feedback_payload)
+    question.strengths = feedback_payload["strengths"]
+    question.improvements = feedback_payload["improvements"]
+    question.scored_at = tz_now()
+    question.status = "scored"
+    question.is_locked = lock_answer
+    if lock_answer:
+        question.answered_at = tz_now()
+
+    return {
+        "score_percentage": round(score_percentage, 2),
+        "question_points_earned": question_points_earned,
+        "marks_breakdown": marks_breakdown,
+        "feedback_payload": feedback_payload,
+    }
 
     if points_total > 0:
         output_rate = points_earned / points_total
@@ -6315,13 +6932,25 @@ async def persist_latest_code_run_state(
         return
 
     try:
-        async with db_manager.get_session() as db:
+        tenant_context: Optional[Tuple[str, Optional[str], Optional[str], Optional[int], str]] = None
+        async with AsyncSessionLocal() as db:
             attempt = await db.get(AssessmentAttempt, attempt_uuid)
             if not attempt:
                 return
-            tenant_id = str(attempt.tenant_id)
+            tenant_context = await get_tenant_connection_context_by_tenant_id(attempt.tenant_id)
 
-        async with db_manager.get_tenant_session(tenant_id) as tenant_db:
+        if not tenant_context:
+            return
+
+        tenant_db_name, tenant_schema, tenant_host, tenant_port, isolation_type = tenant_context
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            tenant_port,
+            isolation_type,
+        ) as tenant_db:
             question = await tenant_db.get(AssessmentQuizAns, question_uuid)
             if not question or question.attempt_id != attempt_uuid:
                 return
@@ -6774,6 +7403,7 @@ async def ensure_coding_test_results_for_scoring(
     db_manager: TenantDatabaseManager,
     attempt_id: UUID,
     quiz_answers: List[AssessmentQuizAns],
+    tenant_context: Optional[Tuple[str, Optional[str], Optional[str], Optional[int], str]] = None,
 ) -> bool:
     """
     Ensure coding questions have stored testcase evaluation results before
@@ -6784,6 +7414,10 @@ async def ensure_coding_test_results_for_scoring(
     """
     evaluated_any = False
 
+    if not tenant_context:
+        print(f"[CODE_SCORING_SYNC] Missing tenant DB context for attempt {attempt_id}")
+        return False
+
     for question in quiz_answers:
         if question.question_type != "coding":
             continue
@@ -6793,7 +7427,18 @@ async def ensure_coding_test_results_for_scoring(
         existing_results = question.candidate_test_results if isinstance(question.candidate_test_results, dict) else None
         existing_details = existing_results.get("details") if existing_results else None
         if isinstance(existing_details, list) and len(existing_details) > 0:
-            continue
+            expected_question_points = existing_results.get("question_points_earned")
+            expected_score_pct = existing_results.get("score_percentage")
+            stored_question_points = float(question.points_earned or 0)
+            stored_score_pct = float(question.score or 0)
+            if (
+                expected_question_points is not None
+                and expected_score_pct is not None
+                and abs(float(expected_question_points) - stored_question_points) < 0.01
+                and abs(float(expected_score_pct) - stored_score_pct) < 0.01
+            ):
+                continue
+            print(f"[CODE_SCORING_SYNC] Re-evaluating inconsistent coding question {question.id}: stored marks do not match judged test results")
 
         try:
             print(f"[CODE_SCORING_SYNC] Auto-evaluating coding question {question.id} before assessment scoring")
@@ -6807,6 +7452,7 @@ async def ensure_coding_test_results_for_scoring(
                 ),
                 request=None,  # request is unused inside submit_code_solution
                 db_manager=db_manager,
+                tenant_context=tenant_context,
             )
             evaluated_any = True
         except Exception as e:
@@ -6819,7 +7465,8 @@ async def ensure_coding_test_results_for_scoring(
 async def submit_code_solution(
     submission: CodeSubmissionRequest,
     request: Request,
-    db_manager: TenantDatabaseManager = Depends()
+    db_manager: TenantDatabaseManager = Depends(),
+    tenant_context: Optional[Tuple[str, Optional[str], Optional[str], Optional[int], str]] = None,
 ) -> CodeSubmissionResponse:
     """
     Submit code solution and evaluate against all test cases.
@@ -6835,38 +7482,58 @@ async def submit_code_solution(
 
     print(f"[CODE_SUBMIT] Received submission for question {submission.question_id}")
 
-    # Get tenant ID from attempt
-    async with db_manager.get_session() as db:
-        try:
-            # Get attempt to verify it exists and get tenant_id
-            attempt = await db.get(AssessmentAttempt, UUID(submission.attempt_id))
-            if not attempt:
+    if tenant_context is None:
+        # Only resolve attempt -> tenant when the caller did not already supply
+        # the tenant connection context.
+        async with AsyncSessionLocal() as db:
+            try:
+                attempt = await db.get(AssessmentAttempt, UUID(submission.attempt_id))
+                if not attempt:
+                    return CodeSubmissionResponse(
+                        success=False,
+                        tests_passed=0,
+                        tests_total=0,
+                        test_results=[],
+                        score_percentage=0.0,
+                        message="Attempt not found",
+                        error="Invalid attempt ID"
+                    )
+
+                tenant_context = await get_tenant_connection_context_by_tenant_id(attempt.tenant_id)
+
+            except Exception as e:
+                print(f"[CODE_SUBMIT] Error getting attempt: {e}")
                 return CodeSubmissionResponse(
                     success=False,
                     tests_passed=0,
                     tests_total=0,
                     test_results=[],
                     score_percentage=0.0,
-                    message="Attempt not found",
-                    error="Invalid attempt ID"
+                    message="Failed to retrieve attempt",
+                    error=str(e)
                 )
 
-            tenant_id = str(attempt.tenant_id)
+    if not tenant_context:
+        return CodeSubmissionResponse(
+            success=False,
+            tests_passed=0,
+            tests_total=0,
+            test_results=[],
+            score_percentage=0.0,
+            message="Failed to resolve tenant database context",
+            error="Missing tenant database configuration"
+        )
 
-        except Exception as e:
-            print(f"[CODE_SUBMIT] Error getting attempt: {e}")
-            return CodeSubmissionResponse(
-                success=False,
-                tests_passed=0,
-                tests_total=0,
-                test_results=[],
-                score_percentage=0.0,
-                message="Failed to retrieve attempt",
-                error=str(e)
-            )
+    tenant_db_name, tenant_schema, tenant_host, tenant_port, isolation_type = tenant_context
 
     # Get question with test cases from tenant database
-    async with db_manager.get_tenant_session(tenant_id) as tenant_db:
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        tenant_db_name,
+        tenant_schema,
+        tenant_host,
+        tenant_port,
+        isolation_type,
+    ) as tenant_db:
         try:
             # Get the question
             question = await tenant_db.get(AssessmentQuizAns, UUID(submission.question_id))
@@ -6988,27 +7655,20 @@ async def submit_code_solution(
                     score_percentage = 0.0
 
                     try:
-                        existing_execution_output = question.candidate_code_execution_output
-                        if is_test_case_execution_log(existing_execution_output):
-                            existing_execution_output = None
-
-                        question.candidate_code_submission = submission.code
-                        question.candidate_code_language = submission.language
-                        question.candidate_code_input = submission.code_input
-                        question.candidate_code_execution_status = execution_status
-                        question.candidate_code_execution_output = existing_execution_output
-                        question.candidate_code_execution_error = syntax_error or "Syntax/compile error detected"
-                        question.candidate_test_results = {
-                            "passed": 0,
-                            "failed": len(test_results),
-                            "total": len(test_results),
-                            "points_earned": 0,
-                            "points_total": points_total,
-                            "score_percentage": 0.0,
-                            "syntax_valid": False,
-                            "execution_status": execution_status,
-                            "details": stored_test_result_details,
-                        }
+                        apply_coding_judgement_to_question(
+                            question,
+                            code_submission=submission.code,
+                            language=submission.language,
+                            code_input=submission.code_input,
+                            syntax_valid=False,
+                            execution_status=execution_status,
+                            test_results=test_results,
+                            stored_test_result_details=stored_test_result_details,
+                            tests_passed=0,
+                            points_earned=0,
+                            points_total=points_total,
+                            lock_answer=False,
+                        )
                         # Keep invalid syntax submissions editable so candidates can fix
                         # them; do not finalize/lock the coding question on a failed precheck.
                         question.status = "pending"
@@ -7280,38 +7940,20 @@ async def submit_code_solution(
 
             # Save submission to database
             try:
-                existing_execution_status = question.candidate_code_execution_status
-                existing_execution_output = question.candidate_code_execution_output
-                existing_execution_error = question.candidate_code_execution_error
-                if is_test_case_execution_log(existing_execution_output):
-                    existing_execution_output = None
-
-                question.candidate_code_submission = submission.code
-                question.candidate_code_language = submission.language
-                question.candidate_code_input = submission.code_input
-                if execution_status != "success" and not existing_execution_error:
-                    existing_execution_status = execution_status
-                    existing_execution_error = next(
-                        (tr.error for tr in test_results if tr.error),
-                        None,
-                    )
-                question.candidate_code_execution_status = existing_execution_status
-                question.candidate_code_execution_output = existing_execution_output
-                question.candidate_code_execution_error = existing_execution_error
-                question.candidate_test_results = {
-                    "passed": tests_passed,
-                    "failed": len(test_cases) - tests_passed,
-                    "total": len(test_cases),
-                    "points_earned": points_earned,
-                    "points_total": points_total,
-                    "score_percentage": round(score_percentage, 2),
-                    "syntax_valid": syntax_valid,
-                    "execution_status": execution_status,
-                    "details": stored_test_result_details,
-                }
-                question.status = "answered"
-                question.is_locked = True
-                question.answered_at = tz_now()
+                apply_coding_judgement_to_question(
+                    question,
+                    code_submission=submission.code,
+                    language=submission.language,
+                    code_input=submission.code_input,
+                    syntax_valid=syntax_valid,
+                    execution_status=execution_status,
+                    test_results=test_results,
+                    stored_test_result_details=stored_test_result_details,
+                    tests_passed=tests_passed,
+                    points_earned=points_earned,
+                    points_total=points_total,
+                    lock_answer=True,
+                )
                 await tenant_db.commit()
                 print(f"[CODE_SUBMIT] Question {submission.question_id}: {tests_passed}/{len(test_cases)} tests, {points_earned}/{points_total} pts ({round(score_percentage, 1)}%), syntax={syntax_valid}")
             except Exception as e:

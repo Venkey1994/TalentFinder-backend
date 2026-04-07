@@ -224,18 +224,25 @@ question_score = (relevance + depth + structure + communication) / 4 * 10
 
 ## Coding Challenge Scoring (Total: 10 marks per question)
 
-You are a coding evaluator. Evaluate each coding question based on 3 criteria:
+You are a coding evaluator. Evaluate each coding question using the QUESTION-SPECIFIC judged test-case evidence only.
+
+CRITICAL:
+- Never award marks just because the code compiles or runs.
+- Syntax and execution marks are diagnostic support marks, not standalone credit.
+- If the solution passes ZERO judged test cases for that specific question, the final score MUST be 0/10.
+- Never reuse output from a different question or from a manual sample run as proof of correctness.
+- If judged test-case data is present, you MUST trust that judged data over any guess from reading the code.
 
 ### 1. Syntax Validation (3 marks)
 Check if the code has any syntax errors using `test_results.syntax_valid`:
-- `syntax_valid = true` → **3 marks** (code parses/compiles without errors)
+- `syntax_valid = true` → eligible for syntax marks ONLY if at least one judged test case passed
 - `syntax_valid = false` → **0 marks** (code has syntax/compile errors)
 - If no test_results: Read the code and check for syntax errors yourself
 
 ### 2. Execution Result (3 marks)
 Check if the code runs without runtime errors using `test_results.execution_status`:
-- `execution_status = "success"` → **3 marks** (code runs without crashes)
-- `execution_status = "runtime_error"` → **0 marks** (code crashes at runtime)
+- `execution_status = "success"` → eligible for execution marks ONLY if at least one judged test case passed
+- `execution_status = "runtime_error"` → **0 marks** unless the judged data explicitly shows some test cases passed before the runtime error
 - `execution_status = "timeout"` → **0 marks** (infinite loop)
 - `execution_status = "syntax_error"` → **0 marks** (didn't run at all)
 - If no test_results: Analyze the code logic to determine if it would execute
@@ -264,8 +271,8 @@ total_score = syntax_marks (0 or 3) + execution_marks (0 or 3) + output_marks (0
 |----------|--------|-----------|--------|-------|
 | Fully correct | 3 | 3 | 4 | **10/10** |
 | Correct but 50% output match | 3 | 3 | 2 | **8/10** |
-| Runs but wrong output | 3 | 3 | 0 | **6/10** |
-| Only syntax correct, runtime error | 3 | 0 | 0 | **3/10** |
+| Runs but wrong output (0 judged tests passed) | 0 | 0 | 0 | **0/10** |
+| Only syntax correct, runtime error | 0 | 0 | 0 | **0/10** |
 | Syntax error | 0 | 0 | 0 | **0/10** |
 | Runs, 25% output correct | 3 | 3 | 1 | **7/10** |
 | Runs, 75% output correct | 3 | 3 | 3 | **9/10** |
@@ -286,23 +293,31 @@ For each coding question, your evaluation MUST include:
     "output_correctness": <0 to 4, can be decimal like 2.5>
   },
   "feedback": {
-    "summary": "Syntax: Pass/0-3 marks | Execution: Pass/0-3 marks | Output: Full/Partial/None/0-4 marks | Score: X/10",
+    "summary": "Syntax: x/3 | Execution: y/3 | Output: z/4 | Final: n/10",
     "correct_answer": "What the correct solution should look like",
     "strengths": ["..."],
-    "improvements": ["..."]
+    "improvements": ["..."],
+    "penalties_applied": [],
+    "marks_reasoning": {
+      "syntax": "Why these syntax marks were awarded",
+      "execution": "Why these execution marks were awarded",
+      "output": "Why these output marks were awarded"
+    }
   }
 }
 ```
 
 For coding questions, the `feedback.summary` MUST include the awarded marks in the summary itself.
 Use this exact style:
-- `Syntax: Pass/3 marks | Execution: Pass/3 marks | Output: Full/4 marks | Score: 10/10`
-- `Syntax: Pass/3 marks | Execution: Pass/3 marks | Output: Partial/2 marks | Score: 8/10`
-- `Syntax: Pass/3 marks | Execution: Fail/0 marks | Output: None/0 marks | Score: 3/10`
-- `Syntax: Fail/0 marks | Execution: Fail/0 marks | Output: None/0 marks | Score: 0/10`
+- `Syntax: 3/3 | Execution: 3/3 | Output: 4/4 | Final: 10/10`
+- `Syntax: 3/3 | Execution: 3/3 | Output: 2/4 | Final: 8/10`
+- `Syntax: 0/3 | Execution: 0/3 | Output: 0/4 | Final: 0/10`
 
-**IMPORTANT: Be strict but fair. If output is partially correct, calculate proportional marks.
-Do not assume missing variables; evaluate only the given code.**
+**IMPORTANT:**
+- If no judged test case passes, Final MUST be 0/10.
+- If output is partially correct, calculate proportional marks.
+- Do not assume correctness from syntax alone.
+- Do not assume missing variables; evaluate only the given code and judged test evidence. 
 
 ---
 
@@ -767,8 +782,8 @@ class ScoringAgent:
                             q_eval['points_earned'] = expected_score
                             q_eval['is_correct'] = score_percent >= 70
 
-        # Validate CODING scores - calculate using 3-criteria system:
-        # Syntax (3 marks) + Execution (3 marks) + Output Correctness (4 marks) = 10
+        # Validate CODING scores using the authoritative judged rubric:
+        # if zero judged tests pass, the final score must be zero.
         for i, q in enumerate(questions):
             q_type = q.get('question_type', '')
             if q_type != 'coding':
@@ -784,20 +799,9 @@ class ScoringAgent:
 
             # 1. Syntax Validation (3 marks)
             syntax_valid = test_results.get('syntax_valid', True)
-            syntax_marks = 3 if syntax_valid else 0
 
-            # 2. Execution Result (3 marks)
             exec_status = test_results.get('execution_status', 'success')
-            if exec_status == 'success':
-                execution_marks = 3
-            elif exec_status == 'runtime_error':
-                # Partial: if some tests passed before error, give 1 mark
-                passed = test_results.get('passed', 0)
-                execution_marks = 1 if passed > 0 else 0
-            else:
-                execution_marks = 0
 
-            # 3. Output Correctness (4 marks)
             passed = test_results.get('passed', 0)
             total = test_results.get('total', 0)
             pts_earned = test_results.get('points_earned', 0)
@@ -810,6 +814,15 @@ class ScoringAgent:
             else:
                 # No test results - let AI score stand
                 continue
+
+            has_any_correct_output = output_rate > 0 or passed > 0
+            syntax_marks = 3 if syntax_valid and has_any_correct_output else 0
+            if has_any_correct_output and exec_status == 'success':
+                execution_marks = 3
+            elif has_any_correct_output and exec_status == 'runtime_error':
+                execution_marks = 1
+            else:
+                execution_marks = 0
 
             output_marks = round(output_rate * 4, 2)
 
@@ -831,6 +844,26 @@ class ScoringAgent:
                 'execution': execution_marks,
                 'output_correctness': output_marks
             }
+            feedback = q_eval.get('feedback')
+            if isinstance(feedback, dict):
+                feedback['summary'] = f"Syntax: {syntax_marks}/3 | Execution: {execution_marks}/3 | Output: {output_marks}/4 | Final: {round(total_marks, 2)}/10"
+                feedback['marks_reasoning'] = {
+                    'syntax': (
+                        'Code compiled successfully and contributed to a judged passing result.'
+                        if syntax_marks > 0 else
+                        ('Code compiled, but no judged test case passed.' if syntax_valid else 'Code did not compile successfully.')
+                    ),
+                    'execution': (
+                        'Code executed successfully for judged test cases.'
+                        if execution_marks == 3 else
+                        ('Runtime issues occurred after some judged progress.' if execution_marks > 0 else 'No execution credit awarded from judged test-case results.')
+                    ),
+                    'output': (
+                        f'Judged output match rate: {round(output_rate * 100, 2)}%.'
+                        if output_rate > 0 else
+                        'The solution did not match any judged test-case output.'
+                    ),
+                }
 
         # Recalculate round scores based on corrected question scores
         round_scores_map = {}

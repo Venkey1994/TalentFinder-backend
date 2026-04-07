@@ -1687,8 +1687,19 @@ class JDService:
         # AI match count (placeholder - implement when ai_matches table exists)
         ai_match_count = 0
 
+        # Count AI interview sessions for this JD
+        ai_interview_count = 0
+        try:
+            result = await self.db.execute(
+                text("SELECT COUNT(*) FROM ai_interview_sessions WHERE jd_id = :jd_id"),
+                {"jd_id": jd_id}
+            )
+            ai_interview_count = result.scalar() or 0
+        except Exception:
+            pass
+
         # Determine editability
-        total_usage = resume_scoring_count + assessment_count + ai_match_count
+        total_usage = resume_scoring_count + assessment_count + ai_match_count + ai_interview_count
         is_used = total_usage > 0
         can_edit = not is_used
         status_str = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
@@ -1704,6 +1715,8 @@ class JDService:
                 usage_parts.append(f"Assessments ({assessment_count})")
             if ai_match_count > 0:
                 usage_parts.append(f"AI Talent Match ({ai_match_count})")
+            if ai_interview_count > 0:
+                usage_parts.append(f"AI Interview ({ai_interview_count})")
             edit_restriction_reason = f"This job description has been used in: {', '.join(usage_parts)}. It cannot be modified. Please create a new JD instead."
 
         return {
@@ -1714,6 +1727,7 @@ class JDService:
                 "resume_scores_count": resume_scoring_count,
                 "assessments_count": assessment_count,
                 "ai_matches_count": ai_match_count,
+                "ai_interview_count": ai_interview_count,
                 "total_usage_count": total_usage,
             },
             "is_used": is_used,

@@ -695,7 +695,7 @@ class AIInterviewService:
             logger.warning(f"[SYSTEM-CHECK] Interview {interview_id} in wrong state: {interview.status.value}")
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
-        passed_values = ("granted", "stable", "ready", "good", "normal")
+        passed_values = ("granted", "stable", "ready", "good", "normal", "pass")
         # Only check status fields (strings), skip metric fields (numbers, None, etc.)
         status_fields = ("camera", "microphone", "network", "ai_engine", "lighting", "noise")
         failed_checks = {

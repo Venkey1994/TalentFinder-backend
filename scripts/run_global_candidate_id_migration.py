@@ -118,11 +118,11 @@ def _discover_all_databases() -> list[str]:
 
 def _get_tenant_schemas(cur) -> list[str]:
     """Return all tenant_* schemas in the current DB (schema-based multitenancy)."""
-    cur.execute("""
-        SELECT schema_name FROM information_schema.schemata
-         WHERE schema_name LIKE 'tenant\_%' ESCAPE '\\'
-         ORDER BY schema_name
-    """)
+    cur.execute(
+        "SELECT schema_name FROM information_schema.schemata"
+        " WHERE schema_name LIKE 'tenant\\_%%' ESCAPE '\\'"
+        " ORDER BY schema_name"
+    )
     return [r[0] for r in cur.fetchall()]
 
 

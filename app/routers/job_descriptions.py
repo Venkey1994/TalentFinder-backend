@@ -1745,6 +1745,102 @@ async def get_jd_usage_status(
     return usage_status
 
 
+@router.get("/{jd_id}/recent-activity")
+async def get_jd_recent_activity(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get recent activity for a specific JD in the last 24 hours.
+    Returns audit log entries ordered by most recent first.
+    """
+    from datetime import datetime, timezone, timedelta
+    from sqlalchemy import text as sql_text
+
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+
+    action_display_map = {
+        "jd_create": "Job description created",
+        "jd_update": "Job description updated",
+        "jd_publish": "Job description published",
+        "jd_archive": "Job description archived",
+        "jd_delete": "Job description deleted",
+        "bulk_score": "Resume scoring started",
+        "scoring_submit": "Resume scoring submitted",
+        "scoring_complete": "Resume scoring completed",
+        "ai_match_run": "AI talent match run",
+        "assessment_create": "Assessment created",
+        "assessment_publish": "Assessment published",
+        "assessment_invite": "Assessment invitation sent",
+        "assessment_complete": "Assessment completed",
+        "ai_interview_invite": "AI Interview invitation sent",
+    }
+
+    def fmt_time_ago(dt) -> str:
+        if dt is None:
+            return ""
+        now = datetime.now(timezone.utc)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        diff = now - dt
+        if diff.days > 0:
+            return "1 day ago" if diff.days == 1 else f"{diff.days} days ago"
+        hours = diff.seconds // 3600
+        if hours > 0:
+            return "1 hour ago" if hours == 1 else f"{hours} hours ago"
+        minutes = diff.seconds // 60
+        if minutes > 0:
+            return "1 min ago" if minutes == 1 else f"{minutes} mins ago"
+        return "Just now"
+
+    try:
+        result = await tenant_db.execute(
+            sql_text("""
+                SELECT id, action, user_id, details, created_at
+                FROM audit_logs
+                WHERE entity_id = CAST(:jd_id AS uuid)
+                AND created_at >= :since
+                ORDER BY created_at DESC
+                LIMIT 20
+            """),
+            {"jd_id": str(jd_id), "since": since}
+        )
+        rows = result.fetchall()
+
+        # Fetch user names
+        user_ids = list({str(r.user_id) for r in rows if r.user_id})
+        user_names: dict = {}
+        if user_ids:
+            try:
+                users_result = await tenant_db.execute(
+                    sql_text("SELECT id, full_name FROM tenant_users WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                    {"ids": "{" + ",".join(user_ids) + "}"}
+                )
+                for row in users_result.fetchall():
+                    user_names[str(row.id)] = row.full_name
+            except Exception:
+                pass
+
+        activities = []
+        for r in rows:
+            action_str = r.action if isinstance(r.action, str) else str(r.action)
+            activities.append({
+                "id": str(r.id),
+                "action": action_str,
+                "action_display": action_display_map.get(action_str, action_str.replace("_", " ").title()),
+                "user_name": user_names.get(str(r.user_id), "System") if r.user_id else "System",
+                "time_ago": fmt_time_ago(r.created_at),
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "details": r.details or {},
+            })
+
+        return {"activities": activities, "period": "last_24_hours"}
+    except Exception as e:
+        print(f"[DEBUG] Error fetching JD recent activity: {e}")
+        return {"activities": [], "period": "last_24_hours"}
+
+
 # ==========================================
 # JD14: DOWNSTREAM MODULE API
 # ==========================================

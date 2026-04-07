@@ -657,8 +657,12 @@ class InterviewSession:
         # ── Flexible mode: early HR trigger when ≤5 min remain [#13] ──
         # If <5 min left and not yet in HR round, immediately push Linda to HR topics.
         # Only fires once per session. Fixed/timed mode: never fires.
+        # IMPORTANT: Uses candidate speaking time (not wall-clock) because the 30-min
+        # limit is measured in speaking time — Linda's speech, silence, and processing
+        # are excluded. Using wall-clock here caused premature HR trigger (wall-clock
+        # can be 2–3× longer than speaking time).
         if self.is_flexible and not self._flex_hr_triggered and not self.closing_initiated:
-            elapsed_total = self.get_elapsed_minutes()
+            elapsed_total = self.get_candidate_speaking_minutes()
             total_dur = self.max_duration_minutes or 30
             remaining_total = total_dur - elapsed_total
             if remaining_total <= 5:
@@ -676,21 +680,20 @@ class InterviewSession:
 
         # Check if round should transition:
         # - questions done OR time exhausted
-        # - OR 3+ consecutive skips (candidate clearly can't answer this round)
-        # Flexible mode: only transition on question count / skips, never on time.
+        # NOTE: consecutive skips no longer cause early advance — the interview must
+        #       always ask all planned_questions regardless of candidate performance.
+        # Flexible mode: only transition on question count, never on time.
         # Flexible mode also: advance early when majority of cluster skills are covered [#1]
+        # Timed mode with explicit planned_questions: only advance on question count.
+        # Time-based advancement in timed mode causes early round exits because TTS
+        # and processing overhead eats into the budget before the Q target is reached.
+        has_fixed_q_budget = self.timed_mode and current.get("planned_questions", 0) > 0
         should_advance = (
             self.round_question_count >= current["planned_questions"]
-            or (not is_flexible and round_remaining <= 0)
-            or (self.consecutive_skips >= 3 and self.round_question_count >= 1)
+            or (not is_flexible and not has_fixed_q_budget and round_remaining <= 0)
             or self._is_cluster_majority_covered(current)  # [#1] flexible majority rule
         )
         if should_advance:
-            if self.consecutive_skips >= 3:
-                print(
-                    f"[Rounds] Early advance: {self.consecutive_skips} consecutive skips "
-                    f"in {current['display_name']}"
-                )
             return self._transition_to_next_round()
 
         # If overall question budget is exhausted but this round isn't done yet,
@@ -802,7 +805,12 @@ class InterviewSession:
             slot_min = (self.question_duration_seconds / 60.0) if self.timed_mode else 1.5
             for rb in remaining_rounds:
                 rb["effective_budget_minutes"] += bonus_per_round
-                rb["planned_questions"] = max(1, int(rb["effective_budget_minutes"] / slot_min))
+                # In timed mode, rounds have an explicit question budget set at config time.
+                # Do NOT recalculate planned_questions from time — that would shrink the
+                # target below the configured value when bonus_per_round is small, and
+                # over the whole interview would reduce total questions asked below 15.
+                if not self.timed_mode:
+                    rb["planned_questions"] = max(1, int(rb["effective_budget_minutes"] / slot_min))
 
         # Move to next round
         next_budget = remaining_rounds[0]
@@ -1042,6 +1050,8 @@ class InterviewSession:
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
         self.current_question_accumulated_answers = []
+        # Reset per-question clarification count when Linda asks a new main question (AIU93)
+        self.flexible_clarification_count = 0
 
     def increment_exchange_count(self) -> None:
         """Increment follow-up counter each time Linda finishes speaking.
@@ -1079,8 +1089,11 @@ class InterviewSession:
         self.flexible_followup_type = ""
         self.flexible_deepdive_skill = ""
         self.flexible_deepdive_old_coverage = ""
-        # Reset per-question clarification count (AIU93)
-        self.flexible_clarification_count = 0
+        # NOTE: flexible_clarification_count is NOT reset here — it is reset in
+        # start_main_question() only when Linda actually asks a new main question.
+        # reset_exchange_count() is called on every end_turn (before run_pipeline),
+        # so resetting here would prevent the count from accumulating across
+        # multiple clarification turns on the same question. (AIU93)
         # Clear accumulated answer context for the next question
         self.current_question_accumulated_answers = []
 
@@ -1252,7 +1265,12 @@ class InterviewSession:
         if self.current_round_index >= len(self.round_budgets):
             return []
         current = self.round_budgets[self.current_round_index]
-        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        _seen: set = set()
+        all_skills: list = []
+        for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
+            if _s not in _seen:
+                all_skills.append(_s)
+                _seen.add(_s)
         return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
 
     def get_covered_skills_for_current_round(self) -> List[str]:
@@ -1262,7 +1280,12 @@ class InterviewSession:
         if self.current_round_index >= len(self.round_budgets):
             return []
         current = self.round_budgets[self.current_round_index]
-        all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+        _seen: set = set()
+        all_skills: list = []
+        for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
+            if _s not in _seen:
+                all_skills.append(_s)
+                _seen.add(_s)
         return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("low", "medium", "covered")]
 
     def get_skill_coverage_for_ws(self) -> dict:
@@ -1293,8 +1316,14 @@ class InterviewSession:
                 current_is_skill_round = True
 
         if current_is_skill_round:
-            # Show current skill round's skills only
-            all_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+            # Show current skill round's skills only — deduplicate in case a skill
+            # appears in both jd_skills and custom_skills (data consistency guarantee).
+            _seen: set = set()
+            all_skills: list = []
+            for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
+                if _s not in _seen:
+                    all_skills.append(_s)
+                    _seen.add(_s)
             round_type = current.get("type", "")
             round_name = current.get("display_name", "")
             total_questions = current.get("planned_questions", 0)
@@ -1367,11 +1396,15 @@ class InterviewSession:
         if self.has_rounds() and self._all_rounds_completed:
             return "all_rounds_completed"
 
-        # User explicitly wants to end
+        # User explicitly wants to end.
+        # IMPORTANT: Only include phrases that are unambiguous social/interview
+        # farewells. "close", "exit", "terminate" were removed because they are
+        # extremely common in technical answers ("close a connection", "exit the
+        # loop", "terminate a process") and caused false-positive early closures.
         closing_phrases = [
             "bye", "goodbye", "good bye", "see you", "take care",
-            "end interview", "end this", "lets end", "let's end",
-            "close", "terminate", "exit"
+            "end interview", "end this interview", "lets end", "let's end",
+            "stop the interview", "finish the interview",
         ]
         message_lower = user_message.lower().strip()
         for phrase in closing_phrases:
@@ -1433,6 +1466,43 @@ class ConnectionManager:
     def __init__(self):
         self._sessions: Dict[str, InterviewSession] = {}
         self._lock = asyncio.Lock()
+        # Monitor WebSockets: interview_id → list of recruiter WebSocket connections
+        self._monitors: Dict[str, list] = {}
+        self._monitor_lock = asyncio.Lock()
+
+    async def register_monitor(self, interview_id: str, ws) -> None:
+        """Register a recruiter monitor WebSocket for a given interview."""
+        async with self._monitor_lock:
+            if interview_id not in self._monitors:
+                self._monitors[interview_id] = []
+            self._monitors[interview_id].append(ws)
+
+    async def unregister_monitor(self, interview_id: str, ws) -> None:
+        """Remove a monitor WebSocket."""
+        async with self._monitor_lock:
+            monitors = self._monitors.get(interview_id, [])
+            if ws in monitors:
+                monitors.remove(ws)
+            if not monitors:
+                self._monitors.pop(interview_id, None)
+
+    async def broadcast_to_monitors(self, interview_id: str, message: dict) -> None:
+        """Push a message to all monitor WebSockets watching this interview."""
+        async with self._monitor_lock:
+            monitors = list(self._monitors.get(interview_id, []))
+        dead = []
+        for ws in monitors:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        # Clean up dead connections
+        if dead:
+            async with self._monitor_lock:
+                for ws in dead:
+                    lst = self._monitors.get(interview_id, [])
+                    if ws in lst:
+                        lst.remove(ws)
 
     async def create_session(
         self,
@@ -1454,8 +1524,10 @@ class ConnectionManager:
         candidate_name: str = "",
         candidate_email: str = "",
         candidate_skills: list = None,
+        prior_conversation: list = None,
+        prior_question_count: int = 0,
     ) -> InterviewSession:
-        """Create a new interview session."""
+        """Create a new interview session, optionally restoring prior conversation state."""
         async with self._lock:
             if session_id in self._sessions:
                 await self._cleanup_session(session_id)
@@ -1480,6 +1552,12 @@ class ConnectionManager:
                 candidate_email=candidate_email,
                 candidate_skills=candidate_skills or [],
             )
+
+            # Restore prior conversation history so the LLM has full context
+            if prior_conversation:
+                session.conversation_history = list(prior_conversation)
+                session.question_count = prior_question_count
+
             self._sessions[session_id] = session
             return session
 

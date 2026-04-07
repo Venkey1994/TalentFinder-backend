@@ -2,7 +2,9 @@
 Reports & Exports Router
 """
 from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from datetime import timedelta
+from jose import JWTError, jwt
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request, Header
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
@@ -17,11 +19,15 @@ from app.database import get_db
 from app.services.reports import ReportService
 from app.dependencies import get_current_user, require_permission, get_tenant_db, get_client_ip
 from app.models.user import User
+from app.models.user_settings import UserSettings
 from app.models.assessment import AssessmentAttempt, AssessmentInvitation
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 
 router = APIRouter()
+DOWNLOAD_SESSION_HEADER = "x-download-session"
+DOWNLOAD_SESSION_SCOPE = "assessment_reports"
+DOWNLOAD_SESSION_TTL_MINUTES = 5
 
 
 def _secure_download_headers(filename: str) -> dict:
@@ -38,12 +44,82 @@ def _secure_download_headers(filename: str) -> dict:
     }
 
 
-async def _get_report_privacy_settings() -> dict:
+def _create_download_session_token(current_user: User) -> str:
+    expires_at = tz_now() + timedelta(minutes=DOWNLOAD_SESSION_TTL_MINUTES)
+    payload = {
+        "sub": str(current_user.id),
+        "tenant_id": str(current_user.tenant_id),
+        "scope": DOWNLOAD_SESSION_SCOPE,
+        "type": "download_session",
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def _validate_download_session_token(current_user: User, token: Optional[str]) -> None:
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Secure download session required",
+        )
+
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or expired download session",
+        )
+
+    if (
+        payload.get("type") != "download_session"
+        or payload.get("scope") != DOWNLOAD_SESSION_SCOPE
+        or payload.get("sub") != str(current_user.id)
+        or payload.get("tenant_id") != str(current_user.tenant_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid download session",
+        )
+
+
+async def _get_report_privacy_settings(db: AsyncSession, current_user: User) -> dict:
+    try:
+        settings_row = await db.execute(
+            select(
+                UserSettings.show_email,
+                UserSettings.show_phone,
+            ).where(UserSettings.user_id == current_user.id)
+        )
+        row = settings_row.first()
+        if row:
+            return {
+                "show_email": bool(row[0]),
+                "show_phone": bool(row[1]),
+                "mask_name": True,
+            }
+    except Exception as e:
+        print(f"[REPORTS] Could not load privacy settings, using safe defaults: {e}")
+
     return {
-        # Conservative export policy: do not expose direct PII in generated reports.
         "show_email": False,
         "show_phone": False,
         "mask_name": True,
+    }
+
+
+@router.post("/download-session")
+async def create_report_download_session(
+    current_user: User = Depends(require_permission("can_download_assessment_pdf")),
+):
+    return {
+        "token": _create_download_session_token(current_user),
+        "expires_in_seconds": DOWNLOAD_SESSION_TTL_MINUTES * 60,
+        "scope": DOWNLOAD_SESSION_SCOPE,
     }
 
 
@@ -240,6 +316,7 @@ async def export_assessment_report(
     request: Request,
     format: str = Query("pdf", description="pdf or excel"),
     attempt_id: Optional[UUID] = Query(None, description="Optional attempt ID for per-candidate PDF"),
+    download_session: Optional[str] = Header(None, alias="X-Download-Session"),
     current_user: User = Depends(require_permission("can_download_assessment_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -252,8 +329,9 @@ async def export_assessment_report(
     **Allowed Roles**: Tenant Admin, Admin, Recruiter
     **Blocked Roles**: Viewer, Billing Manager, Standard User, Candidates (not authenticated)
     """
+    _validate_download_session_token(current_user, download_session)
     report_service = ReportService(db)
-    privacy_settings = await _get_report_privacy_settings()
+    privacy_settings = await _get_report_privacy_settings(db, current_user)
 
     # If attempt_id provided, look up the corresponding result_id
     result_id = None
@@ -380,7 +458,8 @@ async def export_assessment_results_bulk(
     assessment_id: UUID,
     result_ids: List[UUID],  # Actually attempt IDs from frontend
     request: Request,
-    current_user: User = Depends(require_permission("can_export")),
+    download_session: Optional[str] = Header(None, alias="X-Download-Session"),
+    current_user: User = Depends(require_permission("can_download_assessment_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -404,9 +483,10 @@ async def export_assessment_results_bulk(
             detail="Maximum 50 results can be exported at once"
         )
 
+    _validate_download_session_token(current_user, download_session)
     # Generate one PDF per selected result
     report_service = ReportService(db)
-    privacy_settings = await _get_report_privacy_settings()
+    privacy_settings = await _get_report_privacy_settings(db, current_user)
 
     # Fetch owner name (admin_name) from landlord DB
     tenant_name = None
@@ -557,7 +637,8 @@ async def export_assessment_results_bulk(
 async def export_assessments_bulk(
     assessment_ids: List[UUID],
     request: Request,
-    current_user: User = Depends(require_permission("can_export")),
+    download_session: Optional[str] = Header(None, alias="X-Download-Session"),
+    current_user: User = Depends(require_permission("can_download_assessment_pdf")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -579,8 +660,9 @@ async def export_assessments_bulk(
             detail="Maximum 50 assessments can be exported at once"
         )
 
+    _validate_download_session_token(current_user, download_session)
     report_service = ReportService(db)
-    privacy_settings = await _get_report_privacy_settings()
+    privacy_settings = await _get_report_privacy_settings(db, current_user)
 
     # Fetch owner name (admin_name) from landlord DB
     tenant_name = None

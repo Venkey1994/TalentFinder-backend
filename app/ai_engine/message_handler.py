@@ -162,6 +162,22 @@ def _detect_clarification_flexible(text: str) -> tuple[str, bool]:
     if any(p in t for p in _REPEAT_PHRASES):
         return "question_repetition", True
 
+    # ── Permission-Based Clarification ──
+    # Checked BEFORE scope because "can i include" appears in both permission and scope
+    # contexts. Permission phrases are more specific (mention domain/experience keywords)
+    # and must take priority. Example: "Can I include my experience from another domain?"
+    # should be permission, not scope. (AIU93)
+    _PERMISSION_PHRASES = (
+        "can i use my experience", "can i mention", "can i talk about",
+        "is it okay if", "am i allowed to", "can i include experience",
+        "from another domain", "from a different domain", "can i relate",
+        "can i bring in", "can i draw from", "from a related",
+        "can i use something", "can i reference", "can i apply",
+        "can i use experience from",
+    )
+    if any(p in t for p in _PERMISSION_PHRASES):
+        return "permission", True
+
     # ── Scope Clarification ──
     # NOTE: keep phrases specific — avoid single common words that appear in real answers
     _SCOPE_PHRASES = (
@@ -187,18 +203,6 @@ def _detect_clarification_flexible(text: str) -> tuple[str, bool]:
     )
     if any(p in t for p in _EXAMPLE_PHRASES):
         return "example", True
-
-    # ── Permission-Based Clarification ──
-    _PERMISSION_PHRASES = (
-        "can i use my experience", "can i mention", "can i talk about",
-        "is it okay if", "am i allowed to", "can i include experience",
-        "from another domain", "from a different domain", "can i relate",
-        "can i bring in", "can i draw from", "from a related",
-        "can i use something", "can i reference", "can i apply",
-        "can i use experience from",
-    )
-    if any(p in t for p in _PERMISSION_PHRASES):
-        return "permission", True
 
     # ── Irrelevant / Off-topic Request ──
     _IRRELEVANT_PHRASES = (
@@ -343,6 +347,8 @@ class MessageHandler:
 
         # Called right after audio_end is sent — used by WS router to start question timer
         self.on_speaking_done = None
+        # Set by the WS router after construction — used to broadcast to monitor connections
+        self.connection_manager = None
 
         # Pipeline queues
         self.audio_queue: asyncio.Queue = asyncio.Queue()
@@ -789,7 +795,10 @@ class MessageHandler:
                                 print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched}")
 
                             # Task 1 / Task 3 / Task 6 / Task 20: Medium/covered + time ok + not already dived
-                            elif _dd_coverage in ("medium", "covered") and not _dd_already_dived:
+                            # Guard: skip if Step A1b already injected a follow-up hint this turn —
+                            # one decision per turn prevents Linda from receiving conflicting
+                            # INCOMPLETE + DEEP DIVE instructions for the same skill simultaneously.
+                            elif _dd_coverage in ("medium", "covered") and not _dd_already_dived and not self.session.flexible_followup_skill:
                                 # Task 5: validate time — need at least 8 min to do a meaningful deep dive
                                 if _dd_remaining >= 8:
                                     # Task 6: generate deep dive intent
@@ -880,10 +889,19 @@ class MessageHandler:
                 self.session.follow_up_triggered_this_question = True
                 print(f"[Coverage] Cross-cluster follow-up hint injected for: {best_skill} (level={best_level})")
 
-            # Send coverage update to frontend
+            # Send coverage update to candidate frontend
             coverage = self.session.get_skill_coverage_for_ws()
             if coverage:
                 await self.send_json({"type": "skill_coverage_update", **coverage})
+                # Broadcast same update to any recruiter monitor WebSockets
+                if self.connection_manager and self.session.interview_id:
+                    try:
+                        await self.connection_manager.broadcast_to_monitors(
+                            str(self.session.interview_id),
+                            {"type": "skill_coverage_update", **coverage},
+                        )
+                    except Exception as _e:
+                        logger.debug(f"[Monitor] broadcast_to_monitors error: {_e}")
 
             # Inject skill coverage context into Linda's conversation for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -1225,6 +1243,16 @@ class MessageHandler:
             await self.websocket.send_json(data)
         except Exception:
             pass
+        # Forward selected events to recruiter monitor WebSockets
+        _type = data.get("type", "")
+        if _type in ("interview_closing", "interview_complete", "interview_ended",
+                     "question_timer_started", "new_question") and self.connection_manager and self.session.interview_id:
+            try:
+                await self.connection_manager.broadcast_to_monitors(
+                    str(self.session.interview_id), data
+                )
+            except Exception:
+                pass
 
     async def send_bytes(self, data: bytes) -> bool:
         try:
@@ -1343,6 +1371,60 @@ class MessageHandler:
         await self._speak(greeting_text)
 
         self.session.add_assistant_message(greeting_text)
+        await self._save_transcript_to_db()
+
+    async def send_resume_continuation(self, prior_question_count: int) -> None:
+        """Resume a previously interrupted session.
+
+        Sends the prior conversation to the frontend so it can render the chat
+        history, then has Linda acknowledge the resume and ask the next question.
+        """
+        session = self.session
+        # Filter out system messages — frontend only shows user/assistant turns
+        prior_messages = [
+            m for m in session.conversation_history
+            if m.get("role") in ("user", "assistant")
+        ]
+
+        # Tell the frontend to pre-populate the chat with prior messages
+        await self.send_json({
+            "type": "session_resumed",
+            "prior_messages": prior_messages,
+            "prior_question_count": prior_question_count,
+        })
+
+        # Inject a system note so the LLM knows it is resuming mid-interview
+        session.add_system_message(
+            f"[SYSTEM] The candidate refreshed the page and has just reconnected. "
+            f"You have already asked {prior_question_count} question(s). "
+            "Briefly acknowledge the reconnection in ONE short sentence (e.g. 'Welcome back — let's continue!'), "
+            "then immediately ask the next interview question. "
+            "Do NOT restart introductions or ask questions you have already asked."
+        )
+
+        await self.send_json({"type": "tts_loading", "message": "Resuming interview..."})
+
+        # Generate continuation via LLM + TTS (same pipeline as normal questions)
+        resume_text = ""
+        try:
+            async for token in self.llm.stream_response(
+                conversation_history=session.conversation_history,
+                system_prompt=self.system_prompt,
+            ):
+                if session.is_cancelled():
+                    break
+                await self.send_json({"type": "llm_token", "token": token})
+                resume_text += token
+        except Exception as e:
+            logger.error(f"[Resume] LLM error: {e}")
+            resume_text = "Welcome back! Let's continue the interview. Where were we? Let me ask you the next question."
+
+        if not resume_text.strip():
+            resume_text = "Welcome back! Let's continue."
+
+        await self.send_json({"type": "greeting", "text": resume_text})
+        await self._speak(resume_text)
+        session.add_assistant_message(resume_text)
         await self._save_transcript_to_db()
 
     # ─────────────────────────────────────────────────────────────
@@ -1778,12 +1860,19 @@ class MessageHandler:
         if _is_skip and _t_lower != "[skip]":
             # Record the candidate's message for transcript but inject skip signal
             self.session.add_user_message(final_transcript, raw_content=raw_transcript)
-            self.session.add_system_message(
-                "[SYSTEM] Candidate indicated they don't know or cannot answer. "
-                "Per timed mode protocol, acknowledge in ONE brief phrase only "
-                "('No problem, let's keep moving.' or similar) then immediately "
-                "ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
-            )
+            if self.session.is_flexible:
+                self.session.add_system_message(
+                    "[SYSTEM] Candidate indicated they don't know or cannot answer. "
+                    "Acknowledge warmly in ONE brief phrase ('That's okay, let's move on.' or similar) "
+                    "then immediately ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
+                )
+            else:
+                self.session.add_system_message(
+                    "[SYSTEM] Candidate indicated they don't know or cannot answer. "
+                    "Per timed mode protocol, acknowledge in ONE brief phrase only "
+                    "('No problem, let's keep moving.' or similar) then immediately "
+                    "ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
+                )
             # Mark the first uncovered skill in this round as low coverage (Req 14c)
             skipped_skill = self.session.mark_uncovered_skill_as_skipped()
             if skipped_skill:
@@ -2687,9 +2776,15 @@ class MessageHandler:
             else:
                 capability_score_reasoning = ""
 
-            # Use capability_score as main score when round_scores are unavailable
-            if capability_score > 0 and avg_score == 0:
+            # Prefer capability_score (cluster-weighted, spec-aligned) as the primary
+            # final score. The old avg_score formula is a per-round raw average that
+            # doesn't reflect the cluster/section weighting described in the spec.
+            # Fall back to avg_score only when capability_score is unavailable (0).
+            # NOTE: avg_score initialises to None, not 0 — `not avg_score` catches both.
+            if capability_score > 0:
                 avg_score = capability_score
+            elif not avg_score:
+                avg_score = 0.0
 
             # ── Back-fill question history with scores from evaluator (Req 17) ──
             for qh in session.question_history:
@@ -2859,6 +2954,8 @@ class MessageHandler:
 
         try:
             from app.tenant_db import TenantDatabaseManager
+            from app.services.ai_interview import AIInterviewService
+            from uuid import UUID
             from sqlalchemy import text as sql_text
 
             # Build clean transcript
@@ -2947,6 +3044,16 @@ class MessageHandler:
                 "round_tracking": partial_round_tracking,
             }
 
+            # A deliberate end (candidate clicked "End Interview", time ran out, all rounds
+            # completed, etc.) should mark the interview as COMPLETED even if the WS closed
+            # before Linda finished her farewell. A bare network drop keeps it in_progress
+            # so the candidate can reconnect and resume.
+            is_deliberate_end = (
+                session.closing_initiated
+                and session.closing_reason
+                and session.closing_reason != "client_disconnected"
+            )
+
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 session.db_name,
                 session.schema_name,
@@ -2954,35 +3061,65 @@ class MessageHandler:
                 session.db_port,
                 "SCHEMA" if session.schema_name else "DATABASE",
             ) as db:
-                # Save partial transcript + evaluation WITHOUT changing status.
-                # On a transient network disconnect we must keep status=in_progress
-                # so the candidate can reconnect. Only a proper interview_complete
-                # event (or explicit complete API call) should mark it COMPLETED.
+                # Always save the latest transcript
                 await db.execute(
                     sql_text(
                         "UPDATE ai_interview_sessions "
                         "SET conversation_transcript = :transcript, "
-                        "    ai_evaluation = :evaluation, "
                         "    updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id = :id AND status = 'in_progress'"
+                        "WHERE id = :id"
                     ),
-                    {
-                        "transcript": json.dumps(transcript),
-                        "evaluation": json.dumps(ai_evaluation),
-                        "id": session.interview_id,
-                    },
+                    {"transcript": json.dumps(transcript), "id": session.interview_id},
                 )
-                await db.commit()
+
+                if is_deliberate_end:
+                    # Deliberate end — mark as completed with accumulated evaluation.
+                    ai_evaluation["partial"] = False
+                    service = AIInterviewService(db)
+                    await service.complete_interview(
+                        interview_id=UUID(session.interview_id),
+                        tenant_id=UUID(session.tenant_id),
+                        score=avg_score,
+                        ai_evaluation=ai_evaluation,
+                    )
+                    print(
+                        f"[Disconnect] Marked COMPLETED: score={avg_score}, "
+                        f"reason={session.closing_reason}, evaluations={len(evaluations)}"
+                    )
+                    # Notify recruiter monitors that the interview is now complete
+                    if self.connection_manager and session.interview_id:
+                        try:
+                            await self.connection_manager.broadcast_to_monitors(
+                                session.interview_id,
+                                {
+                                    "type": "interview_complete",
+                                    "reason": session.closing_reason,
+                                    "question_count": session.question_count,
+                                    "score": avg_score,
+                                },
+                            )
+                        except Exception:
+                            pass
+                else:
+                    # Transient network disconnect — keep in_progress for resume.
+                    await db.execute(
+                        sql_text(
+                            "UPDATE ai_interview_sessions "
+                            "SET ai_evaluation = :evaluation "
+                            "WHERE id = :id AND status = 'in_progress'"
+                        ),
+                        {"evaluation": json.dumps(ai_evaluation), "id": session.interview_id},
+                    )
+                    await db.commit()
+                    print(
+                        f"[Disconnect] Partial save (in_progress): {len(transcript)} messages, "
+                        f"score={avg_score}, evaluations={len(evaluations)}"
+                    )
 
             # Flush buffered AI usage records for this interview session
             tracker = get_tracker()
             if tracker:
                 await tracker.flush_interview_session(session.session_id)
-
-            print(
-                f"[Disconnect] Partial data saved: {len(transcript)} messages, "
-                f"score={avg_score}, evaluations={len(evaluations)}"
-            )
 
         except Exception as e:
             logger.error(f"[Disconnect] Error saving partial data: {e}")

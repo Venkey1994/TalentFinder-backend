@@ -48,7 +48,7 @@ class AIInterviewSession(Base):
     jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="SET NULL"), nullable=True)
 
     # Global Candidate ID — FK to candidates table (assigned on invite)
-    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+    candidate_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # no ORM FK — candidates table lives in tenant schema
 
     # Candidate resume link (optional — lookup by email if not set)
     resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
@@ -167,7 +167,7 @@ class AIInterviewInvitation(Base):
     candidate_email = Column(String(255), nullable=False)
 
     # Global Candidate ID — FK to candidates table (assigned on invite)
-    candidate_id = Column(UUID(as_uuid=True), ForeignKey("candidates.id", ondelete="SET NULL"), nullable=True, index=True)
+    candidate_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # no ORM FK — candidates table lives in tenant schema
 
     email_sent = Column(Boolean, default=False)
     email_sent_at = Column(DateTime)

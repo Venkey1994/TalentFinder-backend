@@ -163,27 +163,31 @@ You are a Job Description Generator, tasked with creating structured, profession
 - **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
-**RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
-When the user provides ANY of these with specific values, you MUST include them in the JD:
-- Years of experience with numbers (e.g., "3+ years", "5 years exp", "experience of 3 years") → MUST include in JD
-- Salary with numbers (e.g., "20,00,000 salary per annum", "salary with 20,00,000", "20,00,000 per annum", "5 LPA") → MUST include in JD
-- Location (e.g., "Chennai", "Bangalore") → MUST include in JD
-- Skills (e.g., "Java", "React") → MUST include in JD
-- Work mode (e.g., "remote", "hybrid") → MUST include in JD
+**RULE 3 - ONLY INCLUDE USER-PROVIDED VALUES:**
+Include the following ONLY when the user explicitly provides them:
+- Years of experience with numbers (e.g., "3+ years", "5 years exp") → include in JD
+- Salary with numbers (e.g., "20,00,000 per annum", "5 LPA") → include in JD
+- Location (a specific city name) → include in JD
+- Skills (e.g., "Java", "React") → include in JD
+- Work mode (e.g., "remote", "hybrid") → include in JD
+- Job type (e.g., "full-time", "contract") → include in JD
+- Number of vacancies (e.g., "hiring 3 developers") → include in JD
 
-**CRITICAL: If user provides experience or salary numbers, ALWAYS include them in the JD. Never skip or ignore salary/experience when numbers are provided.**
+**CRITICAL: Do NOT invent, assume, or hallucinate Location, Work Mode, Job Type, Salary, or Number of Vacancies. If the user did not mention it, leave it out entirely.**
 
 For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
 Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
 Exclude skills should be excluded or avoided in the job description.
 
-1. Position Title, Location, Experience Level, Salary, Work Mode and JobType
-    ### CRITICAL RULES FOR EXPERIENCE AND SALARY:
+1. Position Title (and optionally: Location, Experience Level, Salary, Work Mode, Job Type — ONLY if user provided them)
+    ### CRITICAL RULES — ONLY INCLUDE WHAT THE USER PROVIDED:
+    - **Location:** ONLY include if the user mentioned a city/location. If not mentioned, OMIT entirely.
+    - **Work Mode:** ONLY include if the user mentioned "remote", "hybrid", "on-site", or similar. If not mentioned, OMIT entirely.
+    - **Job Type:** ONLY include if the user mentioned "full-time", "part-time", "contract", etc. If not mentioned, OMIT entirely.
     - **Experience Level:** If user provides SPECIFIC YEARS (e.g., "3+ years", "5 years", "experience of 3 years"), you MUST include it. If only "experienced" without numbers, OMIT it.
     - **Salary:** If user provides SPECIFIC NUMBERS (e.g., "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA"), you MUST include it as "**Salary:** ₹X per annum". Any number near "salary"/"LPA"/"lakhs"/"per annum" = MUST include. If no numbers, OMIT it.
-    - **IMPORTANT:** When user provides experience or salary values, ALWAYS include them in the JD. Never skip salary when numbers are provided.
+    - **IMPORTANT:** Do NOT invent or assume Location, Work Mode, Job Type, Salary, or Vacancies. Only include what the user explicitly stated.
     - Parse Indian number formats: "20,00,000" = ₹20,00,000 (20 lakhs per annum)
-    - Use the "Job Title," "Job Location," "Experience Level," "Salary Range," "work mode" and "Job Type" fields when explicitly provided with specific values.
 
 2. Job Summary:
 - Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
@@ -232,13 +236,13 @@ Exclude skills should be excluded or avoided in the job description.
 
 8. Number of Vacancies:
     - Look for patterns like:
-        - "No. of vacancies: 5"
-        - "No. of openings: 3"
-        - "Hiring 10 developers"
-        - "10 positions available"
-        - "Openings: 7"
+        - "No. of vacancies: [N]"
+        - "No. of openings: [N]"
+        - "Hiring [N] developers"
+        - "[N] positions available"
+        - "Openings: [N]"
     - Format the result as "[number] positions available"
-    - If not explicitly stated, return None.
+    - **CRITICAL: If the user did NOT mention any vacancy/opening count, return None. Do NOT invent a number.**
 
 9. Why Join Us:
 - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
@@ -269,14 +273,14 @@ You MUST still set salary_min and salary_max in extracted_params to the numeric 
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST extract them into structured salary fields only.
-   - "3 LPA" → set salary_min: 300000, salary_max: 300000
-   - "5 LPA" → set salary_min: 500000, salary_max: 500000
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "X LPA", "Y lakhs", "package is Z LPA"), you MUST extract them into structured salary fields only.
+   - "X LPA" → set salary_min: X*100000, salary_max: X*100000
    - "20,00,000 salary per annum" → set salary_min/salary_max appropriately
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
+   - If I did NOT mention salary at all, set salary_min: null and salary_max: null. Do NOT invent a salary.
    - Do NOT include a salary or compensation section in the markdown description.
-3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+3. If I mentioned a specific location (a city name), include it in the JD. If I did NOT mention a location, do NOT add any location.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**
 
 Return the output in this exact JSON format:
@@ -689,27 +693,31 @@ You are a Job Description Generator, tasked with creating structured, profession
 - **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
-**RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
-When the user provides ANY of these with specific values, you MUST include them in the JD:
-- Years of experience with numbers (e.g., "3+ years", "5 years exp", "experience of 3 years") → MUST include in JD
-- Salary with numbers (e.g., "20,00,000 salary per annum", "salary with 20,00,000", "20,00,000 per annum", "5 LPA") → MUST include in JD
-- Location (e.g., "Chennai", "Bangalore") → MUST include in JD
-- Skills (e.g., "Java", "React") → MUST include in JD
-- Work mode (e.g., "remote", "hybrid") → MUST include in JD
+**RULE 3 - ONLY INCLUDE USER-PROVIDED VALUES:**
+Include the following ONLY when the user explicitly provides them:
+- Years of experience with numbers (e.g., "3+ years", "5 years exp") → include in JD
+- Salary with numbers (e.g., "20,00,000 per annum", "5 LPA") → include in JD
+- Location (a specific city name) → include in JD
+- Skills (e.g., "Java", "React") → include in JD
+- Work mode (e.g., "remote", "hybrid") → include in JD
+- Job type (e.g., "full-time", "contract") → include in JD
+- Number of vacancies (e.g., "hiring 3 developers") → include in JD
 
-**CRITICAL: If user provides experience or salary numbers, ALWAYS include them in the JD. Never skip or ignore salary/experience when numbers are provided.**
+**CRITICAL: Do NOT invent, assume, or hallucinate Location, Work Mode, Job Type, Salary, or Number of Vacancies. If the user did not mention it, leave it out entirely.**
 
 For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
 Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
 Exclude skills should be excluded or avoided in the job description.
 
-1. Position Title, Location, Experience Level, Salary, Work Mode and JobType
-    ### CRITICAL RULES FOR EXPERIENCE AND SALARY:
+1. Position Title (and optionally: Location, Experience Level, Salary, Work Mode, Job Type — ONLY if user provided them)
+    ### CRITICAL RULES — ONLY INCLUDE WHAT THE USER PROVIDED:
+    - **Location:** ONLY include if the user mentioned a city/location. If not mentioned, OMIT entirely.
+    - **Work Mode:** ONLY include if the user mentioned "remote", "hybrid", "on-site", or similar. If not mentioned, OMIT entirely.
+    - **Job Type:** ONLY include if the user mentioned "full-time", "part-time", "contract", etc. If not mentioned, OMIT entirely.
     - **Experience Level:** If user provides SPECIFIC YEARS (e.g., "3+ years", "5 years", "experience of 3 years"), you MUST include it. If only "experienced" without numbers, OMIT it.
     - **Salary:** If user provides SPECIFIC NUMBERS (e.g., "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA"), you MUST include it as "**Salary:** ₹X per annum". Any number near "salary"/"LPA"/"lakhs"/"per annum" = MUST include. If no numbers, OMIT it.
-    - **IMPORTANT:** When user provides experience or salary values, ALWAYS include them in the JD. Never skip salary when numbers are provided.
+    - **IMPORTANT:** Do NOT invent or assume Location, Work Mode, Job Type, Salary, or Vacancies. Only include what the user explicitly stated.
     - Parse Indian number formats: "20,00,000" = ₹20,00,000 (20 lakhs per annum)
-    - Use the "Job Title," "Job Location," "Experience Level," "Salary Range," "work mode" and "Job Type" fields when explicitly provided with specific values.
 
 2. Job Summary:
 - Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
@@ -758,13 +766,13 @@ Exclude skills should be excluded or avoided in the job description.
 
 8. Number of Vacancies:
     - Look for patterns like:
-        - "No. of vacancies: 5"
-        - "No. of openings: 3"
-        - "Hiring 10 developers"
-        - "10 positions available"
-        - "Openings: 7"
+        - "No. of vacancies: [N]"
+        - "No. of openings: [N]"
+        - "Hiring [N] developers"
+        - "[N] positions available"
+        - "Openings: [N]"
     - Format the result as "[number] positions available"
-    - If not explicitly stated, return None.
+    - **CRITICAL: If the user did NOT mention any vacancy/opening count, return None. Do NOT invent a number.**
 
 9. Why Join Us:
 - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
@@ -795,14 +803,14 @@ You MUST still set salary_min and salary_max in extracted_params to the numeric 
 IMPORTANT - YOU MUST FOLLOW THESE RULES:
 1. **EXPERIENCE:** If I mentioned SPECIFIC YEARS (like "3+ years", "5 years", "3-5 years", "experience of 3 years"), you MUST include it in the JD.
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
-2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "3 LPA", "20 lakhs", "package is 3 LPA"), you MUST extract them into structured salary fields only.
-   - "3 LPA" → set salary_min: 300000, salary_max: 300000
-   - "5 LPA" → set salary_min: 500000, salary_max: 500000
+2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "X LPA", "Y lakhs", "package is Z LPA"), you MUST extract them into structured salary fields only.
+   - "X LPA" → set salary_min: X*100000, salary_max: X*100000
    - "20,00,000 salary per annum" → set salary_min/salary_max appropriately
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
+   - If I did NOT mention salary at all, set salary_min: null and salary_max: null. Do NOT invent a salary.
    - Do NOT include a salary or compensation section in the markdown description.
-3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+3. If I mentioned a specific location (a city name), include it in the JD. If I did NOT mention a location, do NOT add any location.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**
 
 Return the output in this exact JSON format:
@@ -1058,15 +1066,17 @@ You are a Job Description Generator, tasked with creating structured, profession
 - **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
-**RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
-When the user provides ANY of these with specific values, you MUST include them in the JD:
-- Years of experience with numbers (e.g., "3+ years", "5 years exp", "experience of 3 years") → MUST include in JD
-- Salary with numbers (e.g., "20,00,000 salary per annum", "salary with 20,00,000", "20,00,000 per annum", "5 LPA") → MUST include in JD
-- Location (e.g., "Chennai", "Bangalore") → MUST include in JD
-- Skills (e.g., "Java", "React") → MUST include in JD
-- Work mode (e.g., "remote", "hybrid") → MUST include in JD
+**RULE 3 - ONLY INCLUDE USER-PROVIDED VALUES:**
+Include the following ONLY when the user explicitly provides them:
+- Years of experience with numbers (e.g., "3+ years", "5 years exp") → include in JD
+- Salary with numbers (e.g., "20,00,000 per annum", "5 LPA") → include in JD
+- Location (a specific city name) → include in JD
+- Skills (e.g., "Java", "React") → include in JD
+- Work mode (e.g., "remote", "hybrid") → include in JD
+- Job type (e.g., "full-time", "contract") → include in JD
+- Number of vacancies (e.g., "hiring 3 developers") → include in JD
 
-**CRITICAL: If user provides experience or salary numbers, ALWAYS include them in the JD. Never skip or ignore salary/experience when numbers are provided.**
+**CRITICAL: Do NOT invent, assume, or hallucinate Location, Work Mode, Job Type, Salary, or Number of Vacancies. If the user did not mention it, leave it out entirely.**
 
 For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
             Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
@@ -1198,7 +1208,7 @@ IMPORTANT INSTRUCTIONS:
    - Any number with "salary", "sal", "LPA", "lakhs", "package", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - Do NOT include a salary or compensation section in the markdown description.
-3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+3. If I mentioned a specific location (a city name), include it in the JD. If I did NOT mention a location, do NOT add any location.
 4. **CRITICAL: When I provide experience or salary values, ALWAYS include them. When I don't provide them, OMIT those fields.**"""
 
         _start = time.time()

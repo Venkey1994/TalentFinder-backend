@@ -3415,20 +3415,12 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             print(f"[MIGRATION] ✅ PostgreSQL extensions installed and gen_random_uuid() verified")
         except Exception as e:
             err_msg = str(e)
-            print(f"[MIGRATION] ❌ Extension/UUID setup FAILED: {err_msg}")
+            print(f"[MIGRATION] ⚠️  Extension/UUID setup failed: {err_msg} — continuing anyway (gen_random_uuid may still work via pg_catalog on PostgreSQL 13+)")
             results.append(TableInfo(
                 name="extensions",
                 status="error",
-                message=f"Extension setup failed: {err_msg}"
+                message=f"Extension setup failed (non-fatal): {err_msg}"
             ))
-            # Abort table creation — every table uses gen_random_uuid(), they will all fail
-            results.append(TableInfo(
-                name="raw_sql_tables",
-                status="error",
-                message="Skipped: gen_random_uuid() not available. Install pgcrypto on the database."
-            ))
-            await engine.dispose()
-            return results
 
         # CREATE ALL TABLES using raw SQL from MIGRATION_TABLES
         # This avoids PostgreSQL enum type issues that cause Base.metadata.create_all() to fail
@@ -5141,9 +5133,9 @@ async def run_master_data_migration(
     Example: POST /api/v1/migrations/master-data
     Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
     """
-    # Lookup database_name from tenant_id
+    # Lookup database_name and schema_name from tenant_id
     result = await db.execute(
-        text("SELECT database_name FROM tenants WHERE id = :id"),
+        text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
         {"id": UUID(request.tenant_id)}
     )
     row = result.fetchone()
@@ -5155,6 +5147,7 @@ async def run_master_data_migration(
         )
 
     database_name = row[0]
+    schema_name = row[1] if row[1] else None
     all_results = []
 
     # First, create master data tables if they don't exist
@@ -5163,6 +5156,8 @@ async def run_master_data_migration(
         engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
             # Create master data tables
             for table_name in ["master_experience_levels", "master_education_levels", "master_industry_types"]:
                 if table_name in MIGRATION_TABLES:
@@ -5198,7 +5193,7 @@ async def run_master_data_migration(
         ))
 
     # Then seed master data
-    seed_results = await seed_master_data(database_name)
+    seed_results = await seed_master_data(database_name, schema_name)
     all_results.extend(seed_results)
 
     errors = [t for t in all_results if t.status == "error"]
@@ -5227,9 +5222,9 @@ async def run_rbac_migration(
     Example: POST /api/v1/migrations/rbac
     Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
     """
-    # Lookup database_name from tenant_id
+    # Lookup database_name and schema_name from tenant_id
     result = await db.execute(
-        text("SELECT database_name FROM tenants WHERE id = :id"),
+        text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
         {"id": UUID(request.tenant_id)}
     )
     row = result.fetchone()
@@ -5241,6 +5236,7 @@ async def run_rbac_migration(
         )
 
     database_name = row[0]
+    schema_name = row[1] if row[1] else None
     all_results = []
 
     # First, create RBAC tables if they don't exist
@@ -5249,6 +5245,8 @@ async def run_rbac_migration(
         engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
             # Create RBAC tables
             for table_name in ["permissions", "roles", "role_permissions", "user_roles", "rbac_audit_log"]:
                 if table_name in MIGRATION_TABLES:
@@ -5284,7 +5282,7 @@ async def run_rbac_migration(
         ))
 
     # Then seed RBAC data
-    seed_results = await seed_rbac_data(database_name)
+    seed_results = await seed_rbac_data(database_name, schema_name)
     all_results.extend(seed_results)
 
     errors = [t for t in all_results if t.status == "error"]

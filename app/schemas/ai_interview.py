@@ -25,12 +25,19 @@ class AIInterviewRoundConfig(BaseModel):
     duration_minutes: int = Field(ge=0, le=60)
     topics: List[str] = []
     topic_weights: Optional[dict] = None  # Optional: {topic_name: weight_percentage}
+    topic_skills: Optional[dict] = None   # Optional: {topic_name: [skill1, skill2, ...]}
     topic_comments: Optional[dict] = None  # Optional: {topic_name: comment_string}
     enabled: bool = True
     order: int = 1
     # Skills from JD and custom-added skills (stored separately for tracking)
     jd_skills: Optional[List[str]] = None
     custom_skills: Optional[List[str]] = None
+    # Timed mode: exact question count for this round (set at config time)
+    planned_questions: Optional[int] = None
+    # Per-cluster time allocation in minutes {topic_name: minutes}
+    topic_time_minutes: Optional[dict] = None
+    # HR round: explicit questions to ask (from question bank)
+    hr_questions: Optional[List[dict]] = None
     # Deprecated: kept for backward compat with old "technical" round configs only
     must_have_percentage: Optional[int] = Field(None, ge=0, le=100)
     nice_to_have_percentage: Optional[int] = Field(None, ge=0, le=100)

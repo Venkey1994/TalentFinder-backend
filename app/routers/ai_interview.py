@@ -70,6 +70,34 @@ def _enrich_config(config, user_names: dict, invitations_count: Optional[int] = 
         data["screen_recording_url"] = f"/api/v1/ai-interview/{config.id}/screen-recording"
     if invitations_count is not None:
         data["invitations_count"] = invitations_count
+
+    # Build skill_coverage from ai_evaluation.skill_coverage_map so the recruiter
+    # view gets live/completed coverage without needing a separate monitor WebSocket.
+    ai_eval = data.get("ai_evaluation") or {}
+    cov_map: dict = ai_eval.get("skill_coverage_map") or {}
+    if cov_map:
+        rounds_cfg = data.get("rounds_config") or []
+        nth_skills: list = []
+        for r in rounds_cfg:
+            if isinstance(r, dict) and r.get("type") == "nice_to_have_skills":
+                nth_skills = (r.get("jd_skills") or []) + (r.get("custom_skills") or [])
+                break
+
+        hr_topics_raw: dict = ai_eval.get("hr_topics") or {}
+
+        data["skill_coverage"] = {
+            "round":             ai_eval.get("current_round", ""),
+            "round_name":        ai_eval.get("current_round_name", ""),
+            "covered":           [s for s, lvl in cov_map.items() if lvl == "covered"],
+            "medium_covered":    [s for s, lvl in cov_map.items() if lvl == "medium"],
+            "low_covered":       [s for s, lvl in cov_map.items() if lvl == "low"],
+            "uncovered":         [s for s, lvl in cov_map.items() if lvl in ("not_started", None) or not lvl],
+            "nice_to_have_skills": nth_skills,
+            "total_questions":   ai_eval.get("total_questions") or data.get("total_questions") or 0,
+            "questions_asked":   ai_eval.get("total_questions") or 0,
+            "hr_topics":         hr_topics_raw if hr_topics_raw else None,
+        }
+
     return data
 
 
