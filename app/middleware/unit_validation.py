@@ -654,60 +654,96 @@ async def consume_assessment_units(
     # Assessment units are deducted exclusively via the external API (authoritative billing source).
     # The local pool is NOT used for AS units — external API is the single source of truth.
     try:
-        from app.services.usage_tracking import track_usage_external
-        ext_result = await track_usage_external(
-            api_key=str(tenant_id),
-            quota_type="AS",
-            amount=1,
-            operation_type="assessment_start",
-            resource_id=str(attempt_id),
-            metadata={"candidate_email": mask_email(candidate_email)},
-            tenant_id=str(tenant_id),
-        )
+        from sqlalchemy import select
+        from app.models.user import User
+        from app.services.unit_pool import UnitPoolService
+        from app.services.usage_tracking import track_usage_external, check_quota_external
+
+        async def _mirror_local_consumption(remaining: float) -> None:
+            if tenant_db is None:
+                return
+            try:
+                user_email = None
+                user_name = None
+                if user_id is not None:
+                    user_row = await tenant_db.execute(select(User.email, User.full_name).where(User.id == user_id))
+                    user_row = user_row.first()
+                    if user_row:
+                        user_email = user_row.email
+                        user_name = user_row.full_name
+
+                pool_service = UnitPoolService(tenant_db)
+                await pool_service._log_consumption(
+                    tenant_id=tenant_id,
+                    unit_type="AS",
+                    units_consumed=1,
+                    status="SUCCESS",
+                    user_id=user_id,
+                    user_email=user_email,
+                    user_name=user_name,
+                    team_id=team_id,
+                    team_name=team_name,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt_id,
+                    entity_name=f"Assessment {assessment_id} attempt {attempt_id}",
+                    candidate_id=candidate_id,
+                    balance_before=remaining + 1,
+                    balance_after=remaining,
+                )
+            except Exception as log_err:
+                print(f"[UNIT WARNING] Failed to mirror AS consumption to local log: {log_err}")
+
+        async def _record_external_usage():
+            return await track_usage_external(
+                api_key=str(tenant_id),
+                quota_type="AS",
+                amount=1,
+                operation_type="assessment_start",
+                resource_id=str(attempt_id),
+                metadata={"candidate_email": mask_email(candidate_email)},
+                tenant_id=str(tenant_id),
+            )
+
+        ext_result = await _record_external_usage()
 
         if ext_result.get("recorded") or ext_result.get("status") == "success":
             remaining_units = ext_result.get("remaining_units", {})
             remaining = remaining_units.get("AS", 0) if isinstance(remaining_units, dict) else 0
             print(f"[UNIT] External API deducted 1 AS unit for tenant {tenant_id}. Remaining: {remaining}")
-
-            # Mirror to local UnitConsumptionLog so usage-history page shows AS consumption
-            if tenant_db is not None:
-                try:
-                    from app.services.unit_pool import UnitPoolService
-                    from sqlalchemy import select
-                    from app.models.user import User
-                    user_email = None
-                    user_name = None
-                    if user_id is not None:
-                        user_row = await tenant_db.execute(select(User.email, User.full_name).where(User.id == user_id))
-                        user_row = user_row.first()
-                        if user_row:
-                            user_email = user_row.email
-                            user_name = user_row.full_name
-                    pool_service = UnitPoolService(tenant_db)
-                    await pool_service._log_consumption(
-                        tenant_id=tenant_id,
-                        unit_type="AS",
-                        units_consumed=1,
-                        status="SUCCESS",
-                        user_id=user_id,
-                        user_email=user_email,
-                        user_name=user_name,
-                        team_id=team_id,
-                        team_name=team_name,
-                        entity_type="assessment_attempt",
-                        entity_id=attempt_id,
-                        entity_name=f"Assessment {assessment_id} attempt {attempt_id}",
-                        candidate_id=candidate_id,
-                        balance_before=remaining + 1,
-                        balance_after=remaining,
-                    )
-                except Exception as log_err:
-                    print(f"[UNIT WARNING] Failed to mirror AS consumption to local log: {log_err}")
-
+            await _mirror_local_consumption(float(remaining or 0))
             return True, remaining
         else:
             print(f"[UNIT WARNING] External API rejected AS deduction for tenant {tenant_id}: {ext_result}")
+
+            # Guard against quota-source mismatch:
+            # start already passed quota validation, so if record returns QUOTA_EXHAUSTED
+            # re-check live quota once and retry before blocking the candidate.
+            if ext_result.get("error") == "QUOTA_EXHAUSTED":
+                fresh_quota = await check_quota_external(
+                    tenant_id=str(tenant_id),
+                    quota_type="AS",
+                    amount=1,
+                )
+                fresh_remaining = fresh_quota.get("total_remaining", fresh_quota.get("remaining", 0)) or 0
+                if fresh_quota.get("allowed") or fresh_quota.get("available") or fresh_quota.get("can_fulfill"):
+                    print(
+                        f"[UNIT WARNING] Quota mismatch detected for tenant {tenant_id}: "
+                        f"record endpoint rejected but quota check still allows start. Retrying deduction once."
+                    )
+                    retry_result = await _record_external_usage()
+                    if retry_result.get("recorded") or retry_result.get("status") == "success":
+                        remaining_units = retry_result.get("remaining_units", {})
+                        remaining = remaining_units.get("AS", fresh_remaining) if isinstance(remaining_units, dict) else fresh_remaining
+                        await _mirror_local_consumption(float(remaining or 0))
+                        return True, remaining
+
+                    print(
+                        f"[UNIT WARNING] External deduction retry still failed for tenant {tenant_id}, "
+                        f"but quota check allows the start. Failing open to avoid blocking the candidate."
+                    )
+                    await _mirror_local_consumption(float(fresh_remaining or 0))
+                    return True, float(fresh_remaining or 0)
+
             return False, 0
 
     except Exception as e:

@@ -230,12 +230,23 @@ class InterviewSession:
     flexible_clarification_count: int = 0    # clarifications on current question
     flexible_total_clarifications: int = 0   # total across entire interview
 
+    # ── Flexible mode follow-up question count (per main question) ──
+    # Tracks how many follow-up questions Linda has asked for the current main question.
+    # Resets in start_main_question() when a new main question begins.
+    # When this reaches 3, no more follow-up hints are injected — Linda must move on.
+    # Fixed/timed mode: never incremented.
+    flexible_followup_count: int = 0    # follow-ups asked for current main question
+
     # ── Candidate response tracking ──
     # Set to True as soon as the candidate starts answering (end_turn received).
     # Used to suppress silence nudges (25s / 45s) once the candidate is actively
     # engaging — the 2-minute hard deadline still fires regardless.
     # Resets at the start of each new main question.
     question_candidate_responded: bool = False
+
+    # Count of consecutive empty/invalid transcripts for the current question.
+    # After 2 failures Linda skips rather than repeating "sorry I couldn't hear".
+    empty_transcript_count: int = 0
 
     # ── Per-question metadata log ──
     # Populated during the interview; stored to DB on finalisation (Req 17).
@@ -1050,9 +1061,12 @@ class InterviewSession:
         self.question_main_start_time = time.monotonic()
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
+        self.empty_transcript_count = 0
         self.current_question_accumulated_answers = []
         # Reset per-question clarification count when Linda asks a new main question (AIU93)
         self.flexible_clarification_count = 0
+        # Reset per-question follow-up count when Linda asks a new main question
+        self.flexible_followup_count = 0
 
     def increment_exchange_count(self) -> None:
         """Increment follow-up counter each time Linda finishes speaking.
@@ -1259,6 +1273,29 @@ class InterviewSession:
                     self.skill_coverage_map[skill] = level
                     print(f"[Coverage] Marked {level}: {skill} (from topic: {topic})")
 
+    def get_cluster_coverage(self, skill: str) -> tuple[str, float, int]:
+        """Return (cluster_name, coverage_ratio, cluster_priority) for a skill.
+
+        coverage_ratio: 0.0–1.0, fraction of the cluster's skills at medium/covered level.
+        cluster_priority: 1–5 from skill_cluster_priority_map (higher = more important).
+        Returns ("", 0.0, 3) when no cluster info exists for this skill.
+
+        Only meaningful in flexible mode where skill_cluster_map is populated.
+        """
+        cluster = self.skill_cluster_map.get(skill, "")
+        if not cluster:
+            return "", 0.0, 3
+        cluster_skills = [s for s, c in self.skill_cluster_map.items() if c == cluster]
+        if not cluster_skills:
+            return cluster, 0.0, 3
+        covered_count = sum(
+            1 for s in cluster_skills
+            if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")
+        )
+        ratio = covered_count / len(cluster_skills)
+        priority = self.skill_cluster_priority_map.get(skill, 3)
+        return cluster, ratio, priority
+
     def get_uncovered_skills_for_current_round(self) -> List[str]:
         """Skills not yet covered in the current round."""
         if self.current_round_index < 0 or not self.round_budgets:
@@ -1415,10 +1452,12 @@ class InterviewSession:
 
         # Hard question limit
         if self.question_count >= self.max_questions:
-            # In timed/rounds mode: only close when ALL rounds are also complete.
-            # If rounds are still in progress, let check_round_milestones() drive
-            # the transitions; closing will fire on the next turn once _all_rounds_completed.
+            # In timed/rounds mode: allow a small grace period (2 extra questions) for
+            # round transitions, but force close after that to prevent infinite interviews.
             if self.has_rounds() and not self._all_rounds_completed:
+                grace = 2
+                if self.question_count >= self.max_questions + grace:
+                    return f"max_questions_hard_limit: {self.question_count} (max {self.max_questions} + {grace} grace)"
                 return None
             return f"max_questions: {self.max_questions}"
 
@@ -1566,21 +1605,27 @@ class ConnectionManager:
 
     async def _cleanup_session(self, session_id: str) -> None:
         """Internal cleanup helper."""
-        if session_id not in self._sessions:
+        # Pop session immediately so concurrent re-entrant calls return early
+        # (avoids RecursionError when await task yields and another cleanup fires)
+        session = self._sessions.pop(session_id, None)
+        if session is None:
             return
 
-        session = self._sessions[session_id]
         session.cancel_generation()
 
-        for task in [session.asr_task, session.llm_task, session.tts_task]:
+        tasks = [session.asr_task, session.llm_task, session.tts_task]
+        for task in tasks:
             if task and not task.done():
                 task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
 
-        del self._sessions[session_id]
+        for task in tasks:
+            if task and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+                except Exception:
+                    pass
 
     def get_active_sessions(self) -> List[str]:
         """Get list of active session IDs."""

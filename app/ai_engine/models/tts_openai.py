@@ -20,7 +20,7 @@ class OpenAITTS:
         model: str = "gpt-4o-mini-tts",
         sample_rate: int = 24000,
         chunk_duration_ms: int = 250,
-        instructions: str = "Speak in a clear, professional, and conversational tone as a friendly AI interviewer.",
+        instructions: str = "Speak at a slow, measured pace — never rush. Clear, professional, and warm tone as a friendly AI interviewer. Pause naturally between sentences.",
         **kwargs,
     ):
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
@@ -111,6 +111,7 @@ class OpenAITTS:
             input=text,
             instructions=effective_instructions,
             response_format="pcm",
+            speed=0.85,
         )
         return response.read()
 

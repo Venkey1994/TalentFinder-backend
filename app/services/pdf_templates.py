@@ -99,6 +99,15 @@ def _escape_text_with_breaks(val: Any) -> str:
     return _escape_text(val).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
 
 
+def _format_meta_timestamp(val: Any) -> str:
+    """Format timestamps without hardcoding a timezone label."""
+    if isinstance(val, datetime):
+        tz_name = val.tzname() or ""
+        base = val.strftime('%B %d, %Y  %H:%M')
+        return f"{base} {tz_name}".strip()
+    return str(val or "")
+
+
 class AssessmentPDFTemplate:
     """Clean, corporate PDF report generator. Blue-only, consistent typography."""
 
@@ -156,14 +165,9 @@ class AssessmentPDFTemplate:
         ]))
         return t
 
-    def _score_label(self, score):
+    def _score_label(self, score, threshold=70):
         score = _f(score)
-        if score >= 90: return 'Outstanding'
-        if score >= 80: return 'Excellent'
-        if score >= 70: return 'Good'
-        if score >= 60: return 'Average'
-        if score >= 50: return 'Below Average'
-        return 'Needs Improvement'
+        return 'Pass' if score >= _f(threshold, 70) else 'Fail'
 
     # ── Generate ───────────────────────────────────────────────────────────────
 
@@ -189,11 +193,14 @@ class AssessmentPDFTemplate:
             el.extend(self._evaluations(data))
 
         el.append(Spacer(1, 4))
-        el.extend(self._ai_evaluation(data))
+        # Keep AI evaluation generation available in code for future use, but do not render it now.
+        # el.extend(self._ai_evaluation(data))
         el.append(Spacer(1, 4))
-        el.extend(self._final_outcome(data))
+        # Keep the Final Outcome builder in code for future use, but do not render it in the PDF now.
+        # el.extend(self._final_outcome(data))
         el.append(Spacer(1, 8))
-        el.extend(self._footer(data))
+        # Keep footer rendering available in code for future use, but do not render it now.
+        # el.extend(self._footer(data))
 
         doc.build(el, onFirstPage=self._page_decor, onLaterPages=self._page_decor)
         b = buf.getvalue()
@@ -215,24 +222,14 @@ class AssessmentPDFTemplate:
     def _header(self, data):
         title = data.get('assessment_title', 'Assessment')
         jd = data.get('jd_title', '')
-        candidate = data.get('candidate', {})
-        name = candidate.get('name', '')
         assessment_id = data.get('assessment_id', '')
-        tenant_name = data.get('tenant_name', '')
+        candidate = data.get('candidate', {})
+        candidate_id = candidate.get('id', '')
 
         rows = []
-        # Tenant name at the top of the banner
-        if tenant_name and tenant_name != 'Unknown Organization':
-            rows.append([Paragraph(_escape_text(tenant_name), ParagraphStyle(
-                'HdrTenant', parent=self.s_body, fontSize=9, textColor=colors.HexColor('#a0b4cc'),
-                fontName='Helvetica-Bold', alignment=TA_CENTER))])
         rows.append([Paragraph("<b>ASSESSMENT REPORT</b>", ParagraphStyle(
             'HdrTitle', parent=self.s_body, fontSize=14, textColor=WHITE,
             fontName='Helvetica-Bold', alignment=TA_CENTER, leading=18))])
-        if name:
-            rows.append([Paragraph(_escape_text(name), ParagraphStyle(
-                'HdrName', parent=self.s_body, fontSize=10, textColor=colors.HexColor('#c5d5e8'),
-                alignment=TA_CENTER))])
         if jd:
             rows.append([Paragraph(f"{_escape_text(jd)}  |  {_escape_text(title)}", ParagraphStyle(
                 'HdrSub', parent=self.s_body, fontSize=8.5, textColor=colors.HexColor('#a0b4cc'),
@@ -254,12 +251,9 @@ class AssessmentPDFTemplate:
 
         # Meta line below banner: Generated timestamp + Tenant ID
         ts = data.get('generated_at', tz_now())
-        if isinstance(ts, datetime):
-            ts = ts.strftime('%B %d, %Y  %H:%M UTC')
-        tenant_id = data.get('tenant_id', '')
-        meta_text = f"Generated: {ts}"
-        if tenant_id:
-            meta_text += f"  |  Tenant ID: {_escape_text(tenant_id)}"
+        meta_text = f"Generated: {_escape_text(_format_meta_timestamp(ts))}"
+        if candidate_id:
+            meta_text += f"  |  Candidate ID: {_escape_text(candidate_id)}"
         meta = Paragraph(meta_text, ParagraphStyle(
             'Meta', parent=self.s_muted, alignment=TA_RIGHT))
 
@@ -269,10 +263,10 @@ class AssessmentPDFTemplate:
         """Compact score row — blue only, no giant numbers. Shows all scores including 0%."""
         stats = data.get('summary_stats', {})
         outcome = data.get('final_outcome', {})
+        threshold = _f(outcome.get('threshold'), 70)
         hr = _f(stats.get('hr_score'))
         tech = _f(stats.get('technical_score'))
         code = _f(stats.get('coding_score'))
-        passed = outcome.get('passed', False)
 
         cells = []
         widths = []
@@ -294,7 +288,7 @@ class AssessmentPDFTemplate:
                 Paragraph(label.upper(), ParagraphStyle(
                     'ScLbl', parent=self.s_label, alignment=TA_CENTER, fontSize=7.5)),
                 Spacer(1, 2),
-                Paragraph(self._score_label(score), ParagraphStyle(
+                Paragraph(self._score_label(score, threshold), ParagraphStyle(
                     'ScRat', parent=self.s_label, alignment=TA_CENTER, fontSize=7)),
             ]
             inner = Table([[c] for c in cell_content])
@@ -306,23 +300,24 @@ class AssessmentPDFTemplate:
             cells.append(inner)
             widths.append(score_col_width)
 
-        # Result badge
-        badge_text = "PASSED" if passed else "FAILED"
-        badge = Table([[Paragraph(f"<b>{badge_text}</b>", ParagraphStyle(
-            'Badge', parent=self.s_body, fontSize=11, fontName='Helvetica-Bold',
-            textColor=BLUE, alignment=TA_CENTER))]])
-        badge.setStyle(TableStyle([
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('TOPPADDING', (0, 0), (-1, -1), 0),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
-        ]))
-        cells.append(badge)
-        remaining = self.pw - sum(widths)
-        widths.append(remaining)
+        # Keep the overall PASSED/FAILED badge logic in code for future use, but do not render it now.
+        # badge_text = "PASSED" if passed else "FAILED"
+        # badge = Table([[Paragraph(f"<b>{badge_text}</b>", ParagraphStyle(
+        #     'Badge', parent=self.s_body, fontSize=11, fontName='Helvetica-Bold',
+        #     textColor=BLUE, alignment=TA_CENTER))]])
+        # badge.setStyle(TableStyle([
+        #     ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        #     ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        #     ('TOPPADDING', (0, 0), (-1, -1), 0),
+        #     ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+        # ]))
+        # cells.append(badge)
 
         if not cells:
             return []
+
+        if widths and sum(widths) < self.pw:
+            widths[-1] += self.pw - sum(widths)
 
         t = Table([cells], colWidths=widths)
         t.setStyle(TableStyle([
@@ -447,10 +442,16 @@ class AssessmentPDFTemplate:
             if exec_status:
                 parts.append(Paragraph(f"<b>Execution Status:</b> {_escape_text(str(exec_status).replace('_', ' '))}", self.s_body))
 
-            exec_logs = q.get('candidate_code_execution_error') or q.get('candidate_code_execution_output')
-            if exec_logs:
-                logs_display = str(exec_logs)[:800] + ('...' if len(str(exec_logs)) > 800 else '')
-                parts.append(Paragraph(f"<b>Execution Logs:</b> <br/><font name='Courier'>{_escape_text_with_breaks(logs_display)}</font>", self.s_body))
+            candidate_output = q.get('candidate_code_execution_error') or q.get('candidate_code_execution_output')
+            if candidate_output:
+                output_display = str(candidate_output)[:800] + ('...' if len(str(candidate_output)) > 800 else '')
+                parts.append(Paragraph(f"<b>Candidate Output:</b> <br/><font name='Courier'>{_escape_text_with_breaks(output_display)}</font>", self.s_body))
+
+            # Keep execution-log rendering available in code for future use, but do not render it now.
+            # exec_logs = q.get('candidate_code_execution_error') or q.get('candidate_code_execution_output')
+            # if exec_logs:
+            #     logs_display = str(exec_logs)[:800] + ('...' if len(str(exec_logs)) > 800 else '')
+            #     parts.append(Paragraph(f"<b>Execution Logs:</b> <br/><font name='Courier'>{_escape_text_with_breaks(logs_display)}</font>", self.s_body))
         else:
             ans = q.get('candidate_answer', '-')
             display = str(ans)[:400] + ('...' if len(str(ans)) > 400 else '')
@@ -471,9 +472,15 @@ class AssessmentPDFTemplate:
         for section in data.get('detailed_results', []):
             name = section.get('section_name', 'Section')
             score = _f(section.get('score'))
+            threshold = _f(
+                section.get('passing_threshold')
+                or data.get('assessment_overview', {}).get('passing_threshold')
+                or data.get('final_outcome', {}).get('threshold'),
+                70,
+            )
 
             # Section sub-header with keepWithNext — ensures it sticks to first question
-            sec_text = f"<b>{name}</b>&nbsp;&nbsp;—&nbsp;&nbsp;{score:.1f}%&nbsp;&nbsp;—&nbsp;&nbsp;{self._score_label(score)}"
+            sec_text = f"<b>{name}</b>&nbsp;&nbsp;—&nbsp;&nbsp;{score:.1f}%&nbsp;&nbsp;—&nbsp;&nbsp;{self._score_label(score, threshold)}"
             sec_hdr = Paragraph(sec_text, ParagraphStyle(
                 'SecH', parent=self.s_body, fontSize=9.5, fontName='Helvetica-Bold', textColor=BLUE))
             sec_hdr.keepWithNext = True

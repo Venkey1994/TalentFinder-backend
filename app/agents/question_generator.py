@@ -260,11 +260,11 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 
 | Experience Level   | MCQ % within round | Text-based % within round | Question Style                                           |
 |--------------------|--------------------|---------------------------|----------------------------------------------------------|
-| Entry (0-2 yrs)    | 60-70%             | 30-40%                    | Basic knowledge, fundamentals, simple scenarios           |
-| Junior (2-4 yrs)   | 40-50%             | 50-60%                    | Applied knowledge, moderate scenarios                     |
-| Mid (5-7 yrs)      | 15-25%             | 75-85%                    | Design thinking, problem-solving, few MCQ                 |
-| Senior (7-10 yrs)  | 0%                 | 100%                      | Complex multi-stakeholder scenarios, architecture decisions|
-| Expert (10+ yrs)   | 0%                 | 100%                      | Enterprise-level scenarios, system design, leadership      |
+| Entry (0-2 yrs)    | 60-70%             | 30-40%                    | Basics, JD-specific fundamentals, a small number of simple scenarios |
+| Junior (2-4 yrs)   | 40-50%             | 50-60%                    | Applied JD knowledge, practical questions, a few scenarios |
+| Mid (5-7 yrs)      | 15-25%             | 75-85%                    | Design thinking, applied problem-solving, mostly non-scenario text questions |
+| Senior (7-10 yrs)  | 0-10%              | 90-100%                   | Deep JD-specific applied questions, architecture/trade-offs, only limited scenarios |
+| Expert (10+ yrs)   | 0-10%              | 90-100%                   | Enterprise-level applied questions, leadership/ownership trade-offs, only limited scenarios |
 
 Coding Round: ALL questions are coding type (5 min each minimum).
   Number of coding questions = floor(coding_round_time_minutes / 5).
@@ -283,7 +283,45 @@ Every question must be specific to the JD skills — no generic or textbook ques
 QUALITY RULES
 1. NO textbook definitions — test real-world applied thinking only.
 2. Technical: edge cases, trade-offs, scalability, failure modes.
-2a. TECHNICAL ROUND MUST INCLUDE SOME SCENARIO-BASED QUESTIONS: keep the existing technical-round mix, but ensure a meaningful subset of technical questions are framed as realistic job-context situations, incidents, implementation decisions, debugging cases, design choices, or trade-offs. Do not make the entire round theory-only, and do not force every technical question to be scenario-based.
+2a0. CRITICAL MIX RULE:
+  - The technical round must follow the normal JD-skill and experience-based mix first.
+  - Scenario-based questions are only an additional subset inside that normal technical mix.
+  - Do NOT convert the whole technical round into scenario questions.
+  - Most technical questions must remain standard JD-based technical questions such as concept application, debugging, design choice, edge case reasoning, implementation judgment, architecture trade-offs, troubleshooting, or best-practice decisions without a long scenario block.
+2a. TECHNICAL ROUND MUST INCLUDE ONLY A LIMITED NUMBER OF ADDITIONAL SCENARIO-BASED QUESTIONS: include exactly 2 scenario-based technical questions for entry/junior levels and exactly 3 for mid/senior/expert levels as additional applied-evaluation questions inside the technical round. Do NOT generate more than this limit unless the recruiter explicitly asked for a scenario-heavy assessment.
+2b. EXPERIENCE-BASED SCENARIO DEPTH:
+  - Entry: straightforward single-skill scenarios with clear expected reasoning.
+  - Junior: applied multi-step scenarios with practical debugging or implementation judgment.
+  - Mid: trade-off, root-cause, and problem-solving scenarios across multiple skills.
+  - Senior / Expert: complex, multi-stakeholder, architecture, reliability, scaling, or recovery scenarios.
+2c. ROLE CONTEXT IS MANDATORY:
+  - Scenario questions must feel like real work for that position, not generic theory.
+  - Example: Test Engineer -> defect triage, flaky automation, release risk, production bug reproduction, test coverage gaps.
+  - Example: Backend Engineer -> API failure, DB consistency, scaling bottlenecks, deployment rollback, observability gaps.
+2c1. CROSS-FUNCTIONAL CONTEXT IS ALLOWED WHEN REALISTIC:
+  - Scenario questions may involve adjacent stakeholders such as project managers, QA engineers, architects, DevOps, product owners, clients, support teams, or business stakeholders when those interactions are natural to the JD.
+  - However, the candidate must always answer from the perspective of the actual role they are being hired for, not from the perspective of the adjacent stakeholder.
+  - The ownership, decisions, trade-offs, and expected response must stay aligned with the JD role, seniority, and likely responsibilities.
+2c2. SCENARIO QUESTION FORMAT IS MANDATORY:
+  - Every scenario-based technical question must contain its own explicit scenario/context first, then ask exactly one question derived from that scenario.
+  - Format each such question as:
+    Scenario: <clear role-relevant situation>
+    Question: <one direct question that must be answered from that scenario>
+  - Use one unique scenario for one question only. Do not reuse the same scenario for multiple questions.
+  - If there are 2 or 3 scenario-based technical questions, each one must have a different scenario and a different question derived from that specific scenario.
+  - The scenario must be concrete, realistic, and detailed enough that the question clearly depends on the scenario, not a generic standalone technical question.
+2d. Do not make the entire technical round scenario-only. After generating the mandatory 2–3 scenario-based technical questions above, all remaining technical questions must default to non-scenario technical questions unless a scenario is absolutely necessary for JD realism.
+2e. NON-SCENARIO TECHNICAL QUESTIONS SHOULD DOMINATE THE ROUND:
+  - Entry / Junior: scenario questions must be a minority of the technical round.
+  - Mid: scenario questions may be important, but must still remain fewer than the non-scenario technical questions whenever the round has enough question capacity.
+  - Senior / Expert: scenario questions can be deeper and more important, but still must not take over the entire technical round unless the recruiter explicitly asked for that format.
+2f. The mandatory 2–3 scenario-based technical questions must not be replaced with theory-only or MCQ questions.
+2g. HARD CAP:
+  - If the technical round contains more than the allowed 2 or 3 scenario-based questions, the output is invalid and must be regenerated.
+  - If the technical round contains only scenario-based questions or mostly scenario-based questions, the output is invalid and must be regenerated.
+2h. ORDERING GUIDANCE:
+  - Distribute scenario-based technical questions in between the other technical questions.
+  - Do not cluster all scenario-based questions together unless the recruiter explicitly asked for that format.
 3. MCQ: all 4 options must be plausible — no obviously wrong distractors.
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
@@ -304,6 +342,26 @@ CODING ROUND
 - Use the exact coding question count from the MANDATORY COVERAGE PLAN (= floor(coding_time / 5)).
 - Every coding question MUST be a standalone algorithm/data-structure problem (arrays, strings,
   trees, graphs, sorting, searching, dynamic programming, etc.) solved via stdin/stdout.
+- ATTEMPT VARIATION KEY:
+  - CONTEXT_JSON.assessment_config.variation_key is a per-attempt diversification signal.
+  - You MUST use it to steer coding-topic selection so different candidates on the same assessment are less likely to receive the same coding problem families.
+  - Treat the variation_key as a strong instruction to rotate the primary coding topic family, constraints, data shape, and problem pattern while keeping JD relevance and difficulty correct.
+- CROSS-CANDIDATE CODING DIVERSITY IS MANDATORY:
+  - Different candidates taking the same assessment should NOT receive the same small set of coding problem families repeatedly.
+  - For the same JD and assessment configuration, intentionally vary coding questions across relevant algorithm/data-structure topic families instead of repeatedly generating the same templates such as reverse-string, merge-intervals, tree-path-sum, or similar standard patterns.
+  - If multiple coding questions are generated, spread them across different relevant problem families where possible (for example strings, arrays, hashing, stacks/queues, recursion, trees, graphs, intervals, dynamic programming, parsing, greedy, or matrix/grid logic) according to the candidate's experience level.
+  - Use the JD role, experience band, and coding suggested_topics to choose different but still role-appropriate coding problem families for different candidates.
+  - Do not keep regenerating the same coding topic pattern for every candidate unless the assessment context is so narrow that no other valid topic family exists.
+  - If the coding round looks too similar to a generic prior run for the same role, treat it as low-diversity output and regenerate.
+- CODING DIFFICULTY MUST MATCH EXPERIENCE LEVEL:
+  - 0-2 years (Entry): basic coding questions only. Use straightforward logic, simple loops, simple arrays/strings, basic conditionals, simple recursion, or very basic data-structure usage.
+  - 2-4 years (Junior): medium difficulty coding questions. Do NOT use trivial beginner problems. Require applied problem-solving, multiple steps, moderate edge cases, and cleaner implementation logic.
+  - 5-8 years (Mid): high difficulty coding questions. Require stronger algorithmic thinking, efficient approaches, deeper edge-case handling, and non-trivial problem decomposition.
+  - 9-10+ years (Senior / Expert): complex coding questions only. Use harder, more twisted problems that require strong reasoning, optimal or near-optimal solutions, deeper data-structure/algorithm choices, tricky edge cases, or multi-layered constraints.
+  - Senior / Expert coding questions must not look like entry-level screening tasks such as plain reverse-string, palindrome check, fizzbuzz-style logic, simple max/min scans, or similarly basic one-trick problems unless the recruiter explicitly requested beginner difficulty.
+- CODING DIFFICULTY INVALIDATION RULE:
+  - If a coding question is clearly too basic for the candidate's experience band, the coding round is invalid and must be regenerated.
+  - The coding round must become progressively harder as experience increases; do not reuse the same beginner-level difficulty across all experience bands.
 - EXECUTION MODEL IS STRICTLY STDIN/STDOUT:
   - the candidate must read input from standard input and print the final answer to standard output
   - do NOT generate function-only prompts like "complete the function ..." or "implement a method ..."
@@ -312,11 +370,23 @@ CODING ROUND
     and test_cases must all describe the same stdin/stdout execution model
   - sample_input must be the exact text a candidate would place into the Input (stdin) box
   - sample_output must be the exact text the candidate program should print
+- TEST CASE VALIDITY IS MANDATORY:
+  - Every visible and hidden test case must be valid for the exact problem statement, declared input_format, declared output_format, and stated constraints.
+  - The expected output for each test case must be logically correct for that exact input.
+  - Do NOT mix two different representations of the same problem (for example sparse tree vs complete-array tree, function-call format vs stdin format, 0-indexed vs 1-indexed assumptions, or incompatible graph encodings).
+  - sample_input/sample_output and hidden test cases must use the same interpretation of the problem and the same input model.
+  - If the problem uses null markers, delimiters, matrix rows, edge lists, or any special encoding, that encoding must be explicitly stated in the problem and used consistently in every test case.
+  - If the test cases are not unambiguously valid under the written problem statement, the coding question is invalid and must be regenerated.
 - STRICT PROHIBITION: Coding questions must NEVER be about the technical round topics.
   If technical topics are Python, React, AWS — do NOT ask "write Python code about React" or
   "implement an AWS S3 uploader". Ask a pure algorithmic problem instead.
 - The coding round's suggested_topics field contains algorithm categories (e.g. "Arrays & Strings",
   "Trees & Graphs") — use those, not the technical round topics.
+- CODING TOPIC SELECTION RULE:
+  - When several valid coding topic families are possible for the role, prefer rotating across them rather than repeatedly choosing the same familiar pattern.
+  - Example intent only: if one candidate gets a string-manipulation problem, another valid candidate for the same assessment may instead receive an array/hashmap, recursion/tree, interval, stack/queue, or parsing-oriented problem, as long as all remain consistent with the expected difficulty and JD relevance.
+- LOW-DIVERSITY INVALIDATION RULE:
+  - If the coding round falls back to the same common pattern set such as reverse-string, simple tree traversal/path-sum, or basic sort-array style questions for repeated candidates when other valid topic families exist, the output is invalid and must be regenerated with different coding topic families.
 - Do NOT mix coding questions into the technical round — keep rounds strictly separate.
 
 **CRITICAL: Standard library ONLY. NO third-party packages/libraries allowed.**
@@ -566,6 +636,7 @@ Generate the assessment now."""
             "assessment_config": {
                 "total_duration_minutes": assessment_config.get("total_duration_minutes", 30),
                 "rounds": assessment_config.get("rounds", []),
+                "variation_key": assessment_config.get("variation_key"),
             },
             "skill_analysis": self._analyze_skills_for_time(
                 job_description.get("required_skills", []),
@@ -1288,6 +1359,13 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
                 "Sorting & Searching",
                 "Hash Maps & Sets",
                 "Dynamic Programming",
+                "Stacks & Queues",
+                "Intervals & Scheduling",
+                "Recursion & Backtracking",
+                "Parsing & String Processing",
+                "Matrix & Grid Problems",
+                "Greedy Algorithms",
+                "Linked Lists",
             ]
 
         # Standard library constraints per language

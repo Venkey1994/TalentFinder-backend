@@ -595,10 +595,16 @@ class AIInterviewService:
         user_id: UUID,
         candidates: List[Dict[str, str]],
         message: Optional[str] = None,
+        expiry_days: int = 7,
     ) -> List[AIInterviewInvitation]:
         interview = await self.get_by_id(interview_id, tenant_id)
         if not interview:
             return []
+
+        # Set link expiry on the session
+        if expiry_days > 0:
+            interview.expires_at = tz_now() + timedelta(days=expiry_days)
+        interview.updated_at = tz_now()
 
         from app.services.candidate import get_or_create_candidate
         invitations = []
@@ -626,7 +632,7 @@ class AIInterviewService:
             invitations.append(invitation)
 
         # Update session status
-        if interview.status in (AIInterviewStatus.DRAFT, AIInterviewStatus.SCHEDULED):
+        if interview.status in (AIInterviewStatus.DRAFT, AIInterviewStatus.SCHEDULED, AIInterviewStatus.PUBLISHED):
             interview.status = AIInterviewStatus.INVITED
             interview.invitation_sent = True
 
@@ -674,7 +680,7 @@ class AIInterviewService:
         if not interview:
             return None
 
-        if interview.status not in (AIInterviewStatus.INVITED, AIInterviewStatus.CONSENT_PENDING):
+        if interview.status not in (AIInterviewStatus.INVITED, AIInterviewStatus.CONSENT_PENDING, AIInterviewStatus.PUBLISHED):
             raise ValueError(f"Cannot record consent: interview is in '{interview.status.value}' state")
 
         interview.consent_video = consent_data.get("consent_video", False)

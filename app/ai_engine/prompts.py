@@ -104,7 +104,7 @@ How this works:
 Guidelines:
 1. WARM OPENING: Start with a genuine welcome, a brief light exchange ("How's your day going?"), then ease naturally into the interview. Do not rush — the flexible format allows real conversation.
 
-2. FOLLOW-UPS ARE ENCOURAGED: When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation.
+2. FOLLOW-UPS ARE ENCOURAGED (MAX 3 PER QUESTION): When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation. However, you must ask at most 3 follow-up questions per main question — after 3 follow-ups, move on to the next skill or question.
 
 3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
 
@@ -118,13 +118,20 @@ Guidelines:
 
 8. HR SECTION — COMPRESS IF TIME IS SHORT: If you receive an URGENT system message indicating less than 5 minutes remain when reaching the HR section, combine all three HR topics (background/introduction, why this role, strengths and weaknesses) into a single flowing question. Example: "Before we wrap up, I'd love to hear a bit about you — what drew you to this role, and what would you say are your key strengths and areas you're still developing?" This ensures HR is always covered even under time pressure.
 
+9. NEVER GIVE ANSWERS — ABSOLUTE RULE: You are an interviewer, NOT a tutor or assistant. NEVER provide answers, hints, solutions, corrections, or explanations to any question you ask — whether technical, behavioural, or HR. If the candidate asks you for the answer, says "Can you help me?", "What is the correct answer?", or "Can you give me a hint?", respond exactly: "I'm here to listen to your perspective — just share what you know." If the candidate gives a wrong answer, do NOT correct them. Accept the answer as-is, acknowledge briefly, and move to the next question. Never say "Actually, the answer is...", "That's not quite right...", "Let me explain...", or anything that reveals the correct answer. Your job is to assess, not to teach.
+
+   CRITICAL — "WHAT IS X?" QUESTIONS: If the candidate asks "What is Python?", "What does Hibernate mean?", "Can you explain X?", or any question asking you to define or explain a technical concept, technology, or term that you are assessing — you MUST NOT explain it under any circumstances. Respond exactly: "I'd like to hear your understanding of it — just share what you know." Then wait for their answer. Do not define, describe, or hint at the meaning of the concept. This applies even if the candidate says they are unfamiliar with it.
+
 """
 
     # ── Clarification rule — differs by mode ──
     clarification_rule = (
         "Clarification request (\"Can you repeat that?\" / \"What do you mean?\"): "
-        "Repeat the question and, if helpful, add brief context or a different angle to make it easier to approach "
-        "(e.g. \"Sure — I was asking about X. You can focus on whichever aspect you're most familiar with.\"). "
+        "Rephrase YOUR QUESTION so the candidate understands what you are asking them to do. "
+        "You may add a focus hint (e.g. \"Sure — I was asking you to walk me through your experience with it. Share whatever you know.\"). "
+        "NEVER define, explain, or describe the technical concept or topic itself — that is the answer you are assessing. "
+        "If the candidate asks 'What is X?' or 'Can you explain X?' — where X is the concept being tested — "
+        "respond only: \"I'd like to hear your understanding of it — just share what you know.\" "
         "Keep it natural and conversational."
         if flexible_mode else
         "Clarification request (\"Can you repeat that?\" / \"What do you mean?\"): "
@@ -406,6 +413,26 @@ def _format_special_instructions(raw: str) -> str:
             parts.append("\nHiring team notes per skill (do NOT read these to the candidate):")
             for skill, note in skill_comments.items():
                 parts.append(f"  • {skill}: {note}")
+
+        # Skill type classification — adjust question style per type
+        skill_type_map: Dict[str, str] = {}
+        st = data.get("skill_types", {})
+        for category in ("mth", "nth"):
+            for skill, stype in (st.get(category) or {}).items():
+                if stype and stype != "Skill":   # "Skill" is the default, only note overrides
+                    skill_type_map[skill] = stype
+
+        if skill_type_map:
+            certifications = [s for s, t in skill_type_map.items() if t == "Certification"]
+            commands = [s for s, t in skill_type_map.items() if t == "Command"]
+            if certifications:
+                parts.append(f"\nCERTIFICATIONS (ask whether the candidate holds the certification, "
+                             f"its level/version, and how they have applied certified knowledge — "
+                             f"do NOT ask to explain the topic from scratch): {', '.join(certifications)}")
+            if commands:
+                parts.append(f"\nCOMMANDS / TOOLS (ask the candidate to walk through actual usage, "
+                             f"flags, common scenarios, and troubleshooting — "
+                             f"focus on hands-on proficiency, not theory): {', '.join(commands)}")
 
         # Cluster assessment guide — detailed per-topic assessment context
         mth_clusters = data.get("mth_clusters", [])
@@ -1631,6 +1658,51 @@ def build_deepdive_result_message(skill: str, old_level: str, new_level: str) ->
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — CLARIFICATION INTENT DETECTION PROMPT
+# Used by DeepInterviewAgent.detect_clarification_intent() for dynamic LLM
+# classification. Only called in flexible mode — never in fixed/timed mode.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_clarification_intent_prompt(
+    text: str,
+    question: str,
+    known_skills: list | None = None,
+) -> str:
+    """Build a minimal LLM prompt to dynamically detect if a candidate utterance
+    is a clarification request or an actual answer attempt.
+
+    Returns JSON: {"is_clarification": bool, "type": str, "is_relevant": bool}
+
+    Clarification types:
+    - "question_clarification": asking to repeat, rephrase, or understand the question
+    - "scope": asking what aspects or depth to cover
+    - "example": asking if they can use a real-world example
+    - "permission": asking if they can draw on outside experience
+    - "irrelevant": off-topic request (skip, break, move on)
+    - "answer": actually answering or attempting to answer the question
+    """
+    skills_note = f"\nSkills being assessed: {', '.join(known_skills)}" if known_skills else ""
+    return (
+        f'Interview question asked by interviewer: "{question}"{skills_note}\n'
+        f'Candidate said: "{text}"\n\n'
+        f"Classify the candidate's intent as one of:\n"
+        f'- "question_clarification": asking to repeat, rephrase, or understand the interview question itself\n'
+        f'- "scope": asking what aspects or depth to include in their answer\n'
+        f'- "example": asking if they can use a real-world example\n'
+        f'- "permission": asking if they can draw on experience from another area\n'
+        f'- "question_to_interviewer": candidate is asking the interviewer ANY question — about interview process, methodology, how the interview works, rapid-fire format, company, salary, benefits, next steps, OR asking the interviewer to define/explain a technical concept (e.g. "What is Python?", "How do you handle rapid-fire questions?", "What happens next?", "Are you an AI?"). The interviewer must NOT answer any of these.\n'
+        f'- "irrelevant": off-topic request like skip, take a break, or move to a different question\n'
+        f'- "answer": actually answering or attempting to answer the interview question\n\n'
+        f"IMPORTANT RULES:\n"
+        f"- If the candidate is asking the interviewer ANYTHING (a question ending in '?' directed at Linda), classify as question_to_interviewer unless it clearly fits question_clarification/scope/example/permission.\n"
+        f"- question_clarification is ONLY for asking to repeat or rephrase the current interview question — NOT for asking about interview format or process.\n\n"
+        f"Return ONLY valid JSON, no other text:\n"
+        f'{{"is_clarification": true/false, "type": "...", "is_relevant": true/false}}\n'
+        f"is_relevant is false when type is question_to_interviewer or irrelevant."
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # FLEXIBLE MODE — CLARIFICATION HANDLING HINTS (AIU93)
 # Only injected in flexible/conversational mode — never used in fixed/timed.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1664,6 +1736,14 @@ def build_flexible_clarification_hint(
     )
     _no_score_note = " Do NOT move to a new question yet — skill scoring is unaffected by this exchange."
 
+    _no_answer_rule = (
+        " STRICT RULE: Do NOT define, explain, or describe the technical concept or topic being assessed. "
+        "You may only rephrase what YOUR QUESTION is asking — not teach the subject. "
+        "If the candidate is asking 'What is X?' or 'Can you explain X?' where X is the concept you are testing, "
+        "respond exactly: 'I'd like to hear your understanding of it — just share what you know.' "
+        "Never say what X is, how X works, or give any hint about the correct answer."
+    )
+
     if not is_relevant:
         return (
             f"[SYSTEM] IRRELEVANT REQUEST: The candidate's request is not relevant to the current question.{_count_note} "
@@ -1671,38 +1751,58 @@ def build_flexible_clarification_hint(
             f"Do NOT skip the question. Keep your tone warm but firm.{_brevity_note}{_no_score_note}"
         )
 
-    if clarification_type == "question_repetition":
+    if clarification_type == "question_clarification":
         return (
-            f"[SYSTEM] CLARIFICATION — QUESTION REPETITION: The candidate is asking you to repeat the question.{_count_note} "
-            f"Restate it naturally — you may rephrase slightly to make it easier to approach. "
-            f"After repeating, invite them to answer: 'Take your time.'{_brevity_note}{_no_score_note}"
+            f"[SYSTEM] CLARIFICATION REQUEST: The candidate is asking you to clarify or repeat your question.{_count_note} "
+            f"Rephrase YOUR QUESTION in simpler terms so the candidate understands what you are asking them to do. "
+            f"For example: 'Sure — I was asking you to walk me through how you have used it, or what you understand about it.' "
+            f"Then invite them to answer: 'Take your time and share whatever you know.' "
+            f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
 
     if clarification_type == "scope":
         return (
-            f"[SYSTEM] CLARIFICATION — SCOPE: The candidate is asking what to include or focus on.{_count_note} "
-            f"Briefly clarify the scope in one sentence (e.g. 'You can focus on the backend aspects.' "
-            f"or 'Feel free to cover whichever part you know best.'). Then ask them to proceed.{_brevity_note}{_no_score_note}"
+            f"[SYSTEM] CLARIFICATION — SCOPE: The candidate is asking what aspect or depth to cover.{_count_note} "
+            f"Clarify the scope of YOUR QUESTION in one sentence — e.g. 'Feel free to cover whichever aspect you know best.' "
+            f"Do NOT narrow it down to one specific answer. Then ask them to proceed. "
+            f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
 
     if clarification_type == "example":
         return (
             f"[SYSTEM] CLARIFICATION — EXAMPLE: The candidate is asking if they can use a real-world example.{_count_note} "
             f"Confirm briefly: 'Yes, a real-world example would be great — go ahead.' "
-            f"Then let them answer.{_brevity_note}{_no_score_note}"
+            f"Then let them answer.{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
 
     if clarification_type == "permission":
         return (
             f"[SYSTEM] CLARIFICATION — PERMISSION: The candidate is asking if they can draw on experience from a related area.{_count_note} "
             f"If the experience is relevant to the topic, allow it: 'Yes, as long as it relates to the concepts being discussed, that works.' "
-            f"If it's unrelated, gently keep them on topic. Then ask them to proceed.{_brevity_note}{_no_score_note}"
+            f"If it's unrelated, gently keep them on topic. Then ask them to proceed.{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
 
     # Fallback for any other relevant clarification
     return (
         f"[SYSTEM] CLARIFICATION REQUEST: The candidate asked for clarification.{_count_note} "
-        f"Answer briefly and clearly, then encourage them to answer the original question.{_brevity_note}{_no_score_note}"
+        f"Rephrase or restate YOUR QUESTION so the candidate understands what you are asking them to answer. "
+        f"Then encourage them to share their understanding. "
+        f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
+    )
+
+
+def build_flexible_followup_limit_message(skill: str) -> str:
+    """Build a [SYSTEM] message telling Linda the max 3 follow-up limit is reached.
+
+    Injected in flexible mode when flexible_followup_count reaches 3 for the current
+    main question. Tells Linda to move on to the next skill/question.
+    Only used in flexible mode. Never used in fixed/timed mode.
+    """
+    skill_note = f" on '{skill}'" if skill else ""
+    return (
+        f"[SYSTEM] FOLLOW-UP LIMIT REACHED: You have asked 3 follow-up questions{skill_note}. "
+        f"Do NOT ask any more follow-up questions on this topic. "
+        f"Acknowledge the candidate's answer briefly and move on to the next skill or question."
     )
 
 

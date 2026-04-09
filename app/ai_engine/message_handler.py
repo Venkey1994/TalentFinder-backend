@@ -20,6 +20,7 @@ from app.ai_engine.prompts import (
     build_flexible_incomplete_message,
     build_flexible_followup_transition_message,
     build_flexible_clarification_hint,
+    build_flexible_followup_limit_message,
     build_long_answer_early_completion_message,
     build_long_answer_coverage_summary,
     build_non_repetition_injection,
@@ -124,97 +125,8 @@ def _split_long_answer_batches(text: str, batch_size: int = 350) -> list[str]:
     return batches if batches else [text]
 
 
-def _detect_clarification_flexible(text: str) -> tuple[str, bool]:
-    """Detect if a candidate utterance is a clarification request in flexible mode.
-
-    Returns (clarification_type, is_relevant):
-    - clarification_type: "question_repetition" | "scope" | "example" | "permission" | "irrelevant" | ""
-      Empty string means NOT a clarification — treat as a normal answer.
-    - is_relevant: True when the clarification relates to the current question;
-      False for off-topic requests like "Can I skip this?" that need a redirect.
-
-    Uses rule-based phrase matching — no LLM call, runs synchronously in the pipeline.
-    Only called in flexible mode (AIU93). Never used in fixed/timed mode.
-    """
-    t = text.lower().strip()
-    word_count = len(t.split())
-
-    # Very long utterances are almost certainly real answers, not clarifications
-    if word_count > 25:
-        return "", True
-
-    # ── Question Repetition ──
-    _REPEAT_PHRASES = (
-        "can you repeat", "could you repeat", "repeat the question",
-        "say that again", "could you say that again", "say it again",
-        "what was the question", "didn't catch that", "didn't get that",
-        "pardon", "come again", "what did you ask", "i didn't hear",
-        "can you say it again", "what was that", "could you rephrase",
-        # Common "I don't understand the question" patterns
-        "what do you mean by", "what exactly do you mean",
-        "could you clarify", "not sure what you mean",
-        "not sure what you're asking", "not sure what you are asking",
-        "i don't understand", "i dont understand",
-        "don't understand the question", "dont understand the question",
-        "what exactly are you asking", "not clear on what",
-        "i'm not clear", "im not clear",
-    )
-    if any(p in t for p in _REPEAT_PHRASES):
-        return "question_repetition", True
-
-    # ── Permission-Based Clarification ──
-    # Checked BEFORE scope because "can i include" appears in both permission and scope
-    # contexts. Permission phrases are more specific (mention domain/experience keywords)
-    # and must take priority. Example: "Can I include my experience from another domain?"
-    # should be permission, not scope. (AIU93)
-    _PERMISSION_PHRASES = (
-        "can i use my experience", "can i mention", "can i talk about",
-        "is it okay if", "am i allowed to", "can i include experience",
-        "from another domain", "from a different domain", "can i relate",
-        "can i bring in", "can i draw from", "from a related",
-        "can i use something", "can i reference", "can i apply",
-        "can i use experience from",
-    )
-    if any(p in t for p in _PERMISSION_PHRASES):
-        return "permission", True
-
-    # ── Scope Clarification ──
-    # NOTE: keep phrases specific — avoid single common words that appear in real answers
-    _SCOPE_PHRASES = (
-        "should i include", "can i include", "do i need to include",
-        "what should i focus", "should i focus on", "which aspect",
-        "how broad", "should i cover", "do you want me to cover",
-        "both or just", "frontend or backend",
-        "do you want both", "how much detail",
-        "how deep should i", "in depth or high level",
-        "do you want the full", "cover everything or",
-    )
-    if any(p in t for p in _SCOPE_PHRASES):
-        return "scope", True
-
-    # ── Example Clarification ──
-    _EXAMPLE_PHRASES = (
-        "can i give an example", "should i give an example",
-        "do you want an example", "can i use an example",
-        "do you want a real", "should i provide an example",
-        "can i share an example", "do you want me to give an example",
-        "real world example", "practical example", "want an example",
-        "give a specific example", "use a specific",
-    )
-    if any(p in t for p in _EXAMPLE_PHRASES):
-        return "example", True
-
-    # ── Irrelevant / Off-topic Request ──
-    _IRRELEVANT_PHRASES = (
-        "can i skip", "can we skip", "skip this question",
-        "take a break", "can i take a moment", "need a moment",
-        "can we move to", "different question", "can i come back to this",
-        "can i pass", "i want to pass",
-    )
-    if any(p in t for p in _IRRELEVANT_PHRASES):
-        return "irrelevant", False
-
-    return "", True
+# Note: clarification detection is now handled dynamically by
+# DeepInterviewAgent.detect_clarification_intent() — no static phrase matching.
 
 
 def _is_whisper_noise_hallucination(text: str) -> bool:
@@ -258,6 +170,88 @@ def _is_whisper_noise_hallucination(text: str) -> bool:
         return True
 
     return False
+
+
+def _build_jd_token_set(session) -> frozenset:
+    """Return a frozenset of normalised JD-specific tokens (skills + position words).
+
+    Used to detect when Whisper echoes JD content into the transcript rather than
+    transcribing what the candidate actually said.  Only tokens with 3+ characters
+    are included; single-letter tokens and very common English words are excluded
+    because they appear in normal speech and would trigger false positives.
+    """
+    _STOPWORDS = frozenset({
+        "and", "the", "for", "with", "are", "can", "use", "you", "will",
+        "have", "this", "that", "from", "more", "some", "any", "all",
+        "not", "but", "how", "its", "our", "was", "has", "had", "been",
+        "also", "into", "over", "such", "they", "their", "than", "then",
+    })
+    tokens: set = set()
+    # Position title words
+    if getattr(session, "position", None):
+        for w in re.findall(r"[a-z][a-z0-9.#+_-]{2,}", session.position.lower()):
+            if w not in _STOPWORDS:
+                tokens.add(w)
+    # JD skills
+    for skill in (getattr(session, "jd_skills", None) or []):
+        for w in re.findall(r"[a-z][a-z0-9.#+_-]{2,}", skill.lower()):
+            if w not in _STOPWORDS:
+                tokens.add(w)
+    return frozenset(tokens)
+
+
+# Words that almost always appear in genuine spoken answers, not in skill-list echoes.
+_SPEECH_INDICATOR_TOKENS = frozenset({
+    "have", "has", "had", "been", "was", "were", "used", "using",
+    "worked", "working", "built", "wrote", "designed", "developed",
+    "know", "knowing", "experience", "experienced",
+    "about", "like", "think", "year", "years",
+    "project", "team", "company", "during", "while",
+    "when", "because", "which", "where",
+})
+
+
+def _is_jd_content_echo(transcript: str, jd_tokens: frozenset, asr_prompt: str) -> bool:
+    """Return True if the transcript looks like a Whisper echo of JD / ASR-prompt content.
+
+    Two independent checks:
+    1. **Exact prompt substring** — transcript text is a verbatim contiguous substring
+       of the ASR prompt (catches comma-separated skill lists regurgitated whole).
+    2. **Token-set overlap** — ≥ 60 % of the transcript's significant tokens are JD
+       terms AND the transcript contains none of the speech-indicator tokens that
+       characterise genuine spoken answers.  This catches skill-list dumps that are
+       not literal prompt copies but are clearly not real speech.
+
+    Returns False (keep the transcript) when in doubt — false negatives are far less
+    harmful than silently discarding a real candidate answer.
+    """
+    t = transcript.strip()
+    if not t or len(t) < 5:
+        return False
+
+    t_lower = t.lower().rstrip(".,!? ")
+
+    # Check 1: exact substring of the ASR prompt
+    if len(t_lower) > 10 and t_lower in asr_prompt.lower():
+        return True
+
+    # Check 2: JD token-overlap (only meaningful when JD data is present)
+    if not jd_tokens:
+        return False
+
+    sig_tokens = re.findall(r"[a-z][a-z0-9.#+_-]{2,}", t_lower)
+    if len(sig_tokens) < 3:
+        return False
+
+    # If transcript contains speech indicators, it is real speech — keep it.
+    if any(tok in _SPEECH_INDICATOR_TOKENS for tok in sig_tokens):
+        return False
+
+    jd_hits = sum(1 for tok in sig_tokens if tok in jd_tokens)
+    overlap_ratio = jd_hits / len(sig_tokens)
+
+    # 60 %+ overlap with no speech indicators → skill-list echo
+    return overlap_ratio >= 0.60
 
 
 def _detect_off_topic_question_to_interviewer(text: str) -> bool:
@@ -388,6 +382,56 @@ class MessageHandler:
         "Danish", "Finnish", "Romanian",
     }
 
+    def _is_english_only(self) -> bool:
+        """Return True if only English variants are in the allowed languages list."""
+        for lang in self.allowed_languages:
+            base = lang.split("(")[0].strip()
+            if base != "English":
+                return False
+        return True
+
+    async def _is_english_llm(self, text: str) -> bool:
+        """Use LLM to check if text is in English. Fast, accurate, handles code-switching.
+
+        Returns True if the text is English (including technical terms, code snippets,
+        and mixed English with tech jargon). Returns False for non-English languages
+        (Tamil, Hindi, etc.) even if they contain borrowed English words.
+        """
+        if len(text.split()) < 3:
+            return True  # Too short to judge
+
+        try:
+            response = await asyncio.wait_for(
+                self.llm.client.chat.completions.create(
+                    model="gpt-4o-mini",
+                    messages=[{
+                        "role": "user",
+                        "content": (
+                            "Is the following text written in English? "
+                            "Technical terms, programming keywords (Python, AWS, API), "
+                            "and code snippets count as English. "
+                            "Transliterated non-English (e.g. Tamil/Hindi written in Latin script "
+                            "like 'naan oru engineer') is NOT English.\n\n"
+                            f"Text: \"{text}\"\n\n"
+                            "Reply with ONLY 'yes' or 'no'."
+                        ),
+                    }],
+                    max_tokens=3,
+                    temperature=0,
+                ),
+                timeout=5.0,
+            )
+            answer = response.choices[0].message.content.strip().lower()
+            is_english = answer.startswith("yes")
+            if not is_english:
+                print(f"[LangCheck-LLM] Not English: {text[:80]!r}")
+            return is_english
+        except Exception as e:
+            # On error (timeout, API failure), allow the text through — don't block
+            # the interview pipeline for a language check failure
+            print(f"[LangCheck-LLM] Error, allowing text: {e}")
+            return True
+
     def _is_allowed_language(self, text: str) -> bool:
         """Check if text is in one of the allowed languages.
 
@@ -486,6 +530,43 @@ class MessageHandler:
 
         except Exception as e:
             logger.warning(f"[DB] Failed to save transcript: {e}")
+
+    async def _save_skill_coverage_to_db(self) -> None:
+        """Persist current skill_coverage_map into ai_evaluation in the DB.
+
+        Called after each evaluator run so the REST API returns fresh coverage
+        during in_progress sessions (not just after completion).
+        """
+        session = self.session
+        if not session.interview_id or not session.skill_coverage_map:
+            return
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            from sqlalchemy import text as sql_text
+
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                session.db_name,
+                session.schema_name,
+                session.db_host,
+                session.db_port,
+                "SCHEMA" if session.schema_name else "DATABASE",
+            ) as db:
+                # Merge skill_coverage_map into existing ai_evaluation JSON
+                await db.execute(
+                    sql_text(
+                        "UPDATE ai_interview_sessions "
+                        "SET ai_evaluation = COALESCE(ai_evaluation, '{}'::jsonb) || :patch, "
+                        "    updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "patch": json.dumps({"skill_coverage_map": session.skill_coverage_map}),
+                        "id": session.interview_id,
+                    }
+                )
+                await db.commit()
+        except Exception as e:
+            logger.debug(f"[DB] Failed to save skill_coverage_map: {e}")
 
     async def _run_background_evaluator(
         self,
@@ -715,7 +796,23 @@ class MessageHandler:
                     _current_topic_coverage = self.session.skill_coverage_map.get(topic, "not_started")
                     _skip_followup = _current_topic_coverage == "covered"
 
-                    if not _skip_followup and _alignment <= 2:
+                    # Cluster-based guard: if the skill's cluster is majority covered (≥60%),
+                    # skip deep follow-ups and let Linda move to a less-covered cluster.
+                    if not _skip_followup:
+                        _cl_name, _cl_ratio, _cl_priority = self.session.get_cluster_coverage(topic)
+                        if _cl_name and _cl_ratio >= 0.6:
+                            _skip_followup = True
+                            print(f"[FlexibleMode][Cluster] Skipping follow-up — cluster '{_cl_name}' is {_cl_ratio:.0%} covered")
+
+                    # Max 3 follow-ups per main question in flexible mode
+                    _followup_limit_reached = self.session.flexible_followup_count >= 3
+
+                    if _followup_limit_reached and not _skip_followup:
+                        self.session.add_system_message(
+                            build_flexible_followup_limit_message(topic)
+                        )
+                        print(f"[FlexibleMode][FollowUp] Limit reached (3) for topic: {topic} — injecting move-on message")
+                    elif not _skip_followup and _alignment <= 2:
                         # Misaligned response — candidate answered off-topic
                         _q_hint = topic if topic else ""
                         self.session.add_system_message(
@@ -723,7 +820,8 @@ class MessageHandler:
                         )
                         self.session.flexible_followup_skill = topic
                         self.session.flexible_followup_type = "misaligned"
-                        print(f"[FlexibleMode][Misaligned] Detected for topic: {topic} (alignment={_alignment})")
+                        self.session.flexible_followup_count += 1
+                        print(f"[FlexibleMode][Misaligned] Detected for topic: {topic} (alignment={_alignment}, followup_count={self.session.flexible_followup_count})")
 
                     elif not _skip_followup and not _is_complete and score <= 3:
                         # Incomplete response — candidate gave a partial or shallow answer.
@@ -734,9 +832,10 @@ class MessageHandler:
                         )
                         self.session.flexible_followup_skill = topic
                         self.session.flexible_followup_type = "incomplete"
+                        self.session.flexible_followup_count += 1
                         print(
                             f"[FlexibleMode][Incomplete] Detected for topic: {topic} "
-                            f"(score={score}, missing='{_missing_aspects[:60]}')"
+                            f"(score={score}, missing='{_missing_aspects[:60]}', followup_count={self.session.flexible_followup_count})"
                         )
                     elif _skip_followup:
                         print(f"[FlexibleMode][FollowUp] Skipped — '{topic}' already well covered")
@@ -768,6 +867,13 @@ class MessageHandler:
                             _dd_remaining = _dd_total - _dd_elapsed
                             _dd_already_dived = _dd_matched in self.session._deep_dived_skills
 
+                            # Cluster-based guard: skip deep dive if this skill's cluster
+                            # is already majority covered — move to a less-covered cluster.
+                            _dd_cl_name, _dd_cl_ratio, _ = self.session.get_cluster_coverage(_dd_matched)
+                            if _dd_cl_name and _dd_cl_ratio >= 0.6:
+                                print(f"[FlexibleMode][Cluster] Skipping deep dive — cluster '{_dd_cl_name}' is {_dd_cl_ratio:.0%} covered for skill: {_dd_matched}")
+                                _dd_already_dived = True  # treat as dived to prevent re-check
+
                             # Task 19 / Task 5: Time constraint — <5 min → suppress deep dives globally
                             if _dd_remaining <= 5:
                                 if _dd_coverage in ("medium", "covered") and not _dd_already_dived:
@@ -783,24 +889,37 @@ class MessageHandler:
                             # Guard: skip if Step A1b already injected a misaligned/incomplete hint
                             # for this same skill — one follow-up hint per turn is enough.
                             elif _dd_coverage == "low" and not self.session.flexible_followup_skill:
-                                self.session.add_system_message(
-                                    f"[SYSTEM] '{_dd_matched}' coverage is LOW — "
-                                    f"the candidate's answer was shallow or brief. "
-                                    f"Ask one foundational or clarifying question to build basic understanding first. "
-                                    f"Do not probe for depth yet."
-                                )
-                                # Track this as a foundational follow-up so transition logic fires
-                                self.session.flexible_followup_skill = _dd_matched
-                                self.session.flexible_followup_type = "foundational"
-                                print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched}")
+                                if self.session.flexible_followup_count >= 3:
+                                    self.session.add_system_message(
+                                        build_flexible_followup_limit_message(_dd_matched)
+                                    )
+                                    print(f"[FlexibleMode][DeepDive] Follow-up limit reached (3) for: {_dd_matched} — injecting move-on message")
+                                else:
+                                    self.session.add_system_message(
+                                        f"[SYSTEM] '{_dd_matched}' coverage is LOW — "
+                                        f"the candidate's answer was shallow or brief. "
+                                        f"Ask one foundational or clarifying question to build basic understanding first. "
+                                        f"Do not probe for depth yet."
+                                    )
+                                    # Track this as a foundational follow-up so transition logic fires
+                                    self.session.flexible_followup_skill = _dd_matched
+                                    self.session.flexible_followup_type = "foundational"
+                                    self.session.flexible_followup_count += 1
+                                    print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
 
                             # Task 1 / Task 3 / Task 6 / Task 20: Medium/covered + time ok + not already dived
                             # Guard: skip if Step A1b already injected a follow-up hint this turn —
                             # one decision per turn prevents Linda from receiving conflicting
                             # INCOMPLETE + DEEP DIVE instructions for the same skill simultaneously.
                             elif _dd_coverage in ("medium", "covered") and not _dd_already_dived and not self.session.flexible_followup_skill:
+                                if self.session.flexible_followup_count >= 3:
+                                    self.session.add_system_message(
+                                        build_flexible_followup_limit_message(_dd_matched)
+                                    )
+                                    self.session._deep_dived_skills.add(_dd_matched)  # mark to prevent retry
+                                    print(f"[FlexibleMode][DeepDive] Follow-up limit reached (3) for: {_dd_matched} — injecting move-on message")
                                 # Task 5: validate time — need at least 8 min to do a meaningful deep dive
-                                if _dd_remaining >= 8:
+                                elif _dd_remaining >= 8:
                                     # Task 6: generate deep dive intent
                                     _dd_intent = _derive_deep_dive_intent(
                                         _dd_matched,
@@ -812,13 +931,14 @@ class MessageHandler:
                                     # AC9: track deep dive state for result message on next evaluator run
                                     self.session.flexible_deepdive_skill = _dd_matched
                                     self.session.flexible_deepdive_old_coverage = _dd_coverage
+                                    self.session.flexible_followup_count += 1
                                     self.session.add_system_message(
                                         f"[SYSTEM] DEEP DIVE: '{_dd_matched}' is {_dd_coverage}-covered. "
                                         f"Ask one deeper question probing {_dd_intent}. "
                                         f"Keep it focused, contextual to what they just described, "
                                         f"and role-appropriate."
                                     )
-                                    print(f"[FlexibleMode][DeepDive] Triggered — skill: {_dd_matched}, intent: {_dd_intent}, coverage: {_dd_coverage}")
+                                    print(f"[FlexibleMode][DeepDive] Triggered — skill: {_dd_matched}, intent: {_dd_intent}, coverage: {_dd_coverage}, followup_count={self.session.flexible_followup_count}")
                                 else:
                                     # Task 5: time insufficient for deep dive — notify Linda
                                     self.session.add_system_message(
@@ -884,10 +1004,17 @@ class MessageHandler:
                 cross_cluster_candidates.sort(key=lambda x: priority_order.get(x[1], 3))
                 best_skill, best_level = cross_cluster_candidates[0]
 
-                hint_msg = build_cross_cluster_follow_up_message(best_skill, best_level)
-                self.session.add_system_message(hint_msg)
+                if self.session.flexible_followup_count >= 3:
+                    self.session.add_system_message(
+                        build_flexible_followup_limit_message(best_skill)
+                    )
+                    print(f"[Coverage] Cross-cluster follow-up limit reached (3) for: {best_skill} — injecting move-on message")
+                else:
+                    hint_msg = build_cross_cluster_follow_up_message(best_skill, best_level)
+                    self.session.add_system_message(hint_msg)
+                    self.session.flexible_followup_count += 1
+                    print(f"[Coverage] Cross-cluster follow-up hint injected for: {best_skill} (level={best_level}, followup_count={self.session.flexible_followup_count})")
                 self.session.follow_up_triggered_this_question = True
-                print(f"[Coverage] Cross-cluster follow-up hint injected for: {best_skill} (level={best_level})")
 
             # Send coverage update to candidate frontend
             coverage = self.session.get_skill_coverage_for_ws()
@@ -902,6 +1029,10 @@ class MessageHandler:
                         )
                     except Exception as _e:
                         logger.debug(f"[Monitor] broadcast_to_monitors error: {_e}")
+
+                # Persist skill_coverage_map to DB so REST polling returns fresh data
+                # during in_progress (otherwise recruiter view shows stale coverage)
+                asyncio.create_task(self._save_skill_coverage_to_db())
 
             # Inject skill coverage context into Linda's conversation for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -992,7 +1123,7 @@ class MessageHandler:
         Splits the transcript into ~350-char batches at sentence boundaries.
         For each batch:
           - Detects skills mentioned (rule-based via detect_mentioned_skills)
-          - Detects intent: answer / clarification (via _detect_clarification_flexible)
+          - Detects intent: answer / clarification (via LLM batch analysis intent field)
           - Updates skill coverage incrementally (one level bump per batch, max "medium")
           - Tracks off-topic segments (no skill mentions)
           - Records batch result for analytics
@@ -1068,14 +1199,10 @@ class MessageHandler:
 
             # ── AC4: Intent detection for this batch ──────────────────────────
             # Classify as: clarification | question (to Linda) | answer | off_topic
-            clarif_type, _ = _detect_clarification_flexible(batch_text.lower())
-            _is_question_to_interviewer = (
-                not clarif_type
-                and _detect_off_topic_question_to_interviewer(batch_text.lower())
-            )
-            if clarif_type:
-                intent = "clarification"
-            elif _is_question_to_interviewer:
+            # Rule-based off-topic check only; clarification detection is LLM-based
+            # and applied in the merge phase below (where LLM batch results are available).
+            _is_question_to_interviewer = _detect_off_topic_question_to_interviewer(batch_text.lower())
+            if _is_question_to_interviewer:
                 intent = "question"
             else:
                 intent = "answer"
@@ -1146,11 +1273,12 @@ class MessageHandler:
                         self.session.mark_skill_covered(_matched, level=_new)
                         print(f"[FlexibleMode][LongAnswer] LLM skill bump (batch {_b_num}): {_matched} → {_new}")
 
-            # Track batches where LLM detected "question" intent (to Linda) and rule-based missed it
-            if _llm_intent == "question" and batch_results[_b_idx]["intent"] == "answer":
-                batch_results[_b_idx]["intent"] = "question"
-                _llm_question_batches.append(_b_num)
-                print(f"[FlexibleMode][LongAnswer] LLM detected 'question' intent in batch {_b_num}")
+            # Track batches where LLM detected "question" or "clarification" intent
+            if _llm_intent in ("question", "clarification") and batch_results[_b_idx]["intent"] == "answer":
+                batch_results[_b_idx]["intent"] = _llm_intent
+                if _llm_intent == "question":
+                    _llm_question_batches.append(_b_num)
+                print(f"[FlexibleMode][LongAnswer] LLM detected '{_llm_intent}' intent in batch {_b_num}")
 
         # Store batch results for analytics
         self.session.flexible_long_answer_batch_results = batch_results
@@ -1373,7 +1501,7 @@ class MessageHandler:
         self.session.add_assistant_message(greeting_text)
         await self._save_transcript_to_db()
 
-    async def send_resume_continuation(self, prior_question_count: int) -> None:
+    async def send_resume_continuation(self, prior_question_count: int, elapsed_seconds: int = 0) -> None:
         """Resume a previously interrupted session.
 
         Sends the prior conversation to the frontend so it can render the chat
@@ -1386,11 +1514,12 @@ class MessageHandler:
             if m.get("role") in ("user", "assistant")
         ]
 
-        # Tell the frontend to pre-populate the chat with prior messages
+        # Tell the frontend to pre-populate the chat with prior messages + elapsed time
         await self.send_json({
             "type": "session_resumed",
             "prior_messages": prior_messages,
             "prior_question_count": prior_question_count,
+            "elapsed_seconds": elapsed_seconds,
         })
 
         # Inject a system note so the LLM knows it is resuming mid-interview
@@ -1575,23 +1704,69 @@ class MessageHandler:
             )
         self.session.add_system_message(skip_msg)
 
-        # Use a neutral placeholder transcript so _process_llm picks it up.
-        # NOTE: must NOT use bracket notation like "[skip]" — the Whisper hallucination
-        # filter matches r'(\[[^\]]+\])' and silently drops it, causing the pipeline to
-        # send audio_end without _speak() and freezing the interview after timer expiry.
-        skip_text = "skip"
-        await self.transcript_queue.put({"text": skip_text, "is_final": True})
-        await self.transcript_queue.put({"done": True})
+        # Notify frontend to stop playing any current audio before starting skip pipeline
+        await self.send_json({"type": "interrupted"})
 
-        llm_task = asyncio.create_task(self._process_llm())
-        tts_task = asyncio.create_task(self._process_tts())
-        self.session.llm_task = llm_task
-        self.session.tts_task = tts_task
+        # Reset cancel state — skip pipeline must not inherit stale cancel flag
+        self.session.reset_cancel()
 
+        # Go directly to LLM → TTS, bypassing _process_llm's transcript filters
+        # (single-word filter, hallucination filter, language check) which would
+        # discard the "skip" placeholder and prevent Linda from asking next question.
+        full_response = ""
+        await self.send_json({"type": "processing", "user_text": "(skipped)"})
         try:
-            await asyncio.gather(llm_task, tts_task)
-        except asyncio.CancelledError:
-            pass
+            async for token in self.llm.stream_response(
+                conversation_history=self.session.conversation_history,
+                system_prompt=self.system_prompt,
+            ):
+                if self.session.is_cancelled():
+                    break
+                await self.send_json({"type": "llm_token", "token": token})
+                full_response += token
+        except Exception as e:
+            logger.error(f"[Skip] LLM error: {e}")
+            full_response = "Let's move on to the next question."
+
+        if full_response.strip():
+            self.session.add_assistant_message(full_response)
+            await self._save_transcript_to_db()
+
+        # Send coverage update after marking skill as low
+        coverage = self.session.get_skill_coverage_for_ws()
+        if coverage:
+            await self.send_json({"type": "skill_coverage_update", **coverage})
+            if self.connection_manager and self.session.interview_id:
+                try:
+                    await self.connection_manager.broadcast_to_monitors(
+                        str(self.session.interview_id),
+                        {"type": "skill_coverage_update", **coverage},
+                    )
+                except Exception:
+                    pass
+            asyncio.create_task(self._save_skill_coverage_to_db())
+
+        # TTS — speak Linda's response
+        if full_response.strip() and not self.session.is_cancelled():
+            await self._speak(full_response)
+        else:
+            # Fallback: send paired events so frontend state stays consistent
+            await self.send_json({"type": "speaking_started"})
+            await self.send_json({"type": "audio_end"})
+            await self.send_json({"type": "speaking_ended"})
+            if self.on_speaking_done and not self.session.closing_initiated:
+                asyncio.create_task(self.on_speaking_done())
+
+        # If interview is closing (all questions done), end it properly
+        if self.session.closing_initiated:
+            print(f"[Skip] Interview closing after skip — {self.session.closing_reason}")
+            await self.send_json({
+                "type": "interview_ended",
+                "reason": self.session.closing_reason,
+                "question_count": self.session.question_count,
+                "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
+            })
+            await self._save_interview_results()
 
     async def handle_proctor_alert(self, data: dict) -> None:
         """Handle a proctoring alert from the frontend.
@@ -1648,40 +1823,18 @@ class MessageHandler:
                 pass
 
     def _build_asr_prompt(self) -> str:
-        """Build a Whisper vocabulary hint from session context.
+        """No prompt is sent to Whisper — always returns empty string.
 
-        Whisper uses the prompt to bias recognition toward domain-specific terms.
-        Keep it under ~150 words so it stays within Whisper's 224-token prompt limit.
+        The Whisper prompt parameter primes the decoder context and causes verbatim
+        echo of prompt tokens onto ambiguous audio.  Any text here (even a generic
+        phrase like "Interview conversation") will occasionally appear as a hallucinated
+        transcript.  The language= parameter already constrains output; a prompt adds
+        no accuracy benefit for short conversational speech.
+
+        Keeping this method so call sites don't need to change; the returned value
+        is intentionally empty and callers must not pass it to the Whisper API.
         """
-        parts = []
-
-        # Role title
-        if self.session.position:
-            parts.append(f"Interview for {self.session.position} role.")
-
-        # Collect all skills from jd_skills + current round custom_skills (deduped)
-        skills: list[str] = list(self.session.jd_skills or [])
-        current_budget = next(
-            (b for b in self.session.round_budgets if not b.get("completed")),
-            None,
-        )
-        if current_budget:
-            for s in current_budget.get("custom_skills") or []:
-                if s not in skills:
-                    skills.append(s)
-
-        if skills:
-            # Limit to first 30 skills to stay within token budget
-            skill_str = ", ".join(skills[:30])
-            parts.append(f"Key topics: {skill_str}.")
-
-        # Language hint
-        if self.whisper_language and self.whisper_language != "en":
-            parts.append("The candidate may mix languages.")
-        else:
-            parts.append("Transcribe in English.")
-
-        return " ".join(parts) if parts else "Technical interview conversation. Transcribe accurately."
+        return ""
 
     async def _process_asr(self) -> None:
         """Collect audio chunks → Whisper → transcript."""
@@ -1695,31 +1848,34 @@ class MessageHandler:
             if self.session.is_cancelled():
                 break
 
+            # Use get_nowait + sleep instead of wait_for to avoid Python 3.11
+            # recursive-cancel bug: wait_for creates internal helper tasks that
+            # form a circular cancel chain when tasks are part of asyncio.gather.
             try:
-                chunk = await asyncio.wait_for(self.audio_queue.get(), timeout=0.1)
-            except asyncio.TimeoutError:
+                chunk = self.audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                await asyncio.sleep(0.05)
                 continue
 
             if chunk is None:
                 print(f"[ASR] End of speech, total audio: {len(all_audio)} bytes")
                 if all_audio:
-                    # Build a domain-specific prompt so Whisper recognises technical terms.
-                    # Whisper uses the prompt as a vocabulary/context hint (up to 224 tokens).
-                    asr_prompt = self._build_asr_prompt()
-
+                    # No prompt passed to Whisper — see _build_asr_prompt() for why.
                     # Estimate audio duration for usage tracking
                     _asr_duration_secs = len(all_audio) / (settings.AI_ASR_SAMPLE_RATE * 2)  # 16-bit PCM = 2 bytes/sample
-                    async for result in self.asr.transcribe_final(bytes(all_audio), language=self.whisper_language, prompt=asr_prompt):
-                        print(f"[ASR] FINAL: {result.text}")
-                        await self.send_json({
-                            "type": "transcript",
-                            "text": result.text,
-                            "is_final": True,
-                        })
-                        await self.transcript_queue.put({
-                            "text": result.text,
-                            "is_final": True,
-                        })
+                    try:
+                        async for result in self.asr.transcribe_final(bytes(all_audio), language=self.whisper_language):
+                            print(f"[ASR] FINAL: {result.text}")
+                            # Do NOT send transcript to frontend here — _process_llm sends
+                            # it after all filters pass (language check, hallucination, etc.)
+                            # so only validated text ever appears in the candidate's chat.
+                            await self.transcript_queue.put({
+                                "text": result.text,
+                                "is_final": True,
+                            })
+                    except Exception as asr_err:
+                        logger.error(f"[ASR] Whisper transcription failed: {asr_err}")
+                        # Don't leave transcript_queue empty — LLM will handle empty transcript
                     # Track ASR usage
                     track_interview_asr(
                         self.session.session_id, self.session.tenant_id,
@@ -1743,11 +1899,13 @@ class MessageHandler:
         while True:
             if self.session.is_cancelled():
                 await self.llm_queue.put(None)
+                await self.llm_queue.put(None)  # sentinel — TTS expects two items
                 return
 
             try:
-                result = await asyncio.wait_for(self.transcript_queue.get(), timeout=0.1)
-            except asyncio.TimeoutError:
+                result = self.transcript_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                await asyncio.sleep(0.05)
                 continue
 
             if result.get("is_final"):
@@ -1756,9 +1914,20 @@ class MessageHandler:
                 break
 
         if not final_transcript.strip():
-            print("[LLM] No transcript — prompting candidate to repeat")
-            retry_msg = "Sorry, I couldn't hear you clearly. Could you please repeat your answer?"
-            await self.llm_queue.put(retry_msg)
+            # Empty transcript — ASR returned nothing (near-silent audio, too short,
+            # or Whisper hallucination that was filtered).  Discard silently: do not
+            # ask the candidate to repeat, just let the mic reopen for the next turn.
+            print(f"[LLM] Empty transcript — silent discard")
+            await self.llm_queue.put("__SILENT_DISCARD__")
+            await self.llm_queue.put(None)
+            return
+
+        # ── Single-word noise filter — only discard 1-word artifacts ────────
+        # 2+ words are valid (e.g. "Hi Linda", "Yes sir", "I do")
+        _word_count_raw = len(final_transcript.strip().split())
+        if _word_count_raw < 2 and final_transcript.strip().lower() not in ("skip", "pass", "next"):
+            print(f"[ASR] Too short ({_word_count_raw} words), discarded: '{final_transcript[:60]}'")
+            await self.llm_queue.put("__SILENT_DISCARD__")
             await self.llm_queue.put(None)
             return
 
@@ -1768,16 +1937,49 @@ class MessageHandler:
         # the pipeline as "answers" — otherwise noise advances coverage/questions.
         if _is_whisper_noise_hallucination(final_transcript):
             print(f"[ASR] Noise hallucination discarded: '{final_transcript[:60]}'")
+            await self.llm_queue.put("__SILENT_DISCARD__")
             await self.llm_queue.put(None)
             return
+
+        # JD / prompt-content echo filter ─────────────────────────────────────
+        # Whisper regurgitates ASR prompt tokens or JD skill terms onto ambiguous
+        # audio instead of transcribing actual speech.  Discard silently — no TTS
+        # retry ("sorry I couldn't hear") — because this is invalid input, not a
+        # microphone issue.  Two mechanisms:
+        #   1. Exact substring of ASR prompt  (cheap, catches verbatim copies)
+        #   2. JD token-overlap ≥ 60 % with no speech indicators  (catches
+        #      skill-list dumps that are not literal prompt copies)
+        _jd_tokens = _build_jd_token_set(self.session)
+        if _is_jd_content_echo(final_transcript, _jd_tokens, self._build_asr_prompt()):
+            print(f"[ASR] JD/prompt echo discarded (silent): '{final_transcript[:60]}'")
+            await self.llm_queue.put("__SILENT_DISCARD__")
+            await self.llm_queue.put(None)
+            return
+
+        # Language enforcement — silently discard non-Latin script (Tamil/Hindi/Chinese).
+        # NO TTS response, NO error message — just drop and return. This avoids
+        # creating a mini pipeline that breaks the question timer and state machine.
+        # The silence nudge system handles unresponsive candidates naturally.
+        # Whisper with language="en" handles transliterated non-English at the ASR level.
+        if not self._is_allowed_language(final_transcript):
+            print(f"[LangCheck] Silently discarded non-English script: {final_transcript[:60]!r}")
+            await self.llm_queue.put("__SILENT_DISCARD__")
+            await self.llm_queue.put(None)
+            return
+
+        # All filters passed — transcript is valid.  Now display it to the candidate.
+        # Sending here (not in _process_asr) ensures only validated text appears:
+        # blocked-language, hallucination, and JD-echo transcripts are never shown.
+        await self.send_json({
+            "type": "transcript",
+            "text": final_transcript,
+            "is_final": True,
+        })
 
         # Capture raw ASR output before correction (AIU71: stored alongside enhanced)
         raw_transcript = final_transcript
 
         # Enhance transcript — context-aware LLM ASR correction.
-        # Passes full conversation context so the enhancer understands WHAT
-        # is being discussed right now and can correct accordingly.
-        # Last interviewer question = strongest context signal.
         last_interviewer_question = ""
         recent_candidate_answers = []
         for msg in reversed(self.session.conversation_history):
@@ -1809,23 +2011,6 @@ class MessageHandler:
         final_transcript = enhanced_transcript
         print(f"[LLM] Transcript: {final_transcript}")
 
-        # Language enforcement — reject responses NOT in any of the allowed languages.
-        # E.g. if allowed = [English, Tamil, Hindi], candidate can speak any of those 3
-        # but if they speak Chinese/French/etc → block.
-        if not self._is_allowed_language(final_transcript):
-            allowed_names = ", ".join(self.allowed_languages)
-            await self.send_json({
-                "type": "language_error",
-                "detected_language": "unsupported",
-                "message": f"Please respond in one of the allowed languages: {allowed_names}.",
-            })
-            await self.llm_queue.put(
-                f"I noticed your response was not in one of the allowed languages. "
-                f"Please respond in {allowed_names}. Take your time."
-            )
-            await self.llm_queue.put(None)
-            return
-
         # "I don't know" / skip intent detection (MOM §Candidate Interaction)
         # Only trigger on SHORT responses (≤ 8 words) that are clearly just a skip.
         # Long answers that happen to contain "I don't know" are real responses.
@@ -1841,18 +2026,24 @@ class MessageHandler:
         _t_lower = final_transcript.lower().strip()
         _word_count = len(_t_lower.split())
         # Only detect skip on short responses (≤ 8 words) — long answers are real
-        _is_skip = _t_lower == "[skip]" or (_word_count <= 8 and any(p in _t_lower for p in _SKIP_PHRASES))
+        _is_skip = _t_lower == "[skip]" or _t_lower == "skip" or _t_lower == "skip the question" or (_word_count <= 8 and any(p in _t_lower for p in _SKIP_PHRASES))
         # Clarification flag — set below in flexible mode detection block
         _is_clarification = False
 
         # ── Flexible mode: override skip if utterance is actually a clarification ──
         # "I'm not sure what you're asking" shares "not sure" with skip phrases but
-        # is a clarification request, not a skip. Check and override skip for flexible mode.
-        if _is_skip and self.session.is_flexible:
-            _early_clarif_type, _ = _detect_clarification_flexible(_t_lower)
-            if _early_clarif_type:
-                _is_skip = False
-                print(f"[FlexibleMode][Clarification] Skip override — classified as clarification: '{_t_lower[:60]}'")
+        # is a clarification request, not a skip. Dynamic LLM detection resolves the ambiguity.
+        if _is_skip and self.session.is_flexible and _prev_question_for_eval.strip():
+            try:
+                _early_clarif_result = await self.llm.detect_clarification_intent(
+                    text=final_transcript,
+                    question=_prev_question_for_eval,
+                )
+                if _early_clarif_result["is_clarification"]:
+                    _is_skip = False
+                    print(f"[FlexibleMode][Clarification] Skip override — LLM classified as clarification (type={_early_clarif_result['type']}): '{_t_lower[:60]}'")
+            except Exception as _e:
+                print(f"[FlexibleMode][Clarification] Skip override LLM error (keeping skip): {_e}")
 
         # Track consecutive skips for early round advancement
         if _is_skip:
@@ -1897,15 +2088,45 @@ class MessageHandler:
             )
             print(f"[LLM] Skip intent detected (consecutive: {self.session.consecutive_skips}): '{final_transcript[:60]}'")
         elif _t_lower != "[skip]":
-            # ── Flexible mode: clarification intent detection (AIU93) ──────────
-            # Detects if the candidate is asking for clarification rather than answering.
+            # ── Flexible mode: clarification intent detection (dynamic LLM) ──────
+            # Dynamically detects if the candidate is asking for clarification
+            # rather than answering — no static phrase matching.
             # When detected: skip skill evaluation, inject typed [SYSTEM] hint for Linda,
             # track clarification count, record as "clarification" in question history.
             # Scoring and coverage are NOT affected.
             # Fixed/timed mode: this block never runs.
-            if self.session.is_flexible:
-                _clarif_type, _clarif_relevant = _detect_clarification_flexible(_t_lower)
-                if _clarif_type:
+            if self.session.is_flexible and _prev_question_for_eval.strip():
+                _clarif_type = ""
+                _clarif_relevant = True
+                try:
+                    _known_skills_for_clarif: list[str] = list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
+                    _clarif_result = await self.llm.detect_clarification_intent(
+                        text=final_transcript,
+                        question=_prev_question_for_eval,
+                        known_skills=_known_skills_for_clarif or None,
+                    )
+                    if _clarif_result["is_clarification"]:
+                        _clarif_type = _clarif_result["type"]
+                        _clarif_relevant = _clarif_result["is_relevant"]
+                except Exception as _e:
+                    print(f"[FlexibleMode][Clarification] LLM detection error (treating as answer): {_e}")
+
+                if _clarif_type == "question_to_interviewer":
+                    # Candidate asked Linda a question (about process, format, company, etc.)
+                    # Treat as off-topic — redirect immediately, skip scoring.
+                    _is_clarification = True
+                    self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                    self.session.add_system_message(
+                        "[SYSTEM] CANDIDATE QUESTION TO INTERVIEWER: The candidate just asked you "
+                        "a question (about interview process, format, company, salary, or anything else). "
+                        "Do NOT answer it under any circumstances. "
+                        "Say EXACTLY: \"I'm not in a position to share that — I'm here to conduct the interview. "
+                        "Let's continue.\" Then immediately return to your current interview question. "
+                        "Do not explain. Just redirect cleanly."
+                    )
+                    print(f"[FlexibleMode][QuestionToInterviewer] Detected: '{final_transcript[:80]}'")
+
+                elif _clarif_type:
                     _is_clarification = True
                     self.session.flexible_clarification_count += 1
                     self.session.flexible_total_clarifications += 1
@@ -1944,11 +2165,10 @@ class MessageHandler:
                         f"relevant={_clarif_relevant}, count={self.session.flexible_clarification_count}"
                     )
 
-            # ── Off-topic question directed at Linda (all modes) ─────────────
-            # Detects when the candidate is asking Linda about salary, company,
-            # benefits, interview process, or anything outside the interview.
-            # When detected: inject [SYSTEM] redirect hint, bypass evaluation.
-            if not _is_clarification and _detect_off_topic_question_to_interviewer(_t_lower):
+            # ── Off-topic question directed at Linda (timed mode fallback) ──────
+            # In flexible mode this is already handled by the LLM clarification call above
+            # (type="question_to_interviewer"). For timed mode, use static detection as fallback.
+            if not _is_clarification and not self.session.is_flexible and _detect_off_topic_question_to_interviewer(_t_lower):
                 _is_clarification = True  # reuse flag to skip evaluation + history
                 self.session.add_user_message(final_transcript, raw_content=raw_transcript)
                 self.session.add_system_message(
@@ -2148,8 +2368,16 @@ class MessageHandler:
                     if _retry_response and _retry_response.strip():
                         full_response = _retry_response
                         print(f"[FlexibleMode] Retry succeeded — regenerated question used for TTS")
+                    else:
+                        # Retry returned empty — use a safe fallback question
+                        _fallback_skills = ', '.join(_retry_uncovered[:2]) if _retry_uncovered else _retry_cluster
+                        full_response = f"Let's move on. Can you tell me about your experience with {_fallback_skills}?"
+                        print(f"[FlexibleMode] Retry returned empty — using fallback question")
                 except Exception as _retry_err:
-                    print(f"[FlexibleMode] Retry failed ({_retry_err}) — using original response")
+                    # Retry failed — use a safe fallback instead of the invalid original
+                    _fallback_skills = ', '.join(_retry_uncovered[:2]) if _retry_uncovered else _retry_cluster
+                    full_response = f"Let's move on. Can you tell me about your experience with {_fallback_skills}?"
+                    print(f"[FlexibleMode] Retry failed ({_retry_err}) — using fallback question")
 
         # ── Flexible mode: clarity check [#23] ──
         # Log a warning if Linda's response is excessively long (>5 sentences).
@@ -2181,17 +2409,34 @@ class MessageHandler:
 
     async def _process_tts(self) -> None:
         """Read the full response text from llm_queue → ONE TTS call → stream audio."""
-        # Get the full response text (or None if nothing to say)
-        text = await self.llm_queue.get()
-        await self.llm_queue.get()  # drain sentinel
+        # Get the full response text (or None if nothing to say).
+        # Use timeout as safety net — if LLM task crashes without putting sentinel,
+        # we must not hang forever (deadlocks the entire WebSocket loop).
+        try:
+            text = await asyncio.wait_for(self.llm_queue.get(), timeout=60.0)
+        except asyncio.TimeoutError:
+            logger.error("[TTS] Timed out waiting for LLM response — pipeline may be stuck")
+            text = None
+        try:
+            await asyncio.wait_for(self.llm_queue.get(), timeout=5.0)  # drain sentinel
+        except asyncio.TimeoutError:
+            logger.error("[TTS] Timed out waiting for LLM sentinel")
 
-        if text and text.strip() and not self.session.is_cancelled():
+        if text == "__SILENT_DISCARD__":
+            # Transcript was silently discarded (noise, non-English, hallucination).
+            # Do NOT send speaking events — the existing timer and state must
+            # continue undisturbed. Just tell frontend to reopen the mic.
+            await self.send_json({"type": "silent_discard"})
+            return
+        elif text and text.strip() and not self.session.is_cancelled():
             await self._speak(text)
         else:
+            # No text to speak — send paired events so frontend clears processing state
+            await self.send_json({"type": "speaking_started"})
             await self.send_json({"type": "audio_end"})
             await self.send_json({"type": "speaking_ended"})
             if self.on_speaking_done and not self.session.closing_initiated:
-                asyncio.create_task(self.on_speaking_done())
+                await self.on_speaking_done()
 
         # If interview is closing, send final event and save results
         if self.session.closing_initiated:

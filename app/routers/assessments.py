@@ -3717,6 +3717,13 @@ async def get_result_details(
             if normalized_execution_output.startswith("Test Case ") and " Output:" in normalized_execution_output:
                 execution_output = None
         execution_error = q.candidate_code_execution_error
+        if isinstance(execution_error, str):
+            normalized_execution_error = execution_error.strip()
+            if normalized_execution_error in {
+                "Hidden test failed",
+                "Hidden test failed due to invalid syntax",
+            }:
+                execution_error = None
         if not execution_output and not execution_error:
             execution_status = None
         if q.question_type == "coding" and candidate_test_results:
@@ -3755,6 +3762,11 @@ async def get_result_details(
             "round_type": q.round_type,
             "question_type": q.question_type,
             "question_text": q.question_text,
+            "problem_title": q.problem_title,
+            "input_format": q.input_format,
+            "output_format": q.output_format,
+            "sample_input": q.sample_input,
+            "sample_output": q.sample_output,
             "candidate_answer_text": q.candidate_answer_text,
             "candidate_selected_options": q.candidate_selected_options,
             "candidate_code_submission": q.candidate_code_submission,

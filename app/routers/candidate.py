@@ -66,6 +66,34 @@ _code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
 HEARTBEAT_PAUSE_TIMEOUT_SECONDS = 25
 
 
+def _apply_generation_variation(assessment_config: Dict[str, Any], variation_key: str) -> Dict[str, Any]:
+    """Apply per-attempt topic rotation so candidate attempts do not collapse to the same coding families."""
+    assessment_config["variation_key"] = variation_key
+    rounds = assessment_config.get("rounds", [])
+    if not isinstance(rounds, list):
+        return assessment_config
+
+    try:
+        rotation_seed = int(hashlib.sha256(variation_key.encode("utf-8")).hexdigest()[:8], 16)
+    except Exception:
+        rotation_seed = 0
+
+    for round_config in rounds:
+        if not isinstance(round_config, dict):
+            continue
+        if round_config.get("type") != "coding":
+            continue
+        topics = round_config.get("suggested_topics")
+        if not isinstance(topics, list) or len(topics) <= 1:
+            continue
+        rotation = rotation_seed % len(topics)
+        rotated_topics = topics[rotation:] + topics[:rotation]
+        round_config["suggested_topics"] = rotated_topics
+        round_config["variation_focus_topic"] = rotated_topics[0]
+
+    return assessment_config
+
+
 def _get_recovery_state(attempt: AssessmentAttempt) -> Dict[str, Any]:
     browser_info = attempt.browser_info if isinstance(attempt.browser_info, dict) else {}
     recovery = browser_info.get("_recovery")
@@ -149,6 +177,45 @@ def _get_time_remaining_seconds(
     total_seconds = max(0, int(duration_minutes or 0) * 60)
     effective_elapsed = _get_effective_elapsed_seconds(attempt, now=now)
     return max(0, total_seconds - effective_elapsed)
+
+
+def _reconcile_client_remaining_seconds(
+    attempt: AssessmentAttempt,
+    duration_minutes: int,
+    client_remaining_seconds: Optional[int],
+    *,
+    current_time: datetime,
+) -> Optional[int]:
+    """
+    On hard network loss the explicit pause beacon may never reach the server, so the
+    backend only pauses after heartbeat timeout. If the reconnecting browser sends the
+    last client-side paused timer value for the SAME session, allow a bounded correction
+    so the candidate resumes from the exact paused time instead of losing the timeout gap.
+    """
+    if client_remaining_seconds is None or not attempt.started_at:
+        return None
+
+    total_seconds = max(0, int(duration_minutes or 0) * 60)
+    client_remaining_seconds = max(0, min(total_seconds, int(client_remaining_seconds)))
+    server_remaining_seconds = _get_time_remaining_seconds(attempt, duration_minutes, now=current_time)
+
+    if client_remaining_seconds <= server_remaining_seconds:
+        return server_remaining_seconds
+
+    delta_seconds = client_remaining_seconds - server_remaining_seconds
+    # Only accept a bounded correction around the heartbeat-timeout window.
+    if delta_seconds > HEARTBEAT_PAUSE_TIMEOUT_SECONDS + 5:
+        return server_remaining_seconds
+
+    recovery = _get_recovery_state(attempt)
+    paused_total_seconds = int(recovery.get("paused_total_seconds") or 0) + delta_seconds
+    _set_recovery_state(
+        attempt,
+        paused_total_seconds=paused_total_seconds,
+        client_reconciled_at=current_time.isoformat(),
+        client_reconciled_delta_seconds=delta_seconds,
+    )
+    return client_remaining_seconds
 
 
 def _get_incoming_session_token(request: Request) -> Optional[str]:
@@ -567,6 +634,7 @@ class HeartbeatRequest(BaseModel):
     tab_visible: Optional[bool] = True  # Default to visible
     camera_active: Optional[bool] = None
     screen_share_active: Optional[bool] = None
+    client_remaining_seconds: Optional[int] = None
 
 
 class ProctorEventRequest(BaseModel):
@@ -1388,6 +1456,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
         isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
 
     try:
+        incoming_session_token = _get_incoming_session_token(request)
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
@@ -1448,7 +1517,15 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     incoming_session_token=incoming_session_token,
                     auto_resume=True,
                 )
-                await db.commit()
+                try:
+                    await db.commit()
+                except DBAPIError as db_err:
+                    error_text = str(db_err)
+                    if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
+                        await db.rollback()
+                        print(f"[CANDIDATE] Assessment info pause-state sync skipped due to transient lock timeout for attempt {attempt.id}")
+                    else:
+                        raise
 
             # Determine attempt status
             attempt_id = str(attempt.id) if attempt else None
@@ -2168,6 +2245,7 @@ async def _generate_questions_background(
             # Build inputs for the agent (plain dicts — no ORM objects escape this block)
             jd_input = build_jd_input(jd)
             assessment_config_input = build_assessment_config(assessment, jd)
+            assessment_config_input = _apply_generation_variation(assessment_config_input, str(attempt_id))
 
             print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
             print(f"[BACKGROUND] JD Input: title={jd_input.get('title')}, has_description={bool(jd_input.get('description'))}, required_skills={len(jd_input.get('required_skills', []))}")
@@ -2255,6 +2333,10 @@ async def _generate_questions_background(
             for round_data in generated_data.get("rounds", []):
                 round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
                 round_order = round_data.get("round_order", 1)
+
+                # HR is handled separately before the timed assessment flow.
+                if round_type not in {"technical", "coding"}:
+                    continue
 
                 # Track question order within each round
                 question_order_counter = 0
@@ -2876,50 +2958,84 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     # Same session - allow (browser refresh/resume)
                     print(f"[SESSION-DEBUG] Same session token - allowing resume for invitation {invitation.id}")
                 else:
-                    # Different device/browser trying to access - BLOCK (incoming is None or different)
-                    print(f"[SECURITY] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
-                    print(f"[SECURITY] Multi-device attempt detected for invitation {invitation.id}")
-                    print(f"[SECURITY] Original session: {attempt.session_token[:20]}..., IP: {attempt.ip_address}")
-                    print(f"[SECURITY] Incoming session: {incoming_session_token[:20] if incoming_session_token else 'None'}..., IP: {current_ip}")
+                    # Token mismatch — distinguish between a crash-recovery scenario and a
+                    # genuine multi-device attempt before blocking.
+                    #
+                    # Crash-recovery scenario: the backend committed the session_token and
+                    # set status=in_progress, then crashed before the HTTP response reached
+                    # the client. The candidate retries with no session token (they never
+                    # received one). Indicators:
+                    #   1. started_at is recent (within 5 minutes)
+                    #   2. last_heartbeat is within 30 s of started_at — no real usage happened
+                    #      because the candidate never got past the "Something went wrong" screen
+                    is_crash_recovery = False
+                    if attempt.started_at:
+                        seconds_since_start = (tz_now() - attempt.started_at).total_seconds()
+                        heartbeat_lag = (
+                            (attempt.last_heartbeat - attempt.started_at).total_seconds()
+                            if attempt.last_heartbeat and attempt.started_at
+                            else 0
+                        )
+                        if seconds_since_start <= 300 and heartbeat_lag <= 30:
+                            is_crash_recovery = True
+                            print(
+                                f"[SESSION-RECOVERY] Crash-recovery detected for attempt {attempt.id} "
+                                f"(started {seconds_since_start:.0f}s ago, heartbeat lag {heartbeat_lag:.0f}s) "
+                                f"— re-issuing session token so candidate can retry"
+                            )
 
-                    # Log as proctoring violation
-                    proctor_event = ProctoringEvent(
-                        attempt_id=attempt.id,
-                        tenant_id=invitation.tenant_id,
-                        event_type="multi_device_attempt",
-                        severity="critical",
-                        timestamp=tz_now(),
-                        details={
-                            "original_ip": attempt.ip_address,
-                            "original_user_agent": attempt.user_agent[:100] if attempt.user_agent else None,
+                    if is_crash_recovery:
+                        # Re-issue a fresh session token. The candidate never got the original
+                        # one, so this is not a security risk.
+                        attempt.session_token = secrets.token_hex(32)
+                        attempt.ip_address = current_ip
+                        attempt.user_agent = current_user_agent
+                        await db.commit()
+                        # Fall through — the resume path below will pick up the in_progress attempt
+                    else:
+                        # Genuine multi-device attempt — BLOCK
+                        print(f"[SECURITY] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
+                        print(f"[SECURITY] Multi-device attempt detected for invitation {invitation.id}")
+                        print(f"[SECURITY] Original session: {attempt.session_token[:20]}..., IP: {attempt.ip_address}")
+                        print(f"[SECURITY] Incoming session: {incoming_session_token[:20] if incoming_session_token else 'None'}..., IP: {current_ip}")
+
+                        # Log as proctoring violation
+                        proctor_event = ProctoringEvent(
+                            attempt_id=attempt.id,
+                            tenant_id=invitation.tenant_id,
+                            event_type="multi_device_attempt",
+                            severity="critical",
+                            timestamp=tz_now(),
+                            details={
+                                "original_ip": attempt.ip_address,
+                                "original_user_agent": attempt.user_agent[:100] if attempt.user_agent else None,
+                                "blocked_ip": current_ip,
+                                "blocked_user_agent": current_user_agent[:100],
+                                "message": "Attempt to access assessment from different device/browser"
+                            },
+                            client_info={"user_agent": current_user_agent, "ip": current_ip}
+                        )
+                        db.add(proctor_event)
+
+                        violations = attempt.proctoring_violations or []
+                        violations.append({
+                            "type": "multi_device_attempt",
+                            "timestamp": tz_now().isoformat(),
                             "blocked_ip": current_ip,
-                            "blocked_user_agent": current_user_agent[:100],
-                            "message": "Attempt to access assessment from different device/browser"
-                        },
-                        client_info={"user_agent": current_user_agent, "ip": current_ip}
-                    )
-                    db.add(proctor_event)
+                            "severity": "critical"
+                        })
+                        attempt.proctoring_violations = violations
 
-                    # Add to proctoring violations
-                    violations = attempt.proctoring_violations or []
-                    violations.append({
-                        "type": "multi_device_attempt",
-                        "timestamp": tz_now().isoformat(),
-                        "blocked_ip": current_ip,
-                        "severity": "critical"
-                    })
-                    attempt.proctoring_violations = violations
+                        await db.commit()
 
-                    await db.commit()
-
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "error": "SESSION_ALREADY_ACTIVE",
-                            "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
-                            "action_required": "Please continue on your original device/browser, or wait for the session to expire."
-                        }
-                    )
+                        raise HTTPException(
+                            status_code=403,
+                            detail={
+                                "error": "SESSION_ALREADY_ACTIVE",
+                                "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
+                                "action_required": "Please continue on your original device/browser, or wait for the session to expire."
+                            }
+                        )
 
             # Check if questions are ready (from parallel generation)
             print(f"[DEBUG] Attempt status: {attempt.status}, questions_generated_at: {attempt.questions_generated_at}, completed_at: {attempt.completed_at}")
@@ -3422,6 +3538,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 # Build inputs for the agent (pass JD for intelligent coding detection)
                 jd_input = build_jd_input(jd)
                 assessment_config_input = build_assessment_config(assessment, jd)  # Pass JD for auto-detection
+                assessment_config_input = _apply_generation_variation(assessment_config_input, str(attempt.id))
 
                 print(f"[CANDIDATE] Assessment config with auto-detection: {assessment_config_input.get('coding_auto_detection', {})}")
 
@@ -3441,6 +3558,10 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 for round_data in generated_data.get("rounds", []):
                     round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
                     round_order = round_data.get("round_order", 1)
+
+                    # HR is handled separately before the timed assessment flow.
+                    if round_type not in {"technical", "coding"}:
+                        continue
 
                     # Track question order within each round
                     question_order_counter = 0
@@ -6159,6 +6280,20 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             if heartbeat.screen_share_active is not None:
                 attempt.screen_share_enabled = heartbeat.screen_share_active
 
+            remaining = 0
+            if attempt.started_at:
+                reconciled_remaining = _reconcile_client_remaining_seconds(
+                    attempt,
+                    invitation.assessment.duration_minutes,
+                    heartbeat.client_remaining_seconds,
+                    current_time=tz_now(),
+                )
+                remaining = reconciled_remaining if reconciled_remaining is not None else _get_time_remaining_seconds(
+                    attempt,
+                    invitation.assessment.duration_minutes,
+                    now=tz_now(),
+                )
+
             try:
                 await db.commit()
             except DBAPIError as db_err:
@@ -6168,16 +6303,6 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                     print(f"[CANDIDATE] Heartbeat skipped due to transient lock timeout for attempt {attempt.id}")
                 else:
                     raise
-
-            # Calculate remaining time
-            if attempt.started_at:
-                remaining = _get_time_remaining_seconds(
-                    attempt,
-                    invitation.assessment.duration_minutes,
-                    now=tz_now(),
-                )
-            else:
-                remaining = 0
 
             return {
                 "success": True,
@@ -6858,9 +6983,10 @@ def apply_coding_judgement_to_question(
     question.candidate_code_submission = code_submission
     question.candidate_code_language = language
     question.candidate_code_input = code_input
-    question.candidate_code_execution_status = execution_status
-    question.candidate_code_execution_output = build_execution_log_summary(test_results)
-    question.candidate_code_execution_error = next((tr.error for tr in test_results if tr.error), None)
+    # Preserve the candidate's latest run-terminal output/error. Judged hidden-test results
+    # belong in candidate_test_results and should not overwrite the visible terminal output.
+    if not question.candidate_code_execution_status:
+        question.candidate_code_execution_status = execution_status
     question.candidate_test_results = {
         "passed": tests_passed,
         "failed": len(test_results) - tests_passed,

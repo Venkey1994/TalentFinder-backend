@@ -237,6 +237,7 @@ class AIInterviewStatsResponse(BaseModel):
 class SendInviteRequest(BaseModel):
     candidates: List[dict] = Field(..., min_length=1)
     message: Optional[str] = None
+    expiry_days: Optional[int] = 7  # Link expiry in days (default 7)
 
 
 class ConsentRequest(BaseModel):

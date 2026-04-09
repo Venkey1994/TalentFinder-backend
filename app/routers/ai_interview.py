@@ -1335,6 +1335,7 @@ async def send_invite(
             user_id=current_user.id,
             candidates=data.candidates,
             message=data.message,
+            expiry_days=data.expiry_days if data.expiry_days is not None else 7,
         )
         if not invitations:
             raise HTTPException(status_code=404, detail="Interview not found")

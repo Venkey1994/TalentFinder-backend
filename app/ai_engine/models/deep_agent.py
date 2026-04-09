@@ -15,6 +15,7 @@ from app.ai_engine.prompts import (
     build_batch_analysis_prompt,
     build_interview_summary_prompt,
     build_sentiment_turn_prompt,
+    build_clarification_intent_prompt,
 )
 from app.services.ai_usage_helpers import track_interview_llm
 
@@ -297,6 +298,52 @@ class DeepInterviewAgent:
         return {
             "skills": parsed.get("skills", []),
             "intent": parsed.get("intent", "answer"),
+        }
+
+    async def detect_clarification_intent(
+        self,
+        text: str,
+        question: str,
+        known_skills: list | None = None,
+    ) -> Dict[str, Any]:
+        """Dynamically detect if a candidate utterance is a clarification request.
+
+        Uses LLM classification — no static phrase matching.
+        Only called in flexible mode. Never used in fixed/timed mode.
+
+        Returns:
+            {
+                "is_clarification": bool,
+                "type": "question_clarification"|"scope"|"example"|"permission"|"question_to_interviewer"|"irrelevant"|"answer",
+                "is_relevant": bool  # False for "question_to_interviewer" and "irrelevant"
+            }
+        """
+        prompt = build_clarification_intent_prompt(
+            text=text,
+            question=question,
+            known_skills=known_skills,
+        )
+        _start = time.time()
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a concise intent classifier. Return ONLY valid JSON, no other text."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=60,
+            temperature=0.1,
+        )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
+        parsed = self._parse_json_response(result.choices[0].message.content)
+        return {
+            "is_clarification": bool(parsed.get("is_clarification", False)),
+            "type": parsed.get("type", "answer"),
+            "is_relevant": bool(parsed.get("is_relevant", True)),
         }
 
     async def analyze_sentiment(

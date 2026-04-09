@@ -181,9 +181,31 @@ async def enhance_transcript(
             timeout=3.0,  # Hard 3s timeout — don't delay the interview
         )
         result = response.choices[0].message.content.strip()
-        # Safety: if LLM returns empty or something wildly different length, use original
-        if not result or len(result) > len(text) * 2:
+        # Safety: reject empty, wildly longer (hallucinated additions), or too short
+        # (LLM "collapsed" real words — e.g. "I work with post grey SQL" → "I work with PostgreSQL"
+        # is fine, but "I have been working for five years" → "five years" is NOT a correction)
+        if not result:
             return text
+        if len(result) > len(text) * 2:
+            print(f"[Enhancer] Rejected — too long ({len(result)} > {len(text)*2}): '{result[:60]}'")
+            return text
+        if len(result) < len(text) * 0.5:
+            print(f"[Enhancer] Rejected — too short ({len(result)} < {len(text)*0.5:.0f}): '{text[:60]}' → '{result[:60]}'")
+            return text
+
+        # Safety: if the enhanced text shares almost no words with the original,
+        # the LLM hallucinated a replacement instead of correcting ASR errors.
+        # Only check for longer texts (>= 6 words) where overlap is meaningful.
+        # Short texts (e.g. "post gray sequel" → "PostgreSQL") are naturally
+        # low-overlap due to phonetic corrections — let those through.
+        # The prompt-echo filter in message_handler catches short hallucinations.
+        orig_words = set(text.lower().split())
+        result_words = set(result.lower().split())
+        if len(orig_words) >= 6 and result_words:
+            overlap = len(orig_words & result_words) / max(len(orig_words), len(result_words))
+            if overlap <= 0.3:
+                print(f"[Enhancer] Rejected — too different ({overlap:.0%} overlap): '{text[:60]}' → '{result[:60]}'")
+                return text
 
         if result != text:
             print(f"[Enhancer] {text[:80]} → {result[:80]}")

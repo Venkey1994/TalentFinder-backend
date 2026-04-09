@@ -1387,15 +1387,26 @@ class AssessmentService:
         question.is_locked = False
         question.status = "pending"  # Still pending, not "answered"
 
-        # Update attempt's auto_saved_at timestamp
-        attempt_result = await self.db.execute(
-            select(AssessmentAttempt).where(AssessmentAttempt.id == question.attempt_id)
-        )
-        attempt = attempt_result.scalar_one_or_none()
-        if attempt:
-            attempt.auto_saved_at = tz_now()
-
+        # Commit question answer first — each question row is unique so there is
+        # no lock contention here even with concurrent auto-saves.
+        attempt_id = question.attempt_id
         await self.db.commit()
+
+        # Update attempt's auto_saved_at as best-effort in a separate transaction.
+        # All questions from the same attempt share one attempt row, so concurrent
+        # auto-saves race for the same row lock. If we lose the race we skip the
+        # timestamp update — the answer is already committed above.
+        try:
+            await self.db.execute(
+                update(AssessmentAttempt)
+                .where(AssessmentAttempt.id == attempt_id)
+                .values(auto_saved_at=tz_now())
+                .execution_options(synchronize_session=False)
+            )
+            await self.db.commit()
+        except DBAPIError:
+            await self.db.rollback()
+
         return question
 
     async def submit_answer(

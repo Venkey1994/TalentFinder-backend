@@ -3,6 +3,7 @@
 import asyncio
 import os
 import io
+import re
 import wave
 import numpy as np
 from openai import AsyncOpenAI
@@ -90,6 +91,98 @@ class OpenAIASR:
     # Max audio length to send to Whisper (60s) — longer clips hang the API
     MAX_AUDIO_SECONDS = 60
 
+    # Minimum duration (seconds) below which we skip ASR entirely.
+    # 0.8s: rejects pure noise bursts (< 800ms) while accepting short answers
+    # like "Yes" (0.3s speech + 0.8s silence = 1.1s total — passes this check).
+    MIN_AUDIO_SECONDS = 0.8
+
+    # Minimum overall RMS energy.  Near-silent audio → Whisper hallucinates.
+    # 0.003 ≈ -50 dBFS — typical background-noise floor.
+    MIN_RMS_ENERGY = 0.003
+
+    # Speech content detection (20ms frames).
+    # The frontend VAD uses mean-abs > 0.005 (≈ RMS 0.006) to confirm speech before
+    # sending audio.  This threshold must be LOWER than the frontend's effective RMS
+    # so that audio the frontend already confirmed as speech is not rejected here.
+    # 0.004 ≈ -48 dBFS — well below typical voiced speech (0.02–0.15 RMS) but
+    # above true silence and most ambient noise.
+    _SPEECH_FRAME_RMS = 0.004
+
+    # Minimum fraction of 20ms frames that must exceed _SPEECH_FRAME_RMS.
+    # 8% ≈ 160ms of voice in a 2s clip — accepts brief answers while rejecting
+    # recordings that are almost entirely silence or low-level ambient noise.
+    _MIN_SPEECH_FRAME_RATIO = 0.08
+
+    # Known Whisper hallucination patterns: phrases it invents on silent/short audio.
+    _HALLUCINATION_PATTERNS = [
+        re.compile(r"^\s*$"),                                       # empty / whitespace only
+        re.compile(r"^(uh+|um+|hmm+|mm+|oh+|ah+|er+|huh+)[.!?]?\s*$", re.I),
+        re.compile(r"^(thanks?|thank you(?: so much)?)[.!?]?\s*$", re.I),
+        re.compile(r"^(yes|no|yeah|yep|nope|okay|ok|sure|right|alright)[.!?]?\s*$", re.I),
+        re.compile(r"^(bye|goodbye|see you(?: later)?)[.!?]?\s*$", re.I),
+        re.compile(r"^\[.*\]\s*$"),                                 # [Music], [Applause], etc.
+        re.compile(r"(subtitles|captions).*amara", re.I),
+        re.compile(r"thank you for (watching|listening)", re.I),
+        re.compile(r"please (like|subscribe|follow)", re.I),
+        # Whisper frequently produces this exact phrase on silent interview audio
+        re.compile(r"interview\s+for\s+\w+.*role", re.I),
+        re.compile(r"^(transcribed|translated)\s+by", re.I),
+        # Whisper echoes its own prompt text — catch these even if no prompt is sent,
+        # as a defence against cached/stale prompt state in the API or future regressions.
+        re.compile(r"^interview\s+conversation[.,]?\s*$", re.I),
+        re.compile(r"^transcribe\s+in\s+english", re.I),
+        re.compile(r"^the\s+candidate\s+may\s+mix\s+languages", re.I),
+        # NOTE: interview/CV phrases like "proficient in programming", "years of experience",
+        # "software engineer" etc. are intentionally NOT filtered here — they are valid
+        # candidate speech. Near-silent/ambient audio is already rejected upstream by
+        # _is_meaningful_audio() (RMS + speech-frame checks) before this runs.
+    ]
+
+    def _is_meaningful_audio(self, audio: np.ndarray) -> tuple[bool, str]:
+        """Return (ok, reason) — False if audio is too short, silent, or lacks speech content."""
+        duration = len(audio) / self.sample_rate
+        if duration < self.MIN_AUDIO_SECONDS:
+            return False, f"too short ({duration:.2f}s < {self.MIN_AUDIO_SECONDS}s)"
+
+        # Overall energy check
+        rms = float(np.sqrt(np.mean(audio ** 2))) if len(audio) > 0 else 0.0
+        if rms < self.MIN_RMS_ENERGY:
+            return False, f"near-silent (RMS {rms:.5f} < {self.MIN_RMS_ENERGY})"
+
+        # Speech-content check: split into 20ms frames, count those with speech-level
+        # energy.  Ambient-noise recordings have uniformly low frame RMS; real speech
+        # produces bursts clearly above the noise floor.
+        frame_size = int(self.sample_rate * 0.02)  # 20ms frames
+        if frame_size > 0:
+            n_frames = len(audio) // frame_size
+            if n_frames > 0:
+                speech_frames = sum(
+                    1 for i in range(n_frames)
+                    if float(np.sqrt(np.mean(audio[i * frame_size:(i + 1) * frame_size] ** 2)))
+                    > self._SPEECH_FRAME_RMS
+                )
+                speech_ratio = speech_frames / n_frames
+                if speech_ratio < self._MIN_SPEECH_FRAME_RATIO:
+                    return False, (
+                        f"insufficient speech content "
+                        f"({speech_ratio:.1%} speech frames < {self._MIN_SPEECH_FRAME_RATIO:.0%})"
+                    )
+
+        return True, ""
+
+    def _is_hallucination(self, text: str) -> bool:
+        """Return True if the transcript looks like a Whisper hallucination."""
+        t = text.strip()
+        if len(t) < 3:
+            return True
+        words = t.split()
+        if len(words) < 2:
+            return True
+        for pattern in self._HALLUCINATION_PATTERNS:
+            if pattern.search(t):
+                return True
+        return False
+
     async def _transcribe_audio(self, audio: np.ndarray, language: str = None, prompt: str = None) -> str:
         """Transcribe audio array using OpenAI API. Language and prompt can be overridden per-call."""
         if not self.client:
@@ -97,6 +190,13 @@ class OpenAIASR:
             return ""
 
         if len(audio) == 0:
+            return ""
+
+        # Pre-flight: reject audio that is too short or near-silent.
+        # These clips reliably cause Whisper to hallucinate filler phrases.
+        ok, reason = self._is_meaningful_audio(audio)
+        if not ok:
+            print(f"ASR: Skipping transcription — {reason}")
             return ""
 
         # Cap audio length to prevent API hangs on very long recordings
@@ -116,28 +216,32 @@ class OpenAIASR:
             duration = len(audio) / self.sample_rate
             print(f"ASR: Transcribing {duration:.2f}s of audio (language: {effective_language})...")
 
-            # Use caller-supplied prompt if provided, otherwise use a default.
-            # A domain-specific prompt dramatically improves recognition of technical terms.
-            if prompt:
-                transcription_prompt = prompt
-            elif effective_language == "en":
-                transcription_prompt = "Transcribe in English only. Interview conversation."
-            else:
-                transcription_prompt = "Transcribe the interview conversation accurately. The candidate may mix languages."
-
+            # No prompt is sent to Whisper.
+            # The Whisper `prompt` parameter primes the decoder's context window and
+            # causes the model to regurgitate prompt tokens verbatim when audio is
+            # ambiguous or near-silent.  Any text we put here — including innocuous
+            # phrases like "Interview conversation" — will occasionally appear in the
+            # transcript as a hallucination.  The language= parameter already locks
+            # the output language; a prompt gives no additional accuracy benefit for
+            # short conversational speech and the echo risk outweighs any upside.
             response = await asyncio.wait_for(
                 self.client.audio.transcriptions.create(
                     model=self.model,
                     file=audio_file,
                     language=effective_language,
                     response_format="text",
-                    prompt=transcription_prompt,
                 ),
                 timeout=30.0,  # 30s timeout — prevents hanging
             )
 
             text = response.strip() if isinstance(response, str) else ""
             print(f"ASR: Transcribed: {text[:100]}...")
+
+            # Post-flight: discard known hallucination phrases
+            if text and self._is_hallucination(text):
+                print(f"ASR: Discarding hallucination: {text[:80]!r}")
+                return ""
+
             return text
 
         except asyncio.TimeoutError:
@@ -166,22 +270,39 @@ class OpenAIASR:
         language: str = None,
         prompt: str = None,
     ) -> AsyncIterator[ASRResult]:
-        """Process final audio chunk and transcribe the full buffer. Language and prompt can be overridden per-call."""
+        """Transcribe a complete audio turn.
+
+        When audio_bytes is provided (the normal per-turn path), those bytes are
+        transcribed directly WITHOUT touching the shared _audio_buffer.  This makes
+        the method safe for concurrent sessions that share the same OpenAIASR
+        singleton — each session's audio is fully self-contained in its local
+        bytearray and never mingles with another session's data.
+
+        The _audio_buffer is only used by transcribe_streaming() for incremental
+        chunk accumulation (not used in the current pipeline).  It is always cleared
+        at the end of this method so stale data can never bleed into the next call.
+        """
+        # Always clear the shared buffer first — prevents stale data from a previous
+        # turn (e.g. a call that was cancelled before reaching the reset below) from
+        # being included in this transcription.
+        self._audio_buffer = np.array([], dtype=np.float32)
+
         if audio_bytes:
             audio = self._bytes_to_array(audio_bytes)
-            self._audio_buffer = np.concatenate([self._audio_buffer, audio])
+        else:
+            # No bytes provided — nothing to transcribe
+            yield ASRResult(text="", is_final=True)
+            return
 
         # Denoise before transcription if noise filter is available
-        buffer_to_transcribe = self._audio_buffer
+        audio_to_transcribe = audio
         if self.noise_filter and self.noise_filter._loaded:
-            print(f"ASR: Denoising {len(buffer_to_transcribe)/self.sample_rate:.2f}s of audio...")
-            buffer_to_transcribe = await self.noise_filter.denoise_async(
-                buffer_to_transcribe, self.sample_rate
+            print(f"ASR: Denoising {len(audio_to_transcribe)/self.sample_rate:.2f}s of audio...")
+            audio_to_transcribe = await self.noise_filter.denoise_async(
+                audio_to_transcribe, self.sample_rate
             )
 
-        text = await self._transcribe_audio(buffer_to_transcribe, language=language, prompt=prompt)
-
-        self._audio_buffer = np.array([], dtype=np.float32)
+        text = await self._transcribe_audio(audio_to_transcribe, language=language, prompt=prompt)
 
         yield ASRResult(
             text=text,

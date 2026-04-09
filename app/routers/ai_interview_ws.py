@@ -238,25 +238,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     "job_level": experience_level,
                 }
 
-            # Step 4b: Check for prior partial session to resume
+            # Step 4b: Check for prior conversation to resume.
+            # Resume if the session is in_progress and has a non-empty transcript —
+            # no need to wait for the `partial` flag in ai_evaluation (which is only
+            # set by save_on_disconnect and may not have been written yet on rapid reconnect).
             prior_conversation = None
             prior_question_count = 0
             is_resuming = False
             try:
                 raw_transcript = getattr(interview, "conversation_transcript", None)
-                raw_eval = getattr(interview, "ai_evaluation", None)
-                _is_partial = False
-                if raw_eval:
-                    _ev = raw_eval if isinstance(raw_eval, dict) else json.loads(raw_eval)
-                    _is_partial = bool(_ev.get("partial"))
-                if _is_partial and raw_transcript:
+                if raw_transcript:
                     _parsed = raw_transcript if isinstance(raw_transcript, list) else json.loads(raw_transcript)
                     if _parsed and isinstance(_parsed, list) and len(_parsed) >= 2:
                         prior_conversation = _parsed
-                        # Each user message = one answered question
                         prior_question_count = sum(1 for m in _parsed if m.get("role") == "user")
                         is_resuming = True
-                        logger.info(f"[AI-WS] Resuming session: {prior_question_count} prior turns")
+                        logger.info(f"[AI-WS] Resuming session: {prior_question_count} prior turns, transcript has {len(_parsed)} messages")
             except Exception as _e:
                 logger.warning(f"[AI-WS] Could not load prior transcript: {_e}")
 
@@ -305,7 +302,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         interview_config=interview_config,
         interview_language=selected_language,
         timed_mode=not is_flexible,
-        flexible_mode=is_flexible and (interview.duration_minutes or 0) > 0,
+        flexible_mode=is_flexible,
         per_question_seconds=_per_question_seconds,
     )
 
@@ -390,6 +387,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
     try:
         # Step 10: Send connected message with config
+        print(f"[AI-WS] VAD config: threshold={settings.AI_SILENCE_THRESHOLD}, silence_ms={settings.AI_SILENCE_DURATION_MS}")
         await handler.send_json({
             "type": "connected",
             "session_id": session_id,
@@ -845,7 +843,13 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
         # Step 11: Send greeting or resume notification
         if is_resuming:
-            await handler.send_resume_continuation(prior_question_count)
+            # Compute elapsed seconds from interview start for global timer restoration
+            _elapsed_seconds = 0
+            _started_at = getattr(interview, 'started_at', None)
+            if _started_at:
+                from app.utils.tz import tz_now as _tz_now
+                _elapsed_seconds = max(0, int((_tz_now() - _started_at).total_seconds()))
+            await handler.send_resume_continuation(prior_question_count, elapsed_seconds=_elapsed_seconds)
         else:
             await handler.send_greeting()
 
@@ -860,7 +864,13 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # (fires after audio_end inside _speak()) — no explicit call needed here
 
         # Step 13: Enter receive-and-process loop
+        active_pipeline_task: asyncio.Task | None = None
         while True:
+            # Check if a background pipeline finished with closing
+            if active_pipeline_task and active_pipeline_task.done() and session.closing_initiated:
+                active_pipeline_task = None
+                await asyncio.sleep(2)
+                break
             try:
                 message = await websocket.receive()
             except WebSocketDisconnect:
@@ -889,10 +899,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     # Reset exchange count so Linda's NEXT speak (Q2, follow-up, etc.)
                     # is treated as a fresh main question and sends question_timer_started.
                     session.reset_exchange_count()
-                    await handler.run_pipeline()
-                    if session.closing_initiated:
-                        await asyncio.sleep(2)
-                        break
+                    # Run pipeline as a cancellable background task. The receive loop
+                    # continues so skip_question can arrive and cancel this pipeline.
+                    if active_pipeline_task and not active_pipeline_task.done():
+                        active_pipeline_task.cancel()
+                        try: await active_pipeline_task
+                        except (asyncio.CancelledError, Exception): pass
+
+                    def _pipeline_done(task):
+                        if task.cancelled(): return
+                        exc = task.exception()
+                        if exc:
+                            logger.error(f"[AI-WS] Pipeline task failed: {exc}")
+
+                    active_pipeline_task = asyncio.create_task(handler.run_pipeline())
+                    active_pipeline_task.add_done_callback(_pipeline_done)
+                    # Don't await — let the receive loop continue processing messages
 
                 elif msg_type == "text_input":
                     text = data.get("text", "").strip()
@@ -912,9 +934,21 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         break
 
                 elif msg_type == "skip_question":
+                    print(f"[AI-WS] skip_question received — source: {data.get('source', 'unknown')}")
+                    # Cancel any running pipeline (answer being processed)
+                    if active_pipeline_task and not active_pipeline_task.done():
+                        print(f"[AI-WS] Cancelling active pipeline task for skip")
+                        active_pipeline_task.cancel()
+                        try: await active_pipeline_task
+                        except (asyncio.CancelledError, Exception): pass
+                        active_pipeline_task = None
                     await _stop_question_timer()
-                    session.reset_exchange_count()  # reset follow-up state for next question
+                    session.reset_exchange_count()
+                    # Run skip — await it directly so it completes before we process
+                    # more messages. This prevents race conditions with the next end_turn.
+                    print(f"[AI-WS] Starting handle_skip_question")
                     await handler.handle_skip_question(source=data.get("source", "auto"))
+                    print(f"[AI-WS] handle_skip_question completed")
                     # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "speech_started":
