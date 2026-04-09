@@ -97,6 +97,8 @@ class InterviewSession:
     _flex_hr_triggered: bool = False
     # Flexible mode: True once 30-min base time expires and 5-min buffer is active
     is_in_buffer: bool = False
+    # Flexible mode: whether the 5-min buffer is enabled (recruiter config toggle)
+    buffer_enabled: bool = True
 
     # Flexible mode only: accumulated candidate speaking time (seconds).
     # Linda's speech, silence between turns, and processing time are NOT counted —
@@ -154,6 +156,23 @@ class InterviewSession:
     # Derived from which round type the skill belongs to.
     skill_priority_map: Dict[str, str] = field(default_factory=dict)
 
+    # Structured conversational skill map used by the evaluation engine,
+    # question generation, and runtime flow control.
+    # skill_name → {
+    #   skill_name, cluster_name, cluster_priority, category, round_type,
+    #   legacy_status, coverage_status, related_skills, related_clusters,
+    #   transitions[]
+    # }
+    skill_map: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    # Cluster runtime state built from the finalized cluster config.
+    # cluster_name → {
+    #   cluster_name, category, priority, skill_names[],
+    #   status, completion_ratio, completed_skill_count, total_skills,
+    #   related_clusters[]
+    # }
+    cluster_state_map: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
     # Flexible mode only: maps skill_name → cluster_name (e.g. "Backend Architecture")
     # Built from mth_clusters / nth_clusters in special_instructions at session start.
     # Fixed/timed mode: never populated.
@@ -162,6 +181,9 @@ class InterviewSession:
     # Flexible mode only: maps skill_name → cluster priority (1–5, higher = more important)
     # Fixed/timed mode: never populated.
     skill_cluster_priority_map: Dict[str, int] = field(default_factory=dict)
+
+    # skill_name → related skill names inferred from shared keywords / cluster relationships
+    related_skill_map: Dict[str, List[str]] = field(default_factory=dict)
 
     # Flexible mode: tracks which skills have already had a deep dive question
     # triggered — prevents repeating deep dives on the same concept. [Task 20]
@@ -244,6 +266,13 @@ class InterviewSession:
     # Resets at the start of each new main question.
     question_candidate_responded: bool = False
 
+    # Timed mode: set True when the candidate asked for clarification so that
+    # add_assistant_message() skips the question_count increment (same question repeats).
+    timed_clarification_pending: bool = False
+    # Set to True when timed_clarification_pending is cleared (in add_assistant_message)
+    # so _start_question_timer can read it AFTER the flag has already been consumed.
+    timed_last_was_clarification: bool = False
+
     # Count of consecutive empty/invalid transcripts for the current question.
     # After 2 failures Linda skips rather than repeating "sorry I couldn't hear".
     empty_transcript_count: int = 0
@@ -284,9 +313,19 @@ class InterviewSession:
             # First assistant message is the greeting — don't count it
             self._greeting_delivered = True
         elif not self.closing_initiated:
-            # Don't count the closing farewell as a question
-            self.question_count += 1
-            self.round_question_count += 1
+            if self.timed_clarification_pending:
+                # Candidate asked for clarification — Linda rephrases the same question.
+                # Do NOT increment question_count or round_question_count; the question
+                # number stays the same and the frontend shows a fresh 2-min timer.
+                self.timed_clarification_pending = False
+                # Preserve the clarification flag for _start_question_timer which runs
+                # AFTER this method (via on_speaking_done). Without this, _start_question_timer
+                # always sees timed_clarification_pending=False and sends is_clarification=False.
+                self.timed_last_was_clarification = True
+            else:
+                # Normal new question or follow-up — count it.
+                self.question_count += 1
+                self.round_question_count += 1
 
     def add_system_message(self, content: str) -> None:
         """Add a system time message to conversation history.
@@ -413,6 +452,189 @@ class InterviewSession:
             total += time.monotonic() - self._candidate_speaking_start
         return total / 60.0
 
+    # ── Structured skill / cluster mapping helpers ──
+
+    @staticmethod
+    def _legacy_to_structured_status(status: str) -> str:
+        return {
+            "not_started": "not_covered",
+            "low": "low",
+            "medium": "medium",
+            "covered": "high",
+        }.get(status or "not_started", "not_covered")
+
+    @staticmethod
+    def _structured_to_legacy_status(status: str) -> str:
+        return {
+            "not_covered": "not_started",
+            "low": "low",
+            "medium": "medium",
+            "high": "covered",
+        }.get(status or "not_covered", "not_started")
+
+    @staticmethod
+    def _coverage_rank(status: str) -> int:
+        return {
+            "not_started": 0,
+            "not_covered": 0,
+            "low": 1,
+            "medium": 2,
+            "covered": 3,
+            "high": 3,
+        }.get(status or "not_started", 0)
+
+    @staticmethod
+    def _tokenize_mapping_text(value: str) -> set[str]:
+        if not value:
+            return set()
+        tokens = set(re.findall(r"[a-z0-9#+.]{2,}", value.lower()))
+        stop = {
+            "and", "the", "for", "with", "such", "that", "this", "from",
+            "into", "using", "use", "able", "ability", "work", "works",
+            "skill", "skills", "experience",
+        }
+        return {t for t in tokens if t not in stop}
+
+    def _ensure_skill_entry(
+        self,
+        skill: str,
+        *,
+        category: str,
+        round_type: str,
+        cluster_name: str = "",
+        cluster_priority: int = 3,
+    ) -> None:
+        if not skill:
+            return
+        legacy_status = self.skill_coverage_map.get(skill, "not_started")
+        entry = self.skill_map.get(skill)
+        if not entry:
+            entry = {
+                "skill_name": skill,
+                "cluster_name": cluster_name,
+                "cluster_priority": cluster_priority,
+                "category": category,
+                "round_type": round_type,
+                "legacy_status": legacy_status,
+                "coverage_status": self._legacy_to_structured_status(legacy_status),
+                "related_skills": [],
+                "related_clusters": [],
+                "transitions": [],
+            }
+            self.skill_map[skill] = entry
+        else:
+            entry["category"] = category or entry.get("category") or "must_have"
+            entry["round_type"] = round_type or entry.get("round_type") or ""
+            if cluster_name:
+                entry["cluster_name"] = cluster_name
+            if cluster_priority:
+                entry["cluster_priority"] = cluster_priority
+            entry["legacy_status"] = legacy_status
+            entry["coverage_status"] = self._legacy_to_structured_status(legacy_status)
+
+    def _rebuild_cluster_relationships(self) -> None:
+        """Infer lightweight cross-cluster relationships from skill and cluster tokens."""
+        cluster_tokens: Dict[str, set[str]] = {}
+        for cluster_name, state in self.cluster_state_map.items():
+            tokens = self._tokenize_mapping_text(cluster_name)
+            for skill in state.get("skill_names", []):
+                tokens |= self._tokenize_mapping_text(skill)
+            cluster_tokens[cluster_name] = tokens
+
+        self.related_skill_map = {skill: [] for skill in self.skill_map}
+        for cluster_name, state in self.cluster_state_map.items():
+            related_clusters = set()
+            current_tokens = cluster_tokens.get(cluster_name, set())
+            for other_name, other_state in self.cluster_state_map.items():
+                if other_name == cluster_name:
+                    continue
+                overlap = current_tokens & cluster_tokens.get(other_name, set())
+                if overlap:
+                    related_clusters.add(other_name)
+                    for skill in state.get("skill_names", []):
+                        related = set(self.related_skill_map.get(skill, []))
+                        related.update(
+                            s for s in other_state.get("skill_names", [])
+                            if s != skill
+                        )
+                        self.related_skill_map[skill] = sorted(related)
+
+            state["related_clusters"] = sorted(related_clusters)
+            for skill in state.get("skill_names", []):
+                entry = self.skill_map.get(skill)
+                if entry:
+                    entry["related_skills"] = self.related_skill_map.get(skill, [])
+                    entry["related_clusters"] = state["related_clusters"]
+
+    def _recalculate_cluster_state(self, cluster_name: str) -> None:
+        state = self.cluster_state_map.get(cluster_name)
+        if not state:
+            return
+        skills = state.get("skill_names", [])
+        if not skills:
+            state["completion_ratio"] = 0.0
+            state["completed_skill_count"] = 0
+            state["status"] = "not_started"
+            return
+        medium_or_high = 0
+        high_only = 0
+        low_started = 0
+        for skill in skills:
+            legacy = self.skill_coverage_map.get(skill, "not_started")
+            if legacy in ("low", "medium", "covered"):
+                low_started += 1
+            if legacy in ("medium", "covered"):
+                medium_or_high += 1
+            if legacy == "covered":
+                high_only += 1
+        state["completion_ratio"] = round(medium_or_high / len(skills), 4)
+        state["completed_skill_count"] = medium_or_high
+        if high_only == len(skills):
+            state["status"] = "completed"
+        elif low_started > 0:
+            state["status"] = "in_progress"
+        else:
+            state["status"] = "not_started"
+
+    def _sync_skill_maps(
+        self,
+        skill: str,
+        *,
+        legacy_status: Optional[str] = None,
+        reason: str = "",
+    ) -> None:
+        if not skill:
+            return
+        if legacy_status is None:
+            legacy_status = self.skill_coverage_map.get(skill, "not_started")
+        self.skill_coverage_map[skill] = legacy_status
+        entry = self.skill_map.get(skill)
+        if not entry:
+            self._ensure_skill_entry(
+                skill,
+                category=self.skill_priority_map.get(skill, "must_have"),
+                round_type="",
+                cluster_name=self.skill_cluster_map.get(skill, ""),
+                cluster_priority=self.skill_cluster_priority_map.get(skill, 3),
+            )
+            entry = self.skill_map.get(skill)
+        if entry is None:
+            return
+        old_structured = entry.get("coverage_status", "not_covered")
+        new_structured = self._legacy_to_structured_status(legacy_status)
+        if old_structured != new_structured:
+            entry.setdefault("transitions", []).append({
+                "from": old_structured,
+                "to": new_structured,
+                "reason": reason or "runtime_update",
+                "timestamp": tz_now().isoformat(),
+            })
+        entry["legacy_status"] = legacy_status
+        entry["coverage_status"] = new_structured
+        cluster_name = entry.get("cluster_name") or self.skill_cluster_map.get(skill, "")
+        if cluster_name:
+            self._recalculate_cluster_state(cluster_name)
+
     # ── Round tracking methods ──
 
     def initialize_round_budgets(self) -> None:
@@ -502,6 +724,11 @@ class InterviewSession:
                 if skill not in self.skill_coverage_map:
                     self.skill_coverage_map[skill] = "not_started"
                 self.skill_priority_map[skill] = priority
+                self._ensure_skill_entry(
+                    skill,
+                    category=priority,
+                    round_type=round_type,
+                )
         if self.skill_coverage_map:
             must = sum(1 for p in self.skill_priority_map.values() if p == "must_have")
             nice = sum(1 for p in self.skill_priority_map.values() if p == "nice_to_have")
@@ -541,11 +768,11 @@ class InterviewSession:
                     f"{len(self.skill_coverage_map)} skills, all fields complete, no orphans."
                 )
 
-        # ── Flexible mode: build skill → cluster association map ──────────────
+        # ── Build skill → cluster association map (ALL modes) ────────────────
         # Parses mth_clusters / nth_clusters from special_instructions and maps
         # each skill to its cluster name and priority (1–5).
-        # Fixed/timed mode: this block never runs — skill_cluster_map stays empty.
-        if self.is_flexible and self.special_instructions:
+        # Now works for both timed and flexible modes.
+        if self.special_instructions:
             try:
                 _si = json.loads(self.special_instructions)
                 _all_clusters = (
@@ -555,20 +782,46 @@ class InterviewSession:
                 for _cluster in _all_clusters:
                     _cluster_name: str = _cluster.get("name", "").strip()
                     _cluster_priority: int = int(_cluster.get("priority") or 3)
+                    _cluster_category = "must_have"
                     for _skill in (_cluster.get("skills") or []):
                         if _skill and _skill not in self.skill_cluster_map:
                             self.skill_cluster_map[_skill] = _cluster_name
                             self.skill_cluster_priority_map[_skill] = _cluster_priority
+                            _cluster_category = self.skill_priority_map.get(_skill, _cluster_category)
+                        self._ensure_skill_entry(
+                            _skill,
+                            category=self.skill_priority_map.get(_skill, "must_have"),
+                            round_type=self.skill_map.get(_skill, {}).get("round_type", ""),
+                            cluster_name=_cluster_name,
+                            cluster_priority=_cluster_priority,
+                        )
+                    if _cluster_name:
+                        existing = self.cluster_state_map.get(_cluster_name)
+                        merged_skills = list(dict.fromkeys((_cluster.get("skills") or []) + (existing or {}).get("skill_names", [])))
+                        self.cluster_state_map[_cluster_name] = {
+                            "cluster_name": _cluster_name,
+                            "category": _cluster_category,
+                            "priority": _cluster_priority,
+                            "skill_names": merged_skills,
+                            "status": "not_started",
+                            "completion_ratio": 0.0,
+                            "completed_skill_count": 0,
+                            "total_skills": len(merged_skills),
+                            "related_clusters": [],
+                        }
                 if self.skill_cluster_map:
+                    self._rebuild_cluster_relationships()
+                    for _cluster_name in list(self.cluster_state_map.keys()):
+                        self._recalculate_cluster_state(_cluster_name)
                     print(
-                        f"[FlexibleMode][SkillMap] Cluster association built — "
+                        f"[SkillMap] Cluster association built — "
                         f"{len(self.skill_cluster_map)} skills mapped across "
                         f"{len(_all_clusters)} clusters."
                     )
                 else:
-                    print("[FlexibleMode][SkillMap] WARNING: No cluster data found in special_instructions.")
+                    print("[SkillMap] WARNING: No cluster data found in special_instructions.")
             except Exception as _e:
-                print(f"[FlexibleMode][SkillMap] WARNING: Failed to build cluster map: {_e}")
+                print(f"[SkillMap] WARNING: Failed to build cluster map: {_e}")
 
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
@@ -617,11 +870,15 @@ class InterviewSession:
         return msg
 
     def _is_cluster_majority_covered(self, budget: dict, threshold: float = 0.6) -> bool:
-        """Return True if ≥60% of a round's skills are at Medium or High coverage.
+        """Return True if ≥60% of a round's skills are at full "covered" (High) coverage.
 
         Used by flexible mode to trigger early cluster transition when the
-        majority of skills are adequately assessed. Only active when is_flexible=True.
+        majority of skills are fully explored. Only active when is_flexible=True.
         Fixed/timed mode: always returns False.
+
+        NOTE: "medium" (briefly touched, score ≥5) intentionally does NOT count —
+        a skill at medium coverage is exactly what conversational mode should probe
+        deeper. Only "covered" (fully explored, score ≥8) triggers advancement.
         """
         if not self.is_flexible:
             return False
@@ -630,11 +887,11 @@ class InterviewSession:
             return False
         covered_count = sum(
             1 for s in all_skills
-            if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")
+            if self.skill_coverage_map.get(s, "not_started") == "covered"
         )
         result = (covered_count / len(all_skills)) >= threshold
         if result:
-            print(f"[FlexibleMode] Cluster majority covered ({covered_count}/{len(all_skills)} skills ≥ medium): {budget.get('display_name')}")
+            print(f"[FlexibleMode] Cluster majority covered ({covered_count}/{len(all_skills)} skills fully covered): {budget.get('display_name')}")
         return result
 
     def check_round_milestones(self) -> Optional[str]:
@@ -711,8 +968,13 @@ class InterviewSession:
         # If overall question budget is exhausted but this round isn't done yet,
         # inject a one-time urgency nudge so Linda rapidly wraps the current round
         # and transitions to remaining sections before closing.
+        # Timed mode: skip this nudge — rounds are pre-configured to sum exactly to
+        # max_questions, so the budget never genuinely runs out mid-round. Firing the
+        # nudge here would tell Linda to rush through all remaining sections and break
+        # the strict MHS → NHS → HR ordering.
         if (
-            self.max_questions > 0
+            not self.timed_mode
+            and self.max_questions > 0
             and self.question_count >= self.max_questions
             and not self._all_rounds_completed
             and not self._over_budget_nudged
@@ -1123,7 +1385,7 @@ class InterviewSession:
             return None
         skill = uncovered[0]
         if self.skill_coverage_map.get(skill) == "not_started":
-            self.skill_coverage_map[skill] = "low"
+            self._sync_skill_maps(skill, legacy_status="low", reason="skip")
             print(f"[Coverage] Marked low (skip): {skill}")
         return skill
 
@@ -1270,7 +1532,11 @@ class InterviewSession:
             if self._skills_topic_match(skill, topic):
                 current = self.skill_coverage_map[skill]
                 if _ORDER.get(level, 0) > _ORDER.get(current, 0):
-                    self.skill_coverage_map[skill] = level
+                    self._sync_skill_maps(
+                        skill,
+                        legacy_status=level,
+                        reason=f"topic_match:{topic}",
+                    )
                     print(f"[Coverage] Marked {level}: {skill} (from topic: {topic})")
 
     def get_cluster_coverage(self, skill: str) -> tuple[str, float, int]:
@@ -1285,16 +1551,22 @@ class InterviewSession:
         cluster = self.skill_cluster_map.get(skill, "")
         if not cluster:
             return "", 0.0, 3
-        cluster_skills = [s for s, c in self.skill_cluster_map.items() if c == cluster]
-        if not cluster_skills:
-            return cluster, 0.0, 3
-        covered_count = sum(
-            1 for s in cluster_skills
-            if self.skill_coverage_map.get(s, "not_started") in ("medium", "covered")
-        )
-        ratio = covered_count / len(cluster_skills)
-        priority = self.skill_cluster_priority_map.get(skill, 3)
+        state = self.cluster_state_map.get(cluster)
+        if not state:
+            return cluster, 0.0, self.skill_cluster_priority_map.get(skill, 3)
+        ratio = state.get("completion_ratio", 0.0)
+        priority = state.get("priority", self.skill_cluster_priority_map.get(skill, 3))
         return cluster, ratio, priority
+
+    def get_related_cross_cluster_skills(self, skill: str, current_round_skills: Set[str]) -> List[str]:
+        """Return uncovered related skills from other clusters/rounds."""
+        related = []
+        for candidate in self.related_skill_map.get(skill, []):
+            if candidate in current_round_skills:
+                continue
+            if self.skill_coverage_map.get(candidate, "not_started") in ("not_started", "low", "medium"):
+                related.append(candidate)
+        return related
 
     def get_uncovered_skills_for_current_round(self) -> List[str]:
         """Skills not yet covered in the current round."""
@@ -1412,6 +1684,28 @@ class InterviewSession:
             "hr_topics": hr_topics,
         }
 
+    def get_structured_skill_map_snapshot(self) -> Dict[str, Any]:
+        """Return the normalized runtime mapping for persistence/debugging."""
+        return {
+            "skills": {
+                skill: {
+                    **entry,
+                    "related_skills": list(entry.get("related_skills", [])),
+                    "related_clusters": list(entry.get("related_clusters", [])),
+                    "transitions": list(entry.get("transitions", [])),
+                }
+                for skill, entry in self.skill_map.items()
+            },
+            "clusters": {
+                cluster: {
+                    **state,
+                    "skill_names": list(state.get("skill_names", [])),
+                    "related_clusters": list(state.get("related_clusters", [])),
+                }
+                for cluster, state in self.cluster_state_map.items()
+            },
+        }
+
     def get_current_uncovered_skill_priority(self) -> str:
         """Return priority of first uncovered skill in current round.
 
@@ -1452,9 +1746,19 @@ class InterviewSession:
 
         # Hard question limit
         if self.question_count >= self.max_questions:
-            # In timed/rounds mode: allow a small grace period (2 extra questions) for
-            # round transitions, but force close after that to prevent infinite interviews.
             if self.has_rounds() and not self._all_rounds_completed:
+                if self.timed_mode:
+                    # Timed mode: rounds sum exactly to max_questions (8+4+3=15).
+                    # Wait for _all_rounds_completed so section order MHS→NHS→HR is
+                    # always honoured. Silence skips no longer give extra re-asks so
+                    # the interview should never exceed max_questions legitimately.
+                    # Safety net: close if 2+ over budget (covers clarification re-asks
+                    # and any edge-case LLM follow-ups that push past the boundary).
+                    if self.question_count >= self.max_questions + 2:
+                        return f"max_questions_safety_limit: {self.question_count}"
+                    return None
+                # Flexible/unlimited mode: allow a small grace period (2 extra questions)
+                # so round boundaries can align before forcing close.
                 grace = 2
                 if self.question_count >= self.max_questions + grace:
                     return f"max_questions_hard_limit: {self.question_count} (max {self.max_questions} + {grace} grace)"

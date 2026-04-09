@@ -7,15 +7,18 @@ from typing import AsyncIterator, Optional, List, Dict, Any
 
 from openai import AsyncOpenAI
 
+from app.ai_engine.schemas import EvaluatorResult, EvaluatorResultFlexible
 from app.ai_engine.prompts import (
     build_evaluation_prompt,
     build_evaluator_turn_prompt,
     build_hr_evaluator_turn_prompt,
     build_flexible_evaluator_turn_prompt,
     build_batch_analysis_prompt,
+    build_long_answer_summary_prompt,
     build_interview_summary_prompt,
     build_sentiment_turn_prompt,
     build_clarification_intent_prompt,
+    build_narrative_insight_prompt,
 )
 from app.services.ai_usage_helpers import track_interview_llm
 
@@ -114,11 +117,11 @@ class DeepInterviewAgent:
         position: str = "",
         experience_level: str = "",
         known_skills: list | None = None,
-    ) -> Dict[str, Any]:
-        """Lightweight per-turn evaluation — fire-and-forget background call.
+    ) -> EvaluatorResult:
+        """Lightweight per-turn evaluation — used by both timed (sequential) and background paths.
 
         Uses low max_tokens and temperature for fast, deterministic scoring.
-        Returns {topic, score, strength, one_line_note}.
+        Returns a validated EvaluatorResult Pydantic model.
         """
         eval_prompt = build_evaluator_turn_prompt(
             question=question,
@@ -146,13 +149,12 @@ class DeepInterviewAgent:
             )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
-        # Ensure required fields have defaults
-        return {
-            "topic": parsed.get("topic", "general"),
-            "score": parsed.get("score", 3),
-            "strength": parsed.get("strength", "average"),
-            "one_line_note": parsed.get("one_line_note", ""),
-        }
+        return EvaluatorResult(
+            topic=parsed.get("topic", "general") or "general",
+            score=max(1, min(5, int(parsed.get("score", 3)))),
+            strength=parsed.get("strength", "average") if parsed.get("strength") in ("strong", "average", "weak") else "average",
+            one_line_note=parsed.get("one_line_note", ""),
+        )
 
     async def evaluate_turn_hr(
         self,
@@ -161,14 +163,14 @@ class DeepInterviewAgent:
         position: str = "",
         experience_level: str = "",
         hr_topics: list | None = None,
-    ) -> Dict[str, Any]:
+    ) -> EvaluatorResult:
         """HR-specific per-turn evaluation — fire-and-forget background call.
 
         Uses a tailored prompt that scores communication quality, self-awareness,
         and motivation rather than technical knowledge. The LLM identifies which
         HR topic was addressed and assigns a 1-5 score that drives topic coverage
         levels — no hardcoded count thresholds.
-        Returns {topic, score, strength, one_line_note}.
+        Returns a validated EvaluatorResult Pydantic model.
         """
         eval_prompt = build_hr_evaluator_turn_prompt(
             question=question,
@@ -196,12 +198,12 @@ class DeepInterviewAgent:
             )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
-        return {
-            "topic": parsed.get("topic", "general"),
-            "score": parsed.get("score", 3),
-            "strength": parsed.get("strength", "average"),
-            "one_line_note": parsed.get("one_line_note", ""),
-        }
+        return EvaluatorResult(
+            topic=parsed.get("topic", "general") or "general",
+            score=max(1, min(5, int(parsed.get("score", 3)))),
+            strength=parsed.get("strength", "average") if parsed.get("strength") in ("strong", "average", "weak") else "average",
+            one_line_note=parsed.get("one_line_note", ""),
+        )
 
     async def evaluate_turn_flexible(
         self,
@@ -210,10 +212,11 @@ class DeepInterviewAgent:
         position: str = "",
         experience_level: str = "",
         known_skills: list | None = None,
-    ) -> Dict[str, Any]:
+    ) -> EvaluatorResultFlexible:
         """Extended per-turn evaluation for flexible/conversational mode.
 
-        Returns all fields from evaluate_turn() PLUS:
+        Returns a validated EvaluatorResultFlexible Pydantic model with all base
+        fields PLUS:
         - alignment (1-5): how aligned the response is with the question topic
         - is_complete (bool): whether the response addressed the key aspects
         - missing_aspects (str): brief note on what was missing (empty if complete)
@@ -246,16 +249,16 @@ class DeepInterviewAgent:
             )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
-        # Ensure required fields have defaults (including flexible-mode extras)
-        return {
-            "topic": parsed.get("topic", "general"),
-            "score": parsed.get("score", 3),
-            "strength": parsed.get("strength", "average"),
-            "one_line_note": parsed.get("one_line_note", ""),
-            "alignment": parsed.get("alignment", 4),
-            "is_complete": parsed.get("is_complete", True),
-            "missing_aspects": parsed.get("missing_aspects", ""),
-        }
+        return EvaluatorResultFlexible(
+            topic=parsed.get("topic", "general") or "general",
+            # Score is 0–10 (document spec for conversational mode)
+            score=max(0.0, min(10.0, float(parsed.get("score", 5.0)))),
+            strength=parsed.get("strength", "average") if parsed.get("strength") in ("strong", "average", "weak") else "average",
+            one_line_note=parsed.get("one_line_note", ""),
+            alignment=max(1, min(5, int(parsed.get("alignment", 4)))),
+            is_complete=bool(parsed.get("is_complete", True)),
+            missing_aspects=parsed.get("missing_aspects", ""),
+        )
 
     async def analyze_batch_flexible(
         self,
@@ -298,6 +301,59 @@ class DeepInterviewAgent:
         return {
             "skills": parsed.get("skills", []),
             "intent": parsed.get("intent", "answer"),
+        }
+
+    async def summarize_long_answer_batches(
+        self,
+        full_answer: str,
+        question: str,
+        batch_results: list,
+        known_skills: list | None = None,
+    ) -> Dict[str, Any]:
+        """Summarize a candidate's long answer after all batches are analyzed.
+
+        Called once per long answer in flexible/conversational mode after
+        _process_long_answer_batches_flexible() completes. Result is stored in DB.
+
+        Returns:
+            {
+                "summary": str,
+                "key_points": list[str],
+                "skills_covered": list[str],
+                "quality": "strong|adequate|weak"
+            }
+        """
+        prompt = build_long_answer_summary_prompt(
+            full_answer=full_answer,
+            question=question,
+            batch_results=batch_results,
+            known_skills=known_skills or [],
+        )
+        _start = time.time()
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a concise interview evaluator. Return ONLY valid JSON, no other text."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=200,
+            temperature=0.1,
+        )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
+        parsed = self._parse_json_response(result.choices[0].message.content)
+        quality = parsed.get("quality", "adequate")
+        if quality not in ("strong", "adequate", "weak"):
+            quality = "adequate"
+        return {
+            "summary": parsed.get("summary", ""),
+            "key_points": parsed.get("key_points", []),
+            "skills_covered": parsed.get("skills_covered", []),
+            "quality": quality,
         }
 
     async def detect_clarification_intent(
@@ -481,6 +537,54 @@ class DeepInterviewAgent:
                 int((time.time() - _start) * 1000),
             )
         return self._parse_json_response(result.choices[0].message.content)
+
+    async def generate_narrative_insight(
+        self,
+        candidate_name: str,
+        position: str,
+        experience_level: str,
+        capability_score: float,
+        section_scores: dict,
+        strengths: list,
+        weaknesses: list,
+        performance_note: str,
+        duration_minutes: float,
+    ) -> str:
+        """Generate a narrative insight paragraph for the final evaluation report.
+
+        Only called in flexible/conversational mode after _save_interview_results
+        has computed scores and strengths/weaknesses. Returns a plain-text 2-3
+        sentence summary suitable for display in the recruiter report.
+        """
+        prompt = build_narrative_insight_prompt(
+            candidate_name=candidate_name,
+            position=position,
+            experience_level=experience_level,
+            capability_score=capability_score,
+            section_scores=section_scores,
+            strengths=strengths,
+            weaknesses=weaknesses,
+            performance_note=performance_note,
+            duration_minutes=duration_minutes,
+        )
+        _start = time.time()
+        result = await self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a senior technical recruiter. Return ONLY valid JSON, no other text."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=200,
+            temperature=0.4,
+        )
+        if self.session_id and self.tenant_id:
+            track_interview_llm(
+                self.session_id, self.tenant_id, self.model_id,
+                prompt, result.choices[0].message.content or "",
+                int((time.time() - _start) * 1000),
+            )
+        parsed = self._parse_json_response(result.choices[0].message.content)
+        return parsed.get("narrative", "") or ""
 
     def _parse_json_response(self, content: str) -> Dict[str, Any]:
         """Parse JSON from LLM response, handling common formatting issues."""

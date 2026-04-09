@@ -567,6 +567,8 @@ class ProctoringSettingsUpdate(BaseModel):
     ai_cheating_prevention: Optional[bool] = None
     max_tab_switches: Optional[int] = Field(None, ge=1, le=20)
     max_violations_before_flag: Optional[int] = Field(None, ge=1, le=50)
+    violation_low_threshold: Optional[int] = Field(None, ge=1, le=100)
+    violation_medium_threshold: Optional[int] = Field(None, ge=1, le=500)
     recording_retention_days: Optional[int] = Field(None, ge=7, le=365)
 
 
@@ -583,6 +585,8 @@ class ProctoringSettingsResponse(BaseModel):
     ai_cheating_prevention: bool
     max_tab_switches: int
     max_violations_before_flag: int
+    violation_low_threshold: int = 3
+    violation_medium_threshold: int = 8
     recording_retention_days: int
     created_at: datetime
     updated_at: datetime

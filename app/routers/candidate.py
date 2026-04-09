@@ -64,6 +64,7 @@ PISTON_RETRY_DELAYS_SECONDS = [1.0, 2.0]
 _syntax_validation_cache: Dict[str, Tuple[datetime, Tuple[bool, Optional[str]]]] = {}
 _code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
 HEARTBEAT_PAUSE_TIMEOUT_SECONDS = 25
+CLIENT_RECONCILE_MAX_DRIFT_SECONDS = 120
 
 
 def _apply_generation_variation(assessment_config: Dict[str, Any], variation_key: str) -> Dict[str, Any]:
@@ -179,6 +180,18 @@ def _get_time_remaining_seconds(
     return max(0, total_seconds - effective_elapsed)
 
 
+async def _get_verified_timed_question_count(db: AsyncSession, attempt_id: uuid_module.UUID) -> int:
+    result = await db.execute(
+        select(func.count())
+        .select_from(AssessmentQuizAns)
+        .where(
+            AssessmentQuizAns.attempt_id == attempt_id,
+            AssessmentQuizAns.round_type.in_(("technical", "coding")),
+        )
+    )
+    return int(result.scalar() or 0)
+
+
 def _reconcile_client_remaining_seconds(
     attempt: AssessmentAttempt,
     duration_minutes: int,
@@ -203,8 +216,10 @@ def _reconcile_client_remaining_seconds(
         return server_remaining_seconds
 
     delta_seconds = client_remaining_seconds - server_remaining_seconds
-    # Only accept a bounded correction around the heartbeat-timeout window.
-    if delta_seconds > HEARTBEAT_PAUSE_TIMEOUT_SECONDS + 5:
+    # Only accept a bounded correction window, but allow materially larger drift
+    # than the pure heartbeat-timeout gap because real browser/network recovery can
+    # take longer before the first successful resumed heartbeat arrives.
+    if delta_seconds > CLIENT_RECONCILE_MAX_DRIFT_SECONDS:
         return server_remaining_seconds
 
     recovery = _get_recovery_state(attempt)
@@ -232,6 +247,7 @@ def _sync_attempt_pause_state(
     *,
     incoming_session_token: Optional[str] = None,
     auto_resume: bool = False,
+    client_resume_hint: bool = False,
 ) -> Dict[str, Any]:
     current_time = now or tz_now()
     recovery = _get_recovery_state(attempt)
@@ -247,9 +263,14 @@ def _sync_attempt_pause_state(
         and attempt.started_at
         and attempt.status == "in_progress"
         and recovery.get("is_paused")
-        and incoming_session_token
-        and attempt.session_token
-        and incoming_session_token == attempt.session_token
+        and (
+            (
+                incoming_session_token
+                and attempt.session_token
+                and incoming_session_token == attempt.session_token
+            )
+            or client_resume_hint
+        )
     ):
         _resume_attempt(attempt, current_time, "reconnected")
         attempt.last_heartbeat = current_time
@@ -3042,6 +3063,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             if attempt.status == "ready" and attempt.questions_generated_at:
                 # Questions already generated in background - just start!
                 print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
+                verified_total_questions = await _get_verified_timed_question_count(db, attempt.id)
+                if verified_total_questions and attempt.total_questions != verified_total_questions:
+                    attempt.total_questions = verified_total_questions
 
                 # Generate unique session token for this session
                 new_session_token = secrets.token_hex(32)
@@ -3166,7 +3190,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                         "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
-                        "total_questions": attempt.total_questions or 0,
+                        "total_questions": attempt.total_questions or verified_total_questions or 0,
                     },
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
@@ -3232,7 +3256,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     first_question_response = QuestionResponse(
                         question_id=str(first_q.id),
                         question_number=1,
-                        total_questions=attempt.total_questions or 0,
+                        total_questions=attempt.total_questions or verified_total_questions or 0,
                         round_type=first_q.round_type,
                         round_name=round_name,
                         question_type=first_q.question_type,
@@ -3262,7 +3286,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 return StartAssessmentResponse(
                     attempt_id=str(attempt.id),
                     started_at=attempt.started_at,
-                    total_questions=attempt.total_questions or 0,
+                    total_questions=attempt.total_questions or verified_total_questions or 0,
                     rounds=rounds,
                     first_question=first_question_response,
                     message="Assessment started successfully (questions pre-generated)",
@@ -3293,6 +3317,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 has_questions = existing_questions.scalar_one_or_none() is not None
 
                 if has_questions:
+                    verified_total_questions = await _get_verified_timed_question_count(db, attempt.id)
+                    total_questions_corrected = False
+                    if verified_total_questions and attempt.total_questions != verified_total_questions:
+                        attempt.total_questions = verified_total_questions
+                        total_questions_corrected = True
+
                     allowed_rounds = []
                     if invitation.assessment.technical_enabled:
                         allowed_rounds.append("technical")
@@ -3328,7 +3358,11 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         if current_q:
                             attempt.current_round = current_q.round_type
                             attempt.current_question_index = current_q.question_order - 1
+                            total_questions_corrected = False
                             await db.commit()
+
+                    if total_questions_corrected:
+                        await db.commit()
 
                     # Build rounds info for response (HR handled separately via Question Bank)
                     rounds = []
@@ -3355,7 +3389,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         first_question_response = QuestionResponse(
                             question_id=str(current_q.id),
                             question_number=(attempt.current_question_index or 0) + 1,
-                            total_questions=attempt.total_questions or 0,
+                            total_questions=attempt.total_questions or verified_total_questions or 0,
                             round_type=current_q.round_type,
                             round_name=round_name,
                             question_type=current_q.question_type,
@@ -3385,7 +3419,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     return StartAssessmentResponse(
                         attempt_id=str(attempt.id),
                         started_at=attempt.started_at,
-                        total_questions=attempt.total_questions or 0,
+                        total_questions=attempt.total_questions or verified_total_questions or 0,
                         rounds=rounds,
                         first_question=first_question_response,
                         message="Resuming assessment",
@@ -6254,6 +6288,7 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                 tz_now(),
                 incoming_session_token=incoming_session_token,
                 auto_resume=True,
+                client_resume_hint=heartbeat.client_remaining_seconds is not None,
             )
 
             # Update heartbeat

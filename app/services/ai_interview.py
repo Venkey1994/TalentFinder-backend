@@ -232,6 +232,8 @@ class AIInterviewService:
                 await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
                 await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE"))
                 await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS screen_recording_file_path TEXT"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP"))
+                await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS share_method VARCHAR(50)"))
                 # Make candidate fields nullable for config-first flow (safe — uses PL/pgSQL to ignore errors)
                 await self.db.execute(text("""
                     DO $$ BEGIN
@@ -595,7 +597,7 @@ class AIInterviewService:
         user_id: UUID,
         candidates: List[Dict[str, str]],
         message: Optional[str] = None,
-        expiry_days: int = 7,
+        expiry_days: int = 1,
     ) -> List[AIInterviewInvitation]:
         interview = await self.get_by_id(interview_id, tenant_id)
         if not interview:
@@ -690,7 +692,9 @@ class AIInterviewService:
         interview.consent_terms = consent_data.get("consent_terms", False)
         interview.consent_accepted_at = tz_now()
         interview.consent_ip = consent_data.get("consent_ip")
-        interview.status = AIInterviewStatus.SYSTEM_CHECK
+        # Don't mutate config-row status; only update session rows
+        if interview.config_id is not None:
+            interview.status = AIInterviewStatus.SYSTEM_CHECK
         interview.updated_at = tz_now()
 
         await self.db.commit()
@@ -709,9 +713,11 @@ class AIInterviewService:
 
         # Allow system-check if interview is in SYSTEM_CHECK or already past it
         # (frontend may retry after a previous successful check)
+        # Config rows (config_id IS NULL) stay in PUBLISHED — allow that too
         allowed_states = (
             AIInterviewStatus.SYSTEM_CHECK,
             AIInterviewStatus.IN_PROGRESS,
+            AIInterviewStatus.PUBLISHED,
         )
         if interview.status not in allowed_states:
             logger.warning(f"[SYSTEM-CHECK] Interview {interview_id} in wrong state: {interview.status.value}")
@@ -769,7 +775,9 @@ class AIInterviewService:
             )
             raise ValueError(f"Cannot start interview: interview is in '{interview.status.value}' state")
 
-        interview.status = AIInterviewStatus.IN_PROGRESS
+        # Don't mutate config-row status; only update session rows
+        if interview.config_id is not None:
+            interview.status = AIInterviewStatus.IN_PROGRESS
         interview.started_at = tz_now()
         interview.updated_at = tz_now()
 
@@ -790,10 +798,13 @@ class AIInterviewService:
 
         if interview.status == AIInterviewStatus.COMPLETED:
             return interview  # Already completed — idempotent
-        if interview.status != AIInterviewStatus.IN_PROGRESS:
+        # For config rows (config_id IS NULL) allow any non-terminal status (they don't track per-candidate state)
+        if interview.config_id is not None and interview.status != AIInterviewStatus.IN_PROGRESS:
             raise ValueError(f"Cannot complete interview: interview is in '{interview.status.value}' state")
 
-        interview.status = AIInterviewStatus.COMPLETED
+        # Don't mutate config-row status; only update session rows
+        if interview.config_id is not None:
+            interview.status = AIInterviewStatus.COMPLETED
         interview.completed_at = tz_now()
         if score is not None:
             interview.score = Decimal(str(score))
@@ -927,19 +938,37 @@ class AIInterviewService:
         }
 
     async def _next_display_id(self, tenant_id: UUID) -> str:
-        """Generate the next sequential display ID (AI-001, AI-002, ...) for a tenant."""
-        # Count published configs (those that have or will have a display_id)
-        result = await self.db.execute(
-            select(func.count()).where(
-                and_(
-                    AIInterviewSession.tenant_id == tenant_id,
-                    AIInterviewSession.config_id.is_(None),
-                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
-                )
-            )
+        """Generate the next sequential display ID (AI-001, AI-002, ...) for a tenant.
+
+        Uses the atomic entity_display_id_sequences counter to prevent duplicates
+        under concurrent publishes. On first call the sequence is seeded from the
+        current MAX to stay in sync with any IDs assigned before this logic existed.
+        """
+        from sqlalchemy import text as _text
+
+        # Seed the sequence from existing data if this is the first time we use it.
+        # We do this with a single INSERT that only fires when the row is absent.
+        await self.db.execute(
+            _text("""
+                INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                SELECT CAST(:tenant_id AS uuid), 'AI',
+                       COALESCE(
+                           (SELECT MAX(CAST(SUBSTRING(display_id FROM 4) AS INTEGER))
+                            FROM ai_interview_sessions
+                            WHERE tenant_id = CAST(:tenant_id AS uuid)
+                              AND display_id ~ '^AI-[0-9]+$'),
+                           0
+                       )
+                ON CONFLICT (tenant_id, prefix) DO NOTHING
+            """),
+            {"tenant_id": str(tenant_id)},
         )
-        count = result.scalar() or 0
-        return f"AI-{count + 1:03d}"
+        if hasattr(self.db, 'flush'):
+            await self.db.flush()
+
+        from app.utils.entity_display_id import _next_seq
+        seq = await _next_seq(self.db, tenant_id, "AI")
+        return f"AI-{seq:03d}"
 
     async def publish_config(
         self,
@@ -1055,27 +1084,42 @@ class AIInterviewService:
         result = await self.db.execute(query)
         configs = list(result.scalars().all())
 
-        # Backfill: assign display_id to published configs that don't have one
-        # Must process oldest-first so IDs follow creation order (AI-001 = oldest)
+        # Backfill: fix missing or duplicate display_ids for published configs.
+        # Must process oldest-first so IDs follow creation order (AI-001 = oldest).
         needs_commit = False
-        unassigned = [c for c in configs if c.status == AIInterviewStatus.PUBLISHED and not getattr(c, 'display_id', None)]
-        if unassigned:
-            # Fetch ALL published configs ordered by created_at ASC, reassign sequentially
-            all_published_result = await self.db.execute(
-                select(AIInterviewSession).where(
-                    and_(
-                        AIInterviewSession.tenant_id == tenant_id,
-                        AIInterviewSession.config_id.is_(None),
-                        AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
-                    )
-                ).order_by(AIInterviewSession.created_at.asc())  # oldest first
-            )
-            all_published = list(all_published_result.scalars().all())
+        all_published_result = await self.db.execute(
+            select(AIInterviewSession).where(
+                and_(
+                    AIInterviewSession.tenant_id == tenant_id,
+                    AIInterviewSession.config_id.is_(None),
+                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                )
+            ).order_by(AIInterviewSession.created_at.asc())  # oldest first
+        )
+        all_published = list(all_published_result.scalars().all())
+        # Detect any missing or duplicate IDs
+        existing_ids = [getattr(c, 'display_id', None) for c in all_published]
+        has_missing = any(not d for d in existing_ids)
+        has_duplicates = len(existing_ids) != len(set(existing_ids))
+        if has_missing or has_duplicates:
             for idx, config in enumerate(all_published):
                 correct_id = f"AI-{idx + 1:03d}"
                 if getattr(config, 'display_id', None) != correct_id:
                     config.display_id = correct_id
                     needs_commit = True
+            # Reseed the atomic sequence counter to match the new max
+            if needs_commit and all_published:
+                from sqlalchemy import text as _text
+                new_max = len(all_published)
+                await self.db.execute(
+                    _text("""
+                        INSERT INTO entity_display_id_sequences (tenant_id, prefix, last_seq)
+                        VALUES (CAST(:tenant_id AS uuid), 'AI', :max_seq)
+                        ON CONFLICT (tenant_id, prefix) DO UPDATE
+                            SET last_seq = GREATEST(entity_display_id_sequences.last_seq, :max_seq)
+                    """),
+                    {"tenant_id": str(tenant_id), "max_seq": new_max},
+                )
 
         # Backfill jd_version if missing
         for config in configs:
@@ -1189,14 +1233,22 @@ class AIInterviewService:
         custom_message: Optional[str] = None,
         base_url: Optional[str] = None,
         resume_id: Optional[UUID] = None,
-        expiry_days: int = 7,
+        expiry_days: int = 1,
     ) -> AIInterviewSession:
         """Create a new interview session for a candidate from a published config."""
         config = await self.get_by_id(config_id, tenant_id)
         if not config:
             raise ValueError("AI Interview config not found")
 
-        if config.status != AIInterviewStatus.PUBLISHED:
+        # Treat candidate-flow statuses as published (config was corrupted by old candidate flow bug)
+        _published_equivalent = {
+            AIInterviewStatus.PUBLISHED,
+            AIInterviewStatus.INVITED,
+            AIInterviewStatus.CONSENT_PENDING,
+            AIInterviewStatus.SYSTEM_CHECK,
+            AIInterviewStatus.IN_PROGRESS,
+        }
+        if config.status not in _published_equivalent:
             raise ValueError(f"Config must be published to invite candidates. Current status: {config.status.value}")
 
         # Prevent duplicate invitations: one email per config (unless cancelled/expired/archived)
@@ -1347,13 +1399,20 @@ class AIInterviewService:
         )
         jds = result.scalars().all()
 
-        # Find JD IDs that already have a published AI interview config
+        # Find JD IDs that already have an active AI interview config (any non-draft status)
         published_configs_result = await self.db.execute(
             select(AIInterviewSession.jd_id).where(
                 and_(
                     AIInterviewSession.tenant_id == tenant_id,
                     AIInterviewSession.config_id.is_(None),
-                    AIInterviewSession.status == AIInterviewStatus.PUBLISHED,
+                    AIInterviewSession.status.in_([
+                        AIInterviewStatus.PUBLISHED,
+                        AIInterviewStatus.INVITED,
+                        AIInterviewStatus.CONSENT_PENDING,
+                        AIInterviewStatus.SYSTEM_CHECK,
+                        AIInterviewStatus.IN_PROGRESS,
+                        AIInterviewStatus.SCHEDULED,
+                    ]),
                     AIInterviewSession.jd_id.isnot(None),
                 )
             )

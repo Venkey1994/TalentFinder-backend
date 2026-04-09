@@ -1066,11 +1066,19 @@ Contextual Considerations: If there are gaps (e.g., missing degree or unrelated 
 **NON-NEGOTIABLE SCORING RULES:**
     If candidate is over qualified means then must give score more than 6.
 
+    EXACT MATCH RULE (highest priority — apply before any other scoring):
+    - If the candidate's degree level AND field of study exactly match what the JD requires, the score MUST be 10. No exceptions.
+    - Example: JD requires "B.E./B.Tech in Electrical Engineering" and candidate has "B.E. in Electrical Engineering" → score MUST be 10.
+    - Do NOT let resume length, formatting, certifications, or experience level reduce an exact degree+field match below 10.
+
     DEGREE HIERARCHY (higher degree always satisfies lower degree requirement):
     - If JD requires Bachelor's degree: candidates with Master's, MBA, PhD, or any postgraduate degree MUST receive a score of 8 or higher — they exceed the requirement.
     - If JD requires Master's degree: candidates with PhD or Doctorate MUST receive a score of 8 or higher — they exceed the requirement.
     - NEVER score a candidate below 7 solely because they hold a higher degree than required. A higher degree is always better than or equal to the required degree.
     - Only score below 7 if the candidate's degree field is completely unrelated to the JD requirement AND no relevant experience compensates.
+
+    CONSISTENCY RULE:
+    - Two candidates with the same degree level and same field of study MUST receive the same education score, regardless of other differences in their resume.
 
 Note:
       Only score for "Education" only, do not take any additional values from Resume.
@@ -1092,7 +1100,7 @@ Resume:
     Candidate Resume: {resume_text if resume_text else "False"}
 """
 
-        return await self._call_openai(system_prompt, user_prompt, "Education Level")
+        return await self._call_openai(system_prompt, user_prompt, "Education Level", temperature=0)
 
     async def evaluate_job_hopping(self, resume_text: str) -> Tuple[str, float, str]:
         """Evaluate job hopping/career stability - EXACT ODOO PROMPT"""
@@ -1368,7 +1376,7 @@ Resume:
 
         return await self._call_openai(system_prompt, user_prompt, "Location")
 
-    async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
+    async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str, temperature: float = 0.1) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
             _start = time.time()
@@ -1378,7 +1386,7 @@ Resume:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=0.1,
+                temperature=temperature,
                 max_tokens=2200,
                 top_p=1,
                 frequency_penalty=0,

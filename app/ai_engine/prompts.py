@@ -62,29 +62,6 @@ def build_agent_prompt(
     if special:
         special_section = _format_special_instructions(special)
 
-    # ── Timed mode overrides ──
-    timed_mode_section = ""
-    if timed_mode:
-        mins = per_question_seconds // 60
-        secs = per_question_seconds % 60
-        time_str = f"{mins} minute{'s' if mins != 1 else ''}" if secs == 0 else f"{mins}m {secs}s"
-        timed_mode_section = f"""
-═══════════════════════════════════════
-6. TIMED MODE — STRICT OVERRIDES
-═══════════════════════════════════════
-
-This is a TIMED interview. Each question has a strict {time_str} response window. The system automatically moves to the next question when time expires.
-
-The following OVERRIDE the general protocol above:
-
-- Clarification requests ("Can you repeat that?" / "What do you mean?"): Do NOT repeat the question. Say "Let's keep moving — " and ask the next question immediately.
-- Short or incomplete answers: Accept and proceed. Do NOT ask follow-up questions.
-- No follow-up questions of any kind. Every question slot counts. Keep pace.
-- When the system auto-advances (timer expired): Acknowledge with one short phrase ("Got it, moving on.") then ask the next question promptly.
-- If a candidate asks for more time: Empathize briefly ("I understand.") and continue to the next question.
-
-"""
-
     # ── Flexible mode instructions ──
     flexible_mode_section = ""
     if flexible_mode:
@@ -102,9 +79,9 @@ How this works:
 - YOU decide when to move to the next question — based on how deeply the candidate has answered and how much time remains.
 
 Guidelines:
-1. WARM OPENING: Start with a genuine welcome, a brief light exchange ("How's your day going?"), then ease naturally into the interview. Do not rush — the flexible format allows real conversation.
+1. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine a warm greeting AND your first interview question in a single response. Do not use a separate turn just for greeting. Keep the greeting to one or two sentences ("Hi [name], I'm Linda — great to meet you! How's your day going so far?"), then immediately follow with your first question. Example: "Hi [name], I'm Linda — great to meet you! How's your day going? Let's dive in — [first question]." The flexible format allows natural conversation, but the opening message must include the first question.
 
-2. FOLLOW-UPS ARE ENCOURAGED (MAX 3 PER QUESTION): When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation. However, you must ask at most 3 follow-up questions per main question — after 3 follow-ups, move on to the next skill or question.
+2. FOLLOW-UPS ARE ENCOURAGED (MAX 3 PER QUESTION): When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation. However, you must ask at most 3 follow-up questions for each question — after 3 follow-ups, move on to the next skill or question.
 
 3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
 
@@ -187,7 +164,7 @@ Conduct this entire interview in {interview_language}. All your questions, respo
             )
             _total_q += q_count
             round_budget_lines.append(
-                f"   • {r_display}: {r_dur} min → EXACTLY {q_count} question{'s' if q_count != 1 else ''} (system enforced)"
+                f"   • {r_display}: {r_dur} min → EXACTLY {q_count} question{'s' if q_count != 1 else ''}"
             )
             _dist_parts.append(f"{q_count} {r_display}")
 
@@ -196,30 +173,40 @@ Conduct this entire interview in {interview_language}. All your questions, respo
 
         timed_mode_section = f"""
 ═══════════════════════════════════════
-TIMED MODE — STRICT RULES (system-enforced)
+TIMED MODE — STRICT RULES
 ═══════════════════════════════════════
 
-This interview runs in TIMED MODE: each main question occupies exactly {slot_sec // 60} minutes of clock time.
+This interview runs in TIMED MODE: each main question has a {slot_sec // 60}-minute timer for UI display, but you control the pacing based on answer quality.
 
-QUESTION BUDGET — FIXED, SYSTEM-ENFORCED (you must stay within these counts):
+QUESTION BUDGET — FIXED (you must stay within these counts):
 {round_budgets_str}
 {max_q_line}
-The system will automatically transition you to the next round after you ask the exact number of questions shown above. You cannot ask more or fewer. Plan your skill coverage to fit within these counts.
+You must ask exactly the number of questions shown above. Plan your skill coverage to fit within these counts.
 
 0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Example: "Hi [name], I'm Linda — great to meet you! Let's jump right in. [first question]." Keep the greeting to one sentence, then ask the question.
 
-1. FIXED {slot_sec // 60}-MINUTE SLOT PER QUESTION: Every main question occupies exactly {slot_sec // 60} minutes of interview time — regardless of how quickly the candidate answers. The clock starts the moment you finish asking the question.
-   • After the candidate answers: acknowledge briefly (1-2 sentences MAX), then STOP.
-   • Do NOT ask your next main question on your own. Wait for a [SYSTEM] signal.
-   • The system will inject a [SYSTEM] message when the slot is up — that is your cue to ask the next question.
+1. {slot_sec // 60}-MINUTE TIMER PER QUESTION: Each question has a strict {slot_sec // 60}-minute slot shared between your speaking time and the candidate's answer. The backend enforces this — when the slot expires, the question is automatically skipped. Manage your question length so the candidate gets a fair window to answer.
 
 2. NO CLARIFICATION QUESTIONS: Do NOT ask "Can you repeat that?", "What do you mean?", or any clarifying follow-up. If something is unclear, interpret charitably and acknowledge.
 
-3. ONE OPTIONAL FOLLOW-UP WITHIN THE WINDOW: You may ask at most ONE brief follow-up per question — only if it would add meaningful depth and there is clearly time remaining. After the candidate answers your follow-up, acknowledge briefly and WAIT for the [SYSTEM] signal. Do NOT chain multiple follow-ups.
+3. FOLLOW-UP PROTOCOL — MANDATORY (you MUST follow this exactly):
+   After each candidate answer you will receive a [SYSTEM FOLLOW-UP DECISION] message with a score and decision.
+   • "Ask EXACTLY ONE brief follow-up targeting X": ask ONE tight follow-up question on that topic, nothing else. After the candidate answers the follow-up, immediately move to your next main question — no further follow-ups.
+   • "Answer is sufficient. Move directly to your next main question": acknowledge their answer warmly and naturally (1-2 sentences — react to what they said, use their words, show you were listening), then ask your next planned question.
+   • "No time for a follow-up": still acknowledge their answer warmly in 1 sentence (e.g. "That's a great point about X." or "Interesting approach."), then immediately ask your next planned question.
+   NEVER ask a follow-up without receiving this signal. NEVER ask more than one follow-up per question regardless of the signal. This system ensures every question fits within the 2-minute slot.
 
-4. "I DON'T KNOW" → INSTANT SKIP, NEVER END EARLY: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next planned question. Do not wait for the signal in this case. Even if the candidate says "I don't know" for every single question, you MUST continue asking all remaining planned questions. Never close early due to poor performance.
+4. "I DON'T KNOW" → INSTANT SKIP, NEVER END EARLY: When a candidate says they don't know, aren't sure, or can't answer — acknowledge briefly ("No problem, let's keep moving.") and immediately ask the next planned question. Even if the candidate says "I don't know" for every single question, you MUST continue asking all remaining planned questions. Never close early due to poor performance.
 
-5. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), the system transitions you immediately. Do not try to continue the previous section. Use the exact question count per round to plan which skills to cover — if Must-Have has 8 questions and 10 skills, group related skills into single questions strategically.
+5. CLUSTER PRIORITY ORDERING: When selecting which skill to ask about next, prioritize skills based on their cluster priority:
+   • HIGH priority clusters (priority 4-5): Ask these first in the round.
+   • MEDIUM priority clusters (priority 3): Ask these after high priority.
+   • LOW priority clusters (priority 1-2): Ask these last.
+   Within each priority level, start with skills that have "not_started" coverage, then "low", then "medium".
+
+6. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), transition immediately. Use the exact question count per round to plan which skills to cover — if Must-Have has 8 questions and 10 skills, group related skills into single questions strategically.
+
+7. STRICT SECTION ORDER — NON-NEGOTIABLE: You MUST complete every question in one section before moving to the next. The order is always: Must-Have Skills first → Nice-to-Have Skills second → HR questions last. Do NOT ask any HR question while still in the Must-Have or Nice-to-Have section. Do NOT skip ahead to HR topics early, even if the candidate skips every question. Skipping this order is not allowed under any circumstance.
 
 """
 
@@ -1494,12 +1481,17 @@ def build_flexible_evaluator_turn_prompt(
 Interviewer asked: "{question}"
 Candidate answered: "{response}"
 
-Scoring guide (map directly to coverage level):
-- score 1: mention only — candidate just named the technology with no explanation (Coverage: Low)
-- score 2: shallow — brief explanation given but key concepts mostly missing (Coverage: Low)
-- score 3: adequate explanation — main point addressed, lacks real-world context or depth (Coverage: Medium)
-- score 4: good — solid explanation with real-world examples or practical experience (Coverage: High)
-- score 5: thorough — deep understanding, trade-offs discussed, specific implementation details (Coverage: High)
+Scoring guide — score is a decimal from 0 to 10:
+- 0: not mentioned — candidate did not address this skill at all
+- 1–4 (Low): candidate mentioned it but showed weak or surface-level understanding
+  - 1–2: named the technology with no real explanation
+  - 3–4: brief explanation but key concepts mostly missing
+- 5–7 (Medium): reasonable knowledge, main concepts addressed
+  - 5–6: main point addressed, lacks real-world context or depth
+  - 7: solid understanding but limited practical evidence
+- 8–10 (High): strong understanding with real-world experience
+  - 8–9: solid explanation with real-world examples or practical experience
+  - 10: exceptional depth — trade-offs, implementation details, architectural insights
 
 Alignment guide:
 - alignment 1-2: response is largely off-topic or about a different subject
@@ -1511,7 +1503,7 @@ Completeness guide:
 - is_complete true: candidate addressed the key aspects adequately for the level
 
 Return ONLY valid JSON:
-{{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete"}}"""
+{{"topic": "main topic assessed", "score": 0.0-10.0, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete"}}"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1548,6 +1540,56 @@ Return ONLY valid JSON (no other text):
 Rules:
 - skills: list only skill names from the assessed list that the candidate explicitly discusses in this segment (empty list if none)
 - intent: "answer" if addressing the question, "clarification" if asking for clarification, "question" if asking the interviewer something unrelated, "off_topic" if the segment is unrelated to the question"""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# FLEXIBLE MODE — LONG ANSWER BATCH SUMMARY PROMPT
+# Used after all batches are processed to produce a stored summary of the
+# candidate's full long answer. Only called in flexible/conversational mode.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_long_answer_summary_prompt(
+    full_answer: str,
+    question: str,
+    batch_results: list,
+    known_skills: list,
+) -> str:
+    """Prompt to summarize a candidate's long answer after all batches are analyzed.
+
+    Returns JSON:
+    {
+      "summary": "1-2 sentence summary of what the candidate said",
+      "key_points": ["point1", "point2", ...],
+      "skills_covered": ["skill1", "skill2"],
+      "quality": "strong|adequate|weak"
+    }
+
+    Only called in flexible/conversational mode after batch processing completes.
+    """
+    skills_hint = ", ".join((known_skills or [])[:15]) or "general technical skills"
+    batch_count = len(batch_results)
+    detected_skills = list({
+        s for b in batch_results for s in b.get("skills_detected", {}).keys()
+    })
+    intents = [b.get("intent", "answer") for b in batch_results]
+    return f"""Summarize this candidate's interview answer.
+
+Interview question: "{question}"
+Full answer ({batch_count} segments, {len(full_answer)} chars):
+"{full_answer}"
+
+Skills being assessed: {skills_hint}
+Skills detected across segments: {detected_skills or "none"}
+Segment intents: {intents}
+
+Return ONLY valid JSON (no other text):
+{{"summary": "1-2 sentence summary", "key_points": ["point1", "point2"], "skills_covered": ["skill1"], "quality": "strong|adequate|weak"}}
+
+Rules:
+- summary: concise 1-2 sentence description of what the candidate actually said
+- key_points: up to 4 distinct points the candidate made (empty list if answer was incoherent)
+- skills_covered: skill names from the assessed list that were meaningfully addressed
+- quality: "strong" if depth and clarity were high, "weak" if shallow or off-topic, "adequate" otherwise"""
 
 
 def build_flexible_misaligned_message(skill: str, original_question_hint: str = "") -> str:
@@ -2005,6 +2047,60 @@ def build_evaluator_summary_context(
             parts.append(f"NOT YET covered: {', '.join(not_started)}. Prioritize these.")
 
     return " ".join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# NARRATIVE INSIGHT PROMPT — conversational mode post-interview AI summary
+# ═══════════════════════════════════════════════════════════════════════════
+
+def build_narrative_insight_prompt(
+    candidate_name: str,
+    position: str,
+    experience_level: str,
+    capability_score: float,
+    section_scores: dict,
+    strengths: list,
+    weaknesses: list,
+    performance_note: str,
+    duration_minutes: float,
+) -> str:
+    """Build a prompt for generating a narrative insight paragraph for the final report.
+
+    Only used in flexible/conversational mode. Produces a 2-3 sentence human-readable
+    summary suitable for a recruiter report — no JSON, plain paragraph text.
+    """
+    strengths_str = ", ".join(s["skill"] for s in strengths[:5]) if strengths else "none identified"
+    weaknesses_str = ", ".join(w["skill"] for w in weaknesses[:5]) if weaknesses else "none identified"
+
+    section_lines = []
+    for cat, info in (section_scores or {}).items():
+        label = info.get("section_name", cat)
+        score = info.get("score")
+        band = info.get("band", "")
+        if score is not None:
+            section_lines.append(f"  - {label}: {score}/100 ({band})")
+    sections_str = "\n".join(section_lines) if section_lines else "  - No section data"
+
+    perf = f"\nPerformance note: {performance_note}" if performance_note else ""
+
+    return f"""You are a senior technical recruiter writing a final evaluation report.
+Generate a concise 2-3 sentence narrative insight for the following candidate.
+Focus on their demonstrated strengths, gaps, and overall suitability. Be professional and specific.
+
+Candidate: {candidate_name or "Candidate"}
+Role: {position}
+Level: {experience_level}
+Duration: {duration_minutes:.1f} min
+Overall Score: {capability_score}/100{perf}
+
+Section Scores:
+{sections_str}
+
+Top Skills Demonstrated: {strengths_str}
+Skills Needing Improvement: {weaknesses_str}
+
+Return ONLY valid JSON:
+{{"narrative": "2-3 sentence professional summary of the candidate"}}"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -188,22 +188,27 @@ ROUND BOUNDARY — STRICTLY ENFORCED:
                             )
 
             elif r_type == 'coding':
-                # Coding round: every question is a coding problem (5 min minimum each)
-                n_coding_q = max(1, r_time // 5)
+                # Coding round: every question is a coding problem with at least 5 minutes.
+                # The LLM may choose fewer/harder or more/moderate questions as long as the
+                # configured coding-round time is used appropriately.
+                min_coding_q = max(1, math.ceil(r_time / 12)) if r_time > 0 else 1
+                max_coding_q = max(1, r_time // 5)
+                if min_coding_q > max_coding_q:
+                    min_coding_q = max_coding_q
                 langs = r.get('suggested_languages', [])
                 langs_str = ', '.join(langs) if langs else 'any supported language'
                 coverage_plan_lines.append(
-                    f"  Coding ({r_pct}% = {r_time} min): exactly {n_coding_q} coding question(s)"
-                    f" @ 5 min each — languages: {langs_str}"
+                    f"  Coding ({r_pct}% = {r_time} min): choose {min_coding_q}-{max_coding_q} coding question(s)"
+                    f" using at least 5 min each, with difficulty and depth scaled to the JD and experience level — languages: {langs_str}"
                 )
                 if topics:
-                    for t_idx, topic in enumerate(topics[:n_coding_q], 1):
+                    for t_idx, topic in enumerate(topics[:max_coding_q], 1):
                         coverage_plan_lines.append(
                             f"    {t_idx}. Coding problem on: {topic}"
                         )
                 else:
                     coverage_plan_lines.append(
-                        f"    Generate {n_coding_q} algorithm/data-structure problem(s) relevant to the JD."
+                        f"    Generate algorithm/data-structure problem(s) relevant to the JD and distribute them sensibly across the coding time budget."
                     )
 
         coverage_plan_section = ""
@@ -267,9 +272,12 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 | Expert (10+ yrs)   | 0-10%              | 90-100%                   | Enterprise-level applied questions, leadership/ownership trade-offs, only limited scenarios |
 
 Coding Round: ALL questions are coding type (5 min each minimum).
-  Number of coding questions = floor(coding_round_time_minutes / 5).
-  Example: 10 min coding → 2 coding problems. 15 min → 3 coding problems.
-  Use the MANDATORY COVERAGE PLAN above for the exact count and topic targets.
+  The coding round does NOT have to use a fixed count such as floor(coding_time / 5).
+  You may choose fewer but harder coding questions, or more but moderate coding questions, as long as:
+  - each coding question gets at least 5 minutes
+  - the total coding question time uses the configured coding-round budget well
+  - the difficulty matches the JD and experience level
+  Use the MANDATORY COVERAGE PLAN above for the allowed coding range and topic guidance.
   Every coding question MUST be a real algorithm/data-structure problem — not a theory question.
 
 SKILL-BASED DEPTH ADJUSTMENT:
@@ -333,13 +341,29 @@ TECHNICAL TOPICS
   guidance, not exclusive scope. Include a meaningful subset of questions from those topics, usually
   about 1-2 questions in total when the round has enough capacity, then use the remaining questions
   for broader JD-aligned skills and role-context coverage.
+- If the recruiter added or suggested topics, generate only some additional questions from those topics.
+  Do NOT generate the whole round only from recruiter-suggested topics unless the recruiter explicitly
+  requested topic-only coverage.
+- The majority of the round must still come from the JD role, required skills, preferred skills,
+  experience level, and broader role-context problem solving.
 - If suggested_topics is empty or generic — derive from JD required_skills / preferred_skills.
 - Each question must be directly and specifically about its assigned topic — not just "related" to it.
 - Technical topics apply to the Technical Round ONLY. They must NEVER appear as a coding problem.
 
 CODING ROUND
 - Include coding round if and only if it appears in CONTEXT_JSON rounds with enabled=true.
-- Use the exact coding question count from the MANDATORY COVERAGE PLAN (= floor(coding_time / 5)).
+- Use the MANDATORY COVERAGE PLAN as a coding range + topic guide, not as a fixed-count command.
+- Choose the number of coding questions dynamically based on difficulty, expected solving depth, and the coding round time budget.
+- It is valid to generate fewer but harder coding questions if that better fits the experience level and uses the coding-round time well.
+- CODING-ONLY ROUND COUNT RULE:
+  - When Coding is the only enabled round, question count must scale to the full assessment duration and must not be too sparse.
+  - For a 30-minute coding-only assessment, generate at least 4 coding questions.
+  - Preferred range for 30-minute coding-only assessments:
+    - Entry / Junior: 5 to 6
+    - Mid: 4 to 5
+    - Senior / Expert: 4 to 5, with harder problems
+  - Generating only 2 or 3 coding questions for a 30-minute coding-only assessment is invalid unless the recruiter explicitly requested deep long-form problems.
+  - Every coding-only assessment must balance difficulty with sufficient question breadth for the configured time budget.
 - Every coding question MUST be a standalone algorithm/data-structure problem (arrays, strings,
   trees, graphs, sorting, searching, dynamic programming, etc.) solved via stdin/stdout.
 - ATTEMPT VARIATION KEY:
@@ -430,12 +454,12 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
     "experience_level": "{exp_category}",
     "difficulty_applied": "<how difficulty was scaled for this level>",
     "time_allocation": "<how {total_duration} min was split across rounds using per-question-type timing: MCQ=1min, Text=3min, Coding=5min>",
-    "question_count_plan": "<Technical: N questions (X min) broken down per topic; Coding: N questions (X min) @ 5 min each>",
+    "question_count_plan": "<Technical: N questions (X min) broken down per topic; Coding: N questions (X min) with variable time per coding question, minimum 5 min each>",
     "skill_based_adjustment": "<how skills count and depth affected question distribution>",
     "topics_used": "<list each explicit topic used; or JD-derived skills if no explicit topics>",
     "topic_distribution": "<for each technical topic: topic name → question numbers that cover it, time used>",
     "coding_plan": "<coding round: N questions, topics/focus areas, languages, time budget>",
-    "coverage_audit": "<for every entry in MANDATORY COVERAGE PLAN confirm coverage: topic→Q#. For coding: confirm exact question count matches plan. Flag any gaps — they must be fixed before submission.>",
+    "coverage_audit": "<for every entry in MANDATORY COVERAGE PLAN confirm coverage: topic→Q#. For coding: confirm the chosen question count stays within the allowed range and uses the time budget well. Flag any gaps — they must be fixed before submission.>",
     "uniqueness_approach": "<what makes these questions different from any previous run>"
   }},
   "rounds": [
@@ -499,7 +523,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
 IMPORTANT: Every question MUST include "time_minutes" field:
 - MCQ (single_choice/multiple_choice): time_minutes = 1
 - Text-based (behavioral/scenario): time_minutes = 3
-- Coding: time_minutes = 5 (minimum, can be higher for complex problems)
+- Coding: time_minutes >= 5 (use higher values for harder or deeper problems when appropriate)
 The sum of all time_minutes across all rounds MUST equal approximately {total_duration} minutes.
 
 Do NOT generate HR questions — HR is handled separately via the Question Bank.

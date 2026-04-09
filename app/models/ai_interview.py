@@ -128,6 +128,7 @@ class AIInterviewSession(Base):
 
     # AI Engine results
     conversation_transcript = Column(JSONB, default=list)
+    timer_state = Column(JSONB, default=dict)  # Timer state tracking (global + per-question)
     recording_file_path = Column(Text)
     screen_recording_file_path = Column(Text)
     recording_duration_seconds = Column(Integer)
@@ -144,6 +145,7 @@ class AIInterviewSession(Base):
     invitation_sent = Column(Boolean, default=False)
     expires_at = Column(DateTime, nullable=True)
     reminder_sent_at = Column(DateTime)
+    share_method = Column(Text, nullable=True)  # "email" | "copy" | "whatsapp" | "facebook" | "linkedin" | "twitter" | "telegram" | "sms"
 
     # Metadata
     created_by = Column(UUID(as_uuid=True), nullable=False)

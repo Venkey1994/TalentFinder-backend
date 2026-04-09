@@ -988,7 +988,7 @@ async def track_usage_external(
                 }
 
     except Exception as e:
-        print(f"[USAGE-EXTERNAL] EXCEPTION: {e}")
+        print(f"[USAGE-EXTERNAL] EXCEPTION ({type(e).__name__}): {e!r}")
         return {
             "status": "error",
             "recorded": False,

@@ -108,7 +108,13 @@ class StorageHelper:
                 from app.services.minio_service import get_minio_service
                 self.minio_service = get_minio_service()
 
-            return self.minio_service.download_from_s3_path(file_path)
+            try:
+                return self.minio_service.download_from_s3_path(file_path)
+            except Exception as e:
+                # Translate NoSuchKey into FileNotFoundError so callers can return 404
+                if hasattr(e, 'code') and e.code == 'NoSuchKey':
+                    raise FileNotFoundError(f"File not found in storage: {file_path}") from e
+                raise
 
         else:
             # Read from local filesystem

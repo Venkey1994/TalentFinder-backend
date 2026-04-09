@@ -169,6 +169,10 @@ class ProctoringSettings(Base):
     max_tab_switches = Column(Integer, default=3)  # Max allowed before warning
     max_violations_before_flag = Column(Integer, default=5)  # Max before flagging attempt
 
+    # Violation risk score thresholds (used in Violations tab severity bucketing)
+    violation_low_threshold = Column(Integer, default=3)    # score <= this → Low Risk
+    violation_medium_threshold = Column(Integer, default=8) # score <= this → Medium Risk, else High Risk
+
     # Recording retention (days)
     recording_retention_days = Column(Integer, default=90)
 

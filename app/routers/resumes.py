@@ -3233,7 +3233,13 @@ async def download_resume_version(
 
     if file_path.startswith("s3://"):
         storage_helper = get_storage_helper()
-        file_content = storage_helper.read_file(file_path)
+        try:
+            file_content = storage_helper.read_file(file_path)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Resume file no longer exists in storage",
+            )
         return RawResponse(
             content=file_content,
             media_type=content_type,
@@ -3414,7 +3420,13 @@ async def preview_resume(
     # For MinIO paths, download content first then write to temp file for processing
     storage_helper = get_storage_helper()
     if file_path.startswith("s3://"):
-        file_content = storage_helper.read_file(file_path)
+        try:
+            file_content = storage_helper.read_file(file_path)
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Resume file no longer exists in storage",
+            )
         # If already PDF, stream directly
         if ext == ".pdf":
             return RawResponse(

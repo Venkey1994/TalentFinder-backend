@@ -715,6 +715,19 @@ async def consume_assessment_units(
         else:
             print(f"[UNIT WARNING] External API rejected AS deduction for tenant {tenant_id}: {ext_result}")
 
+            # If the error is an empty string, track_usage_external() caught a network
+            # exception (ConnectError, timeout, etc.) and returned str(e) == ''.
+            # Treat this the same as the outer except: fail open so a transient
+            # external-API outage never blocks a candidate from starting.
+            error_val = ext_result.get("error", "")
+            if not error_val:
+                print(
+                    f"[UNIT WARNING] External API call raised a network exception (empty error) "
+                    f"for tenant {tenant_id} — failing open to avoid blocking candidate."
+                )
+                await _mirror_local_consumption(0.0)
+                return True, 0.0
+
             # Guard against quota-source mismatch:
             # start already passed quota validation, so if record returns QUOTA_EXHAUSTED
             # re-check live quota once and retry before blocking the candidate.

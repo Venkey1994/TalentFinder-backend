@@ -68,6 +68,36 @@ class TopicSuggestionResponse(BaseModel):
     source: str  # "jd_skills", "jd_description", "generic"
 
 
+class QuestionTimerState(BaseModel):
+    """Per-question timer state tracking."""
+    question_number: int = 0
+    total_seconds: int = 120  # 2 minutes default
+    remaining_seconds: int = 120
+    linda_spoke_seconds: int = 0
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+    is_follow_up: bool = False
+    status: str = "not_started"  # not_started, running, paused, completed, expired
+
+
+class GlobalTimerState(BaseModel):
+    """Global interview timer state tracking."""
+    total_duration_minutes: int = 30
+    elapsed_seconds: int = 0
+    remaining_seconds: int = 1800  # 30 minutes in seconds
+    started_at: Optional[datetime] = None
+    status: str = "not_started"  # not_started, running, paused, completed
+    mode: str = "timed"  # timed, flexible
+
+
+class InterviewTimerState(BaseModel):
+    """Complete timer state for an interview session."""
+    global_timer: GlobalTimerState = Field(default_factory=GlobalTimerState)
+    current_question: Optional[QuestionTimerState] = None
+    question_history: List[QuestionTimerState] = Field(default_factory=list)
+    last_updated: Optional[datetime] = None
+
+
 class AIInterviewCreate(BaseModel):
     candidate_name: Optional[str] = Field(default="", max_length=255)
     candidate_email: Optional[EmailStr] = None
@@ -147,6 +177,7 @@ class AIInterviewResponse(BaseModel):
     jd_version: Optional[int] = None
     jd_experience_level: Optional[str] = None
     jd_location: Optional[str] = None
+    jd_industry_type: Optional[str] = None
     jd_must_have_skills: Optional[list] = None
     jd_nice_to_have_skills: Optional[list] = None
     rounds_config: Optional[list] = None
@@ -172,6 +203,7 @@ class AIInterviewResponse(BaseModel):
     ai_evaluation: Optional[dict] = None
     coverage_events: Optional[list] = None
     conversation_transcript: Optional[list] = None
+    timer_state: Optional[InterviewTimerState] = None
     recording_file_path: Optional[str] = None
     screen_recording_file_path: Optional[str] = None
     recording_url: Optional[str] = None
@@ -188,6 +220,7 @@ class AIInterviewResponse(BaseModel):
     identity_photo_path: Optional[str] = None
     invitation_sent: bool = False
     invitations_count: Optional[int] = None
+    jd_short_id: Optional[str] = None  # JD's short display ID (e.g. "JD-003"), injected at list time
     created_by: UUID
     created_by_name: Optional[str] = None
     scheduled_at: Optional[datetime] = None
@@ -237,7 +270,19 @@ class AIInterviewStatsResponse(BaseModel):
 class SendInviteRequest(BaseModel):
     candidates: List[dict] = Field(..., min_length=1)
     message: Optional[str] = None
-    expiry_days: Optional[int] = 7  # Link expiry in days (default 7)
+    expiry_days: Optional[int] = 1  # Link expiry in days (default 1)
+
+
+class GenerateLinkRequest(BaseModel):
+    expiry_days: Optional[int] = 1        # Link expiry in days
+    share_method: Optional[str] = "copy"  # "copy" | "whatsapp" | "facebook" | "linkedin" | "twitter" | "telegram" | "sms"
+
+
+class GenerateLinkResponse(BaseModel):
+    session_id: str
+    link: str
+    expires_at: Optional[str] = None
+    share_method: str
 
 
 class ConsentRequest(BaseModel):

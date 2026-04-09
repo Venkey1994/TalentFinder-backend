@@ -34,6 +34,8 @@ from app.schemas.ai_interview import (
     AIInterviewVersionHistoryListResponse,
     AIInterviewCloneResponse,
     AIInterviewCombinedAuditTrailResponse,
+    GenerateLinkRequest,
+    GenerateLinkResponse,
 )
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
@@ -60,7 +62,7 @@ async def _resolve_user_names(db: AsyncSession, user_ids: list) -> dict:
         return {}
 
 
-def _enrich_config(config, user_names: dict, invitations_count: Optional[int] = None) -> dict:
+def _enrich_config(config, user_names: dict, invitations_count: Optional[int] = None, jd_short_id: Optional[str] = None, jd_industry_type: Optional[str] = None) -> dict:
     """Convert an ORM config to a dict with created_by_name and recording_url injected."""
     data = AIInterviewResponse.model_validate(config).model_dump()
     cby = config.created_by
@@ -71,6 +73,10 @@ def _enrich_config(config, user_names: dict, invitations_count: Optional[int] = 
         data["screen_recording_url"] = f"/api/v1/ai-interview/{config.id}/screen-recording"
     if invitations_count is not None:
         data["invitations_count"] = invitations_count
+    if jd_short_id is not None:
+        data["jd_short_id"] = jd_short_id
+    if jd_industry_type is not None:
+        data["jd_industry_type"] = jd_industry_type
 
     # Build skill_coverage from ai_evaluation.skill_coverage_map so the recruiter
     # view gets live/completed coverage without needing a separate monitor WebSocket.
@@ -170,11 +176,15 @@ async def get_invitation_quota_stats(
     consumed = int(consumed_result.scalar() or 0)
 
     # Active pending: invited but not yet consumed, link not expired
+    # Sessions without expires_at created >1 day ago are considered stale/expired (not pending)
+    from datetime import timedelta
+    from sqlalchemy import and_
     pending_statuses = [
         AIInterviewStatus.INVITED,
         AIInterviewStatus.CONSENT_PENDING,
         AIInterviewStatus.SYSTEM_CHECK,
     ]
+    stale_cutoff = tz_now() - timedelta(days=1)
     pending_result = await db.execute(
         select(func.count(AIInterviewSession.id))
         .where(
@@ -184,8 +194,10 @@ async def get_invitation_quota_stats(
             AIInterviewSession.invitation_sent == True,
             AIInterviewSession.status.in_(pending_statuses),
             or_(
-                AIInterviewSession.expires_at == None,
-                AIInterviewSession.expires_at > tz_now(),
+                # Has explicit expiry and it hasn't passed yet
+                and_(AIInterviewSession.expires_at != None, AIInterviewSession.expires_at > tz_now()),
+                # No expiry but created recently (within 1 day default window)
+                and_(AIInterviewSession.expires_at == None, AIInterviewSession.created_at > stale_cutoff),
             ),
         )
     )
@@ -559,7 +571,29 @@ async def list_configs(
                 .group_by(_AIS.config_id)
             )
             inv_counts = {str(row.config_id): row.cnt for row in count_rows}
-        enriched = [_enrich_config(c, user_names, inv_counts.get(str(c.id), 0)) for c in configs]
+        # Batch-fetch JD short IDs and industry_type for configs that have a jd_id
+        jd_short_ids: dict = {}
+        jd_industry_types: dict = {}
+        jd_ids = list({str(c.jd_id) for c in configs if c.jd_id})
+        if jd_ids:
+            from sqlalchemy import text as _text
+            jd_rows = await db.execute(
+                _text("SELECT id::text, job_id, industry_type FROM job_descriptions WHERE id::text = ANY(:jd_ids)"),
+                {"jd_ids": jd_ids},
+            )
+            for row in jd_rows.fetchall():
+                if row[1]:
+                    jd_short_ids[row[0]] = row[1]
+                if row[2]:
+                    jd_industry_types[row[0]] = row[2]
+        enriched = [
+            _enrich_config(
+                c, user_names, inv_counts.get(str(c.id), 0),
+                jd_short_ids.get(str(c.jd_id)) if c.jd_id else None,
+                jd_industry_types.get(str(c.jd_id)) if c.jd_id else None,
+            )
+            for c in configs
+        ]
         return AIInterviewListResponse(
             items=enriched,
             total=total,
@@ -864,7 +898,22 @@ async def get_interview(
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
     user_names = await _resolve_user_names(db, [interview.created_by] if interview.created_by else [])
-    return _enrich_config(interview, user_names)
+    # Fetch JD short_id and industry_type for the linked JD
+    jd_short_id: Optional[str] = None
+    jd_industry_type: Optional[str] = None
+    if interview.jd_id:
+        from sqlalchemy import text as _text
+        jd_row = await db.execute(
+            _text("SELECT job_id, industry_type FROM job_descriptions WHERE id = :jd_id"),
+            {"jd_id": str(interview.jd_id)},
+        )
+        row = jd_row.fetchone()
+        if row:
+            if row[0]:
+                jd_short_id = row[0]
+            if row[1]:
+                jd_industry_type = row[1]
+    return _enrich_config(interview, user_names, jd_short_id=jd_short_id, jd_industry_type=jd_industry_type)
 
 
 @router.get("/{interview_id}/recording")
@@ -1131,7 +1180,7 @@ async def invite_candidate_from_config(
             custom_message=data.custom_message,
             base_url=data.base_url,
             resume_id=data.resume_id,
-            expiry_days=data.expiry_days if data.expiry_days is not None else 7,
+            expiry_days=data.expiry_days if data.expiry_days is not None else 1,
         )
         try:
             from sqlalchemy import select as _select
@@ -1335,7 +1384,7 @@ async def send_invite(
             user_id=current_user.id,
             candidates=data.candidates,
             message=data.message,
-            expiry_days=data.expiry_days if data.expiry_days is not None else 7,
+            expiry_days=data.expiry_days if data.expiry_days is not None else 1,
         )
         if not invitations:
             raise HTTPException(status_code=404, detail="Interview not found")
@@ -1378,6 +1427,70 @@ async def send_invite(
         raise
     except Exception as e:
         logger.error(f"[AI Interview] send_invite error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{config_id}/generate-link", response_model=GenerateLinkResponse)
+async def generate_share_link(
+    config_id: UUID,
+    data: GenerateLinkRequest,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Generate a tracked, expiring session link for any share method (copy, whatsapp, linkedin, etc.).
+    Creates an AIInterviewSession with share_method + expires_at so every share is tracked
+    and counts against AIU pending quota.
+    """
+    from app.services.usage_tracking import check_quota_external
+    try:
+        # Quota check before creating a tracked session
+        quota_result = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AIU",
+            amount=1,
+        )
+        if not quota_result.get("is_unlimited", False) and not quota_result.get("allowed", True):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "QUOTA_EXHAUSTED", "message": "No AI interview units available."},
+            )
+
+        service = AIInterviewService(db)
+        expiry_days = data.expiry_days if data.expiry_days is not None else 1
+        share_method = data.share_method or "copy"
+
+        # Create anonymous session (no candidate name/email required for link share)
+        # Use a unique email per session to avoid duplicate-invite rejection
+        import uuid as _uuid
+        unique_id = str(_uuid.uuid4())[:8]
+        session = await service.invite_from_config(
+            config_id=config_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            candidate_name=f"Link Share ({share_method})",
+            candidate_email=f"link-share-{share_method}-{unique_id}@noemail.internal",
+            expiry_days=expiry_days,
+        )
+        # Record share method
+        session.share_method = share_method
+        await db.commit()
+
+        base_url = str(http_request.base_url).rstrip("/")
+        link = f"{base_url.replace('/api/v1', '').replace('/api', '')}/ai-interview/{session.interview_token}"
+
+        expires_str = session.expires_at.isoformat() if session.expires_at else None
+        return GenerateLinkResponse(
+            session_id=str(session.id),
+            link=link,
+            expires_at=expires_str,
+            share_method=share_method,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AI Interview] generate_share_link error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 

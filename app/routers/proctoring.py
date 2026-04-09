@@ -74,6 +74,8 @@ async def get_proctoring_settings(
                     ai_cheating_prevention BOOLEAN DEFAULT TRUE,
                     max_tab_switches INTEGER DEFAULT 3,
                     max_violations_before_flag INTEGER DEFAULT 5,
+                    violation_low_threshold INTEGER DEFAULT 3,
+                    violation_medium_threshold INTEGER DEFAULT 8,
                     recording_retention_days INTEGER DEFAULT 90,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -96,6 +98,9 @@ async def get_proctoring_settings(
             # Convert row to dict
             columns = result.keys()
             settings_dict = dict(zip(columns, row))
+            # Backfill columns that may not exist in older DB rows (pre-migration)
+            settings_dict.setdefault('violation_low_threshold', 3)
+            settings_dict.setdefault('violation_medium_threshold', 8)
             print(f"[PROCTORING] Found existing settings: {settings_dict.get('id')}")
             return ProctoringSettingsResponse(**settings_dict)
 
@@ -109,10 +114,12 @@ async def get_proctoring_settings(
                 INSERT INTO "{schema_name}".proctoring_settings
                 (id, tenant_id, proctoring_enabled, webcam_monitoring, screen_recording,
                  tab_switch_detection, copy_paste_blocking, browser_lockdown, ai_cheating_prevention,
-                 max_tab_switches, max_violations_before_flag, recording_retention_days, created_at, updated_at)
+                 max_tab_switches, max_violations_before_flag, violation_low_threshold,
+                 violation_medium_threshold, recording_retention_days, created_at, updated_at)
                 VALUES (:id, :tenant_id, :proctoring_enabled, :webcam_monitoring, :screen_recording,
                         :tab_switch_detection, :copy_paste_blocking, :browser_lockdown, :ai_cheating_prevention,
-                        :max_tab_switches, :max_violations_before_flag, :recording_retention_days, :created_at, :updated_at)
+                        :max_tab_switches, :max_violations_before_flag, :violation_low_threshold,
+                        :violation_medium_threshold, :recording_retention_days, :created_at, :updated_at)
             '''),
             {
                 "id": new_id,
@@ -126,6 +133,8 @@ async def get_proctoring_settings(
                 "ai_cheating_prevention": True,
                 "max_tab_switches": 3,
                 "max_violations_before_flag": 5,
+                "violation_low_threshold": 3,
+                "violation_medium_threshold": 8,
                 "recording_retention_days": 90,
                 "created_at": now,
                 "updated_at": now,
@@ -147,6 +156,8 @@ async def get_proctoring_settings(
             ai_cheating_prevention=True,
             max_tab_switches=3,
             max_violations_before_flag=5,
+            violation_low_threshold=3,
+            violation_medium_threshold=8,
             recording_retention_days=90,
             created_at=now,
             updated_at=now,
