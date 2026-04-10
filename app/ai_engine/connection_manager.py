@@ -185,6 +185,10 @@ class InterviewSession:
     # skill_name → related skill names inferred from shared keywords / cluster relationships
     related_skill_map: Dict[str, List[str]] = field(default_factory=dict)
 
+    # Nice-to-have skills mentioned during Must-Have rounds are explicitly tracked
+    # as deferred so the NHS phase can prioritize them later without deep-diving now.
+    deferred_nice_to_have_skills: Set[str] = field(default_factory=set)
+
     # Flexible mode: tracks which skills have already had a deep dive question
     # triggered — prevents repeating deep dives on the same concept. [Task 20]
     # Fixed/timed mode: never populated.
@@ -1278,7 +1282,25 @@ class InterviewSession:
 
         import re as _re
         text_lower = answer_text.lower()
+        answer_tokens = {
+            tok for tok in _re.findall(r"[a-z][a-z0-9+#.\-]{2,}", text_lower)
+            if tok not in {
+                "with", "from", "that", "this", "they", "them", "have", "used",
+                "using", "also", "into", "over", "about", "there", "their",
+                "were", "when", "where", "which", "while", "built", "system",
+            }
+        }
         found = []
+        found_names = set()
+
+        def _significant_skill_tokens(skill_text: str) -> set[str]:
+            return {
+                tok for tok in _re.findall(r"[a-z][a-z0-9+#.\-]{2,}", skill_text.lower())
+                if tok not in {
+                    "and", "the", "for", "with", "such", "like", "using", "use",
+                    "based", "system", "platform", "service", "services",
+                }
+            }
 
         for skill in self.skill_coverage_map:
             skill_lower = skill.lower().strip()
@@ -1310,8 +1332,37 @@ class InterviewSession:
 
             if match:
                 found.append((skill, self.skill_coverage_map.get(skill, "not_started")))
+                found_names.add(skill)
+
+        # Second pass: semantic-ish keyword overlap for multi-word skills.
+        # This catches strong implicit mentions like "distributed system" for
+        # tracked skills such as "Distributed Systems" even when the exact
+        # configured label does not appear verbatim.
+        for skill in self.skill_coverage_map:
+            if skill in found_names:
+                continue
+            skill_tokens = _significant_skill_tokens(skill)
+            if len(skill_tokens) < 2:
+                continue
+            overlap = skill_tokens & answer_tokens
+            if len(overlap) >= 2 or (overlap and len(overlap) / len(skill_tokens) >= 0.67):
+                found.append((skill, self.skill_coverage_map.get(skill, "not_started")))
+                found_names.add(skill)
 
         return found
+
+    def mark_deferred_nice_to_have_skill(self, skill: str, reason: str = "") -> None:
+        """Track an NHS skill as explicitly deferred for later evaluation."""
+        if not skill:
+            return
+        if self.skill_priority_map.get(skill) != "nice_to_have":
+            return
+        self.deferred_nice_to_have_skills.add(skill)
+        entry = self.skill_map.get(skill)
+        if entry is not None:
+            entry["deferred"] = True
+            entry["deferred_reason"] = reason or entry.get("deferred_reason", "")
+        print(f"[Coverage] Deferred NHS skill: {skill}{f' ({reason})' if reason else ''}")
 
     def start_main_question(self) -> None:
         """Mark the start of a new main question.
@@ -1581,7 +1632,12 @@ class InterviewSession:
             if _s not in _seen:
                 all_skills.append(_s)
                 _seen.add(_s)
-        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
+        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
+        if current.get("type") == "nice_to_have_skills" and self.deferred_nice_to_have_skills:
+            deferred_first = [s for s in uncovered if s in self.deferred_nice_to_have_skills]
+            remaining = [s for s in uncovered if s not in self.deferred_nice_to_have_skills]
+            return deferred_first + remaining
+        return uncovered
 
     def get_covered_skills_for_current_round(self) -> List[str]:
         """Skills already covered in the current round."""

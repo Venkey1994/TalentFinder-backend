@@ -1301,6 +1301,11 @@ class MessageHandler:
                     deferred = [s for s, _ in cross_cluster_candidates if s in nhs_skill_set]
                     cross_cluster_candidates = [(s, l) for s, l in cross_cluster_candidates if s not in nhs_skill_set]
                     if deferred:
+                        for deferred_skill in deferred:
+                            self.session.mark_deferred_nice_to_have_skill(
+                                deferred_skill,
+                                reason="mentioned_during_mhs_round",
+                            )
                         print(f"[FlexibleMode] Deferred NHS cross-cluster skills (will cover in NHS round): {deferred}")
 
             # ── Step C: Optional conditional follow-up hint (Req 11) ─────────
@@ -2730,38 +2735,59 @@ class MessageHandler:
                     )
 
             # ── Timed mode: clarification request detection ──────────────────────
-            # When the candidate asks to repeat/clarify the question, Linda should
-            # repeat it exactly. We set timed_clarification_pending so add_assistant_message()
-            # skips the question_count increment — the counter stays at Q5, not Q6.
+            # When the candidate asks to repeat/clarify the question, Linda rephrases it.
+            # We set timed_clarification_pending so add_assistant_message() skips the
+            # question_count increment — the counter stays at Q5, not Q6.
+            # Detection: phrase matching first (zero latency), then LLM fallback for
+            # short responses (≤15 words) that the phrase list missed.
             if not _is_clarification and self.session.timed_mode and not self.session.is_flexible:
                 _TIMED_CLARIF_PHRASES = (
                     "i don't understand", "i dont understand",
                     "can you repeat", "repeat the question", "repeat that",
                     "what do you mean", "i didn't catch", "i didnt catch",
-                    "could you rephrase", "say that again",
-                    "what was the question", "not sure what you're asking",
+                    "could you rephrase", "can you rephrase", "rephrase that", "rephrase please", "please rephrase",
+                    "say that again", "say it again", "once more", "one more time",
+                    "what was the question", "not sure what you're asking", "not sure what you are asking",
                     "i don't get", "i dont get",
                     "what?", "sorry?", "excuse me?", "pardon?", "huh?",
-                    "can you clarify", "please clarify", "please explain",
+                    "can you clarify", "could you clarify", "please clarify", "need clarification", "i need clarification",
+                    "please explain", "could you explain", "can you explain",
                     "i'm confused", "im confused", "i am confused",
-                    "could you explain", "can you explain",
                     "i didn't understand", "i didnt understand",
-                    "not sure i follow", "i don't follow", "i dont follow",
+                    "not sure i follow", "i don't follow", "i dont follow", "not following",
                     "could you simplify", "can you simplify",
-                    "what does that mean",
+                    "what does that mean", "what do you mean by",
+                    "run that by me again", "not clear", "wasn't clear", "a bit unclear",
+                )
+                _timed_clarif_system_msg = (
+                    "[SYSTEM] The candidate asked for clarification on your question. "
+                    "Per timed mode protocol: rephrase your SAME question more simply and clearly — "
+                    "use different, easier words but ask about the EXACT same topic. "
+                    "Do NOT move to a new question. Do NOT change the subject. "
+                    "Keep the same question number. Say something like 'Let me rephrase that — [rephrased question]'."
                 )
                 if any(p in _t_lower for p in _TIMED_CLARIF_PHRASES):
                     _is_clarification = True
                     self.session.timed_clarification_pending = True
                     self.session.add_user_message(final_transcript, raw_content=raw_transcript)
-                    self.session.add_system_message(
-                        "[SYSTEM] The candidate asked for clarification on your question. "
-                        "Per timed mode protocol: rephrase your SAME question more simply and clearly — "
-                        "use different, easier words but ask about the EXACT same topic. "
-                        "Do NOT move to a new question. Do NOT change the subject. "
-                        "Keep the same question number. Say something like 'Let me rephrase that — [rephrased question]'."
-                    )
-                    print(f"[TimedMode][Clarification] Detected — Q#{self.session.question_count} will repeat: '{_t_lower[:60]}'")
+                    self.session.add_system_message(_timed_clarif_system_msg)
+                    print(f"[TimedMode][Clarification] Phrase match — Q#{self.session.question_count}: '{_t_lower[:60]}'")
+                elif _word_count <= 15 and _prev_question_for_eval.strip():
+                    # Short response not caught by phrase list — use LLM to check.
+                    # Real interview answers are always longer; clarification requests are short.
+                    try:
+                        _timed_clarif_llm = await self.llm.detect_clarification_intent(
+                            text=final_transcript,
+                            question=_prev_question_for_eval,
+                        )
+                        if _timed_clarif_llm["is_clarification"] and _timed_clarif_llm["type"] not in ("question_to_interviewer", "irrelevant"):
+                            _is_clarification = True
+                            self.session.timed_clarification_pending = True
+                            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                            self.session.add_system_message(_timed_clarif_system_msg)
+                            print(f"[TimedMode][Clarification] LLM detected (type={_timed_clarif_llm['type']}) — Q#{self.session.question_count}: '{_t_lower[:60]}'")
+                    except Exception as _clarif_err:
+                        print(f"[TimedMode][Clarification] LLM detection error (treating as answer): {_clarif_err}")
 
             # ── Off-topic question directed at Linda (timed mode fallback) ──────
             # In flexible mode this is already handled by the LLM clarification call above

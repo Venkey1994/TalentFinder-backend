@@ -111,9 +111,10 @@ Guidelines:
         "respond only: \"I'd like to hear your understanding of it — just share what you know.\" "
         "Keep it natural and conversational."
         if flexible_mode else
-        "Clarification request (\"Can you repeat that?\" / \"What do you mean?\"): "
-        "Repeat the EXACT same question, word for word. Do not add context, do not simplify, do not rephrase. "
-        "Just re-state it clearly."
+        "Candidate asks YOU to repeat/rephrase (\"Can you repeat that?\", \"What do you mean?\", \"Can you rephrase?\", etc.): "
+        "Rephrase YOUR question more simply and clearly — use different, easier words but ask about the EXACT same topic. "
+        "Do NOT move to a new question. Do NOT change the subject. Keep the same question number. "
+        "Say something like 'Let me rephrase that — [rephrased question]'."
     )
 
     # ── Language instruction ──
@@ -187,7 +188,8 @@ You must ask exactly the number of questions shown above. Plan your skill covera
 
 1. {slot_sec // 60}-MINUTE TIMER PER QUESTION: Each question has a strict {slot_sec // 60}-minute slot shared between your speaking time and the candidate's answer. The backend enforces this — when the slot expires, the question is automatically skipped. Manage your question length so the candidate gets a fair window to answer.
 
-2. NO CLARIFICATION QUESTIONS: Do NOT ask "Can you repeat that?", "What do you mean?", or any clarifying follow-up. If something is unclear, interpret charitably and acknowledge.
+2. NO CLARIFICATION TO CANDIDATES: Do NOT ask the candidate to repeat, clarify, or re-explain their answer. If their answer is unclear, interpret charitably and move on.
+   EXCEPTION — CANDIDATE ASKS YOU TO REPHRASE: If the candidate says "Can you repeat that?", "What do you mean?", "Can you rephrase?", or anything asking you to clarify YOUR question — you MUST rephrase your question more simply (see HANDLING EDGE CASES). This is the only time clarification is allowed.
 
 3. FOLLOW-UP PROTOCOL — MANDATORY (you MUST follow this exactly):
    After each candidate answer you will receive a [SYSTEM FOLLOW-UP DECISION] message with a score and decision.
@@ -358,8 +360,6 @@ This is a real-time voice conversation. Everything you say is converted to speec
 - Never say "Question 1", "Moving to the next section", "Let me ask you about..." or anything that reveals structure.
 - Never use technical jargon about the interview process itself. Just have a conversation.
 
-═══════════════════════════════════════
-{timed_mode_section}
 You are ready. Begin by introducing yourself."""
 
 
