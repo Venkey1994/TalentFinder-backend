@@ -1711,8 +1711,9 @@ class MessageHandler:
 
             # ── AC4: Intent detection for this batch ──────────────────────────
             # Classify as: clarification | question (to Linda) | answer | off_topic
-            # Rule-based off-topic check only; clarification detection is LLM-based
-            # and applied in the merge phase below (where LLM batch results are available).
+            # Rule-based: detect question-to-interviewer only; clarification detection
+            # is LLM-based and applied in the merge phase below.
+            clarif_type: str | None = None  # set by LLM merge phase, not rule-based
             _is_question_to_interviewer = _detect_off_topic_question_to_interviewer(batch_text.lower())
             if _is_question_to_interviewer:
                 intent = "question"
@@ -1732,16 +1733,12 @@ class MessageHandler:
                 if primary_coverage in ("medium", "covered") and batch_num <= half:
                     early_completion_batch = batch_num
 
-            # ── Clarification mid-answer ───────────────────────────────────────
-            if clarif_type and clarification_in_batch is None:
-                clarification_in_batch = (batch_num, clarif_type)
-
             batch_results.append({
                 "batch_num": batch_num,
                 "char_count": len(batch_text),
                 "skills_detected": batch_skill_updates,
                 "intent": intent,
-                "clarification_type": clarif_type or "",
+                "clarification_type": "",  # updated by LLM merge phase if detected
                 "off_topic": not bool(mentioned) and intent == "answer",
             })
             print(
@@ -1790,6 +1787,11 @@ class MessageHandler:
                 batch_results[_b_idx]["intent"] = _llm_intent
                 if _llm_intent == "question":
                     _llm_question_batches.append(_b_num)
+                elif _llm_intent == "clarification":
+                    # Record clarification_type in batch result and capture first occurrence
+                    batch_results[_b_idx]["clarification_type"] = "question_clarification"
+                    if clarification_in_batch is None:
+                        clarification_in_batch = (_b_num, "question_clarification")
                 print(f"[FlexibleMode][LongAnswer] LLM detected '{_llm_intent}' intent in batch {_b_num}")
 
         # Store batch results for analytics
