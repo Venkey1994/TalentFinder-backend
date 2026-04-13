@@ -252,6 +252,12 @@ class AIInterviewListResponse(BaseModel):
     total_pages: int
 
 
+class AIInterviewInvitationListResponse(AIInterviewListResponse):
+    completed: int = 0
+    in_progress: int = 0
+    average_score: Optional[float] = None
+
+
 class AIInterviewInvitationQuotaStats(BaseModel):
     """Quota stats for AI interview invitation tracking — shown in Share modal"""
     total_quota: int = 0    # Total allocated AIU quota

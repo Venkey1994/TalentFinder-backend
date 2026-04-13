@@ -420,8 +420,8 @@ class TestFollowUpTransition:
         """Even if coverage barely improves, a FOLLOW-UP RESULT transition is injected.
 
         Note: after the transition fires (clearing flexible_followup_skill), the
-        deep dive "Avoid low coverage" path may legitimately re-set flexible_followup_skill
-        to "foundational" — this is expected behavior, not a bug.
+        low coverage follow-up path may legitimately re-set flexible_followup_skill
+        to "deeper" — this is expected behavior, not a bug.
         We only assert that the transition message was injected.
         """
         session = _make_session(

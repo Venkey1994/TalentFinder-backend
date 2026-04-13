@@ -311,13 +311,14 @@ class TestFollowUpTrigger:
         assert s.flexible_followup_type == "incomplete"
 
     @pytest.mark.asyncio
-    async def test_score_1_complete_true_triggers_foundational_followup_via_step_a2(self):
-        """Edge: LLM returns is_complete=True for score=1. A1b skips but A2 fires foundational."""
+    async def test_score_1_complete_true_triggers_deeper_followup_via_step_a2(self):
+        """Edge: LLM returns is_complete=True for score=1. A1b skips but A2 fires deeper follow-up."""
         s = make_session()
         await run_evaluator(s, "How do you use Spring Boot?", "I have used Spring Boot.",
                             make_eval_result(score=1, is_complete=True, missing_aspects=""))
-        # A2 fires foundational follow-up via LOW coverage path
+        # A2 fires deeper follow-up via LOW coverage path
         assert s.flexible_followup_skill == "Spring Boot"
+        assert s.flexible_followup_type == "deeper"
 
     @pytest.mark.asyncio
     async def test_misaligned_response_triggers_followup(self):

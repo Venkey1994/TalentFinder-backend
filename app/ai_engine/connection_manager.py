@@ -112,6 +112,7 @@ class InterviewSession:
     _first_user_response_received: bool = False
     current_round_index: int = -1          # -1 = greeting phase
     round_start_time: Optional[datetime] = None
+    round_start_speaking_minutes: Optional[float] = None
     round_question_count: int = 0
     round_budgets: List[Dict] = field(default_factory=list)
     _warned_round_2min: bool = False
@@ -239,7 +240,7 @@ class InterviewSession:
     # Cleared when a follow-up answer is evaluated or a new main question starts.
     # Fixed/timed mode: never populated.
     flexible_followup_skill: str = ""   # exact skill name the follow-up targeted
-    flexible_followup_type: str = ""    # "foundational" | "incomplete" | "misaligned" | ""
+    flexible_followup_type: str = ""    # "deeper" | "incomplete" | "misaligned" | ""
     flexible_followup_missing_aspects: str = ""  # exact missing gap for incomplete follow-up
 
     # Flexible mode only: tracks the skill for which a DEEP DIVE was just triggered.
@@ -517,6 +518,21 @@ class InterviewSession:
         if self.is_flexible and self._candidate_speaking_start is not None:
             total += time.monotonic() - self._candidate_speaking_start
         return total / 60.0
+
+    def _get_current_round_elapsed_minutes(self) -> float:
+        """Elapsed minutes for the active round.
+
+        Flexible/conversational mode uses candidate speaking time only.
+        Timed mode continues to use wall-clock round time.
+        """
+        if self.is_flexible:
+            if self.round_start_speaking_minutes is None:
+                return 0.0
+            return max(0.0, self.get_candidate_speaking_minutes() - self.round_start_speaking_minutes)
+
+        if self.round_start_time:
+            return max(0.0, (tz_now() - self.round_start_time).total_seconds() / 60.0)
+        return 0.0
 
     # ── Structured skill / cluster mapping helpers ──
 
@@ -893,60 +909,12 @@ class InterviewSession:
                     f"{len(self.skill_coverage_map)} skills, all fields complete, no orphans."
                 )
 
-        # ── Build skill → cluster association map (ALL modes) ────────────────
-        # Parses mth_clusters / nth_clusters from special_instructions and maps
-        # each skill to its cluster name and priority (1–5).
-        # Now works for both timed and flexible modes.
-        if self.special_instructions:
-            try:
-                _si = json.loads(self.special_instructions)
-                _all_clusters = (
-                    (_si.get("mth_clusters") or []) +
-                    (_si.get("nth_clusters") or [])
-                )
-                for _cluster in _all_clusters:
-                    _cluster_name: str = _cluster.get("name", "").strip()
-                    _cluster_priority: int = int(_cluster.get("priority") or 3)
-                    _cluster_category = "must_have"
-                    for _skill in (_cluster.get("skills") or []):
-                        if _skill and _skill not in self.skill_cluster_map:
-                            self.skill_cluster_map[_skill] = _cluster_name
-                            self.skill_cluster_priority_map[_skill] = _cluster_priority
-                            _cluster_category = self.skill_priority_map.get(_skill, _cluster_category)
-                        self._ensure_skill_entry(
-                            _skill,
-                            category=self.skill_priority_map.get(_skill, "must_have"),
-                            round_type=self.skill_map.get(_skill, {}).get("round_type", ""),
-                            cluster_name=_cluster_name,
-                            cluster_priority=_cluster_priority,
-                        )
-                    if _cluster_name:
-                        existing = self.cluster_state_map.get(_cluster_name)
-                        merged_skills = list(dict.fromkeys((_cluster.get("skills") or []) + (existing or {}).get("skill_names", [])))
-                        self.cluster_state_map[_cluster_name] = {
-                            "cluster_name": _cluster_name,
-                            "category": _cluster_category,
-                            "priority": _cluster_priority,
-                            "skill_names": merged_skills,
-                            "status": "not_started",
-                            "completion_ratio": 0.0,
-                            "completed_skill_count": 0,
-                            "total_skills": len(merged_skills),
-                            "related_clusters": [],
-                        }
-                if self.skill_cluster_map:
-                    self._rebuild_cluster_relationships()
-                    for _cluster_name in list(self.cluster_state_map.keys()):
-                        self._recalculate_cluster_state(_cluster_name)
-                    print(
-                        f"[SkillMap] Cluster association built — "
-                        f"{len(self.skill_cluster_map)} skills mapped across "
-                        f"{len(_all_clusters)} clusters."
-                    )
-                else:
-                    print("[SkillMap] WARNING: No cluster data found in special_instructions.")
-            except Exception as _e:
-                print(f"[SkillMap] WARNING: Failed to build cluster map: {_e}")
+        # ── Conversation mode: initialize skill → cluster association map ───────
+        # Only meaningful for flexible/conversational mode where skills are grouped
+        # into clusters for adaptive follow-up and deep-dive routing.
+        # Timed/fixed mode skips this — cluster maps are not used there.
+        if self.is_flexible:
+            self.initialize_conversation_skill_map()
 
         print(
             f"[Rounds] Initialized {len(self.round_budgets)} round budgets: "
@@ -957,6 +925,74 @@ class InterviewSession:
         )
         if self.topic_coverage:
             print(f"[Rounds] Tracking {len(self.topic_coverage)} cluster topics for coverage")
+
+    def initialize_conversation_skill_map(self) -> None:
+        """Initialize skill → cluster associations for Conversation (flexible) mode.
+
+        Parses mth_clusters / nth_clusters from special_instructions and builds:
+        - skill_cluster_map: skill_name → cluster_name
+        - skill_cluster_priority_map: skill_name → priority (1–5)
+        - cluster_state_map: cluster_name → runtime state dict
+        - related_skill_map: inferred cross-cluster relationships
+
+        Called from initialize_round_budgets() when is_flexible=True.
+        Only used in conversational mode — timed/fixed mode does not use cluster maps.
+        """
+        if not self.special_instructions:
+            print("[ConversationMode][SkillMap] No special_instructions — skipping cluster map init")
+            return
+
+        try:
+            _si = json.loads(self.special_instructions)
+            _all_clusters = (
+                (_si.get("mth_clusters") or []) +
+                (_si.get("nth_clusters") or [])
+            )
+            for _cluster in _all_clusters:
+                _cluster_name: str = _cluster.get("name", "").strip()
+                _cluster_priority: int = int(_cluster.get("priority") or 3)
+                _cluster_category = "must_have"
+                for _skill in (_cluster.get("skills") or []):
+                    if _skill and _skill not in self.skill_cluster_map:
+                        self.skill_cluster_map[_skill] = _cluster_name
+                        self.skill_cluster_priority_map[_skill] = _cluster_priority
+                        _cluster_category = self.skill_priority_map.get(_skill, _cluster_category)
+                    self._ensure_skill_entry(
+                        _skill,
+                        category=self.skill_priority_map.get(_skill, "must_have"),
+                        round_type=self.skill_map.get(_skill, {}).get("round_type", ""),
+                        cluster_name=_cluster_name,
+                        cluster_priority=_cluster_priority,
+                    )
+                if _cluster_name:
+                    existing = self.cluster_state_map.get(_cluster_name)
+                    merged_skills = list(dict.fromkeys(
+                        (_cluster.get("skills") or []) + (existing or {}).get("skill_names", [])
+                    ))
+                    self.cluster_state_map[_cluster_name] = {
+                        "cluster_name": _cluster_name,
+                        "category": _cluster_category,
+                        "priority": _cluster_priority,
+                        "skill_names": merged_skills,
+                        "status": "not_started",
+                        "completion_ratio": 0.0,
+                        "completed_skill_count": 0,
+                        "total_skills": len(merged_skills),
+                        "related_clusters": [],
+                    }
+            if self.skill_cluster_map:
+                self._rebuild_cluster_relationships()
+                for _cluster_name in list(self.cluster_state_map.keys()):
+                    self._recalculate_cluster_state(_cluster_name)
+                print(
+                    f"[ConversationMode][SkillMap] Initialized — "
+                    f"{len(self.skill_cluster_map)} skills mapped across "
+                    f"{len(_all_clusters)} clusters."
+                )
+            else:
+                print("[ConversationMode][SkillMap] WARNING: No cluster data found in special_instructions.")
+        except Exception as _e:
+            print(f"[ConversationMode][SkillMap] WARNING: Failed to initialize cluster map: {_e}")
 
     def on_user_message_received(self) -> Optional[str]:
         """Handle user message for round tracking.
@@ -979,6 +1015,7 @@ class InterviewSession:
         # Start first round
         self.current_round_index = 0
         self.round_start_time = tz_now()
+        self.round_start_speaking_minutes = self.get_candidate_speaking_minutes() if self.is_flexible else None
         # Timed mode: Q1 (greeting) already set round_question_count = 1 via the
         # _start_question_timer hack. Resetting to 0 here would uncount Q1 and cause
         # 9 MHS questions instead of 8 (overflowing total to 16 and triggering a hard
@@ -1080,11 +1117,9 @@ class InterviewSession:
 
         current = self.round_budgets[self.current_round_index]
 
-        # Calculate elapsed time in this round
-        if self.round_start_time:
-            elapsed = (tz_now() - self.round_start_time).total_seconds() / 60.0
-        else:
-            elapsed = 0
+        # Calculate elapsed time in this round.
+        # Conversational mode uses candidate speaking time only.
+        elapsed = self._get_current_round_elapsed_minutes()
 
         round_remaining = current["effective_budget_minutes"] - elapsed
         is_flexible = current["budget_minutes"] == 0  # flexible mode has no time cap
@@ -1117,7 +1152,7 @@ class InterviewSession:
         # - questions done OR time exhausted
         # NOTE: consecutive skips no longer cause early advance — the interview must
         #       always ask all planned_questions regardless of candidate performance.
-        # Flexible mode: only transition on question count, never on time.
+        # Flexible mode: transition on question count OR section time exhaustion.
         # Flexible mode also: advance early when majority of cluster skills are covered [#1]
         # Timed mode with explicit planned_questions: only advance on question count.
         # Time-based advancement in timed mode causes early round exits because TTS
@@ -1127,13 +1162,19 @@ class InterviewSession:
         _can_use_majority_rule = not (
             self.is_flexible and current.get("type") == "must_have_skills"
         )
+        section_time_exhausted = (
+            self.is_flexible
+            and current.get("effective_budget_minutes", 0) > 0
+            and round_remaining <= 0
+        )
         should_advance = (
             self.round_question_count >= current["planned_questions"]
             or (not is_flexible and not has_fixed_q_budget and round_remaining <= 0)
+            or section_time_exhausted
             or (_can_use_majority_rule and _majority_covered)  # [#1] flexible majority rule
         )
         if should_advance:
-            return self._transition_to_next_round()
+            return self._transition_to_next_round(force_timebox=section_time_exhausted)
 
         # If overall question budget is exhausted but this round isn't done yet,
         # inject a one-time urgency nudge so Linda rapidly wraps the current round
@@ -1178,18 +1219,16 @@ class InterviewSession:
 
         return None
 
-    def _transition_to_next_round(self) -> str:
+    def _transition_to_next_round(self, force_timebox: bool = False) -> str:
         """Transition from current round to next, redistributing saved time.
 
         Returns a [SYSTEM] transition or all-rounds-complete message.
         """
         current = self.round_budgets[self.current_round_index]
 
-        # Record actual duration and questions
-        if self.round_start_time:
-            actual_duration = (tz_now() - self.round_start_time).total_seconds() / 60.0
-        else:
-            actual_duration = 0
+        # Record actual duration and questions.
+        # Conversational mode uses candidate speaking time only.
+        actual_duration = self._get_current_round_elapsed_minutes()
 
         current["completed"] = True
         current["actual_duration_minutes"] = round(actual_duration, 2)
@@ -1202,6 +1241,7 @@ class InterviewSession:
             f"[Rounds] Completed {current['display_name']}: "
             f"{actual_duration:.1f}min actual vs {current['effective_budget_minutes']:.1f}min budget, "
             f"{self.round_question_count}Q asked, {saved_time:.1f}min saved"
+            f"{' [forced by section timebox]' if force_timebox else ''}"
         )
 
         # Find remaining (uncompleted) rounds after current
@@ -1215,7 +1255,7 @@ class InterviewSession:
         # A Must-Have skill is only considered complete here when it reaches full
         # "covered" status. Low/medium are still incomplete for section transition.
         # Fixed/timed mode: this block never runs.
-        if self.is_flexible and remaining_rounds:
+        if self.is_flexible and remaining_rounds and not force_timebox:
             next_round = remaining_rounds[0]
             if next_round.get("type") == "nice_to_have_skills":
                 mhs_incomplete = []
@@ -1244,7 +1284,11 @@ class InterviewSession:
         if not remaining_rounds:
             # All rounds done
             self._all_rounds_completed = True
-            overall_remaining = self.max_duration_minutes - self.get_elapsed_minutes()
+            overall_remaining = (
+                (self.max_duration_minutes or 30) - self.get_candidate_speaking_minutes()
+                if self.is_flexible else
+                self.max_duration_minutes - self.get_elapsed_minutes()
+            )
             print(f"[Rounds] All rounds complete. {overall_remaining:.1f}min remaining overall")
 
             # Flexible mode: if significant time remains (>3 min wall clock), don't close yet.
@@ -1301,6 +1345,7 @@ class InterviewSession:
         next_budget = remaining_rounds[0]
         self.current_round_index = next_budget["round_index"]
         self.round_start_time = tz_now()
+        self.round_start_speaking_minutes = self.get_candidate_speaking_minutes() if self.is_flexible else None
         self.round_question_count = 0
         self.questions_per_skill = {}  # reset per-skill counters for new round
         self.consecutive_skips = 0  # reset skips for new round

@@ -1405,7 +1405,7 @@ class MessageHandler:
                                     self.session._deep_dived_skills.add(_dd_matched)  # mark to prevent repeat
                                     print(f"[FlexibleMode][DeepDive] Suppressed — <5 min remaining for: {_dd_matched}")
 
-                            # Task 2: Low coverage → ask foundational question, no deep dive
+                            # Low coverage → ask a deeper follow-up question to probe understanding.
                             # Guard: skip if Step A1b already injected a misaligned/incomplete hint
                             # for this same skill — one follow-up hint per turn is enough.
                             elif _dd_coverage == "low" and not self.session.flexible_followup_skill:
@@ -1413,19 +1413,19 @@ class MessageHandler:
                                     self.session.add_system_message(
                                         build_flexible_followup_limit_message(_dd_matched)
                                     )
-                                    print(f"[FlexibleMode][DeepDive] Follow-up limit reached (3) for: {_dd_matched} — injecting move-on message")
+                                    print(f"[FlexibleMode][FollowUp] Follow-up limit reached (3) for: {_dd_matched} — injecting move-on message")
                                 else:
                                     self.session.add_system_message(
                                         f"[SYSTEM] '{_dd_matched}' coverage is LOW — "
                                         f"the candidate's answer was shallow or brief. "
-                                        f"Ask one foundational or clarifying question to build basic understanding first. "
-                                        f"Do not probe for depth yet."
+                                        f"Ask one deeper follow-up question to probe their understanding further. "
+                                        f"Example: 'You mentioned {_dd_matched} — can you walk me through a specific scenario where you applied it?'"
                                     )
-                                    # Track this as a foundational follow-up so transition logic fires
+                                    # Track as a deeper follow-up so transition and adaptive logic fire correctly
                                     self.session.flexible_followup_skill = _dd_matched
-                                    self.session.flexible_followup_type = "foundational"
+                                    self.session.flexible_followup_type = "deeper"
                                     self.session.flexible_followup_count += 1
-                                    print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
+                                    print(f"[FlexibleMode][FollowUp] Low coverage → deeper question: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
 
                             # Task 1 / Task 3 / Task 6 / Task 20: Medium coverage may deep dive if needed.
                             # Fully covered skills are treated as already sufficiently validated
@@ -1603,9 +1603,10 @@ class MessageHandler:
                     if self.session.flexible_followup_type == "misaligned":
                         _adaptive_action_final = "refocus"
                         _adaptive_depth_final = "same"
-                    elif self.session.flexible_followup_type in ("foundational",):
-                        _adaptive_action_final = "simplify"
-                        _adaptive_depth_final = "lower"
+                    elif self.session.flexible_followup_type == "deeper":
+                        # Low coverage detected — probe deeper into the skill
+                        _adaptive_action_final = "deepen"
+                        _adaptive_depth_final = "higher"
                     elif self.session.flexible_followup_type in ("incomplete",):
                         _adaptive_action_final = "continue_same_skill"
                         _adaptive_depth_final = "same"
@@ -3290,7 +3291,8 @@ class MessageHandler:
             "not sure", "i'm not sure", "im not sure",
             "no idea", "i have no idea",
             "i can't answer", "i cannot answer",
-            "i haven't worked", "never worked",
+            "i haven't worked", "i have not worked", "never worked",
+            "i haven't worked on that", "haven't worked on that",
             "skip", "pass", "next question", "move on",
         )
         _t_lower = final_transcript.lower().strip()
@@ -3331,16 +3333,17 @@ class MessageHandler:
             )
             if self.session.is_flexible:
                 self.session.add_system_message(
-                    "[SYSTEM] Candidate indicated they don't know or cannot answer. "
-                    "Acknowledge warmly in ONE brief phrase ('That's okay, let's move on.' or similar) "
-                    "then immediately ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
+                    "[SYSTEM] The candidate said they don't know, aren't sure, or haven't worked on this. "
+                    "Start with ONE brief supportive phrase (e.g. 'That's okay.' or 'No worries.') "
+                    "then ask the SAME question again using simpler, clearer words — "
+                    "do NOT move to a new question. Do NOT use the word 'rephrase'."
                 )
             else:
                 self.session.add_system_message(
-                    "[SYSTEM] Candidate indicated they don't know or cannot answer. "
-                    "Per timed mode protocol, acknowledge in ONE brief phrase only "
-                    "('No problem, let's keep moving.' or similar) then immediately "
-                    "ask the next question. Do NOT repeat, rephrase, or encourage on the same topic."
+                    "[SYSTEM] The candidate said they don't know, aren't sure, or haven't worked on this. "
+                    "Start with ONE brief phrase (e.g. 'No problem.' or 'That's alright.') "
+                    "then ask the SAME question again using simpler, clearer words — "
+                    "do NOT move to a new question. Do NOT use the word 'rephrase'."
                 )
             # Mark the first uncovered skill in this round as low coverage (Req 14c)
             skipped_skill = self.session.mark_uncovered_skill_as_skipped()
@@ -3477,10 +3480,12 @@ class MessageHandler:
                 )
                 _timed_clarif_system_msg = (
                     "[SYSTEM] The candidate asked for clarification on your question. "
-                    "Per timed mode protocol: rephrase your SAME question more simply and clearly — "
-                    "use different, easier words but ask about the EXACT same topic. "
+                    "Per timed mode protocol: ask your SAME question again using simpler, clearer words — "
+                    "same topic, different phrasing. "
                     "Do NOT move to a new question. Do NOT change the subject. "
-                    "Keep the same question number. Say something like 'Let me rephrase that — [rephrased question]'."
+                    "Keep the same question number. Start with a brief natural phrase like "
+                    "'Let me put it another way —' or 'To put it differently —', then re-ask. "
+                    "Do NOT use the word 'rephrase'."
                 )
                 if any(p in _t_lower for p in _TIMED_CLARIF_PHRASES):
                     _is_clarification = True

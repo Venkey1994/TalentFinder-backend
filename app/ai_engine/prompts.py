@@ -1961,15 +1961,17 @@ def build_flexible_clarification_hint(
 
     if clarification_type == "question_repetition":
         _detail_note = (
-            " Because this is a repeated clarification, add a bit more detail about what kind of answer you want "
-            "(for example: concept, practical use, steps, trade-offs, or example) without giving away the answer."
+            " Because this is a repeated clarification, add even more explicit detail about what kind of answer you want "
+            "(for example: concept, practical use, steps, trade-offs, constraints, or a concrete example) without giving away the answer."
             if clarification_count >= 2 else
-            " Briefly add what kind of answer you want (for example: concept, practical use, steps, trade-offs, or an example) without giving away the answer."
+            " Add clear detail about what kind of answer you want on the very first repeat request "
+            "(for example: concept, practical use, steps, trade-offs, constraints, or an example) without giving away the answer."
         )
         return (
             f"[SYSTEM] QUESTION REPETITION: The candidate is asking you to repeat or restate your question.{_count_note} "
             f"Restate the SAME question naturally in different words — do not just repeat it verbatim and do not change the topic. "
-            f"Make it clearer and slightly more detailed so the candidate understands exactly what you want them to answer.{_detail_note} "
+            f"Make it clearer and more detailed so the candidate understands exactly what you want them to answer. "
+            f"On the first repeat request itself, you must expand the question structure or expected answer shape instead of merely paraphrasing it.{_detail_note} "
             f"For example: 'Sure — I was asking you to walk me through what it is, where you have used it, and what mattered most in that situation.' "
             f"Then invite them to continue with the same question. "
             f"{_no_answer_rule}{_brevity_note}{_no_score_note}"

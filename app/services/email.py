@@ -3042,10 +3042,6 @@ a[x-apple-data-detectors] {{ color: inherit !important; text-decoration: none !i
                         font-family:Arial,Helvetica,sans-serif;">
                 {position}
               </p>
-              <p style="margin:0;font-size:13px;color:#6b7280;
-                        font-family:Arial,Helvetica,sans-serif;">
-                {interview_type}&nbsp;&bull;&nbsp;{duration}
-              </p>
             </td>
           </tr>
         </table>
@@ -3077,6 +3073,93 @@ a[x-apple-data-detectors] {{ color: inherit !important; text-decoration: none !i
                 Start AI Interview
               </a>
               <!--<![endif]-->
+            </td>
+          </tr>
+        </table>
+
+        <!-- Instructions block -->
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+               style="margin-bottom:24px;">
+          <tr>
+            <td style="padding:20px 24px;background-color:#f9fafb;border:1px solid #e5e7eb;">
+
+              <!-- Test Instructions -->
+              <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#111827;
+                        font-family:Arial,Helvetica,sans-serif;">
+                Test Instructions
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                     style="margin-bottom:16px;">
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; Complete the test within 24 hours of receiving this email.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; This is an online proctored test.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; You may provide your answers only using your microphone.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; For proctoring purposes, your video, audio, and browser activity will be recorded and analyzed.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; Please take the test in a quiet environment with minimal background noise. Avoid public places such as cafeterias or shared workspaces.
+                  </td>
+                </tr>
+              </table>
+
+              <!-- System Requirements -->
+              <p style="margin:0 0 8px;font-size:14px;font-weight:700;color:#111827;
+                        font-family:Arial,Helvetica,sans-serif;">
+                System Requirements
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; <span style="font-weight:700;color:#111827;">Browser:</span>&nbsp;Use only the latest version of Google Chrome (version 127 or above) or Microsoft Edge, with cookies and pop-ups enabled.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; <span style="font-weight:700;color:#111827;">Device:</span>&nbsp;Use a laptop or desktop only. Mobile phones and tablets are strictly not allowed.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; <span style="font-weight:700;color:#111827;">Operating System:</span>&nbsp;Windows 10 or Windows 11 (preferred).
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; <span style="font-weight:700;color:#111827;">Video/Audio:</span>&nbsp;A working webcam and a good-quality microphone (preferably wired) are required.
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:2px 0 2px 0;font-size:13px;color:#374151;
+                             font-family:Arial,Helvetica,sans-serif;line-height:1.6;">
+                    &bull;&nbsp; <span style="font-weight:700;color:#111827;">Internet:</span>&nbsp;Stable connection of at least 1 Mbps (broadband recommended).
+                  </td>
+                </tr>
+              </table>
+
             </td>
           </tr>
         </table>

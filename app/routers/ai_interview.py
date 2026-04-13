@@ -19,6 +19,7 @@ from app.schemas.ai_interview import (
     AIInterviewUpdate,
     AIInterviewResponse,
     AIInterviewListResponse,
+    AIInterviewInvitationListResponse,
     AIInterviewStatsResponse,
     AIInterviewInvitationQuotaStats,
     SendInviteRequest,
@@ -1426,16 +1427,37 @@ async def clone_config(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/{interview_id}/invitations")
+@router.get("/{interview_id}/invitations", response_model=AIInterviewInvitationListResponse)
 async def get_config_invitations(
     interview_id: UUID,
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    score_min: Optional[float] = Query(None),
+    score_max: Optional[float] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(15, ge=1, le=100),
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """Get all candidate sessions linked to a config."""
+    """Get paginated candidate sessions linked to a config."""
     try:
+        parsed_date_from = datetime.strptime(date_from, "%Y-%m-%d").date() if date_from else None
+        parsed_date_to = datetime.strptime(date_to, "%Y-%m-%d").date() if date_to else None
         service = AIInterviewService(db)
-        invitations = await service.get_config_invitations(interview_id, current_user.tenant_id)
+        invitations, total, stats = await service.get_config_invitations(
+            interview_id,
+            current_user.tenant_id,
+            search=search,
+            status=status,
+            score_min=score_min,
+            score_max=score_max,
+            date_from=parsed_date_from,
+            date_to=parsed_date_to,
+            page=page,
+            page_size=page_size,
+        )
 
         # Auto-expire any sessions whose expires_at has passed but status is still active
         _expirable = ("invited", "scheduled", "draft")
@@ -1460,10 +1482,16 @@ async def get_config_invitations(
                 if str(inv.id) in expired_ids:
                     inv.status = "expired"  # type: ignore[assignment]
 
-        return {
-            "items": [AIInterviewResponse.model_validate(inv) for inv in invitations],
-            "total": len(invitations),
-        }
+        return AIInterviewInvitationListResponse(
+            items=[AIInterviewResponse.model_validate(inv) for inv in invitations],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=max(1, math.ceil(total / page_size)),
+            completed=stats.get("completed", 0),
+            in_progress=stats.get("in_progress", 0),
+            average_score=stats.get("average_score"),
+        )
     except Exception as e:
         logger.error(f"[AI Interview] get_config_invitations error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

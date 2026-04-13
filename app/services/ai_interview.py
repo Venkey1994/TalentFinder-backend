@@ -1,7 +1,7 @@
 """
 AI Interview Service
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from app.utils.tz import tz_now
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
@@ -1433,19 +1433,92 @@ class AIInterviewService:
         self,
         config_id: UUID,
         tenant_id: UUID,
-    ) -> List[AIInterviewSession]:
-        """Get all candidate sessions for a given config."""
-        result = await self.db.execute(
-            select(AIInterviewSession).where(
-                and_(
-                    AIInterviewSession.config_id == config_id,
-                    AIInterviewSession.tenant_id == tenant_id,
-                )
-            ).order_by(AIInterviewSession.created_at.desc())
+        search: Optional[str] = None,
+        status: Optional[str] = None,
+        score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        date_from: Optional[date] = None,
+        date_to: Optional[date] = None,
+        page: int = 1,
+        page_size: int = 15,
+    ) -> Tuple[List[AIInterviewSession], int, Dict[str, Any]]:
+        """Get paginated candidate sessions for a given config."""
+        query = select(AIInterviewSession).where(
+            and_(
+                AIInterviewSession.config_id == config_id,
+                AIInterviewSession.tenant_id == tenant_id,
+            )
         )
+
+        if search:
+            pattern = f"%{search}%"
+            query = query.where(
+                AIInterviewSession.candidate_name.ilike(pattern)
+                | AIInterviewSession.candidate_email.ilike(pattern)
+            )
+
+        if status and status != "all":
+            query = query.where(AIInterviewSession.status == status)
+
+        if score_min is not None:
+            query = query.where(
+                AIInterviewSession.score.isnot(None),
+                AIInterviewSession.score >= score_min,
+            )
+
+        if score_max is not None:
+            query = query.where(
+                AIInterviewSession.score.isnot(None),
+                AIInterviewSession.score <= score_max,
+            )
+
+        if date_from is not None:
+            query = query.where(
+                AIInterviewSession.completed_at.isnot(None),
+                func.date(AIInterviewSession.completed_at) >= date_from,
+            )
+
+        if date_to is not None:
+            query = query.where(
+                AIInterviewSession.completed_at.isnot(None),
+                func.date(AIInterviewSession.completed_at) <= date_to,
+            )
+
+        base_subquery = query.subquery()
+        total = (await self.db.execute(select(func.count()).select_from(base_subquery))).scalar() or 0
+
+        completed = (
+            await self.db.execute(
+                select(func.count()).select_from(base_subquery).where(base_subquery.c.status == "completed")
+            )
+        ).scalar() or 0
+        in_progress = (
+            await self.db.execute(
+                select(func.count()).select_from(base_subquery).where(base_subquery.c.status == "in_progress")
+            )
+        ).scalar() or 0
+        average_score = (
+            await self.db.execute(
+                select(func.avg(base_subquery.c.score)).where(
+                    base_subquery.c.status == "completed",
+                    base_subquery.c.score.isnot(None),
+                )
+            )
+        ).scalar()
+
+        paged_query = (
+            query.order_by(AIInterviewSession.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        result = await self.db.execute(paged_query)
         sessions = list(result.scalars().all())
         await self._attach_candidate_cids(sessions)
-        return sessions
+        return sessions, total, {
+            "completed": int(completed),
+            "in_progress": int(in_progress),
+            "average_score": float(average_score) if average_score is not None else None,
+        }
 
     async def list_published_jds(self, tenant_id: UUID) -> List[Dict[str, Any]]:
         """List published JDs for interview creation."""
