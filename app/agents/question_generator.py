@@ -86,15 +86,15 @@ class AutonomousQuestionAgent:
             tech_time = max(1, round(tech_pct / 100 * _total_dur))
             per_topic_time = max(1, round(tech_time / topic_count))
 
-            # Build per-topic budget table  (MCQ=1 min, text=3 min)
+            # Build per-topic budget table  (MCQ=1 min, text/scenario=2 min)
             topic_budget_lines = []
             for t in tech_topics:
                 # Suggest a realistic question mix that fills the time slot
                 mcq_only  = per_topic_time                        # e.g. 4 min → 4 MCQs
-                text_only = max(1, per_topic_time // 3)           # e.g. 4 min → 1 text
-                mixed_mcq = max(0, per_topic_time - 3)            # leave 3 min for 1 text
-                if per_topic_time >= 3:
-                    suggestion = f"{text_only} text-based (3 min each)"
+                text_only = max(1, per_topic_time // 2)           # e.g. 4 min → 2 text
+                mixed_mcq = max(0, per_topic_time - 2)            # leave 2 min for 1 text
+                if per_topic_time >= 2:
+                    suggestion = f"{text_only} text/scenario-based (2 min each)"
                     if mixed_mcq:
                         suggestion += f" + {mixed_mcq} MCQ(s) (1 min each)"
                 else:
@@ -170,8 +170,8 @@ ROUND BOUNDARY — STRICTLY ENFORCED:
                         for t_idx, topic in enumerate(topics, 1):
                             topic_time = max(1, round(r_time / n_topics))
                             # Use question-type-aware target:
-                            # text-based = 3 min each, MCQ = 1 min each → floor to text units
-                            target_q = max(1, topic_time // 3) if topic_time >= 3 else topic_time
+                            # text/scenario = 2 min each, MCQ = 1 min each → floor to text units
+                            target_q = max(1, topic_time // 2) if topic_time >= 2 else topic_time
                             time_hint = f"~{topic_time} min"
                             coverage_plan_lines.append(
                                 f"    {t_idx}. {topic} — {time_hint} → minimum {target_q} question(s)"
@@ -182,7 +182,7 @@ ROUND BOUNDARY — STRICTLY ENFORCED:
                         for s_idx, skill in enumerate(r_skills[:n_skills], 1):
                             skill_name = skill if isinstance(skill, str) else skill.get('name', str(skill))
                             skill_time = max(1, round(r_time / n_skills))
-                            target_q = max(1, skill_time // 3) if skill_time >= 3 else skill_time
+                            target_q = max(1, skill_time // 2) if skill_time >= 2 else skill_time
                             coverage_plan_lines.append(
                                 f"    {s_idx}. {skill_name} — ~{skill_time} min → minimum {target_q} question(s)"
                             )
@@ -236,15 +236,28 @@ TIME ALLOCATION PER QUESTION TYPE (MANDATORY — use these to calculate question
 | Question Type       | Time Allocation          |
 |---------------------|--------------------------|
 | MCQ                 | 1 minute per question    |
-| Text-based answer   | 3 minutes per question   |
+| Text-based answer   | 2 minutes per question   |
 | Coding question     | Minimum 5 minutes each   |
 
 QUESTION COUNT
 This is a {total_duration}-minute written assessment. Each round gets time proportional to its weightage from CONTEXT_JSON.
 Use the TIME ALLOCATION table above to calculate how many questions fit in each round's allocated time.
-Example: If a round has 15 minutes → 5 MCQs (5 min) + 3 text-based (9 min) = 14 min used, or 15 MCQs (15 min), etc.
+Example: If a round has 15 minutes → 5 MCQs (5 min) + 5 text-based (10 min) = 15 min used, or 15 MCQs (15 min), etc.
 Fill each round's allocated time fully — do not leave time unused.
 Mix question types (MCQ, short-answer, scenario) within each round as appropriate for the experience level.
+Question count MUST derive from the round's configured percentage/time budget using this timing model.
+Do NOT compensate for a low question count by inflating text/scenario questions into very large time blocks.
+
+UNIVERSAL SCENARIO RULE ACROSS ALL NON-CODING ROUNDS:
+- Every enabled non-coding round in CONTEXT_JSON must include scenario-based questions.
+- This applies universally to every generated written round except coding.
+- Do not limit scenario-based questions only to the technical round.
+- Scenario count and depth must scale with experience level and round purpose.
+- If a non-coding round has enough time for 2 or more text-based questions, at least 1 of them must be scenario-based.
+- If a non-coding round has enough time for 4 or more text-based questions, at least 2 of them must be scenario-based.
+- For 5+ years roles, non-coding rounds should lean more heavily toward scenario-based applied questions.
+- For 8+ years roles, scenario-based questions should be a major part of every non-coding round, not only the technical round.
+- Coding round is the only exception: it remains 100% coding questions and does not use scenario/question format rules from non-coding rounds.
 
 IMPORTANT: This is a {total_duration}-minute assessment for TECHNICAL + CODING ONLY.
 HR questions are handled separately via the HR Question Bank and are NOT part of this timer.
@@ -260,6 +273,7 @@ The candidate's experience level and skill count determine:
 1. Question type mix WITHIN the Technical round (MCQ vs text-based)
 2. Question depth per skill area
 3. Difficulty scaling
+4. Scenario depth and scenario share across every non-coding round
 
 QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 
@@ -268,15 +282,17 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 | Entry (0-2 yrs)    | 20-30%             | 70-80%                    | Basics, JD-specific fundamentals, mostly short text questions with a small number of simple scenarios |
 | Junior (2-4 yrs)   | 10-20%             | 80-90%                    | Applied JD knowledge, practical text questions, and some scenarios |
 | Mid (5-7 yrs)      | 0-10%              | 90-100%                   | Design thinking, applied problem-solving, mostly text and scenario-based questions |
-| Senior (7-10 yrs)  | 0-10%              | 90-100%                   | Deep JD-specific applied questions, architecture/trade-offs, only limited scenarios |
-| Expert (10+ yrs)   | 0-10%              | 90-100%                   | Enterprise-level applied questions, leadership/ownership trade-offs, only limited scenarios |
+| Senior (7-10 yrs)  | 5-10%              | 90-95%                    | Deep JD-specific applied questions, architecture/trade-offs, mostly scenario-based with some direct text questions and a minimal number of high-complexity MCQs |
+| Expert (10+ yrs)   | 5-10%              | 90-95%                    | Enterprise-level applied questions, leadership/ownership trade-offs, mostly scenario-based with some direct text questions and a minimal number of high-complexity MCQs |
 
 TEXT/SCENARIO PRIORITY RULE:
 - The technical round must be dominated by text-based and scenario-based questions, not MCQs.
 - MCQs are only a small supporting subset for lower-experience roles and must never be the majority of the technical round.
 - If the generator can choose between adding an MCQ or a text/scenario question within the same time budget, prefer the text/scenario question.
 - For 5+ years roles, technical questions should be overwhelmingly text-based and scenario-based.
-- For 8+ years roles, do not generate MCQ questions at all. Generate only text-based and scenario-based technical questions.
+- For 8+ years roles, allow only a minimal number of MCQs in the technical round, and only when they are high-complexity, JD-specific, and decision-oriented.
+- For 8+ years roles, the technical round must still be mostly scenario-based and text-based, with scenario questions taking priority over MCQs.
+- Any MCQ used for senior or expert candidates must test applied judgment, architecture trade-offs, failure analysis, prioritisation, or deep JD-context reasoning. Never use basic recall MCQs for 8+ years roles.
 
 Coding Round: ALL questions are coding type (5 min each minimum).
   The coding round does NOT have to use a fixed count such as floor(coding_time / 5).
@@ -300,15 +316,32 @@ QUALITY RULES
 2. Technical: edge cases, trade-offs, scalability, failure modes.
 2a0. CRITICAL MIX RULE:
   - The technical round must follow the normal JD-skill and experience-based mix first.
-  - Scenario-based questions are only an additional subset inside that normal technical mix.
-  - Do NOT convert the whole technical round into scenario questions.
-  - Most technical questions must remain standard JD-based technical questions such as concept application, debugging, design choice, edge case reasoning, implementation judgment, architecture trade-offs, troubleshooting, or best-practice decisions without a long scenario block.
-2a. TECHNICAL ROUND MUST INCLUDE ONLY A LIMITED NUMBER OF ADDITIONAL SCENARIO-BASED QUESTIONS: include exactly 2 scenario-based technical questions for entry/junior levels and exactly 3 for mid/senior/expert levels as additional applied-evaluation questions inside the technical round. Do NOT generate more than this limit unless the recruiter explicitly asked for a scenario-heavy assessment.
+  - Scenario-based questions must be used as a major part of the technical mix for senior candidates, not just as a small add-on.
+  - For entry/junior roles, scenario questions are a minority subset.
+  - For 8+ years roles, scenario questions should form the majority of the technical round, while still allowing a smaller number of non-scenario direct text questions and a minimal number of high-complexity MCQs.
+2a0b. UNIVERSAL NON-CODING ROUND SCENARIO RULE:
+  - Every enabled non-coding round must contain scenario-based questions appropriate to that round's purpose.
+  - Do not generate a non-coding round made entirely of direct factual questions or MCQs when there is enough time for scenario-based assessment.
+  - Scenario questions in each round must still stay aligned to that round's purpose, JD context, and expected candidate behavior.
+  - For lower experience bands, use fewer and simpler scenarios.
+  - For higher experience bands, use more scenario-based questions and make them more applied, ambiguous, and decision-oriented.
+  - Coding round is excluded from this universal scenario rule.
+2a. TECHNICAL ROUND SCENARIO COUNT RULE:
+  - Entry / Junior: include 2 scenario-based technical questions.
+  - Mid: include 3 scenario-based technical questions.
+  - Senior / Expert (8+ years): make scenario-based questions the majority of the technical round. Prefer roughly 60-80% of technical questions to be scenario-based, with the rest split between direct text-based technical questions and only a minimal number of high-complexity MCQs.
+  - For Senior / Expert (8+ years), outputs with only 2-3 scenario questions are too shallow unless the total technical round itself is only 3 questions.
+2a1. NON-CODING ROUND SCENARIO COUNT RULE:
+  - Every enabled non-coding round must include at least 1 scenario-based question when the round has enough time for 2 or more text-based questions.
+  - Every enabled non-coding round must include at least 2 scenario-based questions when the round has enough time for 4 or more text-based questions.
+  - For Entry / Junior, scenario questions should be present but remain a smaller subset in most non-coding rounds.
+  - For Mid, scenario questions should be a meaningful applied subset in every non-coding round.
+  - For Senior / Expert (8+ years), scenario questions should be a major part of every non-coding round, not only the technical round.
 2b. EXPERIENCE-BASED SCENARIO DEPTH:
   - Entry: straightforward single-skill scenarios with clear expected reasoning.
   - Junior: applied multi-step scenarios with practical debugging or implementation judgment.
   - Mid: trade-off, root-cause, and problem-solving scenarios across multiple skills.
-  - Senior / Expert: complex, multi-stakeholder, architecture, reliability, scaling, or recovery scenarios.
+  - Senior / Expert: complex, multi-stakeholder, architecture, reliability, scaling, migration, recovery, prioritisation, and decision-tradeoff scenarios.
 2c. ROLE CONTEXT IS MANDATORY:
   - Scenario questions must feel like real work for that position, not generic theory.
   - Example: Test Engineer -> defect triage, flaky automation, release risk, production bug reproduction, test coverage gaps.
@@ -318,25 +351,33 @@ QUALITY RULES
   - However, the candidate must always answer from the perspective of the actual role they are being hired for, not from the perspective of the adjacent stakeholder.
   - The ownership, decisions, trade-offs, and expected response must stay aligned with the JD role, seniority, and likely responsibilities.
 2c2. SCENARIO QUESTION FORMAT IS MANDATORY:
-  - Every scenario-based technical question must contain its own explicit scenario/context first, then ask exactly one question derived from that scenario.
+  - Every scenario-based question in every non-coding round must contain its own explicit scenario/context first, then ask exactly one question derived from that scenario.
   - Format each such question as:
     Scenario: <clear role-relevant situation>
     Question: <one direct question that must be answered from that scenario>
   - Use one unique scenario for one question only. Do not reuse the same scenario for multiple questions.
-  - If there are 2 or 3 scenario-based technical questions, each one must have a different scenario and a different question derived from that specific scenario.
+  - Every scenario-based question must use a different scenario. Each one must ask a different question derived from its own scenario.
+  - Never generate two scenario questions that reuse the same situation with only minor wording changes.
+  - Rotate scenario families across questions. For example, do not repeat two production incident scenarios back to back when other valid contexts exist.
   - The scenario must be concrete, realistic, and detailed enough that the question clearly depends on the scenario, not a generic standalone technical question.
-2d. Do not make the entire technical round scenario-only. After generating the mandatory 2–3 scenario-based technical questions above, all remaining technical questions must default to non-scenario technical questions unless a scenario is absolutely necessary for JD realism.
-2e. NON-SCENARIO TECHNICAL QUESTIONS SHOULD DOMINATE THE ROUND:
+2d. SCENARIO DIVERSITY RULE FOR 8+ YEARS:
+  - For Senior / Expert (8+ years), scenario questions should cover different real-world contexts such as architecture decisions, incident response, scaling bottlenecks, migration risk, stakeholder conflict, delivery pressure, security/compliance trade-offs, reliability failures, debugging under ambiguity, or team ownership decisions.
+  - Avoid repeating the same scenario family in adjacent questions unless the JD is extremely narrow.
+  - The purpose is to test judgment across multiple kinds of senior-level situations, not the same situation repeated with different wording.
+2e. NON-SCENARIO TECHNICAL QUESTION BALANCE:
   - Entry / Junior: scenario questions must be a minority of the technical round.
   - Mid: scenario questions may be important, but must still remain fewer than the non-scenario technical questions whenever the round has enough question capacity.
-  - Senior / Expert: scenario questions can be deeper and more important, but still must not take over the entire technical round unless the recruiter explicitly asked for that format.
-2f. The mandatory 2–3 scenario-based technical questions must not be replaced with theory-only or MCQ questions.
-2g. HARD CAP:
-  - If the technical round contains more than the allowed 2 or 3 scenario-based questions, the output is invalid and must be regenerated.
-  - If the technical round contains only scenario-based questions or mostly scenario-based questions, the output is invalid and must be regenerated.
+  - Senior / Expert (8+ years): scenario questions should be the majority, and the remaining questions should be mostly direct text-based applied questions with only a minimal number of high-complexity MCQs.
+2f. The mandatory scenario-based technical questions must not be replaced with theory-only or MCQ questions.
+2f1. The mandatory scenario-based questions in any non-coding round must not be replaced with theory-only or MCQ questions.
+2g. INVALIDATION RULES:
+  - For Entry / Junior / Mid, outputs with excessive scenario questions are invalid.
+  - For Senior / Expert (8+ years), outputs that are mostly MCQ, use basic recall MCQs, or are mostly short non-scenario questions are invalid.
+  - For Senior / Expert (8+ years), outputs with repeated scenarios, near-duplicate scenarios, or shallow/basic scenarios are invalid.
+  - Any non-coding round that contains zero scenario-based questions despite having enough time budget is invalid.
 2h. ORDERING GUIDANCE:
-  - Distribute scenario-based technical questions in between the other technical questions.
-  - Do not cluster all scenario-based questions together unless the recruiter explicitly asked for that format.
+  - Distribute scenario-based questions naturally across the technical round.
+  - For Senior / Expert (8+ years), it is acceptable for scenario questions to dominate the round, but avoid clustering multiple near-identical scenarios together.
 3. MCQ: all 4 options must be plausible — no obviously wrong distractors.
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
@@ -460,7 +501,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
   "autonomous_reasoning": {{
     "experience_level": "{exp_category}",
     "difficulty_applied": "<how difficulty was scaled for this level>",
-    "time_allocation": "<how {total_duration} min was split across rounds using per-question-type timing: MCQ=1min, Text=3min, Coding=5min>",
+    "time_allocation": "<how {total_duration} min was split across rounds using per-question-type timing: MCQ=1min, Text=2min, Coding=5min>",
     "question_count_plan": "<Technical: N questions (X min) broken down per topic; Coding: N questions (X min) with variable time per coding question, minimum 5 min each>",
     "skill_based_adjustment": "<how skills count and depth affected question distribution>",
     "topics_used": "<list each explicit topic used; or JD-derived skills if no explicit topics>",
@@ -489,7 +530,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
           "question_id": "<uuid4>",
           "question_type": "behavioral",
           "question_text": "<scenario/conceptual question>",
-          "time_minutes": 3,
+          "time_minutes": 2,
           "expected_answer_points": ["<point 1>", "<point 2>"],
           "evaluation_criteria": "<what makes a strong answer>"
         }}
@@ -529,7 +570,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
 
 IMPORTANT: Every question MUST include "time_minutes" field:
 - MCQ (single_choice/multiple_choice): time_minutes = 1
-- Text-based (behavioral/scenario): time_minutes = 3
+- Text-based (behavioral/scenario): time_minutes = 2
 - Coding: time_minutes >= 5 (use higher values for harder or deeper problems when appropriate)
 The sum of all time_minutes across all rounds MUST equal approximately {total_duration} minutes.
 
@@ -1086,15 +1127,28 @@ RULES:
         return {
             "single_choice": 1,
             "multiple_choice": 1,
-            "behavioral": 3,
-            "scenario": 3,
-            "conceptual": 3,
+            "behavioral": 2,
+            "scenario": 2,
+            "conceptual": 2,
             "coding": 5,
         }
 
     def _get_question_min_time(self, question: Dict[str, Any]) -> int:
         q_type = (question.get("question_type") or "behavioral").lower()
         return self._time_defaults().get(q_type, 3)
+
+    def _get_question_max_time(self, question: Dict[str, Any]) -> int:
+        q_type = (question.get("question_type") or "behavioral").lower()
+        if q_type in {"single_choice", "multiple_choice"}:
+            return 1
+        if q_type in {"behavioral", "scenario", "conceptual"}:
+            return 2
+        if q_type == "coding":
+            try:
+                return max(5, int(question.get("time_minutes") or 5))
+            except (TypeError, ValueError):
+                return 5
+        return self._get_question_min_time(question)
 
     def _build_round_time_targets(self, context: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, int]:
         assessment_config = context.get("assessment_config", {})
@@ -1166,8 +1220,14 @@ RULES:
             ] or questions
             index = 0
             while slack > 0 and preferred_questions:
-                preferred_questions[index % len(preferred_questions)]["time_minutes"] += 1
-                slack -= 1
+                question = preferred_questions[index % len(preferred_questions)]
+                current_time = int(question.get("time_minutes") or 0)
+                max_time = self._get_question_max_time(question)
+                if current_time < max_time:
+                    question["time_minutes"] = current_time + 1
+                    slack -= 1
+                elif all(int(q.get("time_minutes") or 0) >= self._get_question_max_time(q) for q in preferred_questions):
+                    break
                 index += 1
         elif target_minutes < current_total:
             excess = current_total - target_minutes
@@ -1201,7 +1261,7 @@ RULES:
         return final_total
 
     def _ensure_time_allocation(self, result: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-        """Ensure every question has a time_minutes field and rebalance rounds to the configured budget."""
+        """Ensure every question has a realistic time_minutes field and rebalance rounds to the configured budget."""
         total_time = 0
         round_targets = self._build_round_time_targets(context, result)
 

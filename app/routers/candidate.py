@@ -64,6 +64,7 @@ PISTON_RETRY_DELAYS_SECONDS = [1.0, 2.0]
 _syntax_validation_cache: Dict[str, Tuple[datetime, Tuple[bool, Optional[str]]]] = {}
 _code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
 HEARTBEAT_PAUSE_TIMEOUT_SECONDS = 25
+HEARTBEAT_DB_WRITE_INTERVAL_SECONDS = 10
 CLIENT_RECONCILE_MAX_DRIFT_SECONDS = 120
 
 
@@ -1531,6 +1532,8 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             attempt = attempt_result.scalar_one_or_none()
             now = tz_now()
             recovery = None
+            attempt_lock_timed_out = False
+            attempt_snapshot = None
             if attempt:
                 recovery = _sync_attempt_pause_state(
                     attempt,
@@ -1538,26 +1541,42 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     incoming_session_token=incoming_session_token,
                     auto_resume=True,
                 )
+                # Capture values before commit. After a rollback on lock timeout
+                # the ORM object is expired; touching attributes would trigger an
+                # async reload from sync context and raise MissingGreenlet.
+                attempt_snapshot = {
+                    "id": attempt.id,
+                    "completed_at": attempt.completed_at,
+                    "started_at": attempt.started_at,
+                    "session_token": attempt.session_token,
+                    "questions_generated_at": attempt.questions_generated_at,
+                    "status": attempt.status,
+                }
                 try:
                     await db.commit()
                 except DBAPIError as db_err:
                     error_text = str(db_err)
                     if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
                         await db.rollback()
-                        print(f"[CANDIDATE] Assessment info pause-state sync skipped due to transient lock timeout for attempt {attempt.id}")
+                        attempt_lock_timed_out = True
+                        print(f"[CANDIDATE] Assessment info pause-state sync skipped due to transient lock timeout for attempt {attempt_snapshot['id']}")
                     else:
                         raise
 
             # Determine attempt status
-            attempt_id = str(attempt.id) if attempt else None
+            safe_attempt_id = attempt_snapshot["id"] if attempt_snapshot else (attempt.id if attempt else None)
+            safe_attempt_completed_at = attempt_snapshot["completed_at"] if attempt_snapshot else (attempt.completed_at if attempt else None)
+            safe_attempt_started_at = attempt_snapshot["started_at"] if attempt_snapshot else (attempt.started_at if attempt else None)
+            safe_attempt_session_token = attempt_snapshot["session_token"] if attempt_snapshot else (attempt.session_token if attempt else None)
+            attempt_id = str(safe_attempt_id) if safe_attempt_id else None
             attempt_status = None
             if attempt:
-                if attempt.completed_at:
+                if safe_attempt_completed_at:
                     attempt_status = "completed"
-                    print(f"[DEBUG] Attempt {attempt_id} has completed_at={attempt.completed_at}")
-                elif attempt.started_at:
+                    print(f"[DEBUG] Attempt {attempt_id} has completed_at={safe_attempt_completed_at}")
+                elif safe_attempt_started_at:
                     attempt_status = "in_progress"
-                    print(f"[DEBUG] Attempt {attempt_id} is in_progress, started_at={attempt.started_at}")
+                    print(f"[DEBUG] Attempt {attempt_id} is in_progress, started_at={safe_attempt_started_at}")
                 else:
                     attempt_status = "not_started"
                     print(f"[DEBUG] Attempt {attempt_id} not started yet")
@@ -1568,13 +1587,13 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # Instead, we return the existing session_token in the response so the
             # frontend can use it for subsequent state-changing requests.
             # Session enforcement is done on POST/PUT endpoints (answer, submit, etc.)
-            existing_session_token = invitation.session_token if attempt_status == "in_progress" else None
+            existing_session_token = safe_attempt_session_token if attempt_status == "in_progress" else None
             if existing_session_token:
                 print(f"[SESSION-INFO] Returning existing session token for in-progress assessment")
             time_remaining_seconds = None
             is_paused = bool(recovery.get("is_paused")) if recovery else False
             pause_reason = recovery.get("pause_reason") if recovery else None
-            if attempt and attempt.started_at and not attempt.completed_at:
+            if attempt and safe_attempt_started_at and not safe_attempt_completed_at:
                 time_remaining_seconds = _get_time_remaining_seconds(
                     attempt,
                     assessment.duration_minutes if assessment else 0,
@@ -1584,10 +1603,10 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
 
             # Check if attempt has questions (for proper resume detection)
             has_questions = False
-            if attempt:
+            if attempt and safe_attempt_id:
                 question_check = await db.execute(
                     select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .where(AssessmentQuizAns.attempt_id == safe_attempt_id)
                     .limit(1)
                 )
                 has_questions = question_check.scalar_one_or_none() is not None
@@ -1601,11 +1620,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # If questions were generated but none answered, the candidate opened the
             # assessment and the timer expired — that is a LEGITIMATE completion and
             # must NOT be reset.
-            if attempt and attempt.completed_at and attempt_status == "completed":
+            if attempt and not attempt_lock_timed_out and safe_attempt_completed_at and attempt_status == "completed":
                 answered_check = await db.execute(
                     select(AssessmentQuizAns)
                     .where(
-                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.attempt_id == safe_attempt_id,
                         or_(
                             AssessmentQuizAns.candidate_answer_text.isnot(None),
                             AssessmentQuizAns.candidate_selected_options.isnot(None),
@@ -1662,12 +1681,12 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
 
             # Also check current invitation's completion status with actual answers
             current_invitation_completed = False
-            if attempt and attempt.completed_at:
+            if attempt and safe_attempt_completed_at:
                 # Verify there are actual answers to confirm legitimate completion
                 answer_verify_check = await db.execute(
                     select(AssessmentQuizAns)
                     .where(
-                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.attempt_id == safe_attempt_id,
                         or_(
                             AssessmentQuizAns.candidate_answer_text.isnot(None),
                             AssessmentQuizAns.candidate_selected_options.isnot(None),
@@ -1690,9 +1709,9 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # Can only resume if attempt exists, started, has questions, and not completed
             can_resume = (
                 attempt is not None and
-                attempt.started_at is not None and
+                safe_attempt_started_at is not None and
                 has_questions and  # CRITICAL: Must have questions to resume
-                not attempt.completed_at
+                not safe_attempt_completed_at
             )
             can_start = (
                 not is_expired and
@@ -1769,7 +1788,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 expires_at=invitation.expires_at,
                 attempt_id=attempt_id,
                 attempt_status=attempt_status,
-                attempt_started_at=attempt.started_at if attempt else None,  # For timer resume on page refresh
+                attempt_started_at=safe_attempt_started_at if attempt else None,  # For timer resume on page refresh
                 can_start=can_start,  # CRITICAL - was missing!
                 can_resume=can_resume,  # CRITICAL - was missing!
                 message=message,  # CRITICAL - was missing!
@@ -4583,7 +4602,22 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     .values(**invitation_update_values)
                 )
 
-            await db.commit()
+            # Heartbeat and autosave compete for the same assessment_attempts
+            # row. On a transient lock timeout, tell the client to retry
+            # instead of returning a 500 that loses the answer payload.
+            try:
+                await db.commit()
+            except DBAPIError as db_err:
+                error_text = str(db_err)
+                if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
+                    await db.rollback()
+                    print(f"[CANDIDATE] Answer submit transient lock timeout - asking client to retry")
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Temporary database contention, please retry",
+                        headers={"Retry-After": "1"},
+                    )
+                raise
 
             # If assessment completed, DON'T trigger legacy scoring
             # Candidate must explicitly call /complete-assessment endpoint
@@ -6284,23 +6318,33 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             if not attempt:
                 return {"success": False, "reason": "No active attempt"}
 
+            current_time = tz_now()
+            previous_last_heartbeat = attempt.last_heartbeat
+            previous_camera_enabled = attempt.camera_enabled
+            previous_screen_share_enabled = attempt.screen_share_enabled
+
             recovery = _sync_attempt_pause_state(
                 attempt,
-                tz_now(),
+                current_time,
                 incoming_session_token=incoming_session_token,
                 auto_resume=True,
                 client_resume_hint=heartbeat.client_remaining_seconds is not None,
             )
 
-            # Update heartbeat
-            attempt.last_heartbeat = tz_now()
+            # Avoid updating the row on every single ping. Persist heartbeats on
+            # a bounded interval or when the request changes server-side state.
+            heartbeat_write_due = (
+                previous_last_heartbeat is None
+                or (current_time - previous_last_heartbeat).total_seconds() >= HEARTBEAT_DB_WRITE_INTERVAL_SECONDS
+            )
+            should_persist_attempt = db.is_modified(attempt, include_collections=True)
 
             # Track tab switch if tab not visible
             if heartbeat.tab_visible is False:  # Explicitly false, not just falsy
                 attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
                 # Create a NEW list to avoid JSONB mutation issues on Windows
                 existing_violations = attempt.proctoring_violations or []
-                event_timestamp = heartbeat.timestamp or tz_now()
+                event_timestamp = heartbeat.timestamp or current_time
                 new_violations = list(existing_violations)  # Create a copy
                 new_violations.append({
                     "type": "tab_not_visible",
@@ -6309,12 +6353,19 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                 attempt.proctoring_violations = new_violations
                 # Mark JSONB field as modified for SQLAlchemy dirty tracking
                 flag_modified(attempt, "proctoring_violations")
+                should_persist_attempt = True
 
             # Update camera/screen status
-            if heartbeat.camera_active is not None:
+            if heartbeat.camera_active is not None and heartbeat.camera_active != previous_camera_enabled:
                 attempt.camera_enabled = heartbeat.camera_active
-            if heartbeat.screen_share_active is not None:
+                should_persist_attempt = True
+            if heartbeat.screen_share_active is not None and heartbeat.screen_share_active != previous_screen_share_enabled:
                 attempt.screen_share_enabled = heartbeat.screen_share_active
+                should_persist_attempt = True
+
+            if heartbeat_write_due or should_persist_attempt:
+                attempt.last_heartbeat = current_time
+                should_persist_attempt = True
 
             remaining = 0
             if attempt.started_at:
@@ -6322,28 +6373,42 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
                     attempt,
                     invitation.assessment.duration_minutes,
                     heartbeat.client_remaining_seconds,
-                    current_time=tz_now(),
+                    current_time=current_time,
                 )
                 remaining = reconciled_remaining if reconciled_remaining is not None else _get_time_remaining_seconds(
                     attempt,
                     invitation.assessment.duration_minutes,
-                    now=tz_now(),
+                    now=current_time,
                 )
 
-            try:
-                await db.commit()
-            except DBAPIError as db_err:
-                error_text = str(db_err)
-                if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
-                    await db.rollback()
-                    print(f"[CANDIDATE] Heartbeat skipped due to transient lock timeout for attempt {attempt.id}")
-                else:
-                    raise
+            should_persist_attempt = should_persist_attempt or db.is_modified(
+                attempt,
+                include_collections=True,
+            )
+            if should_persist_attempt and attempt.last_heartbeat != current_time:
+                attempt.last_heartbeat = current_time
+
+            # Capture attributes BEFORE commit. After a rollback on lock
+            # timeout the ORM object's attributes are expired; touching them
+            # would trigger a lazy reload in sync context -> MissingGreenlet.
+            attempt_id = attempt.id
+            tab_switch_count = attempt.tab_switch_count
+
+            if should_persist_attempt:
+                try:
+                    await db.commit()
+                except DBAPIError as db_err:
+                    error_text = str(db_err)
+                    if "LockNotAvailableError" in error_text or "lock timeout" in error_text.lower():
+                        await db.rollback()
+                        print(f"[CANDIDATE] Heartbeat skipped due to transient lock timeout for attempt {attempt_id}")
+                    else:
+                        raise
 
             return {
                 "success": True,
                 "time_remaining_seconds": int(remaining),
-                "tab_switch_count": attempt.tab_switch_count,
+                "tab_switch_count": tab_switch_count,
                 "is_paused": bool(recovery.get("is_paused")),
                 "pause_reason": recovery.get("pause_reason"),
             }

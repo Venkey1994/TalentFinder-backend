@@ -4031,7 +4031,11 @@ async def get_result_details(
         # Fetch each event's severity and compute a weighted risk score using
         # the tenant's configurable thresholds, then map to integrity_status.
         from decimal import Decimal as _Decimal
-        from app.utils.proctoring import compute_proctoring_risk, risk_level_to_integrity_status
+        from app.utils.proctoring import (
+            compute_proctoring_risk,
+            risk_level_to_integrity_status,
+            severity_points_from_settings,
+        )
 
         violation_rows = await db.execute(
             select(ProctoringEvent.event_type, ProctoringEvent.severity)
@@ -4050,8 +4054,14 @@ async def get_result_details(
         p_settings = p_settings_result.scalar_one_or_none()
         low_thresh = p_settings.violation_low_threshold if p_settings else 3
         medium_thresh = p_settings.violation_medium_threshold if p_settings else 8
+        severity_points = severity_points_from_settings(p_settings)
 
-        risk_result = compute_proctoring_risk(violation_list, low_thresh, medium_thresh)
+        risk_result = compute_proctoring_risk(
+            violation_list,
+            low_thresh,
+            medium_thresh,
+            severity_points=severity_points,
+        )
         calculated_integrity = risk_level_to_integrity_status(risk_result["risk_level"])
 
         proctoring_stats["integrity_status"] = calculated_integrity

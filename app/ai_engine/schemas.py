@@ -66,7 +66,8 @@ class QuestionTimerStartedMessage(BaseModel):
     global_remaining_seconds: Optional[int] = None  # snap global timer to this on new question
     timer_state: dict = Field(default_factory=dict)
     current_cluster_id: Optional[str] = None  # which cluster is being asked — drives panel highlight
-    current_skill: Optional[str] = None        # which skill is being asked — drives per-skill highlight
+    current_skill: Optional[str] = None        # primary skill being asked — drives per-skill highlight
+    current_skills: list[str] = Field(default_factory=list)  # all target skills for this question (multi-skill)
 
 
 class QuestionTimerExpiredMessage(BaseModel):

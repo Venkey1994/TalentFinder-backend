@@ -42,7 +42,7 @@ from app.schemas.job_description import (
     UnitAvailability,
     JobQuotaValidation,
 )
-from app.services.job_description import JDService
+from app.services.job_description import JDService, JDLockTimeoutError
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import (
@@ -963,6 +963,13 @@ async def update_job_description(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(e),
+        )
+    except JDLockTimeoutError:
+        # Another session is holding a lock on this JD (e.g. a concurrent edit).
+        # Surface as 409 so the frontend can prompt the user to retry.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This job description is being edited by another session. Please retry in a moment.",
         )
     except OperationalError as e:
         raise HTTPException(

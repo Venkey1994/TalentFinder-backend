@@ -1,11 +1,45 @@
 """
 AI Interview Schemas
+
+Interview mode convention (IMPORTANT):
+---------------------------------------
+`duration_minutes` doubles as the interview *mode* selector:
+
+    duration_minutes == FLEXIBLE_DURATION_SENTINEL (0)
+        => Flexible / conversational mode. Session has no hard wall-clock
+           limit enforced by the backend timer; the AI engine paces itself
+           based on skill coverage. The global timer default (30 min) is
+           applied by the engine (see ai_engine/time_control.py) as a soft
+           limit only.
+
+    duration_minutes > 0
+        => Timed / fixed mode. `duration_minutes` is the hard ceiling
+           enforced by the global timer and the per-question timer
+           (2 min/question in timed mode).
+
+Do NOT rely on reading an `interview_mode` string from this model — there
+is no such field. Use `is_flexible_duration()` below, or check
+`duration_minutes == FLEXIBLE_DURATION_SENTINEL` explicitly.
 """
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
+
+# Sentinel value meaning "flexible / no hard time limit".
+# See module docstring for the convention.
+FLEXIBLE_DURATION_SENTINEL: int = 0
+
+
+def is_flexible_duration(duration_minutes: Optional[int]) -> bool:
+    """Return True if the given duration value represents flexible mode.
+
+    Treats None the same as the sentinel (missing value defaults to flexible),
+    so callers can pass an Optional column directly without a None check.
+    """
+    return (duration_minutes or 0) == FLEXIBLE_DURATION_SENTINEL
+
 
 _VALID_STATUSES = {
     "draft", "published", "scheduled", "invited", "consent_pending",
@@ -103,7 +137,11 @@ class AIInterviewCreate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: str = Field(default="", max_length=255)  # Optional when jd_id is provided
     interview_type: str = Field(default="technical")
-    duration_minutes: int = Field(default=30, ge=0, le=120)  # 0 = flexible (no time limit)
+    # duration_minutes doubles as the interview mode selector:
+    #   0 (FLEXIBLE_DURATION_SENTINEL) => flexible / conversational mode
+    #   > 0                             => timed mode with this ceiling
+    # See module docstring and is_flexible_duration() helper.
+    duration_minutes: int = Field(default=30, ge=0, le=120)
     total_questions: int = Field(default=15, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: bool = True
@@ -137,7 +175,8 @@ class AIInterviewUpdate(BaseModel):
     candidate_email: Optional[EmailStr] = None
     position: Optional[str] = Field(None, min_length=1, max_length=255)
     interview_type: Optional[str] = None
-    duration_minutes: Optional[int] = Field(None, ge=0, le=120)  # 0 = flexible
+    # 0 = flexible mode sentinel; see module docstring.
+    duration_minutes: Optional[int] = Field(None, ge=0, le=120)
     total_questions: Optional[int] = Field(None, ge=1, le=50)
     scheduled_at: Optional[datetime] = None
     recording_enabled: Optional[bool] = None
@@ -239,6 +278,16 @@ class AIInterviewResponse(BaseModel):
 
     # AIU45: Complexity level derived from experience level at evaluation time
     complexity_level: Optional[str] = None
+
+    # JD freshness — computed on single-config fetch by comparing the snapshotted
+    # jd_version against the linked JD's current_version. Also compares the
+    # snapshotted must/nice skill sets against the live ones; if either the
+    # version or the skill sets differ, jd_stale is True and jd_stale_reason
+    # holds a human-readable explanation. Null means "not evaluated" (e.g. list
+    # endpoints skip the check to avoid N+1 queries).
+    jd_stale: Optional[bool] = None
+    jd_stale_reason: Optional[str] = None
+    jd_current_version: Optional[int] = None
 
     class Config:
         from_attributes = True

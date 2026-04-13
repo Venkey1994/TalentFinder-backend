@@ -644,6 +644,9 @@ class TenantDatabaseManager:
                 ai_cheating_prevention BOOLEAN DEFAULT TRUE,
                 max_tab_switches INTEGER DEFAULT 3,
                 max_violations_before_flag INTEGER DEFAULT 5,
+                severity_minor_points INTEGER DEFAULT 1,
+                severity_moderate_points INTEGER DEFAULT 2,
+                severity_severe_points INTEGER DEFAULT 3,
                 recording_retention_days INTEGER DEFAULT 90,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -1915,6 +1918,9 @@ class TenantDatabaseManager:
                 ai_cheating_prevention BOOLEAN DEFAULT TRUE,
                 max_tab_switches INTEGER DEFAULT 3,
                 max_violations_before_flag INTEGER DEFAULT 5,
+                severity_minor_points INTEGER DEFAULT 1,
+                severity_moderate_points INTEGER DEFAULT 2,
+                severity_severe_points INTEGER DEFAULT 3,
                 recording_retention_days INTEGER DEFAULT 90,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -2218,6 +2224,9 @@ class TenantDatabaseManager:
                 ai_cheating_prevention BOOLEAN DEFAULT TRUE,
                 max_tab_switches INTEGER DEFAULT 3,
                 max_violations_before_flag INTEGER DEFAULT 5,
+                severity_minor_points INTEGER DEFAULT 1,
+                severity_moderate_points INTEGER DEFAULT 2,
+                severity_severe_points INTEGER DEFAULT 3,
                 recording_retention_days INTEGER DEFAULT 90,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

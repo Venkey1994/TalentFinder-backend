@@ -50,6 +50,75 @@ from app.utils.privacy import mask_email, mask_candidate_name
 router = APIRouter()
 
 
+def _skills_differ(a, b) -> bool:
+    """Case-insensitive set comparison of two skill lists (or None).
+    Used to detect JD edits that don't bump jd_version (e.g. a skill rename).
+    """
+    def _norm(xs):
+        if not xs:
+            return set()
+        out = set()
+        for x in xs:
+            if isinstance(x, str):
+                out.add(x.strip().lower())
+            elif isinstance(x, dict):
+                name = x.get("name") or x.get("skill") or ""
+                if name:
+                    out.add(str(name).strip().lower())
+        return out
+    return _norm(a) != _norm(b)
+
+
+async def _compute_jd_staleness(db: AsyncSession, interview) -> dict:
+    """Return a dict with jd_stale, jd_stale_reason, jd_current_version for a
+    single interview config. No-op (all None) if the config isn't linked to a
+    JD. Used by the single-config GET endpoint; list endpoints skip this to
+    avoid N+1 queries.
+    """
+    result = {"jd_stale": None, "jd_stale_reason": None, "jd_current_version": None}
+    if not getattr(interview, "jd_id", None):
+        return result
+    try:
+        from sqlalchemy import text as _text
+        row = await db.execute(
+            _text(
+                "SELECT current_version, must_have_skills, nice_to_have_skills "
+                "FROM job_descriptions WHERE id = :jd_id"
+            ),
+            {"jd_id": str(interview.jd_id)},
+        )
+        jd = row.fetchone()
+    except Exception as e:
+        logger.warning(f"[AI Interview] JD staleness lookup failed: {e}")
+        return result
+    if not jd:
+        # JD was deleted after config creation — definitely stale.
+        result.update(jd_stale=True, jd_stale_reason="Linked JD has been deleted")
+        return result
+
+    current_version, current_mth, current_nth = jd[0], jd[1], jd[2]
+    result["jd_current_version"] = current_version
+
+    snapshot_version = getattr(interview, "jd_version", None)
+    snapshot_mth = getattr(interview, "jd_must_have_skills", None)
+    snapshot_nth = getattr(interview, "jd_nice_to_have_skills", None)
+
+    reasons = []
+    if snapshot_version is not None and current_version and current_version > snapshot_version:
+        reasons.append(f"JD was updated to v{current_version} after this config was created (snapshot: v{snapshot_version})")
+    if _skills_differ(snapshot_mth, current_mth):
+        reasons.append("Must-have skills have changed on the JD")
+    if _skills_differ(snapshot_nth, current_nth):
+        reasons.append("Nice-to-have skills have changed on the JD")
+
+    if reasons:
+        result["jd_stale"] = True
+        result["jd_stale_reason"] = "; ".join(reasons)
+    else:
+        result["jd_stale"] = False
+    return result
+
+
 async def _resolve_user_names(db: AsyncSession, user_ids: list) -> dict:
     """Resolve user UUIDs to full_name for created_by_name display."""
     if not user_ids:
@@ -991,7 +1060,12 @@ async def get_interview(
                 jd_short_id = row[0]
             if row[1]:
                 jd_industry_type = row[1]
-    return _enrich_config(interview, user_names, jd_short_id=jd_short_id, jd_industry_type=jd_industry_type)
+    enriched = _enrich_config(interview, user_names, jd_short_id=jd_short_id, jd_industry_type=jd_industry_type)
+    # Annotate with JD freshness so the recruiter UI can warn when the linked
+    # JD has been edited after this config was created. Only computed for the
+    # single-config fetch; list endpoints skip to avoid N+1 queries.
+    enriched.update(await _compute_jd_staleness(db, interview))
+    return enriched
 
 
 @router.get("/{interview_id}/recording")

@@ -34,15 +34,33 @@ router = APIRouter()
 manager = ConnectionManager()
 
 
-def _get_active_cluster_and_skill(session) -> tuple[Optional[str], Optional[str]]:
-    """Return (cluster_id, skill) for the current question — used in question_timer_started."""
+def _get_active_cluster_and_skill(session) -> tuple[Optional[str], Optional[str], list[str]]:
+    """Return (cluster_id, primary_skill, target_skills) for the current question.
+
+    target_skills includes the primary slot skill plus up to 2 other uncovered skills
+    in the same round cluster — used by the frontend live panel to highlight all
+    skills that may be covered by a multi-skill question.
+    """
     cluster_id = None
     skill = None
     if session.current_round_index >= 0 and session.round_budgets:
         b = session.round_budgets[session.current_round_index]
         cluster_id = b.get("round_id") or b.get("id") or b.get("type") or None
     skill = session.current_slot_skill or None
-    return cluster_id, skill
+
+    # Build target_skills: primary first, then other uncovered skills in this round
+    target_skills: list[str] = []
+    if skill:
+        target_skills.append(skill)
+        try:
+            uncov = session.get_uncovered_skills_for_current_round()
+            for s in uncov:
+                if s != skill and len(target_skills) < 3:
+                    target_skills.append(s)
+        except Exception:
+            pass
+
+    return cluster_id, skill, target_skills
 
 
 async def _load_jd_data(db, jd_id) -> dict:
@@ -236,9 +254,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     5. Builds autonomous agent prompt
     6. Creates session and runs the ASR->LLM->TTS loop
     """
+    # Accept the connection FIRST so subsequent close() calls deliver real codes
+    # (4003/4004) instead of being collapsed to a bare HTTP 403 by Starlette.
+    await websocket.accept()
+
     # Step 1: Validate token
     tenant_info = await find_ai_interview_tenant(token)
     if not tenant_info:
+        logger.warning(f"[AI-WS] reject token={token}: tenant not found")
         await websocket.close(code=4004, reason="Interview not found")
         return
 
@@ -253,12 +276,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             service = AIInterviewService(db)
             interview = await service.get_by_token(UUID(token))
             if not interview:
+                logger.warning(f"[AI-WS] reject token={token}: interview row not found in tenant {schema_name or db_name}")
                 await websocket.close(code=4004, reason="Interview not found")
                 return
 
             # Step 3: Verify status
             status_val = interview.status.value if hasattr(interview.status, 'value') else str(interview.status)
             if status_val != "in_progress":
+                logger.warning(f"[AI-WS] reject token={token}: status={status_val} (expected in_progress)")
                 await websocket.close(code=4003, reason=f"Interview not in progress (status: {status_val})")
                 return
 
@@ -422,8 +447,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         await websocket.close(code=4503, reason="AI engine not available")
         return
 
-    # Step 6: Accept WebSocket connection
-    await websocket.accept()
+    # Step 6: (connection already accepted at top of handler)
 
     # Step 7: Build autonomous agent prompt
     # Filter enabled rounds for the config
@@ -976,7 +1000,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 if _is_clarif:
                     session.timed_last_was_clarification = False  # consume — one use only
                 print(f"[Timed] Linda speak #{session.question_exchange_count} — follow-up, {remaining}s remaining, clarification={_is_clarif}, session {session_id}")
-                _fu_cluster_id, _fu_skill = _get_active_cluster_and_skill(session)
+                _fu_cluster_id, _fu_skill, _fu_skills = _get_active_cluster_and_skill(session)
                 await handler.send_json(
                     QuestionTimerStartedMessage(
                         seconds=remaining,
@@ -989,6 +1013,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         timer_state=timer_state,
                         current_cluster_id=_fu_cluster_id,
                         current_skill=_fu_skill,
+                        current_skills=_fu_skills,
                     ).model_dump()
                 )
                 return
@@ -1032,7 +1057,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Use _display_q_num (capped) so Q16 shows as Q15 and doesn't break the formula.
             _global_remaining = max(0, (session.max_questions - (_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
 
-            _main_cluster_id, _main_skill = _get_active_cluster_and_skill(session)
+            _main_cluster_id, _main_skill, _main_skills = _get_active_cluster_and_skill(session)
             await handler.send_json(
                 QuestionTimerStartedMessage(
                     seconds=candidate_window,
@@ -1046,9 +1071,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     timer_state=timer_state,
                     current_cluster_id=_main_cluster_id,
                     current_skill=_main_skill,
+                    current_skills=_main_skills,
                 ).model_dump()
             )
-            print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s, cluster={_main_cluster_id}, skill={_main_skill}")
+            print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s, cluster={_main_cluster_id}, skill={_main_skill}, skills={_main_skills}")
 
             # Arm the playback event so _auto_skip waits until the frontend signals
             # that TalkingHead has actually finished playing Linda's audio.
@@ -1077,10 +1103,21 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 # Without this, the 5s silence window starts during Linda's audio, leaving
                 # the candidate almost no time to respond after she finishes speaking.
                 playback_done_event.clear()
-                await handler._speak(
+                # Bug A fix: the silence nudge was previously spoken via TTS only, so
+                # it never appeared in the chat panel and never made it into the saved
+                # conversation transcript. Push an interstitial_prompt UI message and
+                # record an interstitial assistant entry before speaking.
+                silence_prompt_text = (
                     "Are you there? Take your time — share whatever comes to mind, "
                     "or say 'skip' to move on to the next question."
                 )
+                await handler.send_json({
+                    "type": "interstitial_prompt",
+                    "text": silence_prompt_text,
+                    "kind": "silence_nudge",
+                })
+                session.add_interstitial_assistant_message(silence_prompt_text, kind="silence_nudge")
+                await handler._speak(silence_prompt_text)
 
                 # Phase 2 — wait for Linda's audio to FINISH PLAYING on the frontend,
                 # then give the candidate 5s of silence before moving on.
@@ -1102,6 +1139,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 print(f"[Timed] Still silent after 'Are you there?' — moving on, session {session_id}")
                 if session.closing_initiated:
                     return
+                # Fix 5: arm post-expiry tag so any answer that still lands
+                # after this point is stamped with post_expiry=True in the
+                # transcript. Cleared when the next main question starts.
+                session.question_timer_expired_for_answer = True
                 await handler.send_json(
                     QuestionTimerExpiredMessage(
                         question_number=session.question_count,
@@ -1125,6 +1166,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     if session.closing_initiated or session.is_user_speaking:
                         return
                 print(f"[Timed] Phase 3 safety net: 2-min slot expired — auto-skipping Q#{session.question_count}, session {session_id}")
+                # Fix 5: arm post-expiry tag — same reasoning as silence_skip above.
+                session.question_timer_expired_for_answer = True
                 await handler.send_json(
                     QuestionTimerExpiredMessage(
                         question_number=session.question_count,
@@ -1176,7 +1219,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Send as follow-up so frontend keeps its interval running from current value
             _rstart_display_q_num = min(session.question_count, session.max_questions)
             _global_remaining = max(0, (session.max_questions - (_rstart_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
-            _resume_cluster_id, _resume_skill = _get_active_cluster_and_skill(session)
+            _resume_cluster_id, _resume_skill, _resume_skills = _get_active_cluster_and_skill(session)
             await handler.send_json(
                 QuestionTimerStartedMessage(
                     seconds=remaining_secs,
@@ -1190,6 +1233,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     timer_state=timer_state,
                     current_cluster_id=_resume_cluster_id,
                     current_skill=_resume_skill,
+                    current_skills=_resume_skills,
                 ).model_dump()
             )
 

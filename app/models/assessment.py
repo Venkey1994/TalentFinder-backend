@@ -173,6 +173,15 @@ class ProctoringSettings(Base):
     violation_low_threshold = Column(Integer, default=3)    # score <= this → Low Risk
     violation_medium_threshold = Column(Integer, default=8) # score <= this → Medium Risk, else High Risk
 
+    # Severity → point weights. Previously hardcoded as 1/2/3 in
+    # app/utils/proctoring.py; exposed here so security-conscious tenants can
+    # tighten (e.g. 2/4/6) and lenient programs can loosen (e.g. 0/1/2)
+    # without redeploying the backend.
+    # Backfill defaults match the historical hardcoded values.
+    severity_minor_points = Column(Integer, default=1)     # "minor" / "low"
+    severity_moderate_points = Column(Integer, default=2)  # "moderate" / "medium"
+    severity_severe_points = Column(Integer, default=3)    # "severe" / "high" / "critical"
+
     # Recording retention (days)
     recording_retention_days = Column(Integer, default=90)
 

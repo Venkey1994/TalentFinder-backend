@@ -818,9 +818,13 @@ class AIInterviewService:
             interview.ai_evaluation = ai_evaluation
         interview.updated_at = tz_now()
 
-        # Compute and persist proctoring risk score (AIU-82)
+        # Compute and persist proctoring risk score (AIU-82).
+        # Both the score thresholds AND the severity→point weights come from
+        # the tenant's ProctoringSettings row so organizations can tune their
+        # risk tolerance without a code change. Defaults (1/2/3 pts, 3/8
+        # thresholds) match the historical hardcoded values.
         try:
-            from app.utils.proctoring import compute_proctoring_risk
+            from app.utils.proctoring import compute_proctoring_risk, severity_points_from_settings
             from app.models.assessment import ProctoringSettings
             settings_result = await self.db.execute(
                 select(ProctoringSettings).where(
@@ -830,9 +834,15 @@ class AIInterviewService:
             p_settings = settings_result.scalar_one_or_none()
             low_thresh = p_settings.violation_low_threshold if p_settings else 3
             medium_thresh = p_settings.violation_medium_threshold if p_settings else 8
+            severity_points = severity_points_from_settings(p_settings)
 
             violations = list(interview.proctoring_violations or [])
-            risk = compute_proctoring_risk(violations, low_thresh, medium_thresh)
+            risk = compute_proctoring_risk(
+                violations,
+                low_thresh,
+                medium_thresh,
+                severity_points=severity_points,
+            )
             interview.proctoring_score = Decimal(str(risk["score"]))
             interview.risk_level = risk["risk_level"]
             logger.info(

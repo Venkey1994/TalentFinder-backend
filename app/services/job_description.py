@@ -1,12 +1,28 @@
 """
 Job Description Service
 """
+import asyncio
 from datetime import datetime
 from app.utils.tz import tz_now
 from typing import List, Dict, Any, Optional,Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func
+from sqlalchemy import select, update, delete, func, text
+from sqlalchemy.exc import DBAPIError
+
+
+def _is_lock_timeout(exc: BaseException) -> bool:
+    """Return True if the exception is a Postgres lock_timeout (SQLSTATE 55P03)."""
+    orig = getattr(exc, "orig", None)
+    # asyncpg sets sqlstate to '55P03' for lock_timeout; class name is LockNotAvailableError.
+    pgcode = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if pgcode == "55P03":
+        return True
+    return type(orig).__name__ == "LockNotAvailableError"
+
+
+class JDLockTimeoutError(Exception):
+    """Raised when update_jd cannot acquire a row lock after retries."""
 
 from app.models.job_description import JobDescription, JDLocation, JDVersion
 from app.schemas.job_description import JDCreate, JDUpdate, JDGenerateRequest
@@ -452,7 +468,60 @@ class JDService:
 
         AC3: Edit Restriction for Used JDs
         If check_usage=True (default), prevents editing JDs that have been used in modules.
+
+        Lock handling: uses a short per-transaction `lock_timeout` and retries on
+        Postgres lock_timeout (SQLSTATE 55P03) with exponential backoff so a
+        briefly-held row lock by another session does not cause a 500.
         """
+        max_attempts = 3
+        last_lock_error: Optional[DBAPIError] = None
+
+        for attempt in range(max_attempts):
+            try:
+                return await self._update_jd_once(
+                    jd_id=jd_id,
+                    tenant_id=tenant_id,
+                    data=data,
+                    check_usage=check_usage,
+                )
+            except DBAPIError as e:
+                if not _is_lock_timeout(e):
+                    raise
+                last_lock_error = e
+                # Roll back the poisoned transaction before retrying; otherwise
+                # the session is unusable.
+                try:
+                    await self.db.rollback()
+                except Exception as rollback_err:
+                    print(f"[update_jd] rollback after lock_timeout failed: {rollback_err}")
+                if attempt < max_attempts - 1:
+                    backoff = 0.1 * (2 ** attempt)  # 0.1s, 0.2s
+                    print(
+                        f"[update_jd] lock_timeout on jd={jd_id} "
+                        f"(attempt {attempt + 1}/{max_attempts}), retrying in {backoff}s"
+                    )
+                    await asyncio.sleep(backoff)
+                    continue
+                break
+
+        # Exhausted retries — surface a typed exception so the router can map to 409.
+        raise JDLockTimeoutError(
+            f"Could not acquire lock on JD {jd_id} after {max_attempts} attempts"
+        ) from last_lock_error
+
+    async def _update_jd_once(
+        self, jd_id: UUID, tenant_id: UUID, data: JDUpdate, check_usage: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        """Single attempt of update_jd; see update_jd for retry wrapper."""
+        # Apply a short lock_timeout scoped to this transaction so we fail fast
+        # instead of hanging on a contended row. SET LOCAL requires an active
+        # transaction; SQLAlchemy's AsyncSession begins one implicitly on first
+        # execute, so we wrap this in a try to be safe on older PGs.
+        try:
+            await self.db.execute(text("SET LOCAL lock_timeout = '2s'"))
+        except Exception as e:
+            print(f"[update_jd] failed to SET LOCAL lock_timeout: {e}")
+
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
             return None

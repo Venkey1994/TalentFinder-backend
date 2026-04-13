@@ -569,6 +569,11 @@ class ProctoringSettingsUpdate(BaseModel):
     max_violations_before_flag: Optional[int] = Field(None, ge=1, le=50)
     violation_low_threshold: Optional[int] = Field(None, ge=1, le=100)
     violation_medium_threshold: Optional[int] = Field(None, ge=1, le=500)
+    # Severity → point weights (override the 1/2/3 defaults).
+    # See app/utils/proctoring.py for how these feed into the risk score.
+    severity_minor_points: Optional[int] = Field(None, ge=0, le=100)
+    severity_moderate_points: Optional[int] = Field(None, ge=0, le=100)
+    severity_severe_points: Optional[int] = Field(None, ge=0, le=100)
     recording_retention_days: Optional[int] = Field(None, ge=7, le=365)
 
 
@@ -587,6 +592,12 @@ class ProctoringSettingsResponse(BaseModel):
     max_violations_before_flag: int
     violation_low_threshold: int = 3
     violation_medium_threshold: int = 8
+    # Severity → point weights surfaced to the UI so the settings page can
+    # render the currently-active values. Defaults match the hardcoded
+    # historical weights in app/utils/proctoring.py.
+    severity_minor_points: int = 1
+    severity_moderate_points: int = 2
+    severity_severe_points: int = 3
     recording_retention_days: int
     created_at: datetime
     updated_at: datetime

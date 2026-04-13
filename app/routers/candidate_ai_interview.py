@@ -1052,12 +1052,101 @@ class VerifyOtpRequest(BaseModel):
     email: str
     otp: str
 
+
+# ==================== OTP Lockout Tracker ====================
+#
+# The legacy per-OTP attempt limit in app/services/email.py caps retries on a
+# single OTP code, but does nothing to stop a brute-force attacker from just
+# requesting a new OTP over and over. This tracker sits on top of the OTP
+# service and enforces:
+#
+#   * send-otp   — rate-limited to OTP_MAX_SENDS_PER_WINDOW requests per
+#                  OTP_RATE_WINDOW_SECONDS window per interview token.
+#   * verify-otp — after OTP_MAX_FAILED_VERIFIES consecutive wrong codes
+#                  (across OTP refreshes) the token is locked for
+#                  OTP_LOCKOUT_SECONDS.
+#
+# State is per interview token and lives in-memory — acceptable because it's
+# one candidate per token and the lockout window is short. If this ever
+# needs to survive a restart, move it to the ai_interview_sessions row.
+OTP_MAX_SENDS_PER_WINDOW = 5
+OTP_RATE_WINDOW_SECONDS = 15 * 60       # 15 minutes
+OTP_MAX_FAILED_VERIFIES = 5
+OTP_LOCKOUT_SECONDS = 15 * 60           # 15 minutes
+
+_otp_lockout_state: Dict[str, Dict[str, Any]] = {}
+
+
+def _otp_state(token: str) -> Dict[str, Any]:
+    state = _otp_lockout_state.get(token)
+    if state is None:
+        state = {
+            "send_times": [],        # list[float] of epoch seconds
+            "failed_verifies": 0,    # running count of wrong OTPs
+            "locked_until": 0.0,     # epoch seconds; 0 = not locked
+        }
+        _otp_lockout_state[token] = state
+    return state
+
+
+def _assert_not_locked(token: str) -> None:
+    state = _otp_state(token)
+    now = time.time()
+    if state["locked_until"] > now:
+        remaining = int(state["locked_until"] - now)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "OTP_LOCKED",
+                "message": "Too many failed verification attempts. Please try again later.",
+                "retry_after_seconds": remaining,
+            },
+        )
+
+
+def _register_send(token: str) -> None:
+    state = _otp_state(token)
+    now = time.time()
+    cutoff = now - OTP_RATE_WINDOW_SECONDS
+    state["send_times"] = [t for t in state["send_times"] if t >= cutoff]
+    if len(state["send_times"]) >= OTP_MAX_SENDS_PER_WINDOW:
+        retry_after = int(state["send_times"][0] + OTP_RATE_WINDOW_SECONDS - now)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "OTP_SEND_RATE_LIMITED",
+                "message": "Too many verification codes requested. Please try again later.",
+                "retry_after_seconds": max(retry_after, 1),
+            },
+        )
+    state["send_times"].append(now)
+
+
+def _register_verify_result(token: str, success: bool) -> None:
+    state = _otp_state(token)
+    if success:
+        # Reset the counter and release any lockout on a good verify.
+        state["failed_verifies"] = 0
+        state["locked_until"] = 0.0
+        return
+    state["failed_verifies"] += 1
+    if state["failed_verifies"] >= OTP_MAX_FAILED_VERIFIES:
+        state["locked_until"] = time.time() + OTP_LOCKOUT_SECONDS
+        # Reset counter so that after the lockout expires the candidate gets a
+        # fresh attempt budget rather than being permanently locked.
+        state["failed_verifies"] = 0
+
+
 @router.post("/ai-interview/{token}/send-otp")
 async def send_interview_otp(token: str, request: SendOtpRequest):
     """Send OTP to candidate email for identity verification."""
     tenant_info = await find_ai_interview_tenant(token)
     if not tenant_info:
         raise HTTPException(status_code=404, detail="Interview not found or expired")
+
+    # Enforce lockout + rate limit BEFORE spending an email send.
+    _assert_not_locked(token)
+    _register_send(token)
 
     from app.services.email import generate_otp, store_otp, send_verification_email
     otp = generate_otp()
@@ -1075,8 +1164,27 @@ async def verify_interview_otp(token: str, request: VerifyOtpRequest):
     if not tenant_info:
         raise HTTPException(status_code=404, detail="Interview not found or expired")
 
+    # Short-circuit when the token is under lockout.
+    _assert_not_locked(token)
+
     from app.services.email import verify_otp
     success, message = verify_otp(request.email, request.otp)
+    _register_verify_result(token, success)
+
+    # If this failure tripped the lockout, surface that to the frontend so it
+    # can show a cooldown UI instead of just "invalid code".
+    state = _otp_state(token)
+    now = time.time()
+    if not success and state["locked_until"] > now:
+        retry_after = int(state["locked_until"] - now)
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": "OTP_LOCKED",
+                "message": "Too many failed verification attempts. Please try again later.",
+                "retry_after_seconds": retry_after,
+            },
+        )
     return {"verified": success, "message": message}
 
 

@@ -1428,14 +1428,44 @@ class MessageHandler:
                                     print(f"[FlexibleMode][FollowUp] Low coverage → deeper question: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
 
                             # Task 1 / Task 3 / Task 6 / Task 20: Medium coverage may deep dive if needed.
-                            # Fully covered skills are treated as already sufficiently validated
-                            # and must not trigger a fresh deep dive.
+                            # Strong/high coverage may receive ONE validation deep dive when time allows,
+                            # but never repeated deep dives on the same skill.
                             # Guard: skip if Step A1b already injected a follow-up hint this turn —
                             # one decision per turn prevents Linda from receiving conflicting
                             # INCOMPLETE + DEEP DIVE instructions for the same skill simultaneously.
                             elif _dd_coverage == "covered" and not _dd_already_dived:
-                                self.session._deep_dived_skills.add(_dd_matched)
-                                print(f"[FlexibleMode][DeepDive] Skipped — already sufficiently validated: {_dd_matched}")
+                                if _dd_remaining >= 6 and not self.session.flexible_followup_skill:
+                                    _dd_intent = _derive_deep_dive_intent(
+                                        _dd_matched,
+                                        self.session.experience_level,
+                                        self.session.position,
+                                    )
+                                    _dd_role_band = _infer_role_band(
+                                        self.session.experience_level,
+                                        self.session.position,
+                                    )
+                                    self.session._deep_dived_skills.add(_dd_matched)
+                                    self.session.flexible_deepdive_skill = _dd_matched
+                                    self.session.flexible_deepdive_old_coverage = _dd_coverage
+                                    self.session.flexible_followup_count += 1
+                                    self.session.add_system_message(
+                                        _build_strict_deep_dive_message(
+                                            skill=_dd_matched,
+                                            intent=_dd_intent,
+                                            role_band=_dd_role_band,
+                                        )
+                                    )
+                                    print(
+                                        f"[FlexibleMode][DeepDive] Triggered validation dive — skill: {_dd_matched}, "
+                                        f"intent: {_dd_intent}, coverage: {_dd_coverage}, "
+                                        f"followup_count={self.session.flexible_followup_count}"
+                                    )
+                                else:
+                                    self.session._deep_dived_skills.add(_dd_matched)
+                                    print(
+                                        f"[FlexibleMode][DeepDive] Skipped validation dive — insufficient time or conflicting follow-up: "
+                                        f"{_dd_matched} ({_dd_remaining:.1f} min left)"
+                                    )
 
                             elif _dd_coverage == "medium" and not _dd_already_dived and not self.session.flexible_followup_skill:
                                 if self.session.flexible_followup_count >= 3:
@@ -1922,6 +1952,23 @@ class MessageHandler:
                     else:
                         self.session.mark_skill_covered(topic, level=level)
                         print(f"[Coverage] skill='{topic}' attempts={_attempt_count + 1} status={level} round='{_round_name}'")
+
+            # ── Multi-skill: text-match fallback for timed mode ──────────────────
+            # When Linda's question covers 2-3 skills at once and the candidate
+            # addresses more than just the primary topic, detect and credit them.
+            # Uses the same text-mention heuristic as flexible mode (conservative:
+            # one-level upgrade only — never jumps straight to "covered").
+            # Only runs for skill rounds (not HR) to avoid crediting topic names
+            # that appear in behavioural answers by coincidence.
+            if _cur_round_type != "hr" and answer:
+                _timed_mentioned = self.session.detect_mentioned_skills(answer)
+                for _ms_name, _ms_current in _timed_mentioned:
+                    if _ms_name.lower() == topic.lower():
+                        continue  # primary skill already handled above
+                    _ms_upgrade = {"not_started": "low", "low": "medium"}
+                    if _ms_current in _ms_upgrade:
+                        self.session.mark_skill_covered(_ms_name, level=_ms_upgrade[_ms_current])
+                        print(f"[Coverage] Timed multi-skill (text): '{_ms_name}' → {_ms_upgrade[_ms_current]}")
 
             # Per-skill attempt counter — used for budget enforcement and deferral logic above
             if topic and _cur_round_type != "hr" and not self.session.closing_initiated:

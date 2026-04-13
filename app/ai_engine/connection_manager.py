@@ -116,6 +116,7 @@ class InterviewSession:
     round_question_count: int = 0
     round_budgets: List[Dict] = field(default_factory=list)
     _warned_round_2min: bool = False
+    _warned_round_low_time_cover: bool = False
     _all_rounds_completed: bool = False
     _over_budget_nudged: bool = False   # one-time urgency nudge when q-budget exhausted mid-rounds
 
@@ -359,6 +360,12 @@ class InterviewSession:
             entry["question_id"] = question_id
         if language:
             entry["language"] = language
+        # Fix 5: if the per-question timer already expired when this answer
+        # arrives, tag the entry so scoring can make a deterministic choice
+        # (accept / discount / flag) instead of silently crediting a late
+        # answer. The flag is cleared every new main question.
+        if getattr(self, "question_timer_expired_for_answer", False):
+            entry["post_expiry"] = True
         self.conversation_history.append(entry)
 
     def add_assistant_message(self, content: str) -> None:
@@ -404,6 +411,32 @@ class InterviewSession:
             "role": "system",
             "content": content,
             "timestamp": tz_now().isoformat(),
+        })
+
+    def add_interstitial_assistant_message(self, content: str, kind: str = "silence_nudge") -> None:
+        """Append an interstitial utterance Linda spoke outside the LLM pipeline.
+
+        Used for hardcoded strings like the silence-phase "Are you there?" prompt
+        — these go through TTS only (not the LLM) so the normal add_assistant_message
+        path never fires. That left them missing from:
+          * conversation_transcript (DB) — so post-interview review was incomplete
+          * the live chat UI — candidate saw nothing in the transcript panel
+
+        This helper appends the utterance with role=assistant (so it renders in
+        the chat and persists to DB) plus an ``interstitial: True`` marker and a
+        ``kind`` tag (e.g. "silence_nudge", "clarification_ack") so downstream
+        consumers can filter them out of "questions asked" counts.
+
+        IMPORTANT: unlike add_assistant_message, this does NOT increment
+        ``question_count`` or ``round_question_count``. Interstitials are not
+        questions.
+        """
+        self.conversation_history.append({
+            "role": "assistant",
+            "content": content,
+            "timestamp": tz_now().isoformat(),
+            "interstitial": True,
+            "kind": kind,
         })
 
     def get_messages_for_llm(self) -> List[Dict[str, Any]]:
@@ -1023,6 +1056,7 @@ class InterviewSession:
         if not self.timed_mode:
             self.round_question_count = 0
         self._warned_round_2min = False
+        self._warned_round_low_time_cover = False
 
         budget = self.round_budgets[0]
         # Collect NHS skills to name them as forbidden during MHS
@@ -1175,6 +1209,38 @@ class InterviewSession:
         )
         if should_advance:
             return self._transition_to_next_round(force_timebox=section_time_exhausted)
+
+        if self.is_flexible and not self._warned_round_low_time_cover:
+            effective_budget = current.get("effective_budget_minutes", 0) or 0
+            low_time_threshold = min(
+                3.0,
+                max(2.0, effective_budget * 0.15) if effective_budget > 0 else 2.0,
+            )
+            if effective_budget > 0 and round_remaining <= low_time_threshold:
+                urgent_uncovered = self.get_uncovered_skills_for_current_round()
+                urgent_low = [
+                    skill for skill in self._get_round_skills(current)
+                    if self.skill_coverage_map.get(skill, "not_started") == "low"
+                ]
+                urgent_targets: List[str] = []
+                for skill in urgent_uncovered + urgent_low:
+                    if skill not in urgent_targets:
+                        urgent_targets.append(skill)
+                if urgent_targets:
+                    self._warned_round_low_time_cover = True
+                    top_targets = ", ".join(urgent_targets[:5])
+                    print(
+                        f"[FlexibleMode] Low-time coverage push for {current['display_name']} "
+                        f"({round_remaining:.1f} min left): {top_targets}"
+                    )
+                    return (
+                        f"[SYSTEM] ROUND TIME IS ALMOST OVER for {current['display_name']}. "
+                        f"You must cover these remaining skills before leaving this section: {top_targets}. "
+                        f"Ask tight, direct questions now. If two skills naturally belong together, combine them "
+                        f"into one scenario question; otherwise ask one short question per skill. "
+                        f"Do NOT start a new deep dive unless a skill is already the active focus. "
+                        f"Do NOT leave this section with untouched skills if they can still be covered now."
+                    )
 
         # If overall question budget is exhausted but this round isn't done yet,
         # inject a one-time urgency nudge so Linda rapidly wraps the current round
@@ -1350,6 +1416,7 @@ class InterviewSession:
         self.questions_per_skill = {}  # reset per-skill counters for new round
         self.consecutive_skips = 0  # reset skips for new round
         self._warned_round_2min = False
+        self._warned_round_low_time_cover = False
         # Discard any follow-up decision that was pending at the round boundary.
         # Prevents a stale MHS follow-up from leaking into NHS and corrupting its
         # round_question_count (the follow-up would not count, but Linda would be
@@ -1630,6 +1697,10 @@ class InterviewSession:
         Next Linda speak (ack/follow-up) will increment to 2, preventing timer restart.
         """
         self.question_exchange_count = 1  # main question = exchange 1 already counted
+        # Fix 5: clear the post-expiry tag so the new question's answer starts
+        # from a clean slate. Set by the WS router when it emits
+        # QuestionTimerExpiredMessage (see ai_interview_ws.py).
+        self.question_timer_expired_for_answer = False
         self.question_main_start_time = time.monotonic()
         self.timed_slot_start_time = self.question_main_start_time  # survives reset_exchange_count
         # Capture the skill being asked NOW — used by mark_uncovered_skill_as_skipped to
