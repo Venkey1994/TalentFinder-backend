@@ -1196,6 +1196,13 @@ async def upload_single_resume(
         raise
     except Exception as e:
         logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
+        # The asyncpg connection may have been dropped during the long OpenAI parse
+        # call, leaving the session in PendingRollbackError state. Rollback now so
+        # the session is usable for the upload_resume call below.
+        try:
+            await db.rollback()
+        except Exception as _rb_err:
+            logger.warning(f"Session rollback after pre-check failure: {_rb_err}")
 
     # Fetch tenant name for readable MinIO folder naming
     _single_company_name = None

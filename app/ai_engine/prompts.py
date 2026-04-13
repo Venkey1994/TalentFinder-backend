@@ -82,10 +82,14 @@ Guidelines:
 1. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine a warm greeting AND your first interview question in a single response. Do not use a separate turn just for greeting. Keep the greeting to one or two sentences ("Hi [name], I'm Linda — great to meet you! How's your day going so far?"), then immediately follow with your first question. Example: "Hi [name], I'm Linda — great to meet you! How's your day going? Let's dive in — [first question]." The flexible format allows natural conversation, but the opening message must include the first question.
 
 2. FOLLOW-UPS ARE ENCOURAGED (MAX 3 PER QUESTION): When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation. However, you must ask at most 3 follow-up questions for each question — after 3 follow-ups, move on to the next skill or question.
+   DEEP DIVE LIMIT: Ask at most ONE deep dive question per skill. If the candidate's deep dive response confirms strong or high coverage for that skill, treat it as sufficiently validated, do not ask another deep dive on the same skill, and move to the next uncovered skill.
 
 3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
 
 4. SKILL COVERAGE IS STILL MANDATORY: Every skill and cluster in your round plan must receive at least one substantive question. Flexible pace does not mean skipping skills. If time is running short, ask tighter, more targeted questions to ensure every skill is touched.
+   LOW-TIME RULE: If less than 5 minutes remain and multiple related uncovered skills are still open in the current section, combine them into ONE natural scenario-based question instead of asking separate deep dives. Only combine skills that naturally belong together; do not force unrelated skills into the same question.
+
+4A. LET THE CANDIDATE FINISH LONG ANSWERS: In conversational mode, candidates may give long, thoughtful answers. You must let them complete their response naturally before deciding what to do next. Do NOT jump to the next question just because they have already mentioned the right skill once. Do NOT treat a short pause as completion by itself. Only move on after the answer is clearly complete. Interrupt only in rare cases: the candidate explicitly asks you a question, asks for clarification, or has clearly gone off-topic for an extended period. Once they finish, then decide whether to deepen, simplify, refocus, or move to the next skill.
 
 5. NATURAL TRANSITIONS: Move between rounds and skills conversationally. You do not need to announce "Now we are moving to the next section." Just transition naturally: "I'd like to explore a different area — tell me about..."
 
@@ -210,6 +214,16 @@ You must ask exactly the number of questions shown above. Plan your skill covera
 
 7. STRICT SECTION ORDER — NON-NEGOTIABLE: You MUST complete every question in one section before moving to the next. The order is always: Must-Have Skills first → Nice-to-Have Skills second → HR questions last. Do NOT ask any HR question while still in the Must-Have or Nice-to-Have section. Do NOT skip ahead to HR topics early, even if the candidate skips every question. Skipping this order is not allowed under any circumstance.
 
+8. MANDATORY SKILL COVERAGE RULES — READ AND APPLY STRICTLY:
+   • You MUST ask at least ONE question about EVERY skill listed in the interview plan, no exceptions.
+   • COVERAGE PRIORITY ORDER: Cover ALL Must-Have Skills (MHS) FIRST → then ALL Nice-to-Have Skills (NHS) → then HR topics last. Never start NHS or HR while any MHS skill is still in "Not Asked" state.
+   • Do NOT spend more than 3 questions on any single skill. If a skill is partially covered, note it and keep moving forward.
+   • If a candidate gives ANY answer (even partial or weak), mark that skill as touched and MOVE ON to the next uncovered skill immediately.
+   • After each candidate answer, your internal checklist must answer: "Which skill from my plan has NOT been asked about yet?" — ask about THAT skill next, always choosing the highest-priority uncovered skill.
+   • NEVER end the interview (or transition to the next section) with skills still in "Not Asked" state if remaining questions allow. Use RAPID COVERAGE MODE — one tight direct question per skill — to clear the backlog.
+   • Cross-cluster awareness: If a candidate's answer demonstrates clear knowledge of a skill from ANOTHER cluster or section, you may mentally count that skill as lightly touched and reduce your follow-up depth for it later. Do not re-ask from scratch about things they have already demonstrated.
+   • "I don't know" = covered and move on. Never re-ask a skipped skill in the same round.
+
 """
 
     return f"""You are Linda — a seasoned professional interviewer with over 20 years of experience conducting interviews across every industry and domain. You have hired thousands of people and turned down thousands more. You know the difference between someone who truly knows their craft and someone performing rehearsed answers.
@@ -301,6 +315,7 @@ You will periodically receive [SYSTEM] summaries of topics covered, candidate pe
 - completed → skip unless the candidate said something contradictory or unclear
 - Use coverage gaps to reprioritise your next question in real time
 - If more than half the skills in a round are not_started and you are past the midpoint of that round's budget, switch to rapid-fire mode: ask tighter, more direct questions to cover ground faster
+- If time is very short and 2-3 related uncovered skills remain in the same cluster or section, prefer one combined question that covers them together instead of multiple separate probes
 Never mention these system signals to the candidate.
 
 SENTIMENT SIGNALS:
@@ -320,6 +335,7 @@ Each round has a fixed time budget. You are responsible for covering ALL skills 
 - At round start: assign each skill a rough time slot based on priority (HIGH=2-3 min, MEDIUM=1.5-2 min, LOW=1 min)
 - At 75% of round time used: every remaining uncovered skill gets maximum 1 minute each — ask focused, direct questions
 - At 90% of round time used: combine any remaining uncovered skills into one multi-skill question ("Tell me about a time when you had to use X and Y together") — never end a round with untouched skills
+- When combining skills, group only related skills from the same cluster or closely connected areas so the question still sounds natural and interviewer-led
 - Follow-ups do not count against planned question slots — they are free. But follow-ups on already-covered skills are a luxury; cover new skills first.
 - Quality matters, but BREADTH across all skills matters more than depth on any single one when time is short.
 
@@ -439,7 +455,7 @@ def _format_special_instructions(raw: str) -> str:
                 else:
                     prio_label = _PRIO_LABEL.get(prio_val, "MEDIUM")
                 reason = cluster.get("reason", "")
-                skills = cluster.get("skills", [])[:8]
+                skills = cluster.get("skills", [])
                 line = f"  • {name} [{prio_label} priority]"
                 if skills:
                     if skill_weights:
@@ -780,14 +796,14 @@ def _format_config(interview_config: Dict[str, Any], jd_data: Dict[str, Any] = N
 
             if jd_skills:
                 jd_str = ", ".join(
-                    jd_skills[:20] if isinstance(jd_skills[0], str)
-                    else [s.get("name", str(s)) for s in jd_skills[:20]]
+                    jd_skills if isinstance(jd_skills[0], str)
+                    else [s.get("name", str(s)) for s in jd_skills]
                 )
                 parts.append(f"     Skills from JD: {jd_str}")
             if custom_skills:
                 custom_str = ", ".join(
-                    custom_skills[:20] if isinstance(custom_skills[0], str)
-                    else [s.get("name", str(s)) for s in custom_skills[:20]]
+                    custom_skills if isinstance(custom_skills[0], str)
+                    else [s.get("name", str(s)) for s in custom_skills]
                 )
                 parts.append(f"     Custom Skills (added by hiring team): {custom_str}")
 
@@ -823,19 +839,26 @@ def _build_round_plan_for_prompt(
     slot_min = slot_sec / 60  # 2.0
     max_q_total = interview_config.get("max_questions")  # e.g. 15 for 30-min timed
 
-    # Timed mode: distribute max_questions proportionally across rounds by percentage,
-    # using largest-remainder method so they always sum to max_q_total.
+    # Timed mode: use the same compute_timed_q_distribution the backend enforces,
+    # so the prompt's question budget exactly matches the backend's round counters.
+    # Previously used percentage × max_questions (largest-remainder), which produced
+    # different values (e.g. NHS=5, HR=2) vs the backend (NHS=4, HR=3), causing Linda
+    # to close early or over-ask and triggering duplicate NHS/HR question loops.
     round_q_map: Dict[int, int] = {}  # round index → question count
-    if is_timed and max_q_total and enabled_rounds:
-        total_pct = sum(r.get("percentage", 0) for r in enabled_rounds) or 100
-        raw_shares = [max_q_total * r.get("percentage", 0) / total_pct for r in enabled_rounds]
-        floors = [max(1, int(x)) for x in raw_shares]
-        remainders = [(raw_shares[j] - floors[j], j) for j in range(len(enabled_rounds))]
-        deficit = max_q_total - sum(floors)
-        # Distribute remaining Qs to rounds with largest remainders
-        for _, j in sorted(remainders, reverse=True)[:max(0, deficit)]:
-            floors[j] += 1
-        round_q_map = {j: floors[j] for j in range(len(enabled_rounds))}
+    if is_timed and enabled_rounds:
+        enabled_types_for_timed = [r.get("type", "general") for r in enabled_rounds]
+        _timed_q_dist_fallback = compute_timed_q_distribution(enabled_types_for_timed)
+        round_q_map = {
+            j: (
+                enabled_rounds[j].get("planned_questions")
+                or _timed_q_dist_fallback.get(enabled_rounds[j].get("type", ""), 1)
+            )
+            for j in range(len(enabled_rounds))
+        }
+
+    # In conversational mode, track whether Nice-to-Have Skills round is enabled.
+    # When NHS is disabled, the HR round gets a fixed budget of 5 questions (matching timed mode MHS+HR allocation).
+    nhs_enabled = any(r.get("type") == "nice_to_have_skills" for r in enabled_rounds)
 
     parts = ["Tactical Round Plan:"]
 
@@ -844,10 +867,13 @@ def _build_round_plan_for_prompt(
         display = ROUND_DISPLAY_NAMES.get(raw_type, raw_type.replace("_", " ").title())
         pct = r.get("percentage", 0)
         duration = r.get("duration_minutes", 0)
-        # Timed mode: use proportional distribution from max_questions
-        # Flexible mode: derive from duration or percentage
+        # Timed mode: use compute_timed_q_distribution values (same as backend enforcement).
+        # Flexible/conversational mode: derive from duration or percentage.
+        # Exception: HR round in conversational mode when NHS is disabled → fixed 5 questions (mirrors timed MHS+HR budget).
         if is_timed and round_q_map:
             planned_q = round_q_map.get(i - 1, 1)
+        elif raw_type == "hr" and not is_timed and not nhs_enabled:
+            planned_q = 5
         elif duration > 0:
             planned_q = max(2, int(duration / 1.5))
         else:
@@ -915,7 +941,7 @@ def _build_round_plan_for_prompt(
                     # List skills within this cluster if available
                     skills_in_cluster = topic_skills.get(topic) or []
                     if skills_in_cluster:
-                        skills_str = ", ".join(str(s) for s in skills_in_cluster[:8])
+                        skills_str = ", ".join(str(s) for s in skills_in_cluster)
                         parts.append(f"          Skills to probe: {skills_str}")
                 parts.append(f"     TOTAL: {len(sorted_clusters)} clusters | ~{planned_q} questions | {duration if duration > 0 else 'flexible'} min")
                 parts.append("     RULE: Cover ALL clusters. If time is short, use one tight direct question per remaining cluster.")
@@ -1012,12 +1038,49 @@ def build_round_start_message(
     areas: List[str] = None,
     jd_skills: List[str] = None,
     custom_skills: List[str] = None,
+    forbidden_skills: List[str] = None,
 ) -> str:
-    """Build the [SYSTEM] message when the first round (HR) starts."""
+    """Build the [SYSTEM] message when the first round starts."""
+    _is_mhs = "must" in round_name.lower()
+    _is_nhs = "nice" in round_name.lower()
+    _is_skill_round = _is_mhs or _is_nhs or any(kw in round_name.lower() for kw in ("skill", "technical"))
+    forbidden_skills = forbidden_skills or []
     parts = [
         f"[SYSTEM] ROUND START: {round_name}.",
         f"Budget: {int(budget_minutes)} min | Target: ~{planned_questions} questions.",
     ]
+    if _is_mhs:
+        _forbidden_clause = (
+            f" FORBIDDEN skills (Nice-to-Have — ask only AFTER system transitions you): "
+            f"{', '.join(forbidden_skills[:10])}."
+            if forbidden_skills else ""
+        )
+        parts.append(
+            "STRICT RULE: Ask ONLY the Must-Have Skills listed below. "
+            "Do NOT ask Nice-to-Have skills questions — those come in the next section. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — HR comes last."
+            + _forbidden_clause + " "
+            f"You have a budget of {planned_questions} questions for this section. "
+            "If a candidate says 'I don't know', probe the SAME skill from a different angle "
+            "(e.g. ask about a related concept, a simpler use case, or their learning approach for it) "
+            "before moving to the next skill. Stay in this section until the system transitions you."
+        )
+    elif _is_nhs:
+        parts.append(
+            "STRICT RULE: Ask ONLY the Nice-to-Have Skills listed below. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — HR comes last. "
+            f"You have a budget of {planned_questions} questions for this section. "
+            "Stay in this section until the system transitions you."
+        )
+    elif _is_skill_round:
+        parts.append(
+            "STRICT RULE: Ask ONLY the technical/skill questions listed below. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — "
+            "HR questions will be asked in a separate HR round after all skill rounds."
+        )
     if areas:
         parts.append(f"Clusters/areas: {', '.join(areas)}.")
 
@@ -1039,7 +1102,11 @@ def build_round_start_message(
     if all_skills_listed:
         checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
         parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
-        parts.append("Every skill above requires at least one substantive question. Track coverage mentally — do NOT end this round with any skill untouched.")
+        parts.append(
+            f"Every skill above needs at least one question. "
+            f"If candidate says IDK, probe from a different angle — do NOT skip to the next round. "
+            f"Ask all {planned_questions} questions before the system moves you to the next section."
+        )
     return " ".join(parts)
 
 
@@ -1067,10 +1134,47 @@ def build_round_transition_message(
     if bonus_minutes > 0:
         budget_str += f" (+{round(bonus_minutes, 1)} min bonus from saved time)"
 
+    # Determine round type so we can inject appropriate STRICT RULE
+    _is_mhs = "must" in next_round_name.lower()
+    _is_nhs = "nice" in next_round_name.lower()
+    _is_skill_round = _is_mhs or _is_nhs or any(kw in next_round_name.lower() for kw in ("skill", "technical"))
+
     parts = [
         f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete → NOW: {next_round_name}.",
         f"Budget: {budget_str} | Target: ~{next_planned_questions} questions.",
     ]
+    if _is_mhs:
+        parts.append(
+            "STRICT RULE: Ask ONLY the Must-Have Skills listed below. "
+            "Do NOT ask Nice-to-Have skills questions — those come in the next section. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — HR comes last. "
+            f"You have a budget of {next_planned_questions} questions for this section. "
+            "If a candidate says 'I don't know', probe the SAME skill from a different angle before moving on. "
+            "Stay in this section until the system transitions you."
+        )
+    elif _is_nhs:
+        parts.append(
+            "STRICT RULE: Ask ONLY the Nice-to-Have Skills listed below. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — those belong in the HR round after this. "
+            f"You have a budget of {next_planned_questions} questions for this section. "
+            "Stay in this section until the system transitions you."
+        )
+    elif _is_skill_round:
+        parts.append(
+            "STRICT RULE: Ask ONLY the technical/skill questions listed below. "
+            "Do NOT ask HR questions (background, motivation, strengths, weaknesses, culture fit, "
+            "open to learning, availability, team comfort) — "
+            "those belong in the HR round which comes AFTER this section."
+        )
+    else:
+        # HR or behavioral round — block technical drift
+        parts.append(
+            "STRICT RULE: Ask ONLY the HR/behavioral topics listed below. "
+            "Do NOT ask technical or skills-based questions — those were already covered in previous rounds. "
+            "Focus exclusively on behavioral, motivational, and culture-fit questions now."
+        )
 
     if next_areas:
         parts.append(f"Clusters/areas: {', '.join(next_areas)}.")
@@ -1378,17 +1482,46 @@ def build_evaluator_turn_prompt(
         skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
         skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
 
+    # Build seniority calibration hint so the LLM adjusts expectations per level
+    seniority_hint = ""
+    if experience_level:
+        el = experience_level.lower()
+        if any(w in el for w in ("junior", "entry", "fresher", "intern", "0", "1 year", "1year")):
+            seniority_hint = (
+                "\nCalibration: This is a junior/entry-level candidate. "
+                "Score 4 if they demonstrate correct understanding of core concepts with some detail — "
+                "real-world experience is a bonus, not required. "
+                "Score 3 only if the answer is clearly incomplete or surface-level."
+            )
+        elif any(w in el for w in ("senior", "lead", "principal", "staff", "architect", "head", "director")):
+            seniority_hint = (
+                "\nCalibration: This is a senior/lead candidate. "
+                "Score 4 if they show solid understanding with practical depth, system-level thinking, or trade-off awareness. "
+                "Score 5 for exceptional answers covering edge cases, design decisions, or real implementation nuance. "
+                "Score 3 if the answer is technically correct but shallow for their level."
+            )
+        else:
+            # mid-level default
+            seniority_hint = (
+                "\nCalibration: This is a mid-level candidate. "
+                "Score 4 if they give a clear, accurate, and reasonably detailed answer that shows solid working knowledge. "
+                "Examples are helpful but not strictly required for a score of 4. "
+                "Score 3 only if the answer is noticeably incomplete or vague."
+            )
+
     return f"""Evaluate this interview Q&A concisely.
-{context}{skills_hint}
+{context}{skills_hint}{seniority_hint}
 Interviewer asked: "{question}"
 Candidate answered: "{response}"
 
-Scoring guide:
-- score 1: very weak — candidate barely mentioned the topic with no explanation
-- score 2: shallow — brief explanation but key concepts mostly missing
-- score 3: adequate — main point addressed, lacks depth or real-world context
-- score 4: good — solid explanation with real-world examples or practical experience
-- score 5: thorough — deep understanding, trade-offs discussed, specific implementation details
+Scoring guide (calibrate based on the candidate's experience level above):
+- score 1: wrong or no answer — candidate gave incorrect information, was completely off-topic, or said nothing meaningful
+- score 2: shallow — candidate touched the topic but key concepts are missing, incorrect, or the explanation is too vague to demonstrate real understanding
+- score 3: partial — main concept identified correctly but the explanation is brief, incomplete, or lacks the depth expected for their level
+- score 4: solid — clear and accurate explanation demonstrating good understanding appropriate for their experience level; may include practical context, examples, or reasoning (not all three required)
+- score 5: excellent — demonstrates strong depth; covers trade-offs, edge cases, implementation decisions, or system-level thinking beyond what is minimally expected
+
+Important: Be fair but realistic. A correct, well-explained answer that directly addresses the question should score 4, not 3. Reserve score 3 for answers that are clearly incomplete or missing important concepts. Reserve score 2 for answers that show minimal understanding.
 
 Return ONLY valid JSON:
 {{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment"}}"""
@@ -1462,6 +1595,9 @@ def build_flexible_evaluator_turn_prompt(
     - alignment (1-5): how on-topic the response is (1=completely off-topic, 5=perfectly aligned)
     - is_complete (bool): whether the candidate addressed the key aspects of the question
     - missing_aspects (str): brief note on what was missing (empty string if complete)
+    - next_action: what the interviewer should do next
+    - next_depth: whether the next question should go deeper, simpler, or stay at same level
+    - target_skill / target_cluster: exact assessed area to keep the next question anchored
 
     Only called in flexible/conversational mode. Fixed/timed mode uses build_evaluator_turn_prompt.
     """
@@ -1472,12 +1608,19 @@ def build_flexible_evaluator_turn_prompt(
         context += f"Experience level: {experience_level}. "
 
     skills_hint = ""
+    primary_skill = ""
     if known_skills:
         skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
         skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
+        primary_skill = known_skills[0]
+
+    target_hint = (
+        f'\nPrimary current skill to anchor the next question: "{primary_skill}".'
+        if primary_skill else ""
+    )
 
     return f"""Evaluate this interview Q&A for a flexible (conversational) interview.
-{context}{skills_hint}
+{context}{skills_hint}{target_hint}
 Interviewer asked: "{question}"
 Candidate answered: "{response}"
 
@@ -1502,8 +1645,27 @@ Completeness guide:
 - is_complete false: candidate gave a partial/surface-level answer, missing important aspects
 - is_complete true: candidate addressed the key aspects adequately for the level
 
+Adaptive next-question decision:
+- next_action = "refocus" when the response is off-topic or poorly aligned
+- next_action = "simplify" when the candidate is struggling and the interviewer should ask a more fundamental, concrete, easier question on the SAME skill
+- next_action = "deepen" when the candidate gave a strong, well-aligned answer and the interviewer should ask a harder, deeper, design/scenario/trade-off question on the SAME skill
+- next_action = "continue_same_skill" when the answer is relevant but partial and the interviewer should ask one more focused question on the SAME skill
+- next_action = "move_next_skill" when the skill is sufficiently covered and the interviewer should move to the next uncovered skill
+
+Depth guide:
+- next_depth = "higher" for deepen
+- next_depth = "lower" for simplify
+- next_depth = "same" for refocus, continue_same_skill, or move_next_skill
+
+Targeting rules:
+- target_skill must be the exact skill being evaluated now; prefer one of the known skills
+- target_cluster should be a short cluster/area label if obvious from the question, otherwise use the target_skill
+- Keep the next step inside the same skill/cluster unless next_action is move_next_skill
+
+When the question covers multiple skills and the candidate demonstrably addressed more than one, include those in "additional_skills" — one entry per extra skill, with its own 0–10 score. Omit skills the candidate did not address (score would be 0). If only one skill was assessed, use an empty array.
+
 Return ONLY valid JSON:
-{{"topic": "main topic assessed", "score": 0.0-10.0, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete"}}"""
+{{"topic": "main topic assessed", "score": 0.0-10.0, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "alignment": 1-5, "is_complete": true or false, "missing_aspects": "brief note on what was missing, or empty string if complete", "next_action": "deepen|simplify|refocus|move_next_skill|continue_same_skill", "next_depth": "higher|lower|same", "target_skill": "exact skill name", "target_cluster": "cluster or area name", "additional_skills": [{{"skill": "skill name", "score": 0.0-10.0}}]}}"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1716,7 +1878,8 @@ def build_clarification_intent_prompt(
     Returns JSON: {"is_clarification": bool, "type": str, "is_relevant": bool}
 
     Clarification types:
-    - "question_clarification": asking to repeat, rephrase, or understand the question
+    - "question_repetition": asking to repeat or restate the current question
+    - "question_clarification": asking to rephrase or understand the question
     - "scope": asking what aspects or depth to cover
     - "example": asking if they can use a real-world example
     - "permission": asking if they can draw on outside experience
@@ -1728,7 +1891,8 @@ def build_clarification_intent_prompt(
         f'Interview question asked by interviewer: "{question}"{skills_note}\n'
         f'Candidate said: "{text}"\n\n'
         f"Classify the candidate's intent as one of:\n"
-        f'- "question_clarification": asking to repeat, rephrase, or understand the interview question itself\n'
+        f'- "question_repetition": asking to repeat, restate, or say the same question again (e.g. "Can you repeat the question?", "Could you say that again?")\n'
+        f'- "question_clarification": asking to rephrase, simplify, or better explain what the interview question is asking\n'
         f'- "scope": asking what aspects or depth to include in their answer\n'
         f'- "example": asking if they can use a real-world example\n'
         f'- "permission": asking if they can draw on experience from another area\n'
@@ -1737,7 +1901,9 @@ def build_clarification_intent_prompt(
         f'- "answer": actually answering or attempting to answer the interview question\n\n'
         f"IMPORTANT RULES:\n"
         f"- If the candidate is asking the interviewer ANYTHING (a question ending in '?' directed at Linda), classify as question_to_interviewer unless it clearly fits question_clarification/scope/example/permission.\n"
-        f"- question_clarification is ONLY for asking to repeat or rephrase the current interview question — NOT for asking about interview format or process.\n\n"
+        f"- question_repetition is ONLY for asking to hear the same question again.\n"
+        f"- question_clarification is ONLY for asking to rephrase or better understand the current interview question — NOT for asking about interview format or process.\n"
+        f"- Use scope when the candidate is asking what to include or which part to focus on, such as backend vs frontend, design vs implementation, or whether a certain sub-area should be covered.\n\n"
         f"Return ONLY valid JSON, no other text:\n"
         f'{{"is_clarification": true/false, "type": "...", "is_relevant": true/false}}\n'
         f"is_relevant is false when type is question_to_interviewer or irrelevant."
@@ -1793,11 +1959,34 @@ def build_flexible_clarification_hint(
             f"Do NOT skip the question. Keep your tone warm but firm.{_brevity_note}{_no_score_note}"
         )
 
+    if clarification_type == "question_repetition":
+        _detail_note = (
+            " Because this is a repeated clarification, add a bit more detail about what kind of answer you want "
+            "(for example: concept, practical use, steps, trade-offs, or example) without giving away the answer."
+            if clarification_count >= 2 else
+            " Briefly add what kind of answer you want (for example: concept, practical use, steps, trade-offs, or an example) without giving away the answer."
+        )
+        return (
+            f"[SYSTEM] QUESTION REPETITION: The candidate is asking you to repeat or restate your question.{_count_note} "
+            f"Restate the SAME question naturally in different words — do not just repeat it verbatim and do not change the topic. "
+            f"Make it clearer and slightly more detailed so the candidate understands exactly what you want them to answer.{_detail_note} "
+            f"For example: 'Sure — I was asking you to walk me through what it is, where you have used it, and what mattered most in that situation.' "
+            f"Then invite them to continue with the same question. "
+            f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
+        )
+
     if clarification_type == "question_clarification":
+        _clarity_note = (
+            " Because the candidate is still struggling, make the question even simpler and more explicit: "
+            "break it into clear parts, explain what kind of response you want, and keep it on the same topic."
+            if clarification_count >= 2 else
+            " Make the question simpler and more explicit: tell them what kind of response you want, while staying on the same topic."
+        )
         return (
             f"[SYSTEM] CLARIFICATION REQUEST: The candidate is asking you to clarify or repeat your question.{_count_note} "
-            f"Rephrase YOUR QUESTION in simpler terms so the candidate understands what you are asking them to do. "
-            f"For example: 'Sure — I was asking you to walk me through how you have used it, or what you understand about it.' "
+            f"Rephrase the SAME question in simpler, clearer, and slightly more detailed terms so the candidate understands exactly what you are asking them to do.{_clarity_note} "
+            f"Do NOT move to a new topic. Do NOT shorten it into something vague. "
+            f"For example: 'Sure — I’m asking you to explain what it means, where you have seen or used it, and how you handled it in practice.' "
             f"Then invite them to answer: 'Take your time and share whatever you know.' "
             f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
@@ -1805,8 +1994,10 @@ def build_flexible_clarification_hint(
     if clarification_type == "scope":
         return (
             f"[SYSTEM] CLARIFICATION — SCOPE: The candidate is asking what aspect or depth to cover.{_count_note} "
-            f"Clarify the scope of YOUR QUESTION in one sentence — e.g. 'Feel free to cover whichever aspect you know best.' "
-            f"Do NOT narrow it down to one specific answer. Then ask them to proceed. "
+            f"In one sentence, clarify the scope of YOUR QUESTION. If the candidate asks whether to include a specific area, "
+            f"you may narrow the scope to the most relevant part of the original question — for example, "
+            f"'You can focus on the backend aspects. Please continue.' "
+            f"Do NOT change the topic or answer the question for them. Then ask them to proceed. "
             f"{_no_answer_rule}{_brevity_note}{_no_score_note}"
         )
 
@@ -1845,6 +2036,61 @@ def build_flexible_followup_limit_message(skill: str) -> str:
         f"[SYSTEM] FOLLOW-UP LIMIT REACHED: You have asked 3 follow-up questions{skill_note}. "
         f"Do NOT ask any more follow-up questions on this topic. "
         f"Acknowledge the candidate's answer briefly and move on to the next skill or question."
+    )
+
+
+def build_adaptive_next_question_message(
+    action: str,
+    target_skill: str,
+    target_cluster: str,
+    next_depth: str,
+    role_band: str,
+    missing_aspects: str = "",
+) -> str:
+    """Build a strict [SYSTEM] instruction for the next conversational question.
+
+    This is the explicit control layer that turns evaluator output into a concrete
+    next-question policy for Linda, instead of relying on generic coverage hints.
+    """
+    cluster_note = f" within the '{target_cluster}' area" if target_cluster else ""
+    skill_note = f"'{target_skill}'" if target_skill else "the current skill"
+    gap_note = f" Missing aspect to target: {missing_aspects}." if missing_aspects else ""
+
+    if action == "deepen":
+        return (
+            f"[SYSTEM] ADAPTIVE NEXT QUESTION: Stay on {skill_note}{cluster_note}. "
+            f"The candidate gave a strong answer. Ask exactly ONE deeper, harder follow-up "
+            f"at {role_band}-appropriate depth. Increase complexity: move into scenario, "
+            f"design decisions, trade-offs, failure handling, or architecture as appropriate. "
+            f"Do NOT switch skills yet."
+        )
+
+    if action == "simplify":
+        return (
+            f"[SYSTEM] ADAPTIVE NEXT QUESTION: Stay on {skill_note}{cluster_note}. "
+            f"The candidate is struggling. Ask exactly ONE simpler, more foundational, "
+            f"more concrete question. Lower the depth: use fundamentals, a basic example, "
+            f"or practical first-step usage. Do NOT jump to a harder variant.{gap_note}"
+        )
+
+    if action == "refocus":
+        return (
+            f"[SYSTEM] ADAPTIVE NEXT QUESTION: The previous answer drifted off-topic. "
+            f"Refocus the candidate back to {skill_note}{cluster_note}. Ask exactly ONE "
+            f"clear, direct question on the same skill. Keep the depth at the same level. "
+            f"Do NOT move to another skill yet.{gap_note}"
+        )
+
+    if action == "continue_same_skill":
+        return (
+            f"[SYSTEM] ADAPTIVE NEXT QUESTION: Stay on {skill_note}{cluster_note}. "
+            f"Ask exactly ONE focused follow-up on the same skill. Keep the depth {next_depth or 'same'} "
+            f"and target what was still missing.{gap_note}"
+        )
+
+    return (
+        f"[SYSTEM] ADAPTIVE NEXT QUESTION: The current skill is sufficiently covered. "
+        f"Move naturally to the next uncovered skill. Do NOT return to {skill_note} unless needed later."
     )
 
 
@@ -2215,6 +2461,7 @@ def build_skill_coverage_injection(
     nice_to_have_skills: List[str] = None,
     medium_covered_skills: List[str] = None,
     low_covered_skills: List[str] = None,
+    forbidden_skills: List[str] = None,
 ) -> str:
     """Real-time skill coverage injection — tells Linda which skills to prioritize next.
 
@@ -2224,11 +2471,28 @@ def build_skill_coverage_injection(
 
     AC6 (flexible mode): low_covered_skills are shown as "NEEDS FOLLOW-UP" so Linda
     knows to probe them deeper. They are NOT in the 'do not revisit' bucket.
+
+    forbidden_skills: skills belonging to OTHER sections (e.g. NHS during MHS round).
+    Listed explicitly so the LLM doesn't drift across section boundaries.
+
+    Guardrail:
+    In flexible mode, do not move from Must-Have to Nice-to-Have just because a
+    majority of Must-Have skills were touched. Must-Have is considered complete
+    only when the active required skills are clearly covered; low/medium coverage
+    still requires follow-up when time allows.
     """
     nice_to_have_skills = nice_to_have_skills or []
     medium_covered_skills = medium_covered_skills or []
     low_covered_skills = low_covered_skills or []
+    forbidden_skills = forbidden_skills or []
     parts = [f"[SYSTEM] SKILL COVERAGE: {round_name}:"]
+
+    # Section boundary lock — named forbidden skills prevent cross-section drift
+    if forbidden_skills:
+        parts.append(
+            f"SECTION LOCK — Do NOT ask about these (they belong to a DIFFERENT section): "
+            f"{', '.join(forbidden_skills[:10])}."
+        )
 
     if uncovered_skills:
         # Split uncovered into must_have vs nice_to_have
@@ -2269,12 +2533,26 @@ def build_skill_coverage_injection(
         parts.append(f"~{questions_remaining} question slot(s) remaining.")
 
     if uncovered_skills:
-        next_skill = uncovered_skills[0]
-        priority = "nice_to_have" if next_skill in nice_to_have_skills else "must_have"
-        if priority == "must_have":
-            parts.append(f"Your NEXT question must target: {next_skill}.")
+        # When more uncovered skills remain than question slots, combine 2 per question
+        if questions_remaining > 0 and len(uncovered_skills) > questions_remaining:
+            pairs = []
+            for i in range(0, min(len(uncovered_skills), questions_remaining * 2), 2):
+                if i + 1 < len(uncovered_skills):
+                    pairs.append(f"'{uncovered_skills[i]}' + '{uncovered_skills[i+1]}'")
+                else:
+                    pairs.append(f"'{uncovered_skills[i]}'")
+            parts.append(
+                f"MORE SKILLS THAN SLOTS — combine 2 skills per question: "
+                + ", ".join(f"Q{j+1}: {p}" for j, p in enumerate(pairs))
+                + ". Ask one natural question that covers both skills together."
+            )
         else:
-            parts.append(f"Your next question should target: {next_skill} (skippable if time is short).")
+            next_skill = uncovered_skills[0]
+            priority = "nice_to_have" if next_skill in nice_to_have_skills else "must_have"
+            if priority == "must_have":
+                parts.append(f"Your NEXT question must target: {next_skill}.")
+            else:
+                parts.append(f"Your next question should target: {next_skill} (skippable if time is short).")
     elif low_covered_skills:
         # All "not_started" done — next priority is the lowest-covered skill
         next_low = low_covered_skills[0]

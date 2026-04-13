@@ -265,11 +265,18 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 
 | Experience Level   | MCQ % within round | Text-based % within round | Question Style                                           |
 |--------------------|--------------------|---------------------------|----------------------------------------------------------|
-| Entry (0-2 yrs)    | 60-70%             | 30-40%                    | Basics, JD-specific fundamentals, a small number of simple scenarios |
-| Junior (2-4 yrs)   | 40-50%             | 50-60%                    | Applied JD knowledge, practical questions, a few scenarios |
-| Mid (5-7 yrs)      | 15-25%             | 75-85%                    | Design thinking, applied problem-solving, mostly non-scenario text questions |
+| Entry (0-2 yrs)    | 20-30%             | 70-80%                    | Basics, JD-specific fundamentals, mostly short text questions with a small number of simple scenarios |
+| Junior (2-4 yrs)   | 10-20%             | 80-90%                    | Applied JD knowledge, practical text questions, and some scenarios |
+| Mid (5-7 yrs)      | 0-10%              | 90-100%                   | Design thinking, applied problem-solving, mostly text and scenario-based questions |
 | Senior (7-10 yrs)  | 0-10%              | 90-100%                   | Deep JD-specific applied questions, architecture/trade-offs, only limited scenarios |
 | Expert (10+ yrs)   | 0-10%              | 90-100%                   | Enterprise-level applied questions, leadership/ownership trade-offs, only limited scenarios |
+
+TEXT/SCENARIO PRIORITY RULE:
+- The technical round must be dominated by text-based and scenario-based questions, not MCQs.
+- MCQs are only a small supporting subset for lower-experience roles and must never be the majority of the technical round.
+- If the generator can choose between adding an MCQ or a text/scenario question within the same time budget, prefer the text/scenario question.
+- For 5+ years roles, technical questions should be overwhelmingly text-based and scenario-based.
+- For 8+ years roles, do not generate MCQ questions at all. Generate only text-based and scenario-based technical questions.
 
 Coding Round: ALL questions are coding type (5 min each minimum).
   The coding round does NOT have to use a fixed count such as floor(coding_time / 5).

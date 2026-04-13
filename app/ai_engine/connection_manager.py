@@ -212,6 +212,14 @@ class InterviewSession:
     # Monotonic timestamp when the current MAIN question was first asked.
     # Used to calculate remaining follow-up time budget.
     question_main_start_time: Optional[float] = None
+    # Separate slot-start timestamp that survives reset_exchange_count() so the
+    # evaluator can still compute correct remaining follow-up time after end_turn
+    # clears question_main_start_time.
+    timed_slot_start_time: Optional[float] = None
+    # The skill/topic Linda is asking about in the CURRENT 2-min slot.
+    # Set when a new main question starts; used to avoid wrongly marking the
+    # NEXT skill as skipped when this slot's timer expires.
+    current_slot_skill: str = ""
 
     # Monotonic timestamp when Linda started speaking the CURRENT question.
     # Set in _speak() → used by _start_question_timer to deduct Linda's speech
@@ -232,6 +240,7 @@ class InterviewSession:
     # Fixed/timed mode: never populated.
     flexible_followup_skill: str = ""   # exact skill name the follow-up targeted
     flexible_followup_type: str = ""    # "foundational" | "incomplete" | "misaligned" | ""
+    flexible_followup_missing_aspects: str = ""  # exact missing gap for incomplete follow-up
 
     # Flexible mode only: tracks the skill for which a DEEP DIVE was just triggered.
     # Set when Step A2 fires the deep dive [SYSTEM] message; read on the NEXT evaluator
@@ -241,12 +250,34 @@ class InterviewSession:
     flexible_deepdive_skill: str = ""    # exact skill name the deep dive targeted
     flexible_deepdive_old_coverage: str = ""  # coverage level BEFORE the deep dive answer
 
+    # ── Flexible mode adaptive next-question control ──
+    # Explicit runtime instruction derived from the evaluator and consumed by the
+    # next-question generation path. This prevents the LLM from inferring depth
+    # changes loosely from score bands alone.
+    flexible_adaptive_target_skill: str = ""
+    flexible_adaptive_target_cluster: str = ""
+    flexible_adaptive_next_action: str = ""   # deepen | simplify | refocus | move_next_skill | continue_same_skill
+    flexible_adaptive_next_depth: str = ""    # higher | lower | same
+
     # ── Flexible mode long answer batch processing results ──
     # Stores per-batch analysis results for the most recent long answer (>= 300 chars).
     # Each entry: {batch_num, char_count, skills_detected, intent, clarification_type, off_topic}
     # Overwritten each time a long answer is processed. Used for analytics/debugging.
     # Fixed/timed mode: never populated.
     flexible_long_answer_batch_results: List[Dict] = field(default_factory=list)
+    # Live incremental batch state for the CURRENT candidate answer in flexible mode.
+    # Populated batch-by-batch while the candidate is still speaking.
+    flexible_live_answer_batches: List[Dict[str, Any]] = field(default_factory=list)
+    flexible_live_answer_text: str = ""
+    flexible_live_answer_total_chars: int = 0
+    flexible_live_answer_skill_accumulated: Dict[str, str] = field(default_factory=dict)
+    flexible_live_answer_off_topic_streak: int = 0
+    flexible_live_answer_batch_index: int = 0
+    flexible_live_answer_primary_skill: str = ""
+    flexible_live_answer_has_clarification: bool = False
+    flexible_live_answer_has_question_to_interviewer: bool = False
+    flexible_live_answer_decision: str = ""  # "continue" | "intervene" | "conclude"
+    flexible_live_answer_reason: str = ""
 
     # ── Flexible mode clarification tracking (AIU93) ──
     # Counts clarification requests from the candidate in flexible mode.
@@ -277,27 +308,56 @@ class InterviewSession:
     # so _start_question_timer can read it AFTER the flag has already been consumed.
     timed_last_was_clarification: bool = False
 
+    # Timed mode: set True when the evaluator decides a follow-up is needed so that
+    # add_assistant_message() skips the question_count increment — a follow-up is
+    # part of the same 2-min slot, NOT a new question.
+    timed_followup_pending: bool = False
+
+    # Timed mode: set True when a follow-up is triggered for the CURRENT 2-min slot.
+    # Unlike question_exchange_count (zeroed by reset_exchange_count on every end_turn),
+    # this flag persists across the end_turn boundary so the evaluator running on the
+    # FOLLOW-UP ANSWER can detect "already had one follow-up" and not trigger another.
+    # Cleared only in start_main_question() when a genuine new question begins.
+    timed_slot_had_followup: bool = False
+
     # Count of consecutive empty/invalid transcripts for the current question.
     # After 2 failures Linda skips rather than repeating "sorry I couldn't hear".
     empty_transcript_count: int = 0
+
+    # ── Per-skill question counter (timed mode) ──
+    # Tracks how many evaluator-confirmed questions have been asked per skill.
+    # When a skill reaches 2 questions, a [SYSTEM] message forces Linda to move on.
+    # Resets at round transitions via reset_round_question_count().
+    questions_per_skill: Dict[str, int] = field(default_factory=dict)
 
     # ── Per-question metadata log ──
     # Populated during the interview; stored to DB on finalisation (Req 17).
     question_history: List[Dict[str, Any]] = field(default_factory=list)
 
-    def add_user_message(self, content: str, raw_content: str = None) -> None:
-        """Add a user message to conversation history.
+    def add_user_message(
+        self,
+        content: str,
+        raw_content: str = None,
+        question_id: str = None,
+        language: str = None,
+    ) -> None:
+        """Add a user message to conversation history (AIU71).
 
-        raw_content: original ASR text before transcript enhancement (AIU71).
-        Only stored when it differs from content.
+        content:     corrected/enhanced transcript (shown to LLM + UI)
+        raw_content: original ASR text before enhancement — always stored
+        question_id: e.g. "Q3" — links response to the question that prompted it
+        language:    language the candidate responded in (e.g. "English (US)")
         """
-        entry = {
+        entry: Dict[str, Any] = {
             "role": "user",
             "content": content,
+            "raw_content": raw_content if raw_content is not None else content,
             "timestamp": tz_now().isoformat(),
         }
-        if raw_content and raw_content != content:
-            entry["raw_content"] = raw_content
+        if question_id:
+            entry["question_id"] = question_id
+        if language:
+            entry["language"] = language
         self.conversation_history.append(entry)
 
     def add_assistant_message(self, content: str) -> None:
@@ -322,12 +382,14 @@ class InterviewSession:
                 # Do NOT increment question_count or round_question_count; the question
                 # number stays the same and the frontend shows a fresh 2-min timer.
                 self.timed_clarification_pending = False
-                # Preserve the clarification flag for _start_question_timer which runs
-                # AFTER this method (via on_speaking_done). Without this, _start_question_timer
-                # always sees timed_clarification_pending=False and sends is_clarification=False.
                 self.timed_last_was_clarification = True
+            elif self.timed_followup_pending:
+                # Evaluator decided a follow-up is needed — this is Linda's follow-up
+                # question, still part of the same 2-min slot.
+                # Do NOT increment question_count — it is NOT a new question.
+                self.timed_followup_pending = False
             else:
-                # Normal new question or follow-up — count it.
+                # New main question — count it.
                 self.question_count += 1
                 self.round_question_count += 1
 
@@ -462,6 +524,7 @@ class InterviewSession:
     def _legacy_to_structured_status(status: str) -> str:
         return {
             "not_started": "not_covered",
+            "skipped": "skipped",
             "low": "low",
             "medium": "medium",
             "covered": "high",
@@ -471,6 +534,7 @@ class InterviewSession:
     def _structured_to_legacy_status(status: str) -> str:
         return {
             "not_covered": "not_started",
+            "skipped": "skipped",
             "low": "low",
             "medium": "medium",
             "high": "covered",
@@ -481,10 +545,11 @@ class InterviewSession:
         return {
             "not_started": 0,
             "not_covered": 0,
-            "low": 1,
-            "medium": 2,
-            "covered": 3,
-            "high": 3,
+            "skipped": 1,   # skipped > not_started so it can be upgraded
+            "low": 2,
+            "medium": 3,
+            "covered": 4,
+            "high": 4,
         }.get(status or "not_started", 0)
 
     @staticmethod
@@ -585,7 +650,7 @@ class InterviewSession:
         low_started = 0
         for skill in skills:
             legacy = self.skill_coverage_map.get(skill, "not_started")
-            if legacy in ("low", "medium", "covered"):
+            if legacy in ("skipped", "low", "medium", "covered"):
                 low_started += 1
             if legacy in ("medium", "covered"):
                 medium_or_high += 1
@@ -646,36 +711,77 @@ class InterviewSession:
 
         Called once after session creation. Calculates planned questions
         per round (~1.5 min per Q+A cycle).
+
+        Time boxing (conversational mode):
+        Each round's time window is computed from its percentage of the total
+        interview duration. Rounds are strictly time-boxed — the AI is only
+        allowed to ask that round's questions within its allocated window.
+
+        Buffer (when buffer_enabled=True, conversational mode only):
+        A fixed buffer is added to each round's effective budget:
+          must_have_skills  → +2 min
+          nice_to_have_skills → +2 min
+          hr                → +1 min
+        Total interview duration becomes base + 5 min (e.g. 30 → 35 min).
         """
         enabled_rounds = self.get_enabled_rounds()
         if not enabled_rounds:
             return
 
+        # Per-round buffer minutes added when buffer_enabled (conversational mode only)
+        _ROUND_BUFFER_MINUTES = {
+            "must_have_skills": 2,
+            "nice_to_have_skills": 2,
+            "hr": 1,
+        }
+
         # Static question budget for timed mode — falls back to computed distribution
         # if planned_questions is not set in the round config.
-        _timed_q_dist = compute_timed_q_distribution(
-            [r.get("type", "general") for r in enabled_rounds]
-        ) if self.timed_mode else {}
+        _enabled_types = [r.get("type", "general") for r in enabled_rounds]
+        _timed_q_dist = compute_timed_q_distribution(_enabled_types) if self.timed_mode else {}
+
+        _total_dur = self.max_duration_minutes or 30
 
         for i, r in enumerate(enabled_rounds):
             raw_type = r.get("type", "general")
             duration = r.get("duration_minutes", 0)
             pct = r.get("percentage", 0)
-            # Timed mode: use configured planned_questions from round config (set at config time),
-            # fall back to static distribution based on enabled round types
+            # Timed mode: always use the computed distribution (8 MHS + 4 NHS + 3 HR = 15)
+            # as the authoritative source. The DB-stored planned_questions may be stale
+            # (e.g. saved from an older config version or wrong cluster count), so we
+            # NEVER trust it as the primary value — only use it as a last-resort fallback
+            # when the round type is not covered by compute_timed_q_distribution().
             if self.timed_mode:
                 planned_questions = (
-                    r.get("planned_questions")
-                    or _timed_q_dist.get(raw_type)
+                    _timed_q_dist.get(raw_type)
+                    or r.get("planned_questions")
                     or max(1, int(duration / 2) if duration > 0 else 2)
                 )
                 leftover_seconds = 0
+                computed_budget = float(duration)
             elif duration > 0:
                 planned_questions = max(2, int(duration / 1.5))
                 leftover_seconds = 0
+                computed_budget = float(duration)
             else:
-                planned_questions = max(2, round(pct / 10))
+                # Percentage-based conversational round: compute actual time budget
+                # from percentage × total duration so that round transitions are
+                # enforced by wall-clock time (strict time boxing).
+                # Also derive question count at 2 min/Q.
+                computed_budget = pct / 100.0 * _total_dur
+                _total_q = max(10, int(_total_dur / 2))
+                planned_questions = max(2, round(pct / 100 * _total_q))
                 leftover_seconds = 0
+
+            # Buffer: add per-round extra time when buffer_enabled (conversational only).
+            # Timed mode never uses per-round buffers.
+            buffer_extra = (
+                _ROUND_BUFFER_MINUTES.get(raw_type, 0)
+                if (self.buffer_enabled and not self.timed_mode)
+                else 0
+            )
+            effective_budget = computed_budget + buffer_extra
+
             display_name = ROUND_DISPLAY_NAMES.get(
                 raw_type, raw_type.replace("_", " ").title()
             )
@@ -700,8 +806,8 @@ class InterviewSession:
                 "round_index": i,
                 "type": raw_type,
                 "display_name": display_name,
-                "budget_minutes": duration,
-                "effective_budget_minutes": float(duration),
+                "budget_minutes": computed_budget,
+                "effective_budget_minutes": effective_budget,
                 "planned_questions": planned_questions,
                 "leftover_seconds": leftover_seconds,
                 "percentage": r.get("percentage", 0),
@@ -712,6 +818,21 @@ class InterviewSession:
                 "actual_duration_minutes": 0,
                 "actual_questions_asked": 0,
             })
+
+        # When buffer is enabled in conversational mode, extend max_duration_minutes
+        # to cover the total buffer added across all rounds (e.g. 30 + 5 = 35 min).
+        # Timed mode is unaffected — it never uses per-round buffers.
+        if self.buffer_enabled and not self.timed_mode:
+            total_buffer = sum(
+                _ROUND_BUFFER_MINUTES.get(b["type"], 0) for b in self.round_budgets
+            )
+            if total_buffer > 0:
+                self.max_duration_minutes = _total_dur + total_buffer
+                print(
+                    f"[Rounds] Buffer enabled — max_duration_minutes extended: "
+                    f"{_total_dur} → {self.max_duration_minutes} min "
+                    f"(+{total_buffer} min buffer across {len(self.round_budgets)} rounds)"
+                )
 
         # Initialize topic coverage tracking for all cluster topics
         for budget in self.round_budgets:
@@ -858,10 +979,24 @@ class InterviewSession:
         # Start first round
         self.current_round_index = 0
         self.round_start_time = tz_now()
-        self.round_question_count = 0
+        # Timed mode: Q1 (greeting) already set round_question_count = 1 via the
+        # _start_question_timer hack. Resetting to 0 here would uncount Q1 and cause
+        # 9 MHS questions instead of 8 (overflowing total to 16 and triggering a hard
+        # stop before HR completes). Non-timed mode resets normally.
+        if not self.timed_mode:
+            self.round_question_count = 0
         self._warned_round_2min = False
 
         budget = self.round_budgets[0]
+        # Collect NHS skills to name them as forbidden during MHS
+        _start_forbidden: list = []
+        if budget.get("type") == "must_have_skills":
+            for _ob in self.round_budgets:
+                if _ob.get("type") == "nice_to_have_skills":
+                    _start_forbidden.extend(
+                        s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
+                        if s not in _start_forbidden
+                    )
         msg = build_round_start_message(
             round_name=budget["display_name"],
             budget_minutes=budget["effective_budget_minutes"],
@@ -869,6 +1004,7 @@ class InterviewSession:
             areas=budget.get("topics") or [],
             jd_skills=budget.get("jd_skills") or [],
             custom_skills=budget.get("custom_skills") or [],
+            forbidden_skills=_start_forbidden[:10] or None,
         )
         print(f"[Rounds] Started round 0: {budget['display_name']}")
         return msg
@@ -897,6 +1033,32 @@ class InterviewSession:
         if result:
             print(f"[FlexibleMode] Cluster majority covered ({covered_count}/{len(all_skills)} skills fully covered): {budget.get('display_name')}")
         return result
+
+    def _get_round_skills(self, budget: dict) -> List[str]:
+        """Return de-duplicated skills configured for a round."""
+        seen: Set[str] = set()
+        skills: List[str] = []
+        for skill in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
+            if skill and skill not in seen:
+                skills.append(skill)
+                seen.add(skill)
+        return skills
+
+    def _get_incomplete_skills_for_round(
+        self,
+        budget: dict,
+        accepted_levels: Optional[Set[str]] = None,
+    ) -> List[str]:
+        """Return skills that are still incomplete for the given round.
+
+        By default only "covered" counts as complete. Callers can widen the accepted
+        set when a softer definition is appropriate.
+        """
+        accepted = accepted_levels or {"covered"}
+        return [
+            skill for skill in self._get_round_skills(budget)
+            if self.skill_coverage_map.get(skill, "not_started") not in accepted
+        ]
 
     def check_round_milestones(self) -> Optional[str]:
         """Check if a round transition or warning should fire.
@@ -961,10 +1123,14 @@ class InterviewSession:
         # Time-based advancement in timed mode causes early round exits because TTS
         # and processing overhead eats into the budget before the Q target is reached.
         has_fixed_q_budget = self.timed_mode and current.get("planned_questions", 0) > 0
+        _majority_covered = self._is_cluster_majority_covered(current)
+        _can_use_majority_rule = not (
+            self.is_flexible and current.get("type") == "must_have_skills"
+        )
         should_advance = (
             self.round_question_count >= current["planned_questions"]
             or (not is_flexible and not has_fixed_q_budget and round_remaining <= 0)
-            or self._is_cluster_majority_covered(current)  # [#1] flexible majority rule
+            or (_can_use_majority_rule and _majority_covered)  # [#1] flexible majority rule
         )
         if should_advance:
             return self._transition_to_next_round()
@@ -1045,28 +1211,34 @@ class InterviewSession:
         ]
 
         # ── Flexible mode: Must-Have priority enforcement [#11] ──
-        # Block transition to NHS if any MHS round still has not_started skills.
-        # Injects a warning so Linda covers them before moving on.
+        # Block transition to NHS if any MHS round still lacks strong coverage.
+        # A Must-Have skill is only considered complete here when it reaches full
+        # "covered" status. Low/medium are still incomplete for section transition.
         # Fixed/timed mode: this block never runs.
         if self.is_flexible and remaining_rounds:
             next_round = remaining_rounds[0]
             if next_round.get("type") == "nice_to_have_skills":
-                mhs_uncovered = []
+                mhs_incomplete = []
                 for budget in self.round_budgets:
                     if budget.get("type") == "must_have_skills":
-                        all_skills = (budget.get("jd_skills") or []) + (budget.get("custom_skills") or [])
-                        for s in all_skills:
-                            if self.skill_coverage_map.get(s, "not_started") == "not_started":
-                                mhs_uncovered.append(s)
-                if mhs_uncovered:
-                    print(f"[FlexibleMode] NHS blocked — {len(mhs_uncovered)} MHS skill(s) uncovered: {mhs_uncovered[:3]}")
+                        mhs_incomplete.extend(
+                            self._get_incomplete_skills_for_round(
+                                budget,
+                                accepted_levels={"covered", "skipped"},
+                            )
+                        )
+                if mhs_incomplete:
+                    print(
+                        f"[FlexibleMode] NHS blocked — {len(mhs_incomplete)} MHS skill(s) still incomplete: "
+                        f"{mhs_incomplete[:3]}"
+                    )
                     # Un-complete current so it can be revisited
                     current["completed"] = False
                     self.round_question_count = 0
                     return (
-                        f"[SYSTEM] Must-Have skills are not fully assessed yet. "
-                        f"Before moving to Nice-to-Have topics, cover these remaining skills: "
-                        f"{', '.join(mhs_uncovered[:5])}. Ask targeted questions about them now."
+                        f"[SYSTEM] Must-Have skills are not fully completed yet. "
+                        f"Do NOT move to Nice-to-Have topics. Return to these Must-Have skills now: "
+                        f"{', '.join(mhs_incomplete[:5])}. Ask targeted follow-up questions until they are clearly covered."
                     )
 
         if not remaining_rounds:
@@ -1074,6 +1246,41 @@ class InterviewSession:
             self._all_rounds_completed = True
             overall_remaining = self.max_duration_minutes - self.get_elapsed_minutes()
             print(f"[Rounds] All rounds complete. {overall_remaining:.1f}min remaining overall")
+
+            # Flexible mode: if significant time remains (>3 min wall clock), don't close yet.
+            # Instead let Linda continue with deeper questions on low-coverage must-have skills.
+            # check_closing_conditions() enforces the same guard so the interview stays open
+            # until the buffer/hard-cutoff fires at the actual time limit.
+            if self.is_flexible and overall_remaining > 3:
+                uncovered_mhs = [
+                    s for s, lvl in self.skill_coverage_map.items()
+                    if self.skill_priority_map.get(s) == "must_have"
+                    and lvl in ("not_started", "low", "medium")
+                ]
+                if uncovered_mhs:
+                    skills_str = ", ".join(uncovered_mhs[:4])
+                    print(f"[Rounds] {overall_remaining:.1f}min left — continuing with uncovered MHS skills: {skills_str}")
+                    return (
+                        f"[SYSTEM] All formal rounds are complete but {int(overall_remaining)} minutes remain. "
+                        f"Continue by exploring these must-have skills in more depth: {skills_str}. "
+                        f"Ask focused follow-up questions — do not rush to close yet."
+                    )
+                else:
+                    # All MHS skills covered — probe any nice-to-have still at low/not_started
+                    uncovered_nhs = [
+                        s for s, lvl in self.skill_coverage_map.items()
+                        if self.skill_priority_map.get(s) == "nice_to_have"
+                        and lvl in ("not_started", "low")
+                    ]
+                    if uncovered_nhs:
+                        skills_str = ", ".join(uncovered_nhs[:3])
+                        print(f"[Rounds] {overall_remaining:.1f}min left — continuing with uncovered NHS skills: {skills_str}")
+                        return (
+                            f"[SYSTEM] All formal rounds are complete but {int(overall_remaining)} minutes remain. "
+                            f"Explore these nice-to-have skills further: {skills_str}. "
+                            f"Ask one focused question per skill — do not rush to close yet."
+                        )
+
             return build_all_rounds_complete_message(round(max(0, overall_remaining), 1))
 
         # Redistribute saved time equally to remaining rounds
@@ -1095,8 +1302,15 @@ class InterviewSession:
         self.current_round_index = next_budget["round_index"]
         self.round_start_time = tz_now()
         self.round_question_count = 0
+        self.questions_per_skill = {}  # reset per-skill counters for new round
         self.consecutive_skips = 0  # reset skips for new round
         self._warned_round_2min = False
+        # Discard any follow-up decision that was pending at the round boundary.
+        # Prevents a stale MHS follow-up from leaking into NHS and corrupting its
+        # round_question_count (the follow-up would not count, but Linda would be
+        # confused by conflicting MHS follow-up + NHS transition system messages).
+        self.timed_followup_pending = False
+        self.timed_slot_had_followup = False
 
         print(
             f"[Rounds] Started round {self.current_round_index}: {next_budget['display_name']} "
@@ -1372,14 +1586,38 @@ class InterviewSession:
         """
         self.question_exchange_count = 1  # main question = exchange 1 already counted
         self.question_main_start_time = time.monotonic()
+        self.timed_slot_start_time = self.question_main_start_time  # survives reset_exchange_count
+        # Capture the skill being asked NOW — used by mark_uncovered_skill_as_skipped to
+        # avoid marking the NEXT skill as skipped when this slot's timer expires after eval.
+        # Timed mode: Q1 (greeting) fires before on_user_message_received starts the round,
+        # so current_round_index is -1. Fall back to the first round's uncovered skills so
+        # Q1 skips are tracked correctly.
+        if self.current_round_index < 0 and self.timed_mode and self.round_budgets:
+            _fb = self.round_budgets[0]
+            _seen_s: set = set()
+            _all_s: list = []
+            for _sk in (_fb.get("jd_skills") or []) + (_fb.get("custom_skills") or []):
+                if _sk not in _seen_s:
+                    _all_s.append(_sk)
+                    _seen_s.add(_sk)
+            _uncov_s = [s for s in _all_s if self.skill_coverage_map.get(s, "not_started") not in ("skipped", "low", "medium", "covered")]
+            self.current_slot_skill = (_uncov_s or [""])[0]
+        else:
+            self.current_slot_skill = (self.get_uncovered_skills_for_current_round() or [""])[0]
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
         self.empty_transcript_count = 0
         self.current_question_accumulated_answers = []
+        # New main question — reset the slot-level follow-up flag
+        self.timed_slot_had_followup = False
         # Reset per-question clarification count when Linda asks a new main question (AIU93)
         self.flexible_clarification_count = 0
         # Reset per-question follow-up count when Linda asks a new main question
         self.flexible_followup_count = 0
+        self.flexible_adaptive_target_skill = ""
+        self.flexible_adaptive_target_cluster = ""
+        self.flexible_adaptive_next_action = ""
+        self.flexible_adaptive_next_depth = ""
 
     def increment_exchange_count(self) -> None:
         """Increment follow-up counter each time Linda finishes speaking.
@@ -1400,9 +1638,13 @@ class InterviewSession:
         cannot exceed question_duration_seconds.
         Returns at least 15 s so the timer is never unreasonably short.
         """
-        if self.question_main_start_time is None:
+        # Prefer question_main_start_time; fall back to timed_slot_start_time which
+        # survives reset_exchange_count() so follow-ups after end_turn still get the
+        # correct remaining time (not the full 120s default).
+        ref = self.question_main_start_time or self.timed_slot_start_time
+        if ref is None:
             return self.question_duration_seconds
-        elapsed = time.monotonic() - self.question_main_start_time
+        elapsed = time.monotonic() - ref
         remaining = int(self.question_duration_seconds - elapsed)
         return max(15, remaining)
 
@@ -1412,11 +1654,17 @@ class InterviewSession:
         self.question_main_start_time = None
         self.follow_up_triggered_this_question = False
         self.question_candidate_responded = False
+        self.timed_followup_pending = False  # clear stale follow-up flag on skip/transition
         # Clear flexible follow-up and deep dive state — new main question starts fresh
         self.flexible_followup_skill = ""
         self.flexible_followup_type = ""
+        self.flexible_followup_missing_aspects = ""
         self.flexible_deepdive_skill = ""
         self.flexible_deepdive_old_coverage = ""
+        self.flexible_adaptive_target_skill = ""
+        self.flexible_adaptive_target_cluster = ""
+        self.flexible_adaptive_next_action = ""
+        self.flexible_adaptive_next_depth = ""
         # NOTE: flexible_clarification_count is NOT reset here — it is reset in
         # start_main_question() only when Linda actually asks a new main question.
         # reset_exchange_count() is called on every end_turn (before run_pipeline),
@@ -1425,19 +1673,46 @@ class InterviewSession:
         # Clear accumulated answer context for the next question
         self.current_question_accumulated_answers = []
 
-    def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
-        """Mark the first not-started skill in the current round as 'low' coverage.
+    def reset_live_long_answer_state(self) -> None:
+        """Clear per-answer live incremental batch state for flexible mode."""
+        self.flexible_live_answer_batches = []
+        self.flexible_live_answer_text = ""
+        self.flexible_live_answer_total_chars = 0
+        self.flexible_live_answer_skill_accumulated = {}
+        self.flexible_live_answer_off_topic_streak = 0
+        self.flexible_live_answer_batch_index = 0
+        self.flexible_live_answer_primary_skill = ""
+        self.flexible_live_answer_has_clarification = False
+        self.flexible_live_answer_has_question_to_interviewer = False
+        self.flexible_live_answer_decision = ""
+        self.flexible_live_answer_reason = ""
 
+    def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
+        """Mark the skill being asked in the current 2-min slot as 'low' coverage.
+
+        Uses current_slot_skill (set when the question started) to avoid wrongly
+        marking the NEXT skill as skipped when the timer expires after the evaluator
+        already handled this slot's skill.
+
+        Falls back to first uncovered skill if current_slot_skill is unknown/already covered.
         Called when the candidate says 'I don't know' or is auto-skipped.
         Returns the skill name that was marked, or None.
         """
+        # Prefer the skill Linda was actually asking about this slot
+        if self.current_slot_skill and self.skill_coverage_map.get(self.current_slot_skill) == "not_started":
+            skill = self.current_slot_skill
+            self._sync_skill_maps(skill, legacy_status="low", reason="skip")
+            print(f"[Coverage] Marked low (skip): {skill}")
+            return skill
+
+        # Fallback: first uncovered skill (only if current_slot_skill is already handled)
         uncovered = self.get_uncovered_skills_for_current_round()
         if not uncovered:
             return None
         skill = uncovered[0]
         if self.skill_coverage_map.get(skill) == "not_started":
             self._sync_skill_maps(skill, legacy_status="low", reason="skip")
-            print(f"[Coverage] Marked low (skip): {skill}")
+            print(f"[Coverage] Marked low (skip/fallback): {skill}")
         return skill
 
     @staticmethod
@@ -1576,7 +1851,7 @@ class InterviewSession:
         level = 'low' (score 2), 'medium' (score 3), or 'covered' (score 4-5).
         Coverage only upgrades: not_started → low → medium → covered. Never downgrades.
         """
-        _ORDER = {"not_started": 0, "low": 1, "medium": 2, "covered": 3}
+        _ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
         if not topic or not self.skill_coverage_map:
             return
         for skill in self.skill_coverage_map:
@@ -1615,7 +1890,7 @@ class InterviewSession:
         for candidate in self.related_skill_map.get(skill, []):
             if candidate in current_round_skills:
                 continue
-            if self.skill_coverage_map.get(candidate, "not_started") in ("not_started", "low", "medium"):
+            if self.skill_coverage_map.get(candidate, "not_started") in ("not_started", "skipped", "low", "medium"):
                 related.append(candidate)
         return related
 
@@ -1632,7 +1907,7 @@ class InterviewSession:
             if _s not in _seen:
                 all_skills.append(_s)
                 _seen.add(_s)
-        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
+        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") not in ("skipped", "low", "medium", "covered")]
         if current.get("type") == "nice_to_have_skills" and self.deferred_nice_to_have_skills:
             deferred_first = [s for s in uncovered if s in self.deferred_nice_to_have_skills]
             remaining = [s for s in uncovered if s not in self.deferred_nice_to_have_skills]
@@ -1652,69 +1927,87 @@ class InterviewSession:
             if _s not in _seen:
                 all_skills.append(_s)
                 _seen.add(_s)
-        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("low", "medium", "covered")]
+        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("skipped", "low", "medium", "covered")]
 
     def get_skill_coverage_for_ws(self) -> dict:
-        """Get skill coverage formatted for WebSocket message to frontend.
+        """Return ALL clusters with coverage status for the live panel.
 
-        - When in a skill round (MHS/NHS): shows that round's skills.
-        - When in HR round or pre-start: aggregates ALL skill rounds so the
-          panel never goes blank (important for flexible mode which spends time
-          in the HR round after skills have been discussed).
+        New format includes a 'clusters' list with every round/cluster so the
+        frontend can show all clusters simultaneously instead of one at a time.
+        Legacy flat lists (covered/medium_covered/low_covered/uncovered) are
+        retained for backward compatibility.
         """
-        if not self.round_budgets or not self.skill_coverage_map:
+        if not self.round_budgets:
             return {}
 
-        # Determine which skill set to display
-        skill_rounds = [
-            b for b in self.round_budgets
-            if b.get("type") in ("must_have_skills", "nice_to_have_skills")
-        ]
-        if not skill_rounds:
-            return {}
+        clusters = []
+        total_questions_all = 0
 
-        current_is_skill_round = False
-        current = None
-        if self.current_round_index >= 0 and self.current_round_index < len(self.round_budgets):
-            candidate = self.round_budgets[self.current_round_index]
-            if candidate.get("type") in ("must_have_skills", "nice_to_have_skills"):
-                current = candidate
-                current_is_skill_round = True
+        for budget in (self.round_budgets or []):
+            round_type = budget.get("type", "")
+            round_name = budget.get("display_name") or round_type.replace("_", " ").title()
 
-        if current_is_skill_round:
-            # Show current skill round's skills only — deduplicate in case a skill
-            # appears in both jd_skills and custom_skills (data consistency guarantee).
-            _seen: set = set()
-            all_skills: list = []
-            for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
-                if _s not in _seen:
-                    all_skills.append(_s)
-                    _seen.add(_s)
-            round_type = current.get("type", "")
-            round_name = current.get("display_name", "")
-            total_questions = current.get("planned_questions", 0)
-            leftover_seconds = current.get("leftover_seconds", 0)
-        else:
-            # Pre-start OR HR round — aggregate all skill rounds into one overview
-            seen: set = set()
-            all_skills = []
-            for b in skill_rounds:
-                for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or []):
-                    if s not in seen:
+            # HR round: use topics instead of skills
+            if round_type == "hr":
+                topics = budget.get("topics") or []
+                skill_items = []
+                # Map topic_coverage levels to frontend-compatible skill levels:
+                # "completed" → "covered", "partially_covered" → "medium"
+                _hr_level_map = {"completed": "covered", "partially_covered": "medium", "not_started": "not_started"}
+                for topic in topics:
+                    raw = self.topic_coverage.get(topic, "not_started") if self.topic_coverage else "not_started"
+                    level = _hr_level_map.get(raw, "not_started")
+                    skill_items.append({"skill": topic, "level": level, "is_hr": True})
+            else:
+                # Collect all skills for this cluster, deduplicated
+                seen: set = set()
+                all_skills: list = []
+                for s in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
+                    if s and s not in seen:
                         all_skills.append(s)
                         seen.add(s)
-            round_type = "skills_overview"
-            round_name = "Skills Overview"
-            total_questions = sum(b.get("planned_questions", 0) for b in skill_rounds)
-            leftover_seconds = 0
+                skill_items = []
+                for skill in all_skills:
+                    level = self.skill_coverage_map.get(skill, "not_started") if self.skill_coverage_map else "not_started"
+                    skill_items.append({"skill": skill, "level": level, "is_hr": False})
 
-        covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "covered"]
-        medium_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "medium"]
-        low_covered = [s for s in all_skills if self.skill_coverage_map.get(s) == "low"]
-        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") == "not_started"]
-        nice_to_have_skills = [s for s in all_skills if self.skill_priority_map.get(s) == "nice_to_have"]
+            planned_q = budget.get("planned_questions", 0)
+            total_questions_all += planned_q
 
-        # Include HR topic coverage when currently in an HR round
+            # Determine if this is the active cluster
+            is_active = False
+            if self.current_round_index >= 0 and self.round_budgets:
+                try:
+                    is_active = self.round_budgets.index(budget) == self.current_round_index
+                except ValueError:
+                    is_active = False
+
+            clusters.append({
+                "cluster_id": budget.get("round_id") or budget.get("id") or round_type,
+                "cluster_name": round_name,
+                "round_type": round_type,
+                "skills": skill_items,
+                "planned_questions": planned_q,
+                "is_active": is_active,
+                "order": budget.get("order", 0),
+            })
+
+        # Sort: MHS first, then NHS, then HR, then anything else
+        type_order = {"must_have_skills": 0, "nice_to_have_skills": 1, "hr": 2}
+        clusters.sort(key=lambda c: type_order.get(c["round_type"], 3))
+
+        # Legacy flat lists for backward compatibility
+        _cmap = self.skill_coverage_map or {}
+        all_covered = [s for s, lvl in _cmap.items() if lvl == "covered"]
+        all_medium = [s for s, lvl in _cmap.items() if lvl == "medium"]
+        all_low = [s for s, lvl in _cmap.items() if lvl == "low"]
+        all_skipped = [s for s, lvl in _cmap.items() if lvl == "skipped"]
+        all_uncovered = [s for s, lvl in _cmap.items() if lvl == "not_started"]
+
+        # Legacy: nice_to_have_skills from skill_priority_map
+        nice_to_have_skills = [s for s, p in (self.skill_priority_map or {}).items() if p == "nice_to_have"]
+
+        # Legacy: HR topics dict (current round only, for backward compat)
         hr_topics: dict = {}
         if (
             self.current_round_index >= 0
@@ -1726,16 +2019,31 @@ class InterviewSession:
             for topic in (hr_round.get("topics") or []):
                 hr_topics[topic] = self.topic_coverage.get(topic, "not_started")
 
+        # Legacy round/round_name: use current round info
+        round_type_legacy = ""
+        round_name_legacy = ""
+        leftover_seconds = 0
+        if self.current_round_index >= 0 and self.current_round_index < len(self.round_budgets):
+            cur = self.round_budgets[self.current_round_index]
+            round_type_legacy = cur.get("type", "")
+            round_name_legacy = cur.get("display_name", "")
+            leftover_seconds = cur.get("leftover_seconds", 0)
+
         return {
-            "round": round_type,
-            "round_name": round_name,
-            "covered": covered,
-            "medium_covered": medium_covered,
-            "low_covered": low_covered,
-            "uncovered": uncovered,
+            "clusters": clusters,  # NEW: all clusters for live panel
+            "round": round_type_legacy,
+            "round_name": round_name_legacy,
+            "covered": all_covered,
+            "medium_covered": all_medium,
+            "low_covered": all_low,
+            "skipped": all_skipped,
+            "uncovered": all_uncovered,
             "nice_to_have_skills": nice_to_have_skills,
-            "total_questions": total_questions,
-            "questions_asked": self.round_question_count,
+            "total_questions": total_questions_all,
+            # Global question count (capped at max) so the results page shows the
+            # correct Q number per skill across all rounds, not a per-round count
+            # that resets to 1 at each round transition.
+            "questions_asked": min(self.question_count, self.max_questions) if self.max_questions else self.question_count,
             "leftover_seconds": leftover_seconds,
             "hr_topics": hr_topics,
         }
@@ -1780,8 +2088,14 @@ class InterviewSession:
         if self.closing_initiated:
             return None
 
-        # All rounds completed → close immediately (regardless of question count or time left)
+        # All rounds completed → close, but in flexible mode only once time is nearly up.
+        # Early round completion (e.g. cluster majority covered) must not end a 30-min
+        # interview at 23 min — the hard cutoff and buffer handle the actual time limit.
         if self.has_rounds() and self._all_rounds_completed:
+            if self.is_flexible and self.max_duration_minutes:
+                remaining_wall = self.max_duration_minutes - self.get_elapsed_minutes()
+                if remaining_wall > 3:
+                    return None  # let the buffer/hard-cutoff enforce the real time limit
             return "all_rounds_completed"
 
         # User explicitly wants to end.
@@ -1804,15 +2118,13 @@ class InterviewSession:
         if self.question_count >= self.max_questions:
             if self.has_rounds() and not self._all_rounds_completed:
                 if self.timed_mode:
-                    # Timed mode: rounds sum exactly to max_questions (8+4+3=15).
-                    # Wait for _all_rounds_completed so section order MHS→NHS→HR is
-                    # always honoured. Silence skips no longer give extra re-asks so
-                    # the interview should never exceed max_questions legitimately.
-                    # Safety net: close if 2+ over budget (covers clarification re-asks
-                    # and any edge-case LLM follow-ups that push past the boundary).
-                    if self.question_count >= self.max_questions + 2:
-                        return f"max_questions_safety_limit: {self.question_count}"
-                    return None
+                    # HARD STOP: timed mode has a fixed question budget (e.g. 15).
+                    # Q16 must NEVER happen — close immediately when budget is reached.
+                    # Round order (MHS→NHS→HR) was enforced during the interview via
+                    # round transition messages; waiting for _all_rounds_completed here
+                    # caused the interview to silently overflow to Q16/Q17.
+                    print(f"[ClosingCheck] HARD STOP: question_count={self.question_count} >= max_questions={self.max_questions} (timed mode)")
+                    return f"max_questions: {self.max_questions}"
                 # Flexible/unlimited mode: allow a small grace period (2 extra questions)
                 # so round boundaries can align before forcing close.
                 grace = 2

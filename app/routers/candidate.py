@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 from app.utils.tz import tz_now
-from sqlalchemy import select, update, or_, delete
+from sqlalchemy import select, update, or_, delete, func
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -4662,13 +4662,14 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             # Calculate progress
             answered_result = await db.execute(
-                select(AssessmentQuizAns)
+                select(func.count(AssessmentQuizAns.id))
                 .where(
                     AssessmentQuizAns.attempt_id == attempt.id,
-                    AssessmentQuizAns.status == "answered"
+                    AssessmentQuizAns.status == "answered",
+                    AssessmentQuizAns.round_type != "hr",
                 )
             )
-            answered_count = len(answered_result.scalars().all())
+            answered_count = answered_result.scalar() or 0
             total_questions = attempt.total_questions or 0
             progress_percent = (answered_count / total_questions * 100) if total_questions > 0 else 0
 

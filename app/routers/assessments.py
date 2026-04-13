@@ -63,7 +63,7 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access, get_client_ip
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns, InvitationStatus
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns, InvitationStatus, ProctoringSettings
 
 router = APIRouter()
 
@@ -3745,6 +3745,30 @@ async def get_result_details(
                 candidate_test_results = dict(candidate_test_results)
                 candidate_test_results["details"] = enriched_details
 
+                visible_detail = next(
+                    (
+                        detail for detail in enriched_details
+                        if isinstance(detail, dict)
+                        and not detail.get("is_hidden", False)
+                        and (
+                            (detail.get("actual_output") and str(detail.get("actual_output")).strip())
+                            or (detail.get("error") and str(detail.get("error")).strip())
+                        )
+                    ),
+                    None,
+                )
+                if visible_detail:
+                    if not execution_output:
+                        actual_output = visible_detail.get("actual_output")
+                        if actual_output and str(actual_output).strip():
+                            execution_output = str(actual_output)
+                    if not execution_error:
+                        visible_error = visible_detail.get("error")
+                        if visible_error and str(visible_error).strip():
+                            execution_error = str(visible_error)
+                    if not execution_status:
+                        execution_status = visible_detail.get("status") or execution_status
+
             if not feedback_text:
                 feedback_text = (
                     candidate_test_results.get("summary")
@@ -4003,23 +4027,46 @@ async def get_result_details(
             proctoring_stats["other_violation_count"]
         )
 
-        # DYNAMIC INTEGRITY STATUS - Calculate based on violation count
-        # Instead of just reading from database, determine status dynamically
-        total_violations = proctoring_stats["total_violations"]
+        # SEVERITY-WEIGHTED INTEGRITY STATUS (AIU-82)
+        # Fetch each event's severity and compute a weighted risk score using
+        # the tenant's configurable thresholds, then map to integrity_status.
+        from decimal import Decimal as _Decimal
+        from app.utils.proctoring import compute_proctoring_risk, risk_level_to_integrity_status
 
-        if total_violations == 0:
-            calculated_integrity = "clean"
-        elif total_violations <= 5:
-            calculated_integrity = "suspicious"  # Minor violations (1-5)
-        else:
-            calculated_integrity = "flagged"  # Significant violations (6+)
+        violation_rows = await db.execute(
+            select(ProctoringEvent.event_type, ProctoringEvent.severity)
+            .where(ProctoringEvent.attempt_id == attempt.id)
+        )
+        violation_list = [
+            {"event_type": r.event_type, "severity": r.severity}
+            for r in violation_rows.all()
+        ]
 
-        # Use calculated status (more accurate than static database value)
+        p_settings_result = await db.execute(
+            select(ProctoringSettings).where(
+                ProctoringSettings.tenant_id == current_user.tenant_id
+            )
+        )
+        p_settings = p_settings_result.scalar_one_or_none()
+        low_thresh = p_settings.violation_low_threshold if p_settings else 3
+        medium_thresh = p_settings.violation_medium_threshold if p_settings else 8
+
+        risk_result = compute_proctoring_risk(violation_list, low_thresh, medium_thresh)
+        calculated_integrity = risk_level_to_integrity_status(risk_result["risk_level"])
+
         proctoring_stats["integrity_status"] = calculated_integrity
+        proctoring_stats["proctoring_score"] = risk_result["score"]
+        proctoring_stats["risk_level"] = risk_result["risk_level"]
 
-        # Get proctoring score from result if available
-        if assessment_result:
-            proctoring_stats["proctoring_score"] = float(assessment_result.proctoring_score) if assessment_result.proctoring_score else None
+        # Lazily persist computed score to AssessmentResult (first-read compute-and-cache)
+        if assessment_result and assessment_result.proctoring_score is None:
+            try:
+                assessment_result.proctoring_score = _Decimal(str(risk_result["score"]))
+                assessment_result.integrity_status = calculated_integrity
+                assessment_result.proctoring_flags = risk_result["flags"]
+                await db.commit()
+            except Exception as _persist_err:
+                print(f"[DEBUG-RESULTS] Failed to persist proctoring score: {_persist_err}")
 
     except Exception as e:
         print(f"[DEBUG-RESULTS] Error fetching proctoring stats: {e}")

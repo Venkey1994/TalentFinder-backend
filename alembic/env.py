@@ -152,9 +152,25 @@ def do_run_migrations(connection: Connection) -> None:
     """Run migrations within a connection context."""
     schema_name = get_schema_name()
 
+    # Ensure pgcrypto is available — required by migrations that use gen_random_uuid().
+    # Safe to run on every connect; CREATE EXTENSION IF NOT EXISTS is idempotent.
+    try:
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
+    except Exception as _ext_err:
+        # Some hosted Postgres instances restrict extension creation to superusers.
+        # Fall back to uuid-ossp which provides uuid_generate_v4() as an alternative,
+        # but also try to continue — gen_random_uuid() is a built-in since PG 13.
+        print(f"[ALEMBIC] pgcrypto extension not available ({_ext_err}); trying uuid-ossp…")
+        try:
+            connection.execute(text("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\""))
+        except Exception:
+            pass  # PG 13+ has gen_random_uuid() built-in without any extension
+
     if schema_name:
         connection.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
-        connection.execute(text(f'SET search_path TO "{schema_name}"'))
+        # Keep 'public' in the search path so pgcrypto (gen_random_uuid) and other
+        # database-wide extension functions remain accessible within tenant schemas.
+        connection.execute(text(f'SET search_path TO "{schema_name}", public'))
         print(f"[ALEMBIC] Running migrations in schema: {schema_name}")
 
     _ensure_version_table_capacity(connection, schema_name)

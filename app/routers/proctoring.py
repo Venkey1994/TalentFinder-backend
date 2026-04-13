@@ -27,6 +27,7 @@ from app.models.assessment import (
     Assessment,
     AssessmentResult,
 )
+from app.models.ai_interview import AIInterviewSession
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser
 
 router = APIRouter()
@@ -233,7 +234,9 @@ async def get_proctoring_events(
     Get proctoring events for the tenant.
     Supports filtering by assessment, attempt, event type, severity, etc.
     """
-    # Base query with joins for context
+    # Base query with outer joins so AI interview events (attempt_id=NULL) are included.
+    # Assessment columns are NULL for AI interview events; AI interview columns are NULL
+    # for assessment events. Python fallback logic below resolves the final values.
     query = (
         select(
             ProctoringEvent,
@@ -241,10 +244,14 @@ async def get_proctoring_events(
             AssessmentInvitation.candidate_email,
             Assessment.title.label("assessment_title"),
             AssessmentAttempt.status.label("attempt_status"),
+            AIInterviewSession.candidate_name.label("ai_candidate_name"),
+            AIInterviewSession.candidate_email.label("ai_candidate_email"),
+            AIInterviewSession.position.label("ai_position"),
         )
-        .join(AssessmentAttempt, ProctoringEvent.attempt_id == AssessmentAttempt.id)
-        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
-        .join(Assessment, AssessmentAttempt.assessment_id == Assessment.id)
+        .outerjoin(AssessmentAttempt, ProctoringEvent.attempt_id == AssessmentAttempt.id)
+        .outerjoin(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .outerjoin(Assessment, AssessmentAttempt.assessment_id == Assessment.id)
+        .outerjoin(AIInterviewSession, ProctoringEvent.ai_interview_session_id == AIInterviewSession.id)
         .where(ProctoringEvent.tenant_id == current_user.tenant_id)
     )
 
@@ -287,12 +294,16 @@ async def get_proctoring_events(
     rows = unique_rows
 
     # Build response items
+    # row columns: event, candidate_name, candidate_email, assessment_title,
+    #              attempt_status, ai_candidate_name, ai_candidate_email, ai_position
     items = []
     for row in rows:
         event = row[0]
+        is_ai_interview = event.attempt_id is None and event.ai_interview_session_id is not None
         items.append(ProctoringEventWithContext(
             id=event.id,
             attempt_id=event.attempt_id,
+            ai_interview_session_id=event.ai_interview_session_id,
             event_type=event.event_type,
             severity=event.severity,
             timestamp=event.timestamp,
@@ -304,10 +315,11 @@ async def get_proctoring_events(
             reviewed_at=event.reviewed_at,
             review_notes=event.review_notes,
             created_at=event.created_at,
-            candidate_name=row[1],
-            candidate_email=row[2],
-            assessment_title=row[3],
-            attempt_status=row[4],
+            candidate_name=row[1] if not is_ai_interview else row[5],
+            candidate_email=row[2] if not is_ai_interview else row[6],
+            assessment_title=row[3] if not is_ai_interview else f"AI Interview – {row[7] or 'N/A'}",
+            attempt_status=row[4] if not is_ai_interview else None,
+            source="ai_interview" if is_ai_interview else "assessment",
         ))
 
     # Calculate summary stats

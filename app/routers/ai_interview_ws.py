@@ -34,6 +34,17 @@ router = APIRouter()
 manager = ConnectionManager()
 
 
+def _get_active_cluster_and_skill(session) -> tuple[Optional[str], Optional[str]]:
+    """Return (cluster_id, skill) for the current question — used in question_timer_started."""
+    cluster_id = None
+    skill = None
+    if session.current_round_index >= 0 and session.round_budgets:
+        b = session.round_budgets[session.current_round_index]
+        cluster_id = b.get("round_id") or b.get("id") or b.get("type") or None
+    skill = session.current_slot_skill or None
+    return cluster_id, skill
+
+
 async def _load_jd_data(db, jd_id) -> dict:
     """Load full JD data from DB for the agent prompt."""
     if not jd_id:
@@ -311,6 +322,55 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     r["jd_skills"] = jd_skills
                 elif r.get("type") == "nice_to_have_skills" and not r.get("jd_skills"):
                     r["jd_skills"] = jd_nice_to_have_skills
+
+            # ── Inject cluster data into each round from special_instructions ──────────
+            # rounds_config stored in DB only has type/weightage/topics — it does NOT
+            # carry topic_weights or topic_skills. Without these, prompts.py falls back
+            # to a plain topic-name list and Linda never sees the per-cluster question
+            # budget or which skills belong to each cluster.
+            # Fix: derive topic_weights and topic_skills at connection time from the
+            # mth_clusters / nth_clusters in special_instructions (the authoritative source).
+            def _build_cluster_round_data(clusters: list) -> tuple:
+                """Return (topics, topic_weights, topic_skills) from a cluster list."""
+                if not clusters:
+                    return [], {}, {}
+                n = len(clusters)
+                sorted_cls = sorted(clusters, key=lambda c: c.get("priority", 99))
+                total_w = n * (n + 1) // 2  # triangular — ensures weights sum to 100%
+                topics_list, weights, skills_map = [], {}, {}
+                for rank, cl in enumerate(sorted_cls, 1):
+                    cname = (cl.get("name") or cl.get("topic_name") or "").strip()
+                    if not cname:
+                        continue
+                    inv_rank = n + 1 - rank  # priority 1 → largest inv_rank → most weight
+                    weights[cname] = round(inv_rank / total_w * 100, 1)
+                    topics_list.append(cname)
+                    if cl.get("skills"):
+                        skills_map[cname] = cl["skills"]
+                return topics_list, weights, skills_map
+
+            _mth_clusters = _si_cfg.get("mth_clusters") or []
+            _nth_clusters = _si_cfg.get("nth_clusters") or []
+            for r in rounds_config:
+                rtype = r.get("type", "")
+                if rtype == "must_have_skills" and _mth_clusters:
+                    _t, _tw, _ts = _build_cluster_round_data(_mth_clusters)
+                    if not r.get("topics"):
+                        r["topics"] = _t
+                    r["topic_weights"] = _tw
+                    r["topic_skills"] = _ts
+                    print(f"[AI-WS] MTH cluster data injected: {len(_t)} clusters, "
+                          f"{sum(len(v) for v in _ts.values())} skills total")
+                elif rtype == "nice_to_have_skills" and _nth_clusters:
+                    _t, _tw, _ts = _build_cluster_round_data(_nth_clusters)
+                    if not r.get("topics"):
+                        r["topics"] = _t
+                    r["topic_weights"] = _tw
+                    r["topic_skills"] = _ts
+                    print(f"[AI-WS] NTH cluster data injected: {len(_t)} clusters, "
+                          f"{sum(len(v) for v in _ts.values())} skills total")
+            # ─────────────────────────────────────────────────────────────────────────
+
             jd_id = getattr(interview, 'jd_id', None)
 
             # MVP: English only — ignore any per-interview language configuration
@@ -489,7 +549,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
     try:
         # Step 10: Send connected message with config
-        print(f"[AI-WS] VAD config: threshold={settings.AI_SILENCE_THRESHOLD}, silence_ms={settings.AI_SILENCE_DURATION_MS}")
+        _vad_silence_threshold = settings.AI_SILENCE_THRESHOLD
+        _vad_silence_ms = settings.AI_SILENCE_DURATION_MS
+        # Conversational/flexible mode needs a longer silence window so candidates
+        # can give natural long answers without the client ending the turn after a
+        # short pause. Keep timed/fixed mode unchanged.
+        if session.is_flexible:
+            _vad_silence_ms = max(_vad_silence_ms, 7000)
+        print(f"[AI-WS] VAD config: threshold={_vad_silence_threshold}, silence_ms={_vad_silence_ms}")
         print(f"[AI-WS] Initial speaking state: is_ai_speaking={session.is_ai_speaking}, is_user_speaking={session.is_user_speaking}")
         # Compute actual remaining seconds — accounts for time already elapsed in resumed sessions.
         _remaining_for_display = duration_minutes * 60
@@ -505,8 +572,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             "duration_minutes": session.max_duration_minutes,
             "audio_config": pipeline.get_audio_config(),
             "vad_config": {
-                "silence_threshold": settings.AI_SILENCE_THRESHOLD,
-                "silence_duration_ms": settings.AI_SILENCE_DURATION_MS,
+                "silence_threshold": _vad_silence_threshold,
+                "silence_duration_ms": _vad_silence_ms,
             },
             "timer_state": timer_state,
             "remaining_seconds": _remaining_for_display,  # Actual remaining for frontend timer
@@ -896,8 +963,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # continues uninterrupted. We DO send question_timer_started with
             # is_follow_up=True so the frontend shows the correct remaining seconds.
             nonlocal timer_state
-            # Issue 1: cap displayed question number so we never show 16/15
+            # Cap displayed question number so we never show 16/15
             _display_q_num = min(session.question_count, session.max_questions)
+            _cur_round_name = ""
+            if session.current_round_index >= 0 and session.round_budgets:
+                _cur_round_name = session.round_budgets[session.current_round_index].get("display_name", "")
             if session.question_exchange_count > 1:
                 remaining = session.get_followup_remaining_seconds()
                 # Use timed_last_was_clarification (not timed_clarification_pending) because
@@ -906,6 +976,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 if _is_clarif:
                     session.timed_last_was_clarification = False  # consume — one use only
                 print(f"[Timed] Linda speak #{session.question_exchange_count} — follow-up, {remaining}s remaining, clarification={_is_clarif}, session {session_id}")
+                _fu_cluster_id, _fu_skill = _get_active_cluster_and_skill(session)
                 await handler.send_json(
                     QuestionTimerStartedMessage(
                         seconds=remaining,
@@ -916,6 +987,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         question_number=_display_q_num,
                         total_questions=session.max_questions,
                         timer_state=timer_state,
+                        current_cluster_id=_fu_cluster_id,
+                        current_skill=_fu_skill,
                     ).model_dump()
                 )
                 return
@@ -959,6 +1032,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Use _display_q_num (capped) so Q16 shows as Q15 and doesn't break the formula.
             _global_remaining = max(0, (session.max_questions - (_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
 
+            _main_cluster_id, _main_skill = _get_active_cluster_and_skill(session)
             await handler.send_json(
                 QuestionTimerStartedMessage(
                     seconds=candidate_window,
@@ -970,9 +1044,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     total_questions=session.max_questions,
                     global_remaining_seconds=_global_remaining,
                     timer_state=timer_state,
+                    current_cluster_id=_main_cluster_id,
+                    current_skill=_main_skill,
                 ).model_dump()
             )
-            print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s")
+            print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s, cluster={_main_cluster_id}, skill={_main_skill}")
 
             # Arm the playback event so _auto_skip waits until the frontend signals
             # that TalkingHead has actually finished playing Linda's audio.
@@ -1033,6 +1109,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     ).model_dump()
                 )
                 await handler.handle_skip_question(source="silence_skip")
+                if session.closing_initiated:
+                    return  # Interview ended — don't proceed to Phase 3
 
                 # Phase 3 — safety net: hard skip when full candidate_window expires
                 # (only reached if phases 1+2 somehow failed to advance)
@@ -1098,6 +1176,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Send as follow-up so frontend keeps its interval running from current value
             _rstart_display_q_num = min(session.question_count, session.max_questions)
             _global_remaining = max(0, (session.max_questions - (_rstart_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
+            _resume_cluster_id, _resume_skill = _get_active_cluster_and_skill(session)
             await handler.send_json(
                 QuestionTimerStartedMessage(
                     seconds=remaining_secs,
@@ -1109,6 +1188,8 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     total_questions=session.max_questions,
                     global_remaining_seconds=_global_remaining,
                     timer_state=timer_state,
+                    current_cluster_id=_resume_cluster_id,
+                    current_skill=_resume_skill,
                 ).model_dump()
             )
 
@@ -1156,6 +1237,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Check if a background pipeline finished with closing
             if active_pipeline_task and active_pipeline_task.done() and session.closing_initiated:
                 active_pipeline_task = None
+                await _stop_question_timer()  # kill any running _auto_skip() immediately
                 await asyncio.sleep(2)
                 break
             try:
@@ -1223,6 +1305,15 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                             await asyncio.sleep(2)
                             break
 
+                elif msg_type == "live_transcript_batch":
+                    batch_text = (data.get("text") or "").strip()
+                    if batch_text and session.is_flexible and not session.closing_initiated:
+                        await handler.handle_live_transcript_batch_flexible(
+                            batch_text=batch_text,
+                            trigger=(data.get("trigger") or "character_threshold"),
+                            batch_index=int(data.get("batch_index") or 0),
+                        )
+
                 elif msg_type == "end_interview":
                     await _stop_question_timer()
                     if not session.closing_initiated:
@@ -1246,6 +1337,31 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     print(f"[AI-WS] Starting handle_skip_question")
                     await handler.handle_skip_question(source=data.get("source", "auto"))
                     print(f"[AI-WS] handle_skip_question completed")
+                    # If the skip triggered interview close, stop the loop.
+                    # auto_disconnect was already sent; frontend will close the WebSocket.
+                    if session.closing_initiated:
+                        await asyncio.sleep(2)
+                        break
+                    # Timer auto-starts via on_speaking_done callback after audio_end
+
+                elif msg_type == "skip_request":
+                    # AIU39: Candidate explicitly requested to skip the current question.
+                    # handle_skip_request() enforces the 3-skip quota and sends either
+                    # skip_accepted or skip_rejected back to the frontend.
+                    _skip_req_qid = data.get("question_id", str(session.question_count))
+                    print(f"[AI-WS] skip_request received — question_id: {_skip_req_qid}")
+                    if active_pipeline_task and not active_pipeline_task.done():
+                        active_pipeline_task.cancel()
+                        try: await active_pipeline_task
+                        except (asyncio.CancelledError, Exception): pass
+                        active_pipeline_task = None
+                    await _stop_question_timer()
+                    session.reset_exchange_count()
+                    await handler.handle_skip_request(question_id=_skip_req_qid)
+                    # If the skip exhausted all questions and closed the interview, stop.
+                    if session.closing_initiated:
+                        await asyncio.sleep(2)
+                        break
                     # Timer auto-starts via on_speaking_done callback after audio_end
 
                 elif msg_type == "speech_started":
@@ -1287,6 +1403,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         _session_error = True
     finally:
         if question_timer_task:
+            # Always cancel before awaiting — if the interview closed mid-timer (e.g.
+            # all rounds complete), the _auto_skip() task would otherwise keep running
+            # through its remaining phases and generate more questions.
+            question_timer_task.cancel()
             try:
                 await question_timer_task
             except asyncio.CancelledError:

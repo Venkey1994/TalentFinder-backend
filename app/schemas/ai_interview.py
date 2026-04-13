@@ -170,6 +170,7 @@ class AIInterviewResponse(BaseModel):
     duration_minutes: int
     total_questions: int
     status: str
+    expires_at: Optional[datetime] = None
     display_id: Optional[str] = None
     # JD link + rounds config
     jd_id: Optional[UUID] = None
@@ -214,6 +215,9 @@ class AIInterviewResponse(BaseModel):
     tab_switch_count: Optional[int] = 0
     copy_paste_count: Optional[int] = 0
     proctoring_violations: Optional[list] = None
+    # Computed at completion time (AIU-82)
+    proctoring_score: Optional[float] = None
+    risk_level: Optional[str] = None  # none | low | medium | high
     # Identity verification
     identity_name: Optional[str] = None
     identity_verified: bool = False
@@ -232,6 +236,9 @@ class AIInterviewResponse(BaseModel):
     # Global candidate identity — populated by service layer via join with candidates table
     candidate_id: Optional[UUID] = None
     candidate_cid: Optional[str] = None   # e.g. "CID-0001"
+
+    # AIU45: Complexity level derived from experience level at evaluation time
+    complexity_level: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -283,6 +290,24 @@ class GenerateLinkResponse(BaseModel):
     link: str
     expires_at: Optional[str] = None
     share_method: str
+
+
+class CreateInviteLinkRequest(BaseModel):
+    candidate_name: str
+    candidate_email: str
+    expiry_days: Optional[int] = 1
+    base_url: Optional[str] = None  # Frontend origin, e.g. https://xmedia.0sms.com
+
+
+class CreateInviteLinkResponse(BaseModel):
+    session_id: str
+    link: str
+    expires_at: Optional[str] = None
+
+
+class SessionSendEmailRequest(BaseModel):
+    custom_message: Optional[str] = None
+    base_url: Optional[str] = None
 
 
 class ConsentRequest(BaseModel):

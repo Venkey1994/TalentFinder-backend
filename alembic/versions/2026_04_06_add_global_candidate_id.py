@@ -63,7 +63,7 @@ def _get_tenant_schemas(conn) -> list[str]:
 
 def _migrate_schema(conn, schema: str) -> None:
     """Run all steps for a single tenant schema."""
-    q = schema + "."   # qualified prefix
+    q = f'"{schema}".'   # qualified prefix (double-quoted for schemas with hyphens)
 
     # ------------------------------------------------------------------
     # STEP 1: Ensure entity_display_id_sequences exists (self-healing)
@@ -137,12 +137,17 @@ def _migrate_schema(conn, schema: str) -> None:
     # Priority: oldest invitation per (tenant_id, email) wins for name/phone
     # ------------------------------------------------------------------
     if _table_exists(conn, schema, "assessment_invitations"):
+        _ai_phone = (
+            "candidate_phone"
+            if _column_exists(conn, schema, "assessment_invitations", "candidate_phone")
+            else "NULL::text"
+        )
         rows = conn.execute(text(f"""
             SELECT DISTINCT ON (tenant_id, LOWER(TRIM(candidate_email)))
                    tenant_id,
                    LOWER(TRIM(candidate_email)) AS email,
                    candidate_name                AS name,
-                   candidate_phone               AS phone
+                   {_ai_phone}                   AS phone
               FROM {q}assessment_invitations
              WHERE candidate_email IS NOT NULL
                AND TRIM(candidate_email) != ''

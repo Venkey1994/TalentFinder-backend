@@ -105,7 +105,7 @@ class Settings(BaseSettings):
 
     # Voice Activity Detection (sent to frontend microphone)
     AI_SILENCE_THRESHOLD: float = 0.005                   # Min audio level to count as speech
-    AI_SILENCE_DURATION_MS: int = 4500                    # Silence ms before auto end-turn (natural pause ≈ 4-5s)
+    AI_SILENCE_DURATION_MS: int = 2000                    # Silence ms before auto end-turn (natural pause ≈ 2s)
 
     # LLM → TTS Sentence Batching
     AI_MIN_SENTENCE_LENGTH: int = 20                      # Min chars before sending to TTS

@@ -22,6 +22,7 @@ import os
 import json
 
 from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
+from app.models.assessment import ProctoringEvent
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -279,14 +280,21 @@ async def get_interview_info(token: str, request: Request):
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found")
 
-        # AIU19: auto-expire past-scheduled interviews (scheduled_at is in the past)
+        # Auto-expire check: expires_at passed OR past-scheduled interview
         _auto_expire_statuses = ("invited", "scheduled", "draft")
         _status_val = str(interview.status.value) if hasattr(interview.status, 'value') else str(interview.status)
-        if (
-            _status_val in _auto_expire_statuses
-            and interview.scheduled_at is not None
-            and interview.scheduled_at < tz_now().replace(tzinfo=None)
-        ):
+        _now = tz_now().replace(tzinfo=None)
+
+        _link_expired = (
+            interview.expires_at is not None
+            and interview.expires_at < _now
+        )
+        _scheduled_expired = (
+            interview.scheduled_at is not None
+            and interview.scheduled_at < _now
+        )
+
+        if _status_val in _auto_expire_statuses and (_link_expired or _scheduled_expired):
             try:
                 await db.execute(
                     text(
@@ -296,7 +304,7 @@ async def get_interview_info(token: str, request: Request):
                     {"id": str(interview.id)},
                 )
                 await db.commit()
-                logger.info(f"[INTERVIEW] Auto-expired past-scheduled interview {interview.id}")
+                logger.info(f"[INTERVIEW] Auto-expired interview {interview.id} (link_expired={_link_expired})")
             except Exception:
                 pass
             raise HTTPException(status_code=410, detail="This interview link has expired.")
@@ -486,7 +494,7 @@ async def start_interview(token: str):
         if not getattr(result, 'unit_consumed', False):
             try:
                 from app.middleware.unit_validation import consume_ai_interview_units
-                _unit_ok, remaining_aiu = await consume_ai_interview_units(
+                _unit_ok, remaining_aiu, _ext_recorded = await consume_ai_interview_units(
                     tenant_id=result.tenant_id,
                     interview_id=result.id,
                     candidate_email=result.candidate_email or '',
@@ -495,8 +503,11 @@ async def start_interview(token: str):
                 )
                 if _unit_ok:
                     units_consumed = 1
-                    # Mark unit as consumed so re-connects don't double-deduct
+                    # Mark unit as consumed so re-connects don't double-deduct.
+                    # aiu_external_recorded tracks whether the admin API confirmed the deduction;
+                    # False here means a reconciliation pass is needed for this session.
                     result.unit_consumed = True
+                    result.aiu_external_recorded = _ext_recorded
                     await db.commit()
             except Exception as _ue:
                 logger.warning(f"[AIU] Unit deduction failed for interview {result.id}: {_ue}")
@@ -902,16 +913,24 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                     content={"success": False, "message": "Interview not found"},
                 )
 
-            # Determine severity
+            # Determine severity — aligned with AIU 82 spec categories:
+            #   Severe:   camera_disabled, multiple_faces (persistent), identity changes
+            #   Moderate: face_missing (repeated), voice issues, obstructions, screen capture
+            #   Minor:    tab_switch, window_blur, copy/paste, gaze_away, fullscreen_exit
+            # Note: tab_switch starts as "low" here; the risk scorer bumps 2nd+ occurrences
+            # to moderate when computing the final proctoring_score at completion time.
             high_severity = {
-                "camera_disabled", "microphone_disabled", "camera_obstructed",
-                "screenshot_attempt", "screen_recording_attempt", "multiple_voices",
-                "fullscreen_exit", "face_missing", "multiple_faces",
-                "face_identity_changed", "voice_identity_changed",
+                "camera_disabled", "microphone_disabled",
+                "multiple_faces", "face_identity_changed", "voice_identity_changed",
+                "screen_share_stopped",
             }
             medium_severity = {
-                "copy_attempt", "paste_attempt", "voice_detected", "gaze_away",
+                "face_missing", "camera_obstructed",
+                "voice_detected", "multiple_voices",
+                "screenshot_attempt", "screen_recording_attempt",
+                "copy_attempt", "paste_attempt",
                 "face_mismatch", "voice_mismatch",
+                "gaze_away",
             }
             event_type = data.event_type
             if event_type in high_severity:
@@ -967,6 +986,30 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                     "copy": copy_paste_count,
                     "violations": json.dumps(current_violations),
                     "id": str(interview.id),
+                },
+            )
+            await db.commit()
+
+            # Also write to proctoring_events table so admin review UI can surface this event.
+            # Uses raw SQL (same pattern as above) to avoid ORM loading issues across routers.
+            event_timestamp = (data.timestamp or tz_now())
+            await db.execute(
+                text(
+                    "INSERT INTO proctoring_events "
+                    "(id, ai_interview_session_id, tenant_id, event_type, severity, "
+                    "timestamp, details, created_at) "
+                    "VALUES (:id, :session_id, :tenant_id, :event_type, :severity, "
+                    ":timestamp, CAST(:details AS jsonb), :created_at)"
+                ),
+                {
+                    "id": str(uuid4()),
+                    "session_id": str(interview.id),
+                    "tenant_id": str(interview.tenant_id),
+                    "event_type": event_type,
+                    "severity": severity,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": json.dumps(data.details or {}),
+                    "created_at": tz_now().isoformat(),
                 },
             )
             await db.commit()

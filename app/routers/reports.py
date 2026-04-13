@@ -100,7 +100,7 @@ async def _get_report_privacy_settings(db: AsyncSession, current_user: User) -> 
             return {
                 "show_email": bool(row[0]),
                 "show_phone": bool(row[1]),
-                "mask_name": True,
+                "mask_name": False,
             }
     except Exception as e:
         print(f"[REPORTS] Could not load privacy settings, using safe defaults: {e}")
@@ -108,7 +108,7 @@ async def _get_report_privacy_settings(db: AsyncSession, current_user: User) -> 
     return {
         "show_email": False,
         "show_phone": False,
-        "mask_name": True,
+        "mask_name": False,
     }
 
 

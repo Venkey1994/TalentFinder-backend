@@ -151,7 +151,7 @@ class DeepInterviewAgent:
 
         return EvaluatorResult(
             topic=parsed.get("topic", "general") or "general",
-            score=max(1, min(5, int(parsed.get("score", 3)))),
+            score=max(1, min(5, int(parsed.get("score", 4)))),
             strength=parsed.get("strength", "average") if parsed.get("strength") in ("strong", "average", "weak") else "average",
             one_line_note=parsed.get("one_line_note", ""),
         )
@@ -200,7 +200,7 @@ class DeepInterviewAgent:
 
         return EvaluatorResult(
             topic=parsed.get("topic", "general") or "general",
-            score=max(1, min(5, int(parsed.get("score", 3)))),
+            score=max(1, min(5, int(parsed.get("score", 4)))),
             strength=parsed.get("strength", "average") if parsed.get("strength") in ("strong", "average", "weak") else "average",
             one_line_note=parsed.get("one_line_note", ""),
         )
@@ -238,7 +238,7 @@ class DeepInterviewAgent:
                 {"role": "system", "content": "You are a concise interview evaluator. Return ONLY valid JSON, no other text."},
                 {"role": "user", "content": eval_prompt},
             ],
-            max_tokens=200,
+            max_tokens=300,
             temperature=0.2,
         )
         if self.session_id and self.tenant_id:
@@ -249,6 +249,20 @@ class DeepInterviewAgent:
             )
         parsed = self._parse_json_response(result.choices[0].message.content)
 
+        # Parse additional_skills: [{"skill": str, "score": float}]
+        raw_additional = parsed.get("additional_skills") or []
+        additional_skills = []
+        if isinstance(raw_additional, list):
+            for entry in raw_additional:
+                if isinstance(entry, dict) and entry.get("skill"):
+                    try:
+                        additional_skills.append({
+                            "skill": str(entry["skill"]),
+                            "score": max(0.0, min(10.0, float(entry.get("score", 0.0)))),
+                        })
+                    except (ValueError, TypeError):
+                        pass
+
         return EvaluatorResultFlexible(
             topic=parsed.get("topic", "general") or "general",
             # Score is 0–10 (document spec for conversational mode)
@@ -258,6 +272,19 @@ class DeepInterviewAgent:
             alignment=max(1, min(5, int(parsed.get("alignment", 4)))),
             is_complete=bool(parsed.get("is_complete", True)),
             missing_aspects=parsed.get("missing_aspects", ""),
+            next_action=(
+                parsed.get("next_action", "move_next_skill")
+                if parsed.get("next_action") in ("deepen", "simplify", "refocus", "move_next_skill", "continue_same_skill")
+                else "move_next_skill"
+            ),
+            next_depth=(
+                parsed.get("next_depth", "same")
+                if parsed.get("next_depth") in ("higher", "lower", "same")
+                else "same"
+            ),
+            target_skill=parsed.get("target_skill", "") or "",
+            target_cluster=parsed.get("target_cluster", "") or "",
+            additional_skills=additional_skills,
         )
 
     async def analyze_batch_flexible(
@@ -370,7 +397,7 @@ class DeepInterviewAgent:
         Returns:
             {
                 "is_clarification": bool,
-                "type": "question_clarification"|"scope"|"example"|"permission"|"question_to_interviewer"|"irrelevant"|"answer",
+                "type": "question_repetition"|"question_clarification"|"scope"|"example"|"permission"|"question_to_interviewer"|"irrelevant"|"answer",
                 "is_relevant": bool  # False for "question_to_interviewer" and "irrelevant"
             }
         """

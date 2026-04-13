@@ -137,9 +137,13 @@ class AIInterviewSession(Base):
     tab_switch_count = Column(Integer, default=0)
     copy_paste_count = Column(Integer, default=0)
     proctoring_violations = Column(JSONB, default=list)
+    # Computed at interview completion via compute_proctoring_risk()
+    proctoring_score = Column(DECIMAL(5, 2), nullable=True)
+    risk_level = Column(String(20), nullable=True)  # none | low | medium | high
 
     # Unit consumption tracking
-    unit_consumed = Column(Boolean, default=False)   # True once 1 AIU has been deducted
+    unit_consumed = Column(Boolean, default=False)           # True once 1 AIU has been deducted
+    aiu_external_recorded = Column(Boolean, default=False)   # True when admin API confirmed the deduction
 
     # Invitation tracking
     invitation_sent = Column(Boolean, default=False)

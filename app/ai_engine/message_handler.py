@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from fastapi import WebSocket
 
 from app.ai_engine.connection_manager import InterviewSession
@@ -22,7 +22,7 @@ from app.ai_engine.prompts import (
     build_flexible_followup_transition_message,
     build_flexible_clarification_hint,
     build_flexible_followup_limit_message,
-    build_long_answer_early_completion_message,
+    build_adaptive_next_question_message,
     build_long_answer_coverage_summary,
     build_non_repetition_injection,
     build_deepdive_result_message,
@@ -33,6 +33,7 @@ from app.services.ai_usage_helpers import (
 from app.services.ai_usage_tracker import get_tracker
 from app.config import settings
 from app.ai_engine.transcript_enhancer import enhance_transcript
+from app.ai_engine.response_analyzer import QuestionSkipHandler
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,79 @@ def _matches_role_depth(response: str, role_band: str) -> bool:
     return any(marker in q for marker in fundamentals_markers + implementation_markers)
 
 
+def _is_advanced_deep_dive_question(response: str, role_band: str) -> bool:
+    """Validate that a deep-dive question is genuinely advanced, not generic."""
+    q = _normalize_question_text(response)
+    if not q:
+        return False
+
+    generic_shallow = (
+        "tell me more",
+        "elaborate",
+        "explain more",
+        "what else",
+        "can you share more",
+        "could you share more",
+    )
+    if any(marker in q for marker in generic_shallow):
+        return False
+
+    advanced_markers = (
+        "trade off", "tradeoff", "design", "architecture", "architect",
+        "scale", "scalability", "performance", "latency", "throughput",
+        "failure", "recovery", "reliability", "debug", "root cause",
+        "bottleneck", "optimiz", "distributed", "microservice", "scenario",
+        "how would you", "what would you do", "decision", "constraint",
+    )
+    if role_band in ("architect", "senior"):
+        return any(marker in q for marker in advanced_markers)
+
+    practical_advanced = advanced_markers + (
+        "implemented", "handled", "production", "real project",
+    )
+    return any(marker in q for marker in practical_advanced)
+
+
+def _build_strict_deep_dive_message(skill: str, intent: str, role_band: str) -> str:
+    """Build a hard constraint for advanced deep-dive generation."""
+    if role_band == "architect":
+        form = (
+            "Ask exactly ONE advanced architecture-level question. Make it system-wide and require "
+            "trade-offs, scale, failure handling, reliability, or cross-service design decisions."
+        )
+    elif role_band == "senior":
+        form = (
+            "Ask exactly ONE advanced senior-level technical question. Require design decisions, "
+            "trade-offs, performance, scalability, debugging, or production failure handling."
+        )
+    else:
+        form = (
+            "Ask exactly ONE advanced practical technical question. Require real implementation details, "
+            "problem-solving, debugging, constraints, or scenario-based decision making."
+        )
+
+    return (
+        f"[SYSTEM] DEEP DIVE: '{skill}' has enough baseline coverage for an advanced follow-up. "
+        f"{form} Keep it anchored to '{skill}'. Primary deep-dive intent: {intent}. "
+        f"Do NOT ask generic prompts like 'tell me more' or 'elaborate'. "
+        f"The question must be harder than the previous one and clearly technical."
+    )
+
+
+def _question_targets_expected_skill(response: str, expected_skill: str) -> bool:
+    """Check whether the generated question still targets the intended skill."""
+    if not expected_skill:
+        return True
+    question = _normalize_question_text(response)
+    expected_tokens = [
+        tok for tok in re.findall(r"[a-z0-9#+._-]+", expected_skill.lower())
+        if len(tok) >= 3
+    ]
+    if not expected_tokens:
+        return True
+    return any(tok in question for tok in expected_tokens)
+
+
 def _build_role_calibration_message(session) -> str:
     """Pre-generation hint so Linda calibrates the next question to role depth."""
     role_band = _infer_role_band(session.experience_level, session.position)
@@ -254,6 +328,15 @@ def _validate_flexible_question(response: str, session) -> list[str]:
 
     if not _has_conversational_tone(response):
         failures.append("tone")
+
+    expected_skill = getattr(session, "flexible_adaptive_target_skill", "") or ""
+    if expected_skill and not _question_targets_expected_skill(response, expected_skill):
+        failures.append("expected_skill")
+
+    if getattr(session, "flexible_deepdive_skill", ""):
+        role_band = _infer_role_band(session.experience_level, session.position)
+        if not _is_advanced_deep_dive_question(response, role_band):
+            failures.append("deepdive_not_advanced")
 
     current_round_type = ""
     if session.current_round_index >= 0 and session.round_budgets:
@@ -355,8 +438,83 @@ def _split_long_answer_batches(text: str, batch_size: int = 350) -> list[str]:
     return batches if batches else [text]
 
 
-# Note: clarification detection is now handled dynamically by
-# DeepInterviewAgent.detect_clarification_intent() — no static phrase matching.
+# Rule-based clarification pre-filter (unit-testable, no LLM call).
+# Production flow supplements this with DeepInterviewAgent.detect_clarification_intent().
+def _detect_clarification_flexible(text: str) -> tuple[str, bool]:
+    """Detect if a candidate utterance is a clarification request.
+
+    Args:
+        text: Candidate utterance, already lowercased and stripped.
+
+    Returns:
+        (clarification_type, is_relevant) where clarification_type is one of:
+            "question_repetition", "scope", "example", "permission",
+            "irrelevant", or "" (not a clarification).
+        is_relevant is False only for "irrelevant" type.
+    """
+    import re
+    t = text
+
+    # Long responses are almost certainly real answers, not clarifications
+    if len(t.split()) > 40:
+        return "", True
+
+    # ── Irrelevant (candidate trying to skip/avoid the question) ──────────────
+    if re.search(r'\bcan\s+i\s+skip\b', t):
+        return "irrelevant", False
+    if re.search(r'\bcan\s+i\s+pass\b', t):
+        return "irrelevant", False
+    if re.search(r'\bcome\s+back\s+to\s+this\b', t):
+        return "irrelevant", False
+
+    # ── Permission (BEFORE scope to prevent misclassification) ────────────────
+    # Candidate asking whether they can draw on experience outside current context.
+    _has_experience = bool(re.search(r'\bexperience\b', t))
+    _has_cross_domain = bool(re.search(r'\b(another|a\s+different|other|related)\s+(domain|project|area|field)\b', t))
+    if _has_experience and _has_cross_domain:
+        return "permission", True
+    if re.search(r'\bdraw\s+from\s+a?\s*related\b', t):
+        return "permission", True
+    if re.search(r'\bis\s+it\s+okay\s+if\s+i\b', t):
+        return "permission", True
+    if re.search(r'\bam\s+i\s+allowed\s+to\b', t):
+        return "permission", True
+    if re.search(r'\b(bring|use)\s+(my\s+)?experience\s+from\b', t):
+        return "permission", True
+
+    # ── Question Repetition ───────────────────────────────────────────────────
+    if re.search(r'\brepeat\s+(the\s+)?question\b', t):
+        return "question_repetition", True
+    if re.search(r'\b(say|repeat)\s+(that|it)\s+again\b', t):
+        return "question_repetition", True
+    if re.search(r'\bnot\s+sure\s+what\s+you\b', t):
+        return "question_repetition", True
+    if re.search(r"\b(don'?t|do\s+not)\s+understand\b", t):
+        return "question_repetition", True
+    if re.search(r'\bwhat\s+do\s+you\s+mean\s+by\b', t):
+        return "question_repetition", True
+
+    # ── Example ───────────────────────────────────────────────────────────────
+    if re.search(r'\bdo\s+you\s+want\s+(a\s+)?(real(-world)?\s+|specific\s+)?example\b', t):
+        return "example", True
+    if re.search(r'\bcan\s+i\s+give\s+(an?\s+)?example\b', t):
+        return "example", True
+    if re.search(r'\bshould\s+i\s+provide\s+(an?\s+)?example\b', t):
+        return "example", True
+
+    # ── Scope (after permission) ──────────────────────────────────────────────
+    if re.search(r'\bshould\s+i\s+include\b', t):
+        return "scope", True
+    if re.search(r'\bcan\s+i\s+include\b', t):
+        return "scope", True
+    if re.search(r'\bwhich\s+aspect\b', t):
+        return "scope", True
+    if re.search(r'\bhow\s+much\s+detail\b', t):
+        return "scope", True
+    if re.search(r'\bshould\s+i\s+focus\s+on\b', t):
+        return "scope", True
+
+    return "", True
 
 
 def _is_whisper_noise_hallucination(text: str) -> bool:
@@ -579,6 +737,16 @@ class MessageHandler:
         self.transcript_queue: asyncio.Queue = asyncio.Queue()
         # llm_queue now carries a single full-text string then None sentinel
         self.llm_queue: asyncio.Queue = asyncio.Queue()
+
+        # AIU39: question skip quota — max 3 skips per session
+        self._question_skip_handler = QuestionSkipHandler()
+
+        # Guards for _save_interview_results lifecycle:
+        # _save_results_started: set True when the function is entered
+        # _save_results_completed: set True only after it writes to DB successfully
+        # save_on_disconnect uses both to decide whether to run a full or partial save.
+        self._save_results_started: bool = False
+        self._save_results_completed: bool = False
 
     # ─────────────────────────────────────────────────────────────
     # LANGUAGE ENFORCEMENT
@@ -929,42 +1097,66 @@ class MessageHandler:
                 return
 
             # Convert Pydantic model to dict for session storage (add question_number)
-            result_dict = result.model_dump()
+            if hasattr(result, 'model_dump'):
+                result_dict = result.model_dump()
+            elif isinstance(result, dict):
+                result_dict = dict(result)
+            else:
+                return
             result_dict["question_number"] = question_number
             self.session.add_evaluator_result(result_dict)
 
-            topic = result.topic
-            score = result.score
+            topic = result_dict.get("topic", "") or ""
+            score = result_dict.get("score", 0) or 0
+            _adaptive_action = result_dict.get("next_action", "move_next_skill") if isinstance(result_dict, dict) else "move_next_skill"
+            _adaptive_depth = result_dict.get("next_depth", "same") if isinstance(result_dict, dict) else "same"
+            _adaptive_target_skill = result_dict.get("target_skill", "") if isinstance(result_dict, dict) else ""
+            _adaptive_target_cluster = result_dict.get("target_cluster", "") if isinstance(result_dict, dict) else ""
+
+            # Fix: when evaluator returns empty topic, fall back to first uncovered skill
+            # so coverage map is always updated even if LLM couldn't identify the topic.
+            if not topic and _cur_round_type != "hr":
+                _bg_uncovered = self.session.get_uncovered_skills_for_current_round()
+                if _bg_uncovered:
+                    topic = _bg_uncovered[0]
+                    print(f"[BgEval] topic fallback → '{topic}' (evaluator returned empty)")
+            if not _adaptive_target_skill and topic:
+                _adaptive_target_skill = topic
+            if (
+                not _adaptive_target_cluster
+                and self.session.current_round_index >= 0
+                and self.session.round_budgets
+            ):
+                _adaptive_target_cluster = self.session.round_budgets[self.session.current_round_index].get(
+                    "display_name", topic or ""
+                )
+
+            # Persist the latest adaptive instruction for the next-question generator.
+            self.session.flexible_adaptive_target_skill = _adaptive_target_skill or ""
+            self.session.flexible_adaptive_target_cluster = _adaptive_target_cluster or ""
+            self.session.flexible_adaptive_next_action = _adaptive_action or "move_next_skill"
+            self.session.flexible_adaptive_next_depth = _adaptive_depth or "same"
 
             # ── Step A (HR round): Update HR topic coverage from LLM score ──────
-            # Flexible mode: score is 0–10. Fixed mode: score is 1–5.
+            # Both flexible and fixed mode use 1–5 scale: ≥2 = any mention, ≥4 = completed.
             # Only upgrades, never downgrades.
             if _cur_round_type == "hr":
-                if self.session.is_flexible:
-                    # 0–10 scale: ≥2 = any mention, ≥7 = completed
-                    if topic and score >= 2.0:
-                        hr_level = "completed" if score >= 7.0 else "partially_covered"
-                        self.session.mark_hr_topic_covered(topic, hr_level)
-                else:
-                    # 1–5 scale: ≥2 = any mention, ≥4 = completed
-                    if topic and score >= 2:
-                        hr_level = "completed" if score >= 4 else "partially_covered"
-                        self.session.mark_hr_topic_covered(topic, hr_level)
+                if topic and score >= 2:
+                    hr_level = "completed" if score >= 4 else "partially_covered"
+                    self.session.mark_hr_topic_covered(topic, hr_level)
 
             # ── Step A (skill rounds): Update skill coverage from evaluator ──────
-            # Flexible mode uses 0–10 scale (document spec):
-            #   0–1 = not mentioned → no update
-            #   2–4 = Low (mentioned, weak understanding)
-            #   5–7 = Medium (reasonable knowledge)
-            #   8–10 = High → "covered"
-            # Fixed mode uses 1–5 scale (unchanged):
-            #   1 = too weak (no update), 2–3 = Low/Medium, 4–5 = High → "covered"
+            # Both flexible and fixed mode use 1–5 scale for skill coverage:
+            #   1–2 = Low (mentioned but shallow understanding)
+            #   3   = Medium (adequate knowledge)
+            #   4–5 = Covered (thorough understanding)
+            # Fixed mode additionally requires score >= 2 to update (score=1 = too weak).
             else:
                 if self.session.is_flexible:
-                    if topic and score >= 1.0:
-                        if score >= 8.0:
+                    if topic and score >= 1:
+                        if score >= 4:
                             level = "covered"
-                        elif score >= 5.0:
+                        elif score >= 3:
                             level = "medium"
                         else:
                             level = "low"
@@ -980,24 +1172,48 @@ class MessageHandler:
                             level = "low"
                         self.session.mark_skill_covered(topic, level=level)
 
-            # ── Step A (multi-skill): scan answer text for any tracked skills ──
-            # Req 9 — bump coverage for every skill mentioned, not just the primary topic.
-            # Flexible mode only — fixed/timed mode relies solely on the evaluator score
-            # to update coverage; passive mentions must not affect fixed-mode coverage.
-            mentioned_skills = []
+            # ── Step A (multi-skill): LLM-scored additional skills + text fallback ──
+            # When a question covers 2-3 skills at once, the LLM evaluator now returns
+            # additional_skills with individual scores. Apply those first (authoritative),
+            # then fall back to text-mention detection for any remaining un-scored skills.
+            _additional_skills = result_dict.get("additional_skills") or []
+            _additional_skill_names: set = set()
+            if self.session.is_flexible and _additional_skills:
+                for entry in _additional_skills:
+                    skill_name = (entry.get("skill") or "").strip()
+                    add_score = entry.get("score", 0.0) or 0.0
+                    if not skill_name or skill_name.lower() == topic.lower():
+                        continue  # skip empty / duplicate of primary topic
+                    _additional_skill_names.add(skill_name.lower())
+                    if add_score >= 1:
+                        if add_score >= 8:
+                            add_level = "covered"
+                        elif add_score >= 5:
+                            add_level = "medium"
+                        else:
+                            add_level = "low"
+                        self.session.mark_skill_covered(skill_name, level=add_level)
+                        print(f"[Coverage] Multi-skill (LLM-scored): {skill_name} → {add_level} (score={add_score})")
+
+            # Text-based fallback: bump any remaining mentioned skills not already scored
+            # above by the LLM. Flexible mode only — timed/fixed mode uses evaluator only.
             if self.session.is_flexible:
                 mentioned_skills = self.session.detect_mentioned_skills(answer)
                 for skill_name, current_level in mentioned_skills:
-                    if skill_name == topic:
+                    skill_lower = skill_name.lower()
+                    if skill_lower == topic.lower():
                         continue  # already handled above with evaluator score
-                    # Only upgrade coverage, never downgrade
+                    if skill_lower in _additional_skill_names:
+                        continue  # already handled by LLM additional_skills above
+                    # Text-match bump: upgrade by one level (never downgrade)
                     upgrade_map = {
                         "not_started": "low",
                         "low": "medium",
+                        "medium": "covered",
                     }
                     if current_level in upgrade_map:
                         self.session.mark_skill_covered(skill_name, level=upgrade_map[current_level])
-                        print(f"[Coverage] Multi-skill bump: {skill_name} → {upgrade_map[current_level]}")
+                        print(f"[Coverage] Multi-skill (text bump): {skill_name} → {upgrade_map[current_level]}")
 
             # ── Step A1 (flexible only): Follow-up response transition logic ─────
             # When a follow-up hint was previously injected for a specific skill,
@@ -1036,6 +1252,7 @@ class MessageHandler:
                 # Clear follow-up tracking — this follow-up cycle is complete
                 self.session.flexible_followup_skill = ""
                 self.session.flexible_followup_type = ""
+                self.session.flexible_followup_missing_aspects = ""
 
             # ── Step A1c (flexible only): Deep dive outcome-based continuation ─────
             # After a deep dive response is evaluated, inject a result message telling
@@ -1088,9 +1305,10 @@ class MessageHandler:
 
                 if _in_skill_round:
                     # EvaluatorResultFlexible attributes (alignment, is_complete, missing_aspects)
-                    _alignment = result.alignment if isinstance(result, EvaluatorResultFlexible) else 5
-                    _is_complete = result.is_complete if isinstance(result, EvaluatorResultFlexible) else True
-                    _missing_aspects = result.missing_aspects if isinstance(result, EvaluatorResultFlexible) else ""
+                    # result_dict is always a dict here (normalised above), regardless of Pydantic or plain dict
+                    _alignment = result_dict.get("alignment", 5) if isinstance(result_dict, dict) else 5
+                    _is_complete = result_dict.get("is_complete", True) if isinstance(result_dict, dict) else True
+                    _missing_aspects = result_dict.get("missing_aspects", "") if isinstance(result_dict, dict) else ""
 
                     # No follow-up for high coverage: skip detection when skill is already
                     # well covered — there is nothing to probe and it would feel forced.
@@ -1133,6 +1351,7 @@ class MessageHandler:
                         )
                         self.session.flexible_followup_skill = topic
                         self.session.flexible_followup_type = "incomplete"
+                        self.session.flexible_followup_missing_aspects = _missing_aspects or ""
                         self.session.flexible_followup_count += 1
                         print(
                             f"[FlexibleMode][Incomplete] Detected for topic: {topic} "
@@ -1208,11 +1427,17 @@ class MessageHandler:
                                     self.session.flexible_followup_count += 1
                                     print(f"[FlexibleMode][DeepDive] Avoid — low coverage: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
 
-                            # Task 1 / Task 3 / Task 6 / Task 20: Medium/covered + time ok + not already dived
+                            # Task 1 / Task 3 / Task 6 / Task 20: Medium coverage may deep dive if needed.
+                            # Fully covered skills are treated as already sufficiently validated
+                            # and must not trigger a fresh deep dive.
                             # Guard: skip if Step A1b already injected a follow-up hint this turn —
                             # one decision per turn prevents Linda from receiving conflicting
                             # INCOMPLETE + DEEP DIVE instructions for the same skill simultaneously.
-                            elif _dd_coverage in ("medium", "covered") and not _dd_already_dived and not self.session.flexible_followup_skill:
+                            elif _dd_coverage == "covered" and not _dd_already_dived:
+                                self.session._deep_dived_skills.add(_dd_matched)
+                                print(f"[FlexibleMode][DeepDive] Skipped — already sufficiently validated: {_dd_matched}")
+
+                            elif _dd_coverage == "medium" and not _dd_already_dived and not self.session.flexible_followup_skill:
                                 if self.session.flexible_followup_count >= 3:
                                     self.session.add_system_message(
                                         build_flexible_followup_limit_message(_dd_matched)
@@ -1227,6 +1452,10 @@ class MessageHandler:
                                         self.session.experience_level,
                                         self.session.position,
                                     )
+                                    _dd_role_band = _infer_role_band(
+                                        self.session.experience_level,
+                                        self.session.position,
+                                    )
                                     # Mark as dived — Task 20 non-repetition guard
                                     self.session._deep_dived_skills.add(_dd_matched)
                                     # AC9: track deep dive state for result message on next evaluator run
@@ -1234,10 +1463,11 @@ class MessageHandler:
                                     self.session.flexible_deepdive_old_coverage = _dd_coverage
                                     self.session.flexible_followup_count += 1
                                     self.session.add_system_message(
-                                        f"[SYSTEM] DEEP DIVE: '{_dd_matched}' is {_dd_coverage}-covered. "
-                                        f"Ask one deeper question probing {_dd_intent}. "
-                                        f"Keep it focused, contextual to what they just described, "
-                                        f"and role-appropriate."
+                                        _build_strict_deep_dive_message(
+                                            skill=_dd_matched,
+                                            intent=_dd_intent,
+                                            role_band=_dd_role_band,
+                                        )
                                     )
                                     print(f"[FlexibleMode][DeepDive] Triggered — skill: {_dd_matched}, intent: {_dd_intent}, coverage: {_dd_coverage}, followup_count={self.session.flexible_followup_count}")
                                 else:
@@ -1315,6 +1545,7 @@ class MessageHandler:
             # (Step B is guarded), so this block naturally never fires for fixed mode.
             if (
                 cross_cluster_candidates
+                and not self.session.flexible_followup_skill
                 and not self.session.follow_up_triggered_this_question
                 and not self.session.closing_initiated
             ):
@@ -1334,6 +1565,88 @@ class MessageHandler:
                     self.session.flexible_followup_count += 1
                     print(f"[Coverage] Cross-cluster follow-up hint injected for: {best_skill} (level={best_level}, followup_count={self.session.flexible_followup_count})")
                 self.session.follow_up_triggered_this_question = True
+
+            # ── Flexible mode: strict adaptive next-question orchestration ───────
+            # Consolidates evaluator output into one explicit next-step instruction.
+            # This gives Linda deterministic guidance on whether to deepen, simplify,
+            # refocus, or move on, instead of relying on generic coverage hints alone.
+            if (
+                self.session.is_flexible
+                and not self.session.closing_initiated
+                and _cur_round_type in ("must_have_skills", "nice_to_have_skills")
+            ):
+                _role_band = _infer_role_band(
+                    self.session.experience_level,
+                    self.session.position,
+                )
+                _adaptive_action_final = self.session.flexible_adaptive_next_action or "move_next_skill"
+                _adaptive_depth_final = self.session.flexible_adaptive_next_depth or "same"
+                _adaptive_skill_final = (
+                    self.session.flexible_adaptive_target_skill
+                    or self.session.flexible_followup_skill
+                    or self.session.flexible_deepdive_skill
+                    or topic
+                )
+                _adaptive_cluster_final = (
+                    self.session.flexible_adaptive_target_cluster
+                    or (_cur_round.get("display_name", "") if _cur_round_type else "")
+                )
+                _adaptive_missing = result_dict.get("missing_aspects", "") if isinstance(result_dict, dict) else ""
+
+                # Runtime overrides based on stronger local state.
+                if self.session.flexible_deepdive_skill:
+                    _adaptive_action_final = "deepen"
+                    _adaptive_depth_final = "higher"
+                    _adaptive_skill_final = self.session.flexible_deepdive_skill
+                elif self.session.flexible_followup_skill:
+                    _adaptive_skill_final = self.session.flexible_followup_skill
+                    if self.session.flexible_followup_type == "misaligned":
+                        _adaptive_action_final = "refocus"
+                        _adaptive_depth_final = "same"
+                    elif self.session.flexible_followup_type in ("foundational",):
+                        _adaptive_action_final = "simplify"
+                        _adaptive_depth_final = "lower"
+                    elif self.session.flexible_followup_type in ("incomplete",):
+                        _adaptive_action_final = "continue_same_skill"
+                        _adaptive_depth_final = "same"
+
+                self.session.flexible_adaptive_target_skill = _adaptive_skill_final or ""
+                self.session.flexible_adaptive_target_cluster = _adaptive_cluster_final or ""
+                self.session.flexible_adaptive_next_action = _adaptive_action_final or "move_next_skill"
+                self.session.flexible_adaptive_next_depth = _adaptive_depth_final or "same"
+
+                self.session.add_system_message(
+                    build_adaptive_next_question_message(
+                        action=self.session.flexible_adaptive_next_action,
+                        target_skill=self.session.flexible_adaptive_target_skill,
+                        target_cluster=self.session.flexible_adaptive_target_cluster,
+                        next_depth=self.session.flexible_adaptive_next_depth,
+                        role_band=_role_band,
+                        missing_aspects=_adaptive_missing,
+                    )
+                )
+
+                if _cur_round_type == "must_have_skills":
+                    _locked_nhs_skills = []
+                    for _budget in (self.session.round_budgets or []):
+                        if _budget.get("type") == "nice_to_have_skills":
+                            _locked_nhs_skills.extend(
+                                [
+                                    _skill for _skill in ((_budget.get("jd_skills") or []) + (_budget.get("custom_skills") or []))
+                                    if _skill
+                                ]
+                            )
+                    if _locked_nhs_skills:
+                        _seen_locked = []
+                        for _skill in _locked_nhs_skills:
+                            if _skill not in _seen_locked:
+                                _seen_locked.append(_skill)
+                        self.session.add_system_message(
+                            "[SYSTEM] MUST-HAVE SECTION LOCK: Stay inside the Must-Have skills section. "
+                            "Do NOT ask Nice-to-Have questions, even if the candidate mentions them, "
+                            "until the active Must-Have skills are clearly covered. "
+                            f"Blocked Nice-to-Have skills: {', '.join(_seen_locked[:12])}."
+                        )
 
             # Send coverage update to candidate frontend
             coverage = self.session.get_skill_coverage_for_ws()
@@ -1368,6 +1681,14 @@ class MessageHandler:
                     # Fixed/timed mode: coverage dict has no "low_covered" key → no change
                     _medium_plus = coverage.get("covered", []) + coverage.get("medium_covered", [])
                     _low_covered = coverage.get("low_covered", []) if self.session.is_flexible else []
+                    _bg_forbidden: list = []
+                    if self.session.timed_mode and round_type == "must_have_skills":
+                        for _ob in self.session.round_budgets:
+                            if _ob.get("type") == "nice_to_have_skills":
+                                _bg_forbidden.extend(
+                                    s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
+                                    if s not in _bg_forbidden
+                                )
                     coverage_msg = build_skill_coverage_injection(
                         round_name=current.get("display_name", round_type),
                         covered_skills=_medium_plus,
@@ -1376,6 +1697,7 @@ class MessageHandler:
                         nice_to_have_skills=nice_to_have,
                         medium_covered_skills=coverage.get("medium_covered", []),
                         low_covered_skills=_low_covered,
+                        forbidden_skills=_bg_forbidden[:10] or None,
                     )
                     self.session.add_system_message(coverage_msg)
                     print(
@@ -1465,69 +1787,52 @@ class MessageHandler:
                 )
 
             # ── Store result in session ───────────────────────────────────────
-            result_dict = result.model_dump()
+            if hasattr(result, 'model_dump'):
+                result_dict = result.model_dump()
+            elif isinstance(result, dict):
+                result_dict = dict(result)
+            else:
+                return
             result_dict["question_number"] = question_number
             self.session.add_evaluator_result(result_dict)
 
-            topic = result.topic
-            score = result.score
+            topic = result_dict.get("topic", "") or ""
+            score = result_dict.get("score", 0) or 0
 
-            # ── Update coverage maps ──────────────────────────────────────────
-            if _cur_round_type == "hr":
-                if topic and score >= 2:
-                    hr_level = "completed" if score >= 4 else "partially_covered"
-                    self.session.mark_hr_topic_covered(topic, hr_level)
-            else:
-                if topic and score >= 2:
-                    if score >= 4:
-                        level = "covered"
-                    elif score >= 3:
-                        level = "medium"
-                    else:
-                        level = "low"
-                    self.session.mark_skill_covered(topic, level=level)
+            # Fix: when evaluator returns empty topic, fall back to first uncovered skill
+            if not topic and _cur_round_type != "hr":
+                _timed_uncovered = self.session.get_uncovered_skills_for_current_round()
+                if _timed_uncovered:
+                    topic = _timed_uncovered[0]
+                    print(f"[TimedEval] topic fallback → '{topic}' (evaluator returned empty)")
 
-            # ── Send WS coverage update + inject coverage context ─────────────
-            coverage = self.session.get_skill_coverage_for_ws()
-            if coverage:
-                await self.send_json({"type": "skill_coverage_update", **coverage})
-                if self.connection_manager and self.session.interview_id:
-                    try:
-                        await self.connection_manager.broadcast_to_monitors(
-                            str(self.session.interview_id),
-                            {"type": "skill_coverage_update", **coverage},
-                        )
-                    except Exception:
-                        pass
-                asyncio.create_task(self._save_skill_coverage_to_db())
-
-            # Inject skill coverage context for skill rounds
-            uncovered = self.session.get_uncovered_skills_for_current_round()
-            if self.session.current_round_index >= 0 and self.session.round_budgets:
-                current = self.session.round_budgets[self.session.current_round_index]
-                round_type = current.get("type", "")
-                if round_type in ("must_have_skills", "nice_to_have_skills") and (uncovered or coverage.get("low_covered")):
-                    q_remaining = max(0, current.get("planned_questions", 0) - self.session.round_question_count)
-                    all_round_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
-                    nice_to_have = [s for s in all_round_skills if self.session.skill_priority_map.get(s) == "nice_to_have"]
-                    _medium_plus = coverage.get("covered", []) + coverage.get("medium_covered", [])
-                    coverage_msg = build_skill_coverage_injection(
-                        round_name=current.get("display_name", round_type),
-                        covered_skills=_medium_plus,
-                        uncovered_skills=uncovered,
-                        questions_remaining=q_remaining,
-                        nice_to_have_skills=nice_to_have,
-                        medium_covered_skills=coverage.get("medium_covered", []),
-                        low_covered_skills=[],  # timed mode: no low_covered injection
-                    )
-                    self.session.add_system_message(coverage_msg)
-
-            # ── Build follow-up decision ──────────────────────────────────────
+            # ── Build follow-up decision FIRST (needed for coverage deferral below) ──
             remaining = self.session.get_followup_remaining_seconds()
-            already_had_followup = self.session.question_exchange_count > 1
+            # already_had_followup: True when this answer is the FOLLOW-UP answer.
+            # Can't use question_exchange_count > 1 alone because reset_exchange_count()
+            # zeroes it on every end_turn BEFORE the pipeline runs. timed_slot_had_followup
+            # survives end_turn and is only cleared on a new main question.
+            already_had_followup = (
+                self.session.question_exchange_count > 1
+                or self.session.timed_slot_had_followup
+            )
+            _attempt_count = self.session.questions_per_skill.get(topic, 0) if topic else 0
 
-            # No follow-up if: already had one, or no time, or HR round (HR has own logic)
-            if already_had_followup or remaining <= 30 or _cur_round_type == "hr":
+            # Block follow-up if this is the LAST question of the current round.
+            # Allowing a follow-up on the final round question causes a conflict:
+            # check_round_milestones() fires simultaneously and the round transitions,
+            # leaving Linda with contradictory instructions (MHS follow-up + NHS transition).
+            # Permanent fix: never follow up on the question that triggers a round boundary.
+            _is_last_round_q = False
+            if (self.session.timed_mode
+                    and self.session.current_round_index >= 0
+                    and self.session.round_budgets):
+                _cur_b = self.session.round_budgets[self.session.current_round_index]
+                _planned = _cur_b.get("planned_questions", 0)
+                _is_last_round_q = _planned > 0 and self.session.round_question_count >= _planned
+
+            # No follow-up if: already had one, no time, HR round, or last round question
+            if already_had_followup or remaining <= 30 or _cur_round_type == "hr" or _is_last_round_q:
                 decision = TimedFollowUpDecision(
                     should_follow_up=False,
                     focus_aspect="",
@@ -1556,6 +1861,144 @@ class MessageHandler:
                     remaining_seconds=remaining,
                 )
 
+            # ── Current round info for debug logs ────────────────────────────
+            _round_name = ""
+            _mth_complete = all(
+                self.session.skill_coverage_map.get(s, "not_started") in ("covered", "medium", "low")
+                for b in (self.session.round_budgets or []) if b.get("type") == "must_have_skills"
+                for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or [])
+            ) if self.session.round_budgets else False
+            _nth_complete = all(
+                self.session.skill_coverage_map.get(s, "not_started") in ("covered", "medium", "low")
+                for b in (self.session.round_budgets or []) if b.get("type") == "nice_to_have_skills"
+                for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or [])
+            ) if self.session.round_budgets else False
+            if self.session.current_round_index >= 0 and self.session.round_budgets:
+                _round_name = self.session.round_budgets[self.session.current_round_index].get("display_name", _cur_round_type)
+            _total_skills = len(self.session.skill_coverage_map) if self.session.skill_coverage_map else 1
+            _covered_count = sum(
+                1 for lvl in (self.session.skill_coverage_map or {}).values()
+                if lvl in ("covered", "medium", "low")
+            )
+            _coverage_pct = round(_covered_count / _total_skills * 100) if _total_skills else 0
+
+            print(
+                f"[Coverage] Q#{question_number} skill='{topic}' score={score} "
+                f"attempts={_attempt_count + 1} follow_up={decision.should_follow_up} "
+                f"remaining={remaining}s round='{_round_name}' coverage={_coverage_pct}%"
+            )
+            print(f"[Coverage] MTH_complete={_mth_complete} NTH_complete={_nth_complete}")
+
+            # ── Update coverage maps ──────────────────────────────────────────
+            # RULE: Do NOT mark skill LOW on first weak answer — wait for 2nd attempt.
+            # - Score 1: never update (too weak, no credit)
+            # - Score 2 (low): only mark if this is 2nd+ attempt (_attempt_count >= 1)
+            #   OR if no follow-up is possible (no time / already had one)
+            # - Score 3 (medium): always mark (partial credit is confirmed)
+            # - Score 4-5 (covered): always mark
+            if _cur_round_type == "hr":
+                # HR: any answer (score >= 1) marks the topic, so the panel never stays
+                # stuck at "Not Asked" when questions were actually asked.
+                if topic and score >= 1:
+                    hr_level = "completed" if score >= 4 else "partially_covered"
+                    self.session.mark_hr_topic_covered(topic, hr_level)
+                    print(f"[Coverage] HR topic='{topic}' → {hr_level} (score={score})")
+            else:
+                if topic and score >= 2:
+                    if score >= 4:
+                        level = "covered"
+                    elif score >= 3:
+                        level = "medium"
+                    else:
+                        level = "low"  # score == 2
+
+                    # Defer "low" until 2nd attempt so a follow-up can redeem the skill
+                    if level == "low" and decision.should_follow_up:
+                        print(
+                            f"[Coverage] Deferred LOW for '{topic}' (attempt {_attempt_count + 1}, "
+                            f"follow-up pending) — keeping current coverage until follow-up answered"
+                        )
+                    else:
+                        self.session.mark_skill_covered(topic, level=level)
+                        print(f"[Coverage] skill='{topic}' attempts={_attempt_count + 1} status={level} round='{_round_name}'")
+
+            # Per-skill attempt counter — used for budget enforcement and deferral logic above
+            if topic and _cur_round_type != "hr" and not self.session.closing_initiated:
+                _count = _attempt_count + 1
+                self.session.questions_per_skill[topic] = _count
+                if _count >= 2:
+                    _next = [s for s in self.session.get_uncovered_skills_for_current_round() if s != topic]
+                    if _next:
+                        self.session.add_system_message(
+                            f"[SYSTEM] SKILL BUDGET: You have asked {_count} question(s) on '{topic}'. "
+                            f"Do NOT ask about '{topic}' again. "
+                            f"Your NEXT question MUST be about '{_next[0]}' — ask it immediately."
+                        )
+                        print(f"[PerSkillBudget] '{topic}' × {_count} → next: '{_next[0]}'")
+
+            # ── Send WS coverage update + inject coverage context ─────────────
+            coverage = self.session.get_skill_coverage_for_ws()
+            if coverage:
+                await self.send_json({"type": "skill_coverage_update", **coverage})
+                if self.connection_manager and self.session.interview_id:
+                    try:
+                        await self.connection_manager.broadcast_to_monitors(
+                            str(self.session.interview_id),
+                            {"type": "skill_coverage_update", **coverage},
+                        )
+                    except Exception:
+                        pass
+                asyncio.create_task(self._save_skill_coverage_to_db())
+
+            # Inject skill coverage context for skill rounds
+            uncovered = self.session.get_uncovered_skills_for_current_round()
+            if self.session.current_round_index >= 0 and self.session.round_budgets:
+                current = self.session.round_budgets[self.session.current_round_index]
+                round_type = current.get("type", "")
+                if round_type in ("must_have_skills", "nice_to_have_skills"):
+                    q_remaining = max(0, current.get("planned_questions", 0) - self.session.round_question_count)
+                    all_round_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
+                    nice_to_have = [s for s in all_round_skills if self.session.skill_priority_map.get(s) == "nice_to_have"]
+                    _medium_plus = coverage.get("covered", []) + coverage.get("medium_covered", [])
+                    # In timed mode, include skipped/low skills as "low_covered" ONLY
+                    # when uncovered is empty (all skills touched at least once).
+                    # This avoids the conflicting "MUST COVER X" + "NEEDS FOLLOW-UP Y"
+                    # message that causes Linda to re-ask the same skill instead of
+                    # moving to fresh uncovered skills.
+                    # When uncovered IS empty and budget remains, passing skipped/low
+                    # skills tells Linda to probe them from a different angle rather
+                    # than drifting to the next round's topics.
+                    _skipped_low = [
+                        s for s in all_round_skills
+                        if self.session.skill_coverage_map.get(s, "not_started") in ("skipped", "low")
+                        and s not in uncovered
+                    ] if self.session.timed_mode else []
+                    _low_for_injection = _skipped_low if (self.session.timed_mode and not uncovered) else []
+                    # Collect skills from OTHER rounds so we can name them as forbidden.
+                    # This prevents Linda from drifting to NHS topics during MHS, or asking
+                    # HR questions during NHS. Only meaningful in timed mode where sections
+                    # are strict. We cap at 10 to keep the message concise.
+                    _forbidden_skills: list = []
+                    if self.session.timed_mode and round_type == "must_have_skills":
+                        for _ob in self.session.round_budgets:
+                            if _ob.get("type") == "nice_to_have_skills":
+                                _forbidden_skills.extend(
+                                    s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
+                                    if s not in _forbidden_skills
+                                )
+                    if uncovered or _low_for_injection or coverage.get("low_covered") or q_remaining > 0:
+                        coverage_msg = build_skill_coverage_injection(
+                            round_name=current.get("display_name", round_type),
+                            covered_skills=_medium_plus,
+                            uncovered_skills=uncovered,
+                            questions_remaining=q_remaining,
+                            nice_to_have_skills=nice_to_have,
+                            medium_covered_skills=coverage.get("medium_covered", []),
+                            low_covered_skills=_low_for_injection if self.session.timed_mode else coverage.get("low_covered", []),
+                            forbidden_skills=_forbidden_skills[:10] or None,
+                        )
+                        self.session.add_system_message(coverage_msg)
+
             # ── Inject [SYSTEM FOLLOW-UP DECISION] into conversation ──────────
             if decision.should_follow_up:
                 followup_msg = (
@@ -1581,6 +2024,22 @@ class MessageHandler:
                         f"show genuine interest), then ask your next planned question."
                     )
             self.session.add_system_message(followup_msg)
+
+            # Flag: Linda's NEXT message is a follow-up — do NOT increment question_count.
+            # Cleared in add_assistant_message() after Linda speaks the follow-up.
+            if decision.should_follow_up:
+                self.session.timed_followup_pending = True
+                # end_turn resets question_exchange_count to 0 before the pipeline runs.
+                # Restore it to 1 (main question was already asked) so that after
+                # on_speaking_done fires increment_exchange_count() → 2, the
+                # _start_question_timer follow-up branch (> 1) fires correctly
+                # and does NOT restart the 2-min timer from scratch.
+                self.session.question_exchange_count = 1
+                # Slot-level flag: survives reset_exchange_count() on the follow-up answer
+                # so the NEXT evaluator run knows this slot already had one follow-up and
+                # won't trigger a second follow-up (infinite loop prevention).
+                self.session.timed_slot_had_followup = True
+
             print(
                 f"[TimedEval] Q#{question_number} topic='{topic}' score={score} "
                 f"follow_up={decision.should_follow_up} reason={decision.reason} remaining={remaining}s"
@@ -1659,8 +2118,6 @@ class MessageHandler:
         batch_results = []
         # Track best coverage level seen per skill across all batches
         batch_skills_accumulated: dict[str, str] = {}
-        # Batch where primary skill first reached medium+ (for early completion)
-        early_completion_batch: int | None = None
         # First clarification detected mid-answer (batch_num, clarif_type)
         clarification_in_batch: tuple[int, str] | None = None
         # Count of consecutive batches with no skill mentions (off-topic detection)
@@ -1725,13 +2182,6 @@ class MessageHandler:
                 off_topic_batch_count += 1
             else:
                 off_topic_batch_count = 0
-
-            # ── Early completion detection (first half of batches only) ───────
-            if early_completion_batch is None and primary_skill:
-                primary_coverage = self.session.skill_coverage_map.get(primary_skill, "not_started")
-                half = max(2, len(batches) // 2)
-                if primary_coverage in ("medium", "covered") and batch_num <= half:
-                    early_completion_batch = batch_num
 
             batch_results.append({
                 "batch_num": batch_num,
@@ -1842,33 +2292,22 @@ class MessageHandler:
                 f"batch {_cb_num}/{len(batches)}, type={_cb_type}"
             )
 
-        # 2. Early completion → tell Linda to move on
-        elif early_completion_batch is not None and primary_skill:
-            self.session.add_system_message(
-                build_long_answer_early_completion_message(
-                    skill=primary_skill,
-                    batch_num=early_completion_batch,
-                    total_batches=len(batches),
-                )
-            )
-            print(
-                f"[FlexibleMode][LongAnswer] Early completion — "
-                f"batch {early_completion_batch}/{len(batches)} for: {primary_skill}"
-            )
-
-        # 3. Off-topic warning: 2+ consecutive batches with no skill mentions
-        if off_topic_batch_count >= 2 and not clarification_in_batch:
+        # 2. Off-topic suspicion is informational only — do not force Linda to
+        # move on based on heuristic batch misses while the candidate is still
+        # building a long answer.
+        if off_topic_batch_count >= 3 and not clarification_in_batch:
             self.session.add_system_message(
                 f"[SYSTEM] LONG ANSWER — OFF-TOPIC: The last {off_topic_batch_count} "
                 f"segments of the candidate's answer did not address any assessed skills. "
-                f"Acknowledge their answer, then gently redirect to the core topic."
+                f"Once the candidate finishes, acknowledge briefly and gently redirect "
+                f"to the core topic if needed. Do NOT cut them off mid-sentence."
             )
             print(
                 f"[FlexibleMode][LongAnswer] Off-topic warning: "
                 f"{off_topic_batch_count} consecutive segments with no skill mentions"
             )
 
-        # 4. AC4: Mid-answer question-to-interviewer detected (LLM-confirmed) ─
+        # 3. AC4: Mid-answer question-to-interviewer detected (LLM-confirmed) ─
         # Candidate paused within their answer to ask Linda something (e.g. salary,
         # company info). Inject redirect hint so Linda addresses it briefly and
         # steers back, without disrupting the interview flow.
@@ -1884,7 +2323,8 @@ class MessageHandler:
                 f"batches {_llm_question_batches}"
             )
 
-        # 6. Coverage summary — always inject so Linda knows what this answer covered
+        # 4. Coverage summary — inject informational context only. The evaluator
+        # decides whether to deepen, simplify, or move on after the full answer.
         covered_in_answer = [
             s for s, lv in batch_skills_accumulated.items() if lv in ("medium", "covered")
         ]
@@ -1898,6 +2338,190 @@ class MessageHandler:
             )
 
         return True
+
+    async def handle_live_transcript_batch_flexible(
+        self,
+        batch_text: str,
+        trigger: str,
+        batch_index: int,
+    ) -> Dict[str, Any]:
+        """Process one live transcript batch while the candidate is still speaking.
+
+        This is the true incremental path for flexible/conversational mode.
+        Each batch is analyzed as soon as the frontend flushes it, without
+        waiting for the full answer to finish.
+        """
+        text = (batch_text or "").strip()
+        if not self.session.is_flexible or not text or self.session.closing_initiated:
+            return {"action": "continue", "reason": "ignored"}
+
+        known_skills: list[str] = list(dict.fromkeys(
+            self.session.get_uncovered_skills_for_current_round()
+            + self.session.get_covered_skills_for_current_round()
+        )) if self.session.round_budgets else list(dict.fromkeys(
+            list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
+        ))
+        prev_question = self.session.current_question or ""
+        if not prev_question.strip():
+            return {"action": "continue", "reason": "no_current_question"}
+
+        if not self.session.flexible_live_answer_primary_skill:
+            self.session.flexible_live_answer_primary_skill = next(
+                (s for s in (known_skills or []) if self.session._skills_topic_match(s, prev_question)),
+                ""
+            )
+
+        self.session.flexible_live_answer_batch_index = max(
+            self.session.flexible_live_answer_batch_index,
+            int(batch_index or 0),
+        )
+        self.session.flexible_live_answer_text = (
+            (self.session.flexible_live_answer_text + " " + text).strip()
+            if self.session.flexible_live_answer_text else text
+        )
+        self.session.flexible_live_answer_total_chars = len(self.session.flexible_live_answer_text)
+
+        mentioned = self.session.detect_mentioned_skills(text)
+        batch_skill_updates: dict[str, str] = {}
+        order = {"not_started": 0, "low": 1, "medium": 2, "covered": 3}
+
+        for skill_name, current_level in mentioned:
+            bump_map = {"not_started": "low", "low": "medium"}
+            new_level = bump_map.get(current_level, current_level)
+            if order.get(new_level, 0) > order.get(
+                self.session.flexible_live_answer_skill_accumulated.get(skill_name, "not_started"), 0
+            ):
+                self.session.flexible_live_answer_skill_accumulated[skill_name] = new_level
+                batch_skill_updates[skill_name] = new_level
+            self.session.mark_skill_covered(skill_name, level=new_level)
+
+        llm_result: dict[str, Any] = {}
+        try:
+            llm_result = await self.llm.analyze_batch_flexible(
+                batch_text=text,
+                question=prev_question,
+                known_skills=known_skills,
+                position=self.session.position,
+            )
+        except Exception as e:
+            logger.warning(f"[FlexibleMode][LiveBatch] LLM batch analysis failed: {e}")
+
+        llm_intent = (llm_result.get("intent") or "answer").strip().lower()
+        llm_skills = llm_result.get("skills") or []
+        for skill_candidate in llm_skills:
+            matched = next(
+                (s for s in (known_skills or []) if self.session._skills_topic_match(s, skill_candidate)),
+                None,
+            )
+            if not matched:
+                continue
+            current = self.session.skill_coverage_map.get(matched, "not_started")
+            new_level = {"not_started": "low", "low": "medium"}.get(current, current)
+            if order.get(new_level, 0) > order.get(
+                self.session.flexible_live_answer_skill_accumulated.get(matched, "not_started"), 0
+            ):
+                self.session.flexible_live_answer_skill_accumulated[matched] = new_level
+                batch_skill_updates[matched] = new_level
+            self.session.mark_skill_covered(matched, level=new_level)
+
+        if not batch_skill_updates and llm_intent in ("answer", "off_topic"):
+            self.session.flexible_live_answer_off_topic_streak += 1
+        else:
+            self.session.flexible_live_answer_off_topic_streak = 0
+
+        clarification_type = ""
+        if llm_intent == "clarification":
+            clarification_type = "question_clarification"
+            self.session.flexible_live_answer_has_clarification = True
+        elif llm_intent == "question":
+            self.session.flexible_live_answer_has_question_to_interviewer = True
+
+        batch_entry = {
+            "batch_num": self.session.flexible_live_answer_batch_index,
+            "char_count": len(text),
+            "skills_detected": batch_skill_updates,
+            "intent": llm_intent if llm_intent in ("answer", "question", "clarification", "off_topic") else "answer",
+            "clarification_type": clarification_type,
+            "off_topic": not bool(batch_skill_updates) and llm_intent in ("answer", "off_topic"),
+            "trigger": trigger,
+            "live": True,
+        }
+        self.session.flexible_live_answer_batches.append(batch_entry)
+        self.session.flexible_long_answer_batch_results = list(self.session.flexible_live_answer_batches)
+
+        action = "continue"
+        reason = "awaiting_more_detail"
+        primary_skill = self.session.flexible_live_answer_primary_skill
+        primary_coverage = self.session.skill_coverage_map.get(primary_skill, "not_started") if primary_skill else "not_started"
+        covered_now = [
+            s for s, level in self.session.flexible_live_answer_skill_accumulated.items()
+            if level in ("medium", "covered")
+        ]
+
+        if self.session.flexible_live_answer_has_clarification:
+            action = "intervene"
+            reason = "clarification_detected"
+            self.session.add_system_message(
+                build_flexible_clarification_hint(
+                    clarification_type="question_clarification",
+                    is_relevant=True,
+                    current_question=prev_question,
+                    clarification_count=self.session.flexible_clarification_count + 1,
+                    remaining_minutes=(self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes(),
+                )
+            )
+        elif self.session.flexible_live_answer_has_question_to_interviewer:
+            action = "intervene"
+            reason = "question_to_interviewer"
+            self.session.add_system_message(
+                "[SYSTEM] LONG ANSWER — QUESTION TO INTERVIEWER: The candidate asked you "
+                "something mid-answer. Do NOT answer it. Say briefly: "
+                "'I'm not in a position to share that today — let's keep going.' "
+                "Then bring them back to the interview topic."
+            )
+        elif self.session.flexible_live_answer_off_topic_streak >= 3:
+            # Do not cut the candidate off mid-answer based only on heuristic batch
+            # coverage gaps. Keep listening and decide after the candidate naturally
+            # finishes, otherwise strong long answers get interrupted prematurely.
+            action = "continue"
+            reason = "off_topic_suspected_keep_listening"
+        else:
+            batch_count = len(self.session.flexible_live_answer_batches)
+            if primary_skill and primary_coverage in ("medium", "covered") and batch_count <= 2:
+                action = "continue"
+                reason = "coverage_reached_keep_listening"
+            elif primary_skill and primary_coverage in ("medium", "covered") and len(covered_now) >= 1:
+                action = "continue"
+                reason = "sufficient_coverage_keep_listening"
+
+        self.session.flexible_live_answer_decision = action
+        self.session.flexible_live_answer_reason = reason
+
+        coverage_snapshot = self.session.get_skill_coverage_for_ws()
+        if coverage_snapshot:
+            await self.send_json({"type": "skill_coverage_update", **coverage_snapshot})
+        await self._save_skill_coverage_to_db()
+
+        payload = {
+            "type": "long_answer_batch_processed",
+            "action": action,
+            "reason": reason,
+            "batch_num": self.session.flexible_live_answer_batch_index,
+            "trigger": trigger,
+            "batch_char_count": len(text),
+            "total_chars": self.session.flexible_live_answer_total_chars,
+            "intent": batch_entry["intent"],
+            "covered_skills": covered_now,
+            "primary_skill": primary_skill,
+            "primary_skill_coverage": primary_coverage,
+        }
+        await self.send_json(payload)
+        print(
+            f"[FlexibleMode][LiveBatch] batch={self.session.flexible_live_answer_batch_index} "
+            f"trigger={trigger} intent={batch_entry['intent']} action={action} reason={reason} "
+            f"skills={covered_now or 'none'}"
+        )
+        return payload
 
     # ─────────────────────────────────────────────────────────────
     # WEBSOCKET HELPERS
@@ -2160,6 +2784,21 @@ class MessageHandler:
         """
         print(f"[Skip] Question skipped — source: {source}")
 
+        # Timed mode: if the candidate never spoke (all questions being skipped from Q1),
+        # on_user_message_received() never fires and the round stays at index -1 forever.
+        # Silently start the first round here so skill marking and round transitions work.
+        if (self.session.timed_mode
+                and self.session.current_round_index < 0
+                and self.session._greeting_delivered
+                and self.session.round_budgets
+                and not self.session._first_user_response_received):
+            from app.utils.tz import tz_now as _tz_now
+            self.session._first_user_response_received = True
+            self.session.current_round_index = 0
+            self.session.round_start_time = _tz_now()
+            # round_question_count already set to 1 by the greeting Q1 hack — keep it
+            print(f"[Skip] Silently started round 0 — no user response received yet")
+
         # Mark first uncovered skill as low coverage (Req 14c)
         _skip_type = "timeout" if source == "timer_expired" else ("low_coverage" if source == "silence" else "skipped")
         skipped_skill = self.session.mark_uncovered_skill_as_skipped()
@@ -2286,10 +2925,17 @@ class MessageHandler:
         # discard the "skip" placeholder and prevent Linda from asking next question.
         full_response = ""
         await self.send_json({"type": "processing", "user_text": "(skipped)"})
+        # Use closing system prompt when wrapping up so Linda says a proper farewell
+        # instead of asking another question. This mirrors what _process_llm does.
+        _skip_system_prompt = (
+            self.system_prompt + "\n\n" + CLOSING_SYSTEM_PROMPT
+            if self.session.closing_initiated
+            else self.system_prompt
+        )
         try:
             async for token in self.llm.stream_response(
                 conversation_history=self.session.conversation_history,
-                system_prompt=self.system_prompt,
+                system_prompt=_skip_system_prompt,
             ):
                 if self.session.is_cancelled():
                     break
@@ -2337,7 +2983,60 @@ class MessageHandler:
                 "question_count": self.session.question_count,
                 "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
             })
+            await self.send_json({
+                "type": "interview_completion_message",
+                "message": (
+                    "Thank you for completing the interview. "
+                    "Your responses have been recorded successfully."
+                ),
+            })
             await self._save_interview_results()
+            # Evaluation is now persisted — notify monitor views to refresh
+            await self._broadcast_evaluation_ready()
+            # Signal frontend to close WebSocket — mirrors what _process_tts does
+            await self.send_json({"type": "auto_disconnect"})
+
+    async def handle_skip_request(self, question_id: str) -> None:
+        """AIU39: Candidate explicitly pressed the skip button.
+
+        Enforces the 3-skip quota:
+        - Allowed  → sends skip_accepted, marks skill, delegates to handle_skip_question.
+        - Exceeded → sends skip_rejected so the frontend can inform the candidate.
+        """
+        if self._question_skip_handler.can_skip():
+            # Identify which skill is being skipped
+            _skipped_skill = ""
+            if self.session.current_round_index >= 0 and self.session.round_budgets:
+                _uncovered = self.session.get_uncovered_skills_for_current_round()
+                _skipped_skill = _uncovered[0] if _uncovered else ""
+
+            self._question_skip_handler.record_skip(
+                question_id=question_id,
+                skill_id=_skipped_skill,
+                reason="candidate_requested",
+            )
+            _state = self._question_skip_handler.get_state()
+            _confirmation = self._question_skip_handler.get_skip_confirmation_message()
+            await self.send_json({
+                "type": "skip_accepted",
+                "skip_count": _state["skip_count"],
+                "max_skips": _state["max_skips"],
+                "remaining_skips": _state["max_skips"] - _state["skip_count"],
+                "message": _confirmation,
+            })
+            print(
+                f"[AIU39] Skip accepted — skill='{_skipped_skill}', "
+                f"count={_state['skip_count']}/{_state['max_skips']}"
+            )
+            await self.handle_skip_question(source="candidate")
+        else:
+            _reject_msg = self._question_skip_handler.get_max_skips_message()
+            await self.send_json({
+                "type": "skip_rejected",
+                "reason": "max_skips_reached",
+                "message": _reject_msg,
+            })
+            print(f"[AIU39] Skip rejected — max skips ({self._question_skip_handler.MAX_SKIPS}) reached")
 
     async def handle_proctor_alert(self, data: dict) -> None:
         """Handle a proctoring alert from the frontend.
@@ -2624,7 +3323,12 @@ class MessageHandler:
 
         if _is_skip and _t_lower != "[skip]":
             # Record the candidate's message for transcript but inject skip signal
-            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+            self.session.add_user_message(
+                final_transcript,
+                raw_content=raw_transcript,
+                question_id=f"Q{self.session.question_count}",
+                language=self.session_language,
+            )
             if self.session.is_flexible:
                 self.session.add_system_message(
                     "[SYSTEM] Candidate indicated they don't know or cannot answer. "
@@ -2686,7 +3390,12 @@ class MessageHandler:
                     # Candidate asked Linda a question (about process, format, company, etc.)
                     # Treat as off-topic — redirect immediately, skip scoring.
                     _is_clarification = True
-                    self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                    self.session.add_user_message(
+                        final_transcript,
+                        raw_content=raw_transcript,
+                        question_id=f"Q{self.session.question_count}",
+                        language=self.session_language,
+                    )
                     self.session.add_system_message(
                         "[SYSTEM] CANDIDATE QUESTION TO INTERVIEWER: The candidate just asked you "
                         "a question (about interview process, format, company, salary, or anything else). "
@@ -2703,7 +3412,12 @@ class MessageHandler:
                     self.session.flexible_total_clarifications += 1
 
                     # Add to conversation history so Linda sees what the candidate said
-                    self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                    self.session.add_user_message(
+                        final_transcript,
+                        raw_content=raw_transcript,
+                        question_id=f"Q{self.session.question_count}",
+                        language=self.session_language,
+                    )
 
                     # Record in question history as "clarification" — no score impact
                     _clarif_rtype = ""
@@ -2771,7 +3485,12 @@ class MessageHandler:
                 if any(p in _t_lower for p in _TIMED_CLARIF_PHRASES):
                     _is_clarification = True
                     self.session.timed_clarification_pending = True
-                    self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                    self.session.add_user_message(
+                        final_transcript,
+                        raw_content=raw_transcript,
+                        question_id=f"Q{self.session.question_count}",
+                        language=self.session_language,
+                    )
                     self.session.add_system_message(_timed_clarif_system_msg)
                     print(f"[TimedMode][Clarification] Phrase match — Q#{self.session.question_count}: '{_t_lower[:60]}'")
                 elif _word_count <= 15 and _prev_question_for_eval.strip():
@@ -2785,7 +3504,12 @@ class MessageHandler:
                         if _timed_clarif_llm["is_clarification"] and _timed_clarif_llm["type"] not in ("question_to_interviewer", "irrelevant"):
                             _is_clarification = True
                             self.session.timed_clarification_pending = True
-                            self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                            self.session.add_user_message(
+                                final_transcript,
+                                raw_content=raw_transcript,
+                                question_id=f"Q{self.session.question_count}",
+                                language=self.session_language,
+                            )
                             self.session.add_system_message(_timed_clarif_system_msg)
                             print(f"[TimedMode][Clarification] LLM detected (type={_timed_clarif_llm['type']}) — Q#{self.session.question_count}: '{_t_lower[:60]}'")
                     except Exception as _clarif_err:
@@ -2796,7 +3520,12 @@ class MessageHandler:
             # (type="question_to_interviewer"). For timed mode, use static detection as fallback.
             if not _is_clarification and not self.session.is_flexible and _detect_off_topic_question_to_interviewer(_t_lower):
                 _is_clarification = True  # reuse flag to skip evaluation + history
-                self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                self.session.add_user_message(
+                    final_transcript,
+                    raw_content=raw_transcript,
+                    question_id=f"Q{self.session.question_count}",
+                    language=self.session_language,
+                )
                 self.session.add_system_message(
                     "[SYSTEM] OFF-TOPIC QUESTION: The candidate just asked you a question "
                     "about the role, salary, company, team, interview process, or something "
@@ -2810,7 +3539,12 @@ class MessageHandler:
 
             if not _is_clarification:
                 # Add user message to history (normal answer)
-                self.session.add_user_message(final_transcript, raw_content=raw_transcript)
+                self.session.add_user_message(
+                    final_transcript,
+                    raw_content=raw_transcript,
+                    question_id=f"Q{self.session.question_count}",
+                    language=self.session_language,
+                )
 
         # Timed + flexible modes: evaluate and update skill coverage.
         # Fires when: timed mode, OR rounds configured, OR skill tracking active.
@@ -2820,7 +3554,13 @@ class MessageHandler:
             or self.session.skill_coverage_map
         )
         # Collect known skill names (used by background evaluator + long answer processor)
+        # Pass only the CURRENT round's skills so the evaluator matches topics against
+        # the right skill set. Using all skills (MHS+NHS) caused the evaluator to return
+        # an MHS skill name during the NHS round, preventing NHS coverage from updating.
         _known_skills: list[str] = list(dict.fromkeys(
+            self.session.get_uncovered_skills_for_current_round()
+            + self.session.get_covered_skills_for_current_round()
+        )) if self.session.round_budgets else list(dict.fromkeys(
             list(self.session.skill_coverage_map.keys()) if self.session.skill_coverage_map else []
         ))
 
@@ -2888,13 +3628,19 @@ class MessageHandler:
             _cur_rtype = ""
             if self.session.current_round_index >= 0 and self.session.round_budgets:
                 _cur_rtype = self.session.round_budgets[self.session.current_round_index].get("type", "")
+            # Pre-fill topic with first uncovered skill — evaluator overwrites if it identifies a better match.
+            # Prevents topic='' in question_history when evaluator returns empty.
+            _prefill_topic: Optional[str] = None
+            if _cur_rtype not in ("hr",):
+                _pre_uncovered = self.session.get_uncovered_skills_for_current_round()
+                _prefill_topic = _pre_uncovered[0] if _pre_uncovered else None
             self.session.add_question_history_entry(
                 question=_prev_question_for_eval,
                 answer=final_transcript,
                 response_type="answered",
                 skip_source=None,
-                score=None,        # score filled in later by background evaluator
-                topic=None,        # topic filled in later by background evaluator
+                score=None,
+                topic=_prefill_topic,
                 round_type=_cur_rtype,
             )
 
@@ -2953,6 +3699,7 @@ class MessageHandler:
             and not _is_clarification
             and not self.session.closing_initiated
             and _prev_question_for_eval.strip()
+            and not self.session.flexible_live_answer_batches
         ):
             _la_applied = await self._process_long_answer_batches_flexible(
                 transcript=final_transcript,
@@ -2989,6 +3736,7 @@ class MessageHandler:
                 _flex_round = self.session.round_budgets[_flex_cur_idx]
                 _flex_round_type = _flex_round.get("type", "")
                 if _flex_round_type in ("must_have_skills", "nice_to_have_skills"):
+                    self.session.add_system_message(_build_role_calibration_message(self.session))
                     # Evaluator sets flexible_followup_skill / flexible_deepdive_skill
                     # when it already has a specific action for Linda this turn.
                     _has_specific_action = bool(
@@ -3001,14 +3749,28 @@ class MessageHandler:
                         _role_band = _infer_role_band(
                             self.session.experience_level, self.session.position
                         )
+                        _adaptive_action = self.session.flexible_adaptive_next_action or "move_next_skill"
+                        _adaptive_target_skill = self.session.flexible_adaptive_target_skill or (_flex_uncovered[0] if _flex_uncovered else "")
+                        _adaptive_depth = self.session.flexible_adaptive_next_depth or "same"
                         if _flex_uncovered:
-                            _flex_next_skill = _flex_uncovered[0]
+                            _flex_next_skill = _adaptive_target_skill or _flex_uncovered[0]
+                            _depth_clause = {
+                                "higher": "Increase the depth and difficulty compared to the previous question.",
+                                "lower": "Simplify the question and make it more concrete than the previous one.",
+                                "same": "Keep the depth appropriate and stable.",
+                            }.get(_adaptive_depth, "Keep the depth appropriate and stable.")
+                            _action_clause = {
+                                "deepen": "Stay on the same skill and ask a deeper follow-up.",
+                                "simplify": "Stay on the same skill and ask a simpler foundational question.",
+                                "refocus": "Refocus the candidate back to the same skill directly.",
+                                "continue_same_skill": "Ask one focused follow-up on the same skill.",
+                                "move_next_skill": "Move to the next uncovered skill naturally.",
+                            }.get(_adaptive_action, "Move to the next uncovered skill naturally.")
                             _flex_next_msg = (
                                 f"[SYSTEM] Acknowledge their answer briefly, then ask ONE "
                                 f"question targeting '{_flex_next_skill}' "
-                                f"({_flex_cluster} section). "
-                                f"Keep it natural and {_role_band}-level. "
-                                f"Ask exactly ONE question."
+                                f"({_flex_cluster} section). {_action_clause} {_depth_clause} "
+                                f"Keep it natural and {_role_band}-level. Ask exactly ONE question."
                             )
                         else:
                             _flex_next_msg = (
@@ -3028,6 +3790,18 @@ class MessageHandler:
                             f"followup={self.session.flexible_followup_skill!r}, "
                             f"deepdive={self.session.flexible_deepdive_skill!r}"
                         )
+                        if self.session.flexible_followup_type == "incomplete":
+                            _gap_note = self.session.flexible_followup_missing_aspects.strip()
+                            _gap_text = (
+                                f"specifically covering this missing aspect: {_gap_note}. "
+                                if _gap_note else
+                                "specifically covering the missing aspect from the candidate's last answer. "
+                            )
+                            self.session.add_system_message(
+                                f"[SYSTEM] PRIORITY FOLLOW-UP: Ask exactly ONE focused follow-up for "
+                                f"'{self.session.flexible_followup_skill}' {_gap_text}"
+                                f"Do NOT switch to another skill yet. Avoid generic prompts."
+                            )
 
         # Stream LLM tokens to frontend, collect the FULL response text
         full_response = ""
@@ -3069,6 +3843,14 @@ class MessageHandler:
                 _human_failures = []
                 if any(f in _failures for f in ("relevance",)):
                     _human_failures.append("it did not clearly target the required skill or current cluster")
+                if "expected_skill" in _failures:
+                    _human_failures.append(
+                        f"it did not clearly target the required skill '{self.session.flexible_adaptive_target_skill}'"
+                    )
+                if "deepdive_not_advanced" in _failures:
+                    _human_failures.append(
+                        "the deep-dive question was not advanced enough and sounded like a generic follow-up"
+                    )
                 if any(f in _failures for f in ("exact_repeat", "near_repeat")):
                     _human_failures.append("it repeated or closely rephrased an earlier question")
                 if "tone" in _failures:
@@ -3191,6 +3973,8 @@ class MessageHandler:
                 ),
             })
             await self._save_interview_results()
+            # Evaluation is now persisted — notify monitor views to refresh
+            await self._broadcast_evaluation_ready()
             # Signal frontend to close WebSocket
             await self.send_json({"type": "auto_disconnect"})
 
@@ -3236,12 +4020,36 @@ class MessageHandler:
     # POST-INTERVIEW — evaluation + scoring + final save
     # ─────────────────────────────────────────────────────────────
 
+    async def _broadcast_evaluation_ready(self) -> None:
+        """Notify recruiter monitor WebSockets that the final evaluation has been
+        persisted to the DB and is ready to fetch.
+
+        Called AFTER _save_interview_results() completes so that when the monitor
+        frontend re-fetches the interview via REST it gets the complete ai_evaluation.
+        Without this, the monitor would only get the interim state from the earlier
+        interview_ended broadcast (which fires before the DB save).
+        """
+        if self.connection_manager and self.session.interview_id:
+            try:
+                await self.connection_manager.broadcast_to_monitors(
+                    str(self.session.interview_id),
+                    {
+                        "type": "evaluation_ready",
+                        "interview_id": self.session.interview_id,
+                        "question_count": self.session.question_count,
+                    },
+                )
+            except Exception:
+                pass
+
     async def _save_interview_results(self) -> None:
         """Evaluate all Q&A pairs and save final results to DB."""
         session = self.session
         if not session.interview_id or not session.tenant_id:
             print("[Save] No interview context, skipping")
             return
+
+        self._save_results_started = True
 
         try:
             transcript = [
@@ -3309,11 +4117,14 @@ class MessageHandler:
                 # Fallback: evaluate each Q&A pair individually (original flow)
                 for pair_idx, (question, response) in enumerate(pairs):
                     try:
-                        evaluation = await self.llm.evaluate_response(
-                            question=question,
-                            response=response,
-                            position=session.position,
-                            experience_level=session.experience_level,
+                        evaluation = await asyncio.wait_for(
+                            self.llm.evaluate_response(
+                                question=question,
+                                response=response,
+                                position=session.position,
+                                experience_level=session.experience_level,
+                            ),
+                            timeout=30.0,
                         )
                         evaluations.append({
                             "question": question,
@@ -3323,6 +4134,8 @@ class MessageHandler:
                         if isinstance(evaluation.get("overall"), (int, float)):
                             overall_scores.append(evaluation["overall"])
                         print(f"[Eval] Pair {pair_idx + 1}/{len(pairs)}: score={evaluation.get('overall', 'N/A')}")
+                    except asyncio.TimeoutError:
+                        print(f"[Eval] Pair {pair_idx + 1} timed out after 30s — skipping")
                     except Exception as e:
                         print(f"[Eval] Error evaluating Q&A pair {pair_idx}: {e}")
 
@@ -3365,17 +4178,24 @@ class MessageHandler:
 
             interview_summary = None
             try:
-                interview_summary = await self.llm.generate_interview_summary(
-                    position=session.position or "General",
-                    experience_level=session.experience_level or "",
-                    candidate_name=session.candidate_name or "",
-                    round_scores=round_scores if round_scores else [],
-                    total_questions=session.question_count,
-                    duration_minutes=round(session.get_elapsed_minutes(), 1),
-                    jd_skills=session.jd_skills or None,
-                    candidate_skills=session.candidate_skills,
+                # 60s timeout: the OpenAI SDK default is 600s (10 min) which causes
+                # status to stay "in_progress" for 10 minutes if the API is slow.
+                interview_summary = await asyncio.wait_for(
+                    self.llm.generate_interview_summary(
+                        position=session.position or "General",
+                        experience_level=session.experience_level or "",
+                        candidate_name=session.candidate_name or "",
+                        round_scores=round_scores if round_scores else [],
+                        total_questions=session.question_count,
+                        duration_minutes=round(session.get_elapsed_minutes(), 1),
+                        jd_skills=session.jd_skills or None,
+                        candidate_skills=session.candidate_skills,
+                    ),
+                    timeout=60.0,
                 )
                 print(f"[Summary] recommendation={interview_summary.get('hiring_recommendation', 'N/A')}")
+            except asyncio.TimeoutError:
+                print("[Summary] Timed out after 60s — skipping summary")
             except Exception as e:
                 print(f"[Summary] Error: {e}")
 
@@ -3533,8 +4353,16 @@ class MessageHandler:
                 # (spec AC3: "Not Covered = 0" must be included in cluster avg, not excluded).
                 if session.is_flexible:
                     _cov_score = {"covered": 8.5, "medium": 6.0, "low": 3.0, "not_started": 0.0}
-                    cov_level = session.skill_coverage_map.get(skill, "not_started")
-                    return _cov_score.get(cov_level, 0.0)
+                    # Exact match first; then case-insensitive fallback so "Python" in the
+                    # cluster config still finds "python" stored in skill_coverage_map.
+                    cov_level = session.skill_coverage_map.get(skill)
+                    if cov_level is None:
+                        _sl_ci = sl  # already skill.lower().strip()
+                        for _k, _v in session.skill_coverage_map.items():
+                            if _k.lower().strip() == _sl_ci:
+                                cov_level = _v
+                                break
+                    return _cov_score.get(cov_level or "not_started", 0.0)
                 return None
 
             def _to_band(s010: float) -> str:
@@ -3730,6 +4558,59 @@ class MessageHandler:
                         }.items() if k != "_c_score"
                     })
 
+            # ── Fallback cluster_insights when the scoring loop produced nothing ──
+            # Covers two cases:
+            #   (a) interview has no rounds_config → round_budgets is empty → loop never ran
+            #   (b) round_budgets exist but all clusters had no skills (empty jd_skills + empty
+            #       cluster config) → all sec_score values are None → _section_results is empty
+            # In either case, derive a minimal cluster view from evaluator_results (most reliable)
+            # or from skill_coverage_map (fallback when LLM evaluations are also missing).
+            if not cluster_insights and not _section_results and session.is_flexible:
+                _cov_score_map = {"covered": 8.5, "medium": 6.0, "low": 3.0, "not_started": 0.0}
+                # Prefer LLM-scored evaluator results (0-10 scale, already in _skill_score_010)
+                _fb_source: dict[str, float] = {
+                    sk: sc for sk, sc in _skill_score_010.items() if sc > 0
+                }
+                # Secondary: use skill_coverage_map for skills the LLM never directly scored
+                if not _fb_source:
+                    for _sk, _cov in (session.skill_coverage_map or {}).items():
+                        _sc = _cov_score_map.get(_cov, 0.0)
+                        if _sc > 0:
+                            _fb_source[_sk.lower().strip()] = _sc
+                if _fb_source:
+                    _fb_rows = [
+                        {
+                            "skill": sk,
+                            "score": round(sc * 10, 1),
+                            "band": _to_band(sc),
+                            "note": _skill_best_note.get(sk, ""),
+                        }
+                        for sk, sc in sorted(_fb_source.items(), key=lambda kv: kv[1], reverse=True)
+                    ]
+                    _fb_scores_010 = [sc for sc in _fb_source.values()]
+                    _fb_c_score = round(sum(_fb_scores_010) / len(_fb_scores_010), 3)
+                    cluster_insights = [{
+                        "cluster_name": "Overall",
+                        "priority": 1,
+                        "weight": 100.0,
+                        "band_score": round(_fb_c_score * 10, 1),
+                        "band": _to_band(_fb_c_score),
+                        "skill_scores": _fb_rows,
+                        "evaluated": len(_fb_rows),
+                        "total": len(_fb_rows),
+                        "cluster_note": "",
+                        "category": "mth",
+                        "section_name": "Technical",
+                        "section_pct": 100,
+                    }]
+                    _section_results["mth"] = {
+                        "score_010": _fb_c_score,
+                        "pct": 100,
+                        "name": "Technical",
+                    }
+                    print(f"[Save] Fallback cluster_insights built from {len(_fb_rows)} evaluated skills "
+                          f"(cluster_score={round(_fb_c_score * 10, 1)})")
+
             # Step 4: Final capability score (0-100)
             # = (sum of section_score * section_pct) / covered_pct * 10
             _num = sum(
@@ -3842,20 +4723,25 @@ class MessageHandler:
                 report_strengths.sort(key=lambda x: (x.get("score") or 0), reverse=True)
                 report_weaknesses.sort(key=lambda x: (x.get("score") or 0))
 
-                # LLM-generated narrative insight paragraph
+                # LLM-generated narrative insight paragraph (60s timeout)
                 try:
-                    narrative_insight = await self.llm.generate_narrative_insight(
-                        candidate_name=session.candidate_name or "",
-                        position=session.position or "",
-                        experience_level=session.experience_level or "",
-                        capability_score=capability_score,
-                        section_scores=section_scores_summary,
-                        strengths=report_strengths,
-                        weaknesses=report_weaknesses,
-                        performance_note=performance_note,
-                        duration_minutes=round(session.get_elapsed_minutes(), 1),
+                    narrative_insight = await asyncio.wait_for(
+                        self.llm.generate_narrative_insight(
+                            candidate_name=session.candidate_name or "",
+                            position=session.position or "",
+                            experience_level=session.experience_level or "",
+                            capability_score=capability_score,
+                            section_scores=section_scores_summary,
+                            strengths=report_strengths,
+                            weaknesses=report_weaknesses,
+                            performance_note=performance_note,
+                            duration_minutes=round(session.get_elapsed_minutes(), 1),
+                        ),
+                        timeout=60.0,
                     )
                     print(f"[Narrative] Generated: {narrative_insight[:80]}...")
+                except asyncio.TimeoutError:
+                    print("[Narrative] Timed out after 60s — skipping narrative insight")
                 except Exception as _ne:
                     print(f"[Narrative] Error generating narrative insight: {_ne}")
 
@@ -3866,7 +4752,8 @@ class MessageHandler:
                     for er in (session.evaluator_results or []):
                         if er.get("question_number") == q_num:
                             qh["score"] = er.get("score")
-                            qh["topic"] = er.get("topic", qh.get("topic", ""))
+                            # Only overwrite pre-filled topic if evaluator returned non-empty
+                            qh["topic"] = er.get("topic") or qh.get("topic") or ""
                             break
 
             ai_evaluation = {
@@ -3976,6 +4863,7 @@ class MessageHandler:
                     print(f"[Save] Audit log error (non-fatal): {_audit_err}")
 
             print(f"[Save] Done: score={avg_score}, evals={len(evaluations)}, rounds={len(round_scores)}")
+            self._save_results_completed = True
 
             # Flush buffered AI usage records for this interview session
             tracker = get_tracker()
@@ -3983,9 +4871,114 @@ class MessageHandler:
                 await tracker.flush_interview_session(session.session_id)
 
         except Exception as e:
-            print(f"[Save] Error: {e}")
             import traceback
+            print(f"[Save] Error in _save_interview_results: {e}")
             traceback.print_exc()
+            # ── Fallback save: mark interview completed even when scoring failed ──
+            # Ensures the session never stays stuck in in_progress after the WS closes.
+            # We build a minimal ai_evaluation from whatever was accumulated in memory
+            # (evaluator_results, skill_coverage_map, question_history) so recruiters
+            # still see the transcript, skill coverage, and Q&A data even if cluster
+            # scoring or LLM-generated insights failed.
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                from app.services.ai_interview import AIInterviewService
+                from uuid import UUID
+
+                # Build minimal evaluation from in-memory session data.
+                # Keep it simple — no complex transforms, no variable references that
+                # might not exist if the error happened early in the scoring block.
+                _fb_er = getattr(session, "evaluator_results", None) or []
+                _fallback_eval: Dict[str, Any] = {
+                    "skill_coverage_map": getattr(session, "skill_coverage_map", None),
+                    "question_history": getattr(session, "question_history", None),
+                    "total_questions": getattr(session, "question_count", 0),
+                    "closing_reason": getattr(session, "closing_reason", None),
+                    "evaluations": [
+                        {
+                            "question": er.get("question", ""),
+                            "response": er.get("response", ""),
+                            "evaluation": {
+                                "overall": er.get("score", 3),
+                                "topic": er.get("topic", "general"),
+                                "strength": er.get("strength", "average"),
+                                "brief_note": er.get("one_line_note", ""),
+                            },
+                        }
+                        for er in _fb_er
+                    ],
+                    "_save_error": str(e)[:500],
+                }
+                # Best-effort cluster_insights from evaluator_results — gives the
+                # Evaluation tab something to show even when the main scoring path failed.
+                try:
+                    _is_flex = getattr(session, "is_flexible", False)
+                    if _fb_er and _is_flex:
+                        _fb_skill_scores: Dict[str, float] = {}
+                        for _er in _fb_er:
+                            _t = (_er.get("topic") or "").strip()
+                            _s = _er.get("score")
+                            if not _t or not isinstance(_s, (int, float)):
+                                continue
+                            _s010 = max(0.0, min(10.0, float(_s)))
+                            if _t not in _fb_skill_scores or _s010 > _fb_skill_scores[_t]:
+                                _fb_skill_scores[_t] = _s010
+                        if _fb_skill_scores:
+                            _BAND = lambda s: (
+                                "Strong" if s >= 8 else "Proficient" if s >= 6
+                                else "Developing" if s >= 4 else "Weak"
+                            )
+                            _fb_rows = [
+                                {"skill": sk, "score": round(sc * 10, 1), "band": _BAND(sc), "note": ""}
+                                for sk, sc in sorted(_fb_skill_scores.items(), key=lambda kv: kv[1], reverse=True)
+                            ]
+                            _avg010 = sum(_fb_skill_scores.values()) / len(_fb_skill_scores)
+                            _fallback_eval["cluster_insights"] = [{
+                                "cluster_name": "Overall",
+                                "priority": 1,
+                                "weight": 100.0,
+                                "band_score": round(_avg010 * 10, 1),
+                                "band": _BAND(_avg010),
+                                "skill_scores": _fb_rows,
+                                "evaluated": len(_fb_rows),
+                                "total": len(_fb_rows),
+                                "cluster_note": "",
+                                "category": "mth",
+                                "section_name": "Technical",
+                                "section_pct": 100,
+                            }]
+                            _fallback_eval["section_scores"] = {
+                                "mth": {
+                                    "score": round(_avg010 * 10, 1),
+                                    "band": _BAND(_avg010),
+                                    "section_pct": 100,
+                                    "section_name": "Technical",
+                                }
+                            }
+                            _fallback_score = round(_avg010 * 10, 1)
+                            _fallback_eval["capability_score"] = _fallback_score if _fallback_score > 0 else None
+                except Exception:
+                    pass  # cluster_insights just won't be in the fallback
+
+                _fb_score_final = _fallback_eval.get("capability_score") or 0.0
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    session.db_name,
+                    session.schema_name,
+                    session.db_host,
+                    session.db_port,
+                    "SCHEMA" if session.schema_name else "DATABASE",
+                ) as _fb_db:
+                    _fb_service = AIInterviewService(_fb_db)
+                    await _fb_service.complete_interview(
+                        interview_id=UUID(session.interview_id),
+                        tenant_id=UUID(session.tenant_id),
+                        score=_fb_score_final,
+                        ai_evaluation=_fallback_eval,
+                    )
+                    print(f"[Save] Fallback save completed for interview {session.interview_id} "
+                          f"(score={_fb_score_final})")
+            except Exception as _fb_err:
+                print(f"[Save] Fallback save also failed: {_fb_err}")
 
     # ─────────────────────────────────────────────────────────────
     # DISCONNECT SAVE — partial data on abnormal disconnect
@@ -4152,7 +5145,46 @@ class MessageHandler:
                 )
 
                 if is_deliberate_end:
-                    # Deliberate end — mark as completed with accumulated evaluation.
+                    # Deliberate end — run the full evaluation pipeline so the report
+                    # has cluster_insights, section_scores, capability_score,
+                    # interview_summary (key_strengths, key_concerns, training_suggestions).
+                    if self._save_results_completed:
+                        # Normal TTS path already finished — nothing to do.
+                        print("[Disconnect] Full save already completed, skipping")
+                        return
+                    if self._save_results_started:
+                        # _save_interview_results is in-flight (started but not done yet).
+                        # It runs in the pipeline task independently of the WS connection,
+                        # so it will complete on its own — don't duplicate it.
+                        print("[Disconnect] Full save in progress, skipping duplicate")
+                        return
+                    # _save_interview_results was never started (e.g. WS dropped while
+                    # TTS was still speaking, before the pipeline reached the save step).
+                    # Run it now so the full evaluation is computed and stored.
+                    try:
+                        print("[Disconnect] Running full evaluation pipeline on disconnect")
+                        await self._save_interview_results()
+                        print("[Disconnect] Full save succeeded")
+                        # Broadcast completion — full save handles the DB write
+                        if self.connection_manager and session.interview_id:
+                            try:
+                                await self.connection_manager.broadcast_to_monitors(
+                                    session.interview_id,
+                                    {
+                                        "type": "interview_complete",
+                                        "reason": session.closing_reason,
+                                        "question_count": session.question_count,
+                                        "score": None,  # full save sets this in DB
+                                    },
+                                )
+                            except Exception:
+                                pass
+                        return
+                    except Exception as _full_save_err:
+                        print(f"[Disconnect] Full save failed, falling back to partial: {_full_save_err}")
+
+                    # Fallback: full save failed — persist partial data so the
+                    # interview is at least marked completed with what we have.
                     ai_evaluation["partial"] = False
                     service = AIInterviewService(db)
                     await service.complete_interview(
@@ -4162,10 +5194,10 @@ class MessageHandler:
                         ai_evaluation=ai_evaluation,
                     )
                     print(
-                        f"[Disconnect] Marked COMPLETED: score={avg_score}, "
+                        f"[Disconnect] Fallback partial COMPLETED: score={avg_score}, "
                         f"reason={session.closing_reason}, evaluations={len(evaluations)}"
                     )
-                    # Notify recruiter monitors that the interview is now complete
+                    # Notify recruiter monitors
                     if self.connection_manager and session.interview_id:
                         try:
                             await self.connection_manager.broadcast_to_monitors(

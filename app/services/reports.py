@@ -716,8 +716,6 @@ class ReportService:
             if isinstance(rs, dict) and rs.get("round_type")
         ]
         if not allowed_rounds_ordered:
-            if assessment.hr_enabled:
-                allowed_rounds_ordered.append("hr")
             if assessment.technical_enabled:
                 allowed_rounds_ordered.append("technical")
             if assessment.coding_enabled:
@@ -784,7 +782,6 @@ class ReportService:
 
         # Convert to sections list in stored round order using stored AssessmentResult values only.
         round_field_score_map = {
-            'hr': float(primary_result.hr_score) if primary_result.hr_score is not None else 0.0,
             'technical': float(primary_result.technical_score) if primary_result.technical_score is not None else 0.0,
             'coding': float(primary_result.coding_score) if primary_result.coding_score is not None else 0.0,
         }
@@ -907,7 +904,6 @@ class ReportService:
             # Use `is not None` so a legitimate stored score of 0.0 is never discarded.
             'summary_stats': {
                 'overall_score': overall_score,
-                'hr_score': float(primary_result.hr_score) if primary_result.hr_score is not None else 0,
                 'technical_score': float(primary_result.technical_score) if primary_result.technical_score is not None else 0,
                 'coding_score': float(primary_result.coding_score) if primary_result.coding_score is not None else 0,
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,

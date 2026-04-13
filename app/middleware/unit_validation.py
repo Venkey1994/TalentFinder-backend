@@ -776,7 +776,7 @@ async def consume_ai_interview_units(
     candidate_email: str,
     db: Optional[AsyncSession] = None,
     user_id: Optional[UUID] = None,
-) -> tuple[bool, float]:
+) -> tuple[bool, float, bool]:
     """
     Consume 1 AIU unit when an AI Interview starts.
 
@@ -784,11 +784,82 @@ async def consume_ai_interview_units(
     Deducted upfront when candidate clicks Start Interview.
 
     Returns:
-        (success, remaining_units)
+        (success, remaining_units, external_recorded)
+        - success:           whether the interview is allowed to proceed
+        - remaining_units:   AIU balance after deduction (0 if unknown)
+        - external_recorded: True only when the admin API confirmed the deduction;
+                             False on network failure / fail-open path — caller should
+                             set aiu_external_recorded=False and schedule reconciliation.
     """
-    try:
-        from app.services.usage_tracking import track_usage_external
-        ext_result = await track_usage_external(
+    from app.services.usage_tracking import track_usage_external, check_quota_external
+
+    async def _mirror_local_consumption(remaining: float) -> None:
+        if db is None:
+            return
+        try:
+            from app.services.unit_pool import UnitPoolService
+            from app.models.unit_pool import TenantUnitPool
+            from sqlalchemy import select
+            from app.models.user import User
+            from app.utils.tz import tz_now
+            user_email = None
+            user_name = None
+            if user_id is not None:
+                user_row = await db.execute(select(User.email, User.full_name).where(User.id == user_id))
+                user_row = user_row.first()
+                if user_row:
+                    user_email = user_row.email
+                    user_name = user_row.full_name
+            pool_service = UnitPoolService(db)
+
+            # Deduct 1 AIU from the local pool to mirror what the external API already
+            # deducted. We bypass consume_units() availability checks because the external
+            # API is authoritative — it already approved and recorded the deduction.
+            pool_result = await db.execute(
+                select(TenantUnitPool)
+                .where(
+                    TenantUnitPool.tenant_id == tenant_id,
+                    TenantUnitPool.unit_type == "AIU",
+                )
+                .with_for_update()
+            )
+            pool = pool_result.scalar_one_or_none()
+
+            if pool is not None:
+                balance_before = float(pool.available_units)
+                pool.available_units = max(0, pool.available_units - 1)
+                pool.total_consumed = (pool.total_consumed or 0) + 1
+                pool.last_consumption_at = tz_now()
+                pool.updated_at = tz_now()
+                balance_after = float(pool.available_units)
+            else:
+                # Pool row not yet synced locally; use external-reported values.
+                balance_before = remaining + 1
+                balance_after = remaining
+
+            await pool_service._log_consumption(
+                tenant_id=tenant_id,
+                unit_type="AIU",
+                units_consumed=1,
+                status="SUCCESS",
+                user_id=user_id,
+                user_email=user_email,
+                user_name=user_name,
+                entity_type="ai_interview",
+                entity_id=interview_id,
+                balance_before=balance_before,
+                balance_after=balance_after,
+            )
+            await db.commit()
+        except Exception as log_err:
+            print(f"[UNIT WARNING] Failed to mirror AIU consumption to local pool: {log_err}")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+
+    async def _record_external_usage():
+        return await track_usage_external(
             api_key=str(tenant_id),
             quota_type="AIU",
             amount=1,
@@ -798,55 +869,64 @@ async def consume_ai_interview_units(
             tenant_id=str(tenant_id),
         )
 
+    try:
+        ext_result = await _record_external_usage()
+
         if ext_result.get("recorded") or ext_result.get("status") == "success":
             remaining_units = ext_result.get("remaining_units", {})
             remaining = remaining_units.get("AIU", 0) if isinstance(remaining_units, dict) else 0
             print(f"[UNIT] External API deducted 1 AIU unit for tenant {tenant_id}. Remaining: {remaining}")
+            await _mirror_local_consumption(float(remaining or 0))
+            return True, remaining, True   # external_recorded=True
 
-            # Mirror to local UnitConsumptionLog so usage-history page shows AIU consumption
-            if db is not None:
-                try:
-                    from app.services.unit_pool import UnitPoolService
-                    from sqlalchemy import select
-                    from app.models.user import User
-                    user_email = None
-                    user_name = None
-                    if user_id is not None:
-                        user_row = await db.execute(select(User.email, User.full_name).where(User.id == user_id))
-                        user_row = user_row.first()
-                        if user_row:
-                            user_email = user_row.email
-                            user_name = user_row.full_name
-                    pool_service = UnitPoolService(db)
-                    await pool_service._log_consumption(
-                        tenant_id=tenant_id,
-                        unit_type="AIU",
-                        units_consumed=1,
-                        status="SUCCESS",
-                        user_id=user_id,
-                        user_email=user_email,
-                        user_name=user_name,
-                        entity_type="ai_interview",
-                        entity_id=interview_id,
-                        balance_before=remaining + 1,
-                        balance_after=remaining,
-                    )
-                except Exception as log_err:
-                    print(f"[UNIT WARNING] Failed to mirror AIU consumption to local log: {log_err}")
-                    try:
-                        await db.rollback()
-                    except Exception:
-                        pass
-
-            return True, remaining
         else:
             print(f"[UNIT WARNING] External API rejected AIU deduction for tenant {tenant_id}: {ext_result}")
-            return False, 0
+
+            # Empty error string means track_usage_external caught a network exception.
+            # Fail open so transient outages never block a candidate; mark unrecorded for reconciliation.
+            error_val = ext_result.get("error", "")
+            if not error_val:
+                print(
+                    f"[UNIT WARNING] External API network exception (empty error) for tenant {tenant_id} "
+                    f"— failing open, will need reconciliation."
+                )
+                await _mirror_local_consumption(0.0)
+                return True, 0.0, False   # external_recorded=False
+
+            # Quota-source mismatch guard: quota check passed but record returned QUOTA_EXHAUSTED.
+            # Re-check live quota and retry once before blocking.
+            if ext_result.get("error") == "QUOTA_EXHAUSTED":
+                fresh_quota = await check_quota_external(
+                    tenant_id=str(tenant_id),
+                    quota_type="AIU",
+                    amount=1,
+                )
+                fresh_remaining = fresh_quota.get("total_remaining", fresh_quota.get("remaining", 0)) or 0
+                if fresh_quota.get("allowed") or fresh_quota.get("available") or fresh_quota.get("can_fulfill"):
+                    print(
+                        f"[UNIT WARNING] Quota mismatch for tenant {tenant_id}: record rejected but "
+                        f"quota check allows start. Retrying deduction once."
+                    )
+                    retry_result = await _record_external_usage()
+                    if retry_result.get("recorded") or retry_result.get("status") == "success":
+                        remaining_units = retry_result.get("remaining_units", {})
+                        remaining = remaining_units.get("AIU", fresh_remaining) if isinstance(remaining_units, dict) else fresh_remaining
+                        await _mirror_local_consumption(float(remaining or 0))
+                        return True, remaining, True   # external_recorded=True after retry
+
+                    print(
+                        f"[UNIT WARNING] Retry deduction still failed for tenant {tenant_id}, "
+                        f"but quota check allows start. Failing open, will need reconciliation."
+                    )
+                    await _mirror_local_consumption(float(fresh_remaining or 0))
+                    return True, float(fresh_remaining or 0), False   # external_recorded=False
+
+            return False, 0, False   # explicitly rejected, don't allow interview
 
     except Exception as e:
         print(f"[UNIT ERROR] External API call failed for tenant {tenant_id}: {str(e)}")
         # Fail open: don't block interview if external API is unreachable
-        return True, 0.0
+        return True, 0.0, False   # external_recorded=False
 
 
 async def log_assessment_attempt(

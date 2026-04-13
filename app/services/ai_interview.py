@@ -11,6 +11,8 @@ from decimal import Decimal
 import asyncio
 import logging
 
+from app.services.interview_evaluation import FinalEvaluationService
+
 from app.models.ai_interview import (
     AIInterviewSession,
     AIInterviewInvitation,
@@ -802,9 +804,13 @@ class AIInterviewService:
         if interview.config_id is not None and interview.status != AIInterviewStatus.IN_PROGRESS:
             raise ValueError(f"Cannot complete interview: interview is in '{interview.status.value}' state")
 
-        # Don't mutate config-row status; only update session rows
-        if interview.config_id is not None:
-            interview.status = AIInterviewStatus.COMPLETED
+        # Always mark the session as completed.
+        # This handles both new config-linked sessions (config_id IS NOT NULL)
+        # and legacy standalone sessions (config_id IS NULL, created before the
+        # config-first model was introduced). The old guard "if config_id is not None"
+        # was the bug: legacy sessions stayed stuck at in_progress after the interview
+        # ended because their status was never updated.
+        interview.status = AIInterviewStatus.COMPLETED
         interview.completed_at = tz_now()
         if score is not None:
             interview.score = Decimal(str(score))
@@ -812,7 +818,61 @@ class AIInterviewService:
             interview.ai_evaluation = ai_evaluation
         interview.updated_at = tz_now()
 
+        # Compute and persist proctoring risk score (AIU-82)
+        try:
+            from app.utils.proctoring import compute_proctoring_risk
+            from app.models.assessment import ProctoringSettings
+            settings_result = await self.db.execute(
+                select(ProctoringSettings).where(
+                    ProctoringSettings.tenant_id == interview.tenant_id
+                )
+            )
+            p_settings = settings_result.scalar_one_or_none()
+            low_thresh = p_settings.violation_low_threshold if p_settings else 3
+            medium_thresh = p_settings.violation_medium_threshold if p_settings else 8
+
+            violations = list(interview.proctoring_violations or [])
+            risk = compute_proctoring_risk(violations, low_thresh, medium_thresh)
+            interview.proctoring_score = Decimal(str(risk["score"]))
+            interview.risk_level = risk["risk_level"]
+            logger.info(
+                f"[PROCTOR-RISK] interview={interview.id} "
+                f"score={risk['score']} level={risk['risk_level']} "
+                f"violations={len(violations)}"
+            )
+        except Exception as risk_err:
+            logger.error(f"[PROCTOR-RISK] Failed to compute risk for {interview_id}: {risk_err}")
+
         await self.db.commit()
+
+        # AIU53/AIU54/AIU45: Auto-trigger evaluation if ai_evaluation was not provided
+        if not ai_evaluation:
+            try:
+                from app.config import settings
+                openai_api_key = getattr(settings, 'OPENAI_API_KEY', None) or __import__('os').getenv('OPENAI_API_KEY')
+                if openai_api_key:
+                    eval_service = FinalEvaluationService(openai_api_key=openai_api_key)
+                    session_data = {
+                        'rounds_config': interview.rounds_config or [],
+                        'skip_count': 0,
+                        'idk_count': 0,
+                        'tab_switch_count': interview.tab_switch_count or 0,
+                        'proctoring_violations': len(interview.proctoring_violations or []),
+                    }
+                    evaluation_result = await eval_service.generate_evaluation(
+                        session_data=session_data,
+                        conversation_transcript=interview.conversation_transcript or [],
+                        coverage_events=interview.coverage_events or [],
+                        jd_title=interview.jd_title or interview.position or "",
+                        jd_description=interview.jd_description or "",
+                        experience_level=interview.jd_experience_level or "",
+                    )
+                    interview.ai_evaluation = evaluation_result
+                    await self.db.commit()
+                    logger.info(f"[EVALUATE] Auto-evaluation completed for interview {interview_id}")
+            except Exception as eval_err:
+                logger.error(f"[EVALUATE] Auto-evaluation failed for {interview_id}: {eval_err}")
+
         return interview
 
     async def cancel_interview(
@@ -1234,6 +1294,7 @@ class AIInterviewService:
         base_url: Optional[str] = None,
         resume_id: Optional[UUID] = None,
         expiry_days: int = 1,
+        send_email: bool = True,
     ) -> AIInterviewSession:
         """Create a new interview session for a candidate from a published config."""
         config = await self.get_by_id(config_id, tenant_id)
@@ -1328,22 +1389,23 @@ class AIInterviewService:
         self.db.add(session)
         await self.db.commit()
 
-        # Send invite email
-        try:
-            from app.services.email import send_ai_interview_invite_email
-            send_ai_interview_invite_email(
-                to_email=candidate_email,
-                candidate_name=candidate_name,
-                position=config.position or "",
-                interview_type=config.interview_type or "technical",
-                duration=f"{config.duration_minutes} min",
-                interview_link=session.interview_link or "",
-                company_name="TalentFlow",
-                custom_message=custom_message,
-                frontend_url=base_url,
-            )
-        except Exception as e:
-            logger.error(f"Failed to send AI interview invite email to {candidate_email}: {e}")
+        # Send invite email (skipped when caller just wants the link, e.g. Copy Link flow)
+        if send_email:
+            try:
+                from app.services.email import send_ai_interview_invite_email
+                send_ai_interview_invite_email(
+                    to_email=candidate_email,
+                    candidate_name=candidate_name,
+                    position=config.position or "",
+                    interview_type=config.interview_type or "technical",
+                    duration=f"{config.duration_minutes} min",
+                    interview_link=session.interview_link or "",
+                    company_name="TalentFlow",
+                    custom_message=custom_message,
+                    frontend_url=base_url,
+                )
+            except Exception as e:
+                logger.error(f"Failed to send AI interview invite email to {candidate_email}: {e}")
 
         # Attach CID to the newly created session so the response includes it
         await self._attach_candidate_cids([session])

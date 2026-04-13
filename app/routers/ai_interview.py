@@ -3,7 +3,7 @@ AI Interview Router
 """
 from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, UploadFile, File
 from fastapi.responses import FileResponse, Response as RawResponse
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from uuid import UUID, uuid4
@@ -36,6 +36,9 @@ from app.schemas.ai_interview import (
     AIInterviewCombinedAuditTrailResponse,
     GenerateLinkRequest,
     GenerateLinkResponse,
+    CreateInviteLinkRequest,
+    CreateInviteLinkResponse,
+    SessionSendEmailRequest,
 )
 from app.services.ai_interview import AIInterviewService
 from app.services.audit import log_audit
@@ -232,7 +235,7 @@ async def get_invitation_quota_stats(
             true_remaining = max(0, total_purchased - api_used)  # e.g. 112 - 49 = 63 (matches Usage & Quotas)
 
             total_quota = total_purchased           # show full allocation
-            consumed = api_used                     # use API's deducted count (matches Usage & Quotas)
+            consumed = api_used                     # admin API is source of truth for consumed units
             available = max(0, true_remaining - pending)
     except Exception:
         total_quota = 0
@@ -244,6 +247,80 @@ async def get_invitation_quota_stats(
         pending=pending,
         available=available,
     )
+
+
+@router.post("/reconcile-aiu")
+async def reconcile_aiu_external(
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Reconciliation endpoint: finds AI Interview sessions where unit_consumed=True but
+    aiu_external_recorded=False (admin API call failed at interview start time due to
+    network outage / timeout) and retries recording the deduction with the admin API.
+
+    Safe to call multiple times — each session is only retried until it succeeds, then
+    aiu_external_recorded is flipped to True so it won't be retried again.
+    """
+    from sqlalchemy import select
+    from app.models.ai_interview import AIInterviewSession
+    from app.middleware.unit_validation import consume_ai_interview_units
+
+    # Find all sessions that consumed a unit locally but failed to record externally
+    result = await db.execute(
+        select(AIInterviewSession)
+        .where(
+            AIInterviewSession.tenant_id == current_user.tenant_id,
+            AIInterviewSession.unit_consumed == True,
+            AIInterviewSession.aiu_external_recorded == False,
+        )
+        .order_by(AIInterviewSession.started_at.asc())
+        .limit(100)  # Process in batches of 100
+    )
+    sessions = result.scalars().all()
+
+    total = len(sessions)
+    succeeded = 0
+    failed = 0
+
+    for session in sessions:
+        try:
+            from app.services.usage_tracking import track_usage_external
+            ext_result = await track_usage_external(
+                api_key=str(session.tenant_id),
+                quota_type="AIU",
+                amount=1,
+                operation_type="ai_interview_start_reconcile",
+                resource_id=str(session.id),
+                metadata={
+                    "reconcile": True,
+                    "original_start": session.started_at.isoformat() if session.started_at else None,
+                },
+                tenant_id=str(session.tenant_id),
+            )
+            if ext_result.get("recorded") or ext_result.get("status") == "success":
+                session.aiu_external_recorded = True
+                succeeded += 1
+                print(f"[AIU-RECONCILE] Recorded session {session.id} with admin API.")
+            else:
+                failed += 1
+                print(f"[AIU-RECONCILE] Admin API rejected session {session.id}: {ext_result}")
+        except Exception as e:
+            failed += 1
+            print(f"[AIU-RECONCILE] Exception for session {session.id}: {e}")
+
+    if succeeded > 0:
+        await db.commit()
+
+    return {
+        "total_unrecorded": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "message": (
+            f"Reconciliation complete: {succeeded}/{total} sessions recorded with admin API."
+            if total > 0 else "No unrecorded sessions found."
+        ),
+    }
 
 
 @router.get("/settings", response_model=AIInterviewSettingsResponse)
@@ -1359,6 +1436,30 @@ async def get_config_invitations(
     try:
         service = AIInterviewService(db)
         invitations = await service.get_config_invitations(interview_id, current_user.tenant_id)
+
+        # Auto-expire any sessions whose expires_at has passed but status is still active
+        _expirable = ("invited", "scheduled", "draft")
+        _now = tz_now()
+        expired_ids = [
+            str(inv.id) for inv in invitations
+            if inv.expires_at is not None
+            and inv.expires_at < _now
+            and (str(inv.status.value) if hasattr(inv.status, 'value') else str(inv.status)) in _expirable
+        ]
+        if expired_ids:
+            await db.execute(
+                text(
+                    "UPDATE ai_interview_sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP "
+                    "WHERE id = ANY(:ids) AND status IN ('invited', 'scheduled', 'draft')"
+                ),
+                {"ids": expired_ids},
+            )
+            await db.commit()
+            # Refresh statuses in memory so response reflects the update
+            for inv in invitations:
+                if str(inv.id) in expired_ids:
+                    inv.status = "expired"  # type: ignore[assignment]
+
         return {
             "items": [AIInterviewResponse.model_validate(inv) for inv in invitations],
             "total": len(invitations),
@@ -1494,6 +1595,115 @@ async def generate_share_link(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/{config_id}/create-invite-link", response_model=CreateInviteLinkResponse)
+async def create_invite_link(
+    config_id: UUID,
+    data: CreateInviteLinkRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(require_rbac_permission("canInviteAIInterviews")),
+):
+    """
+    Create a named session for a candidate WITHOUT sending an email.
+    Returns the interview link so the caller can copy/share it manually.
+    A quota unit is locked immediately (same as a regular invite).
+    """
+    from app.services.usage_tracking import check_quota_external
+    try:
+        quota_result = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AIU",
+            amount=1,
+        )
+        if not quota_result.get("is_unlimited", False) and not quota_result.get("allowed", True):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "QUOTA_EXHAUSTED", "message": "No AI interview units available."},
+            )
+
+        service = AIInterviewService(db)
+        expiry_days = data.expiry_days if data.expiry_days is not None else 1
+
+        session = await service.invite_from_config(
+            config_id=config_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            candidate_name=data.candidate_name,
+            candidate_email=data.candidate_email,
+            expiry_days=expiry_days,
+            send_email=False,
+        )
+
+        if data.base_url:
+            frontend_origin = data.base_url.rstrip("/")
+        else:
+            raw = str(http_request.base_url).rstrip("/")
+            frontend_origin = raw.replace('/api/v1', '').replace('/api', '')
+        link = f"{frontend_origin}/ai-interview/{session.interview_token}"
+        expires_str = session.expires_at.isoformat() if session.expires_at else None
+
+        return CreateInviteLinkResponse(
+            session_id=str(session.id),
+            link=link,
+            expires_at=expires_str,
+        )
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": "INVITE_ERROR", "message": str(e)})
+    except Exception as e:
+        logger.error(f"[AI Interview] create_invite_link error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/session/{session_id}/send-invite-email")
+async def send_session_invite_email(
+    session_id: UUID,
+    data: SessionSendEmailRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(require_rbac_permission("canInviteAIInterviews")),
+):
+    """
+    Send the invitation email for an existing session (e.g. when the link was already
+    generated via Copy Link and the user also wants to send via email).
+    Does NOT create a new session or deduct additional quota.
+    """
+    try:
+        service = AIInterviewService(db)
+        session = await service.get_by_id(session_id, current_user.tenant_id)
+        if not session or session.config_id is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        config = await service.get_by_id(session.config_id, current_user.tenant_id)
+        if not config:
+            raise HTTPException(status_code=404, detail="Config not found")
+
+        base_url = str(http_request.base_url).rstrip("/")
+        frontend_url = data.base_url or base_url.replace('/api/v1', '').replace('/api', '')
+        link = f"{frontend_url.rstrip('/')}/ai-interview/{session.interview_token}"
+
+        from app.services.email import send_ai_interview_invite_email
+        send_ai_interview_invite_email(
+            to_email=session.candidate_email,
+            candidate_name=session.candidate_name or "",
+            position=config.position or "",
+            interview_type=str(config.interview_type.value) if hasattr(config.interview_type, 'value') else str(config.interview_type or "technical"),
+            duration=f"{config.duration_minutes} min",
+            interview_link=link,
+            company_name="TalentFlow",
+            custom_message=data.custom_message,
+            frontend_url=frontend_url,
+        )
+
+        return {"message": "Email sent", "session_id": str(session_id)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AI Interview] send_session_invite_email error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.post("/{interview_id}/consent", response_model=AIInterviewResponse)
 async def record_consent(
     interview_id: UUID,
@@ -1601,6 +1811,109 @@ async def complete_interview(
         except Exception:
             pass
         raise
+
+
+@router.get("/{interview_id}/coverage-map")
+async def get_coverage_map(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get real-time skill coverage map for an interview session (AIU28/AIU43).
+
+    Returns the structured skill coverage data stored in ``ai_evaluation`` by
+    the background evaluator during the live interview.  Also surfaces the raw
+    ``coverage_events`` log for clients that need the activity timeline.
+
+    Response shape:
+    {
+        "interview_id": str,
+        "status": str,
+        "skill_coverage_map": dict | null,      # legacy flat map {skill: level}
+        "structured_skill_map": dict | null,     # rich skill-map snapshot
+        "coverage_map": dict | null,             # SkillCoverageMap.to_dict() format
+        "coverage_events": list,                 # real-time activity log
+    }
+    """
+    from sqlalchemy import select as sa_select
+    from app.models.ai_interview import AIInterviewSession
+
+    result = await db.execute(
+        sa_select(AIInterviewSession).where(
+            AIInterviewSession.id == interview_id,
+            AIInterviewSession.tenant_id == current_user.tenant_id,
+        )
+    )
+    session = result.scalar_one_or_none()
+    if not session:
+        raise HTTPException(status_code=404, detail="Interview session not found")
+
+    ai_eval: dict = session.ai_evaluation or {}
+
+    return {
+        "interview_id": str(interview_id),
+        "status": session.status,
+        "skill_coverage_map": ai_eval.get("skill_coverage_map"),
+        "structured_skill_map": ai_eval.get("structured_skill_map"),
+        "coverage_map": ai_eval.get("coverage_map"),
+        "coverage_events": session.coverage_events or [],
+    }
+
+
+@router.post("/{interview_id}/evaluate", response_model=AIInterviewResponse)
+async def trigger_evaluation(
+    interview_id: UUID,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+):
+    """Manually trigger AI evaluation for a completed interview (AIU53/AIU54/AIU45)"""
+    try:
+        from app.services.interview_evaluation import FinalEvaluationService
+        from app.config import settings
+        import os
+
+        service = AIInterviewService(db)
+        interview = await service.get_by_id(interview_id, current_user.tenant_id)
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview not found")
+        if interview.status != "completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Evaluation can only be triggered for completed interviews.",
+            )
+
+        openai_api_key = getattr(settings, 'OPENAI_API_KEY', None) or os.getenv('OPENAI_API_KEY')
+        if not openai_api_key:
+            raise HTTPException(status_code=500, detail="OpenAI API key not configured.")
+
+        eval_service = FinalEvaluationService(openai_api_key=openai_api_key)
+        session_data = {
+            'rounds_config': interview.rounds_config or [],
+            'skip_count': 0,
+            'idk_count': 0,
+            'tab_switch_count': interview.tab_switch_count or 0,
+            'proctoring_violations': len(interview.proctoring_violations or []),
+        }
+        evaluation_result = await eval_service.generate_evaluation(
+            session_data=session_data,
+            conversation_transcript=interview.conversation_transcript or [],
+            coverage_events=interview.coverage_events or [],
+            jd_title=interview.jd_title or interview.position or "",
+            jd_description=interview.jd_description or "",
+            experience_level=interview.jd_experience_level or "",
+        )
+
+        interview.ai_evaluation = evaluation_result
+        interview.updated_at = tz_now()
+        await db.commit()
+
+        logger.info(f"[EVALUATE] Manual evaluation triggered for interview {interview_id}")
+        return interview
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[EVALUATE] trigger_evaluation error for {interview_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/{interview_id}/cancel", response_model=AIInterviewResponse)

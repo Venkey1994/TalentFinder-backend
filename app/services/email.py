@@ -2901,8 +2901,11 @@ def send_ai_interview_invite_email(
     Send AI interview invitation email to candidate.
     Returns (success, message)
     """
-    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
-    full_link = f"{base_url}{interview_link}"
+    if interview_link.startswith("http://") or interview_link.startswith("https://"):
+        full_link = interview_link
+    else:
+        base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+        full_link = f"{base_url.rstrip('/')}{interview_link}"
 
     # Development mode: if SMTP not configured, log instead of sending
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
@@ -3167,8 +3170,11 @@ def send_ai_interview_reminder_email(
     Send AI interview reminder email to candidate (24h before scheduled time).
     Returns (success, message)
     """
-    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
-    full_link = f"{base_url}{interview_link}"
+    if interview_link.startswith("http://") or interview_link.startswith("https://"):
+        full_link = interview_link
+    else:
+        base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+        full_link = f"{base_url.rstrip('/')}{interview_link}"
 
     # Development mode: if SMTP not configured, log instead of sending
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:

@@ -28,6 +28,13 @@ class EvaluatorResultFlexible(BaseModel):
     alignment: int = Field(default=4, ge=1, le=5)
     is_complete: bool = True
     missing_aspects: str = ""
+    next_action: Literal["deepen", "simplify", "refocus", "move_next_skill", "continue_same_skill"] = "move_next_skill"
+    next_depth: Literal["higher", "lower", "same"] = "same"
+    target_skill: str = ""
+    target_cluster: str = ""
+    # Additional skills assessed in the same answer (when the question covers 2-3 skills).
+    # Each entry: {"skill": "<exact skill name>", "score": 0.0-10.0}
+    additional_skills: list = Field(default_factory=list)
 
 
 # ── Timed Mode Follow-Up Decision ─────────────────────────────────────────────
@@ -58,6 +65,8 @@ class QuestionTimerStartedMessage(BaseModel):
     total_questions: int
     global_remaining_seconds: Optional[int] = None  # snap global timer to this on new question
     timer_state: dict = Field(default_factory=dict)
+    current_cluster_id: Optional[str] = None  # which cluster is being asked — drives panel highlight
+    current_skill: Optional[str] = None        # which skill is being asked — drives per-skill highlight
 
 
 class QuestionTimerExpiredMessage(BaseModel):
@@ -88,8 +97,101 @@ class SkillCoverageUpdateMessage(BaseModel):
     covered: list[str] = Field(default_factory=list)
     medium_covered: list[str] = Field(default_factory=list)
     low_covered: list[str] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)
     uncovered: list[str] = Field(default_factory=list)
     nice_to_have_skills: list[str] = Field(default_factory=list)
     total_questions: int = 0
     questions_asked: int = 0
     hr_topics: Optional[dict[str, str]] = None
+    clusters: list[dict] = Field(default_factory=list)  # all clusters for live panel
+
+
+class IDKDetectedMessage(BaseModel):
+    """Sent to frontend when the detector identifies an IDK (I-don't-know) response."""
+    type: Literal["idk_detected"] = "idk_detected"
+    skill_name: str = ""
+    cluster_id: str = ""
+    skill_id: str = ""
+    response_excerpt: str = ""   # first 120 chars of the response for context
+
+
+class SkillStateChangedMessage(BaseModel):
+    """Sent to frontend when a skill transitions to a new CoverageState."""
+    type: Literal["skill_state_changed"] = "skill_state_changed"
+    cluster_id: str = ""
+    skill_id: str = ""
+    skill_name: str = ""
+    previous_state: str = ""
+    new_state: str = ""
+    score: float = 0.0
+    evidence: list[str] = Field(default_factory=list)
+
+
+class ClusterCompletedMessage(BaseModel):
+    """Sent to frontend when a cluster (round) is marked complete."""
+    type: Literal["cluster_completed"] = "cluster_completed"
+    cluster_id: str = ""
+    cluster_name: str = ""
+    completion_reason: str = ""
+    coverage_percentage: float = 0.0
+    next_cluster_id: Optional[str] = None
+    next_cluster_name: Optional[str] = None
+
+
+class SectionTransitionMessage(BaseModel):
+    """Sent to frontend when the interview moves from one cluster to the next (AIU40)."""
+    type: Literal["section_transition"] = "section_transition"
+    message: str
+    from_cluster: str
+    to_cluster: str
+    pause_seconds: int = 3
+
+
+class MHSOverflowMessage(BaseModel):
+    """Sent to frontend when MHS borrows time from NHS or HR (AIU61)."""
+    type: Literal["mhs_overflow"] = "mhs_overflow"
+    borrowed_seconds: int
+    source: Literal["nhs", "hr"]
+
+
+class CoverageMapUpdateMessage(BaseModel):
+    """Full coverage map snapshot — sent after significant state changes."""
+    type: Literal["coverage_map_update"] = "coverage_map_update"
+    clusters: dict = Field(default_factory=dict)   # serialised SkillCoverageMap.to_dict()["clusters"]
+    summary: dict = Field(default_factory=dict)    # {covered, partially_covered, weak, uncovered} counts
+
+
+# ── Response Analysis + Question Flow Message Models (AIU39, AIU47-51, AIU72) ──
+
+class SkipRequestMessage(BaseModel):
+    """Sent by candidate to request skipping the current question (AIU39)."""
+    type: Literal["skip_request"] = "skip_request"
+    question_id: str
+
+
+class SkipAcceptedMessage(BaseModel):
+    """Sent to frontend when a skip request is accepted (AIU39)."""
+    type: Literal["skip_accepted"] = "skip_accepted"
+    skip_count: int
+    max_skips: int
+    remaining_skips: int
+    message: str
+
+
+class SkipRejectedMessage(BaseModel):
+    """Sent to frontend when a skip request is rejected (max skips reached) (AIU39)."""
+    type: Literal["skip_rejected"] = "skip_rejected"
+    reason: str
+    message: str
+
+
+class RepeatRequestMessage(BaseModel):
+    """Sent to frontend when unclear speech is detected and a repeat is requested (AIU72)."""
+    type: Literal["repeat_request"] = "repeat_request"
+    prompt: str
+
+
+class UnclearSpeechMessage(BaseModel):
+    """Sent to frontend when speech is too unclear to process even after a repeat (AIU72)."""
+    type: Literal["unclear_speech"] = "unclear_speech"
+    acknowledgment: str

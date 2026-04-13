@@ -187,7 +187,10 @@ class ProctoringEvent(Base):
     __tablename__ = "proctoring_events"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
+    # attempt_id: set for assessment proctoring events (nullable to allow AI interview events)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=True)
+    # ai_interview_session_id: set for AI interview proctoring events (no FK — cross-tenant table)
+    ai_interview_session_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
     # the tenants table is in the landlord DB, not the tenant schema
     tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)

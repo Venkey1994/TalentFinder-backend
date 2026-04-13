@@ -605,7 +605,8 @@ class ProctoringEventCreate(BaseModel):
 class ProctoringEventResponse(BaseModel):
     """Response for a single proctoring event"""
     id: UUID
-    attempt_id: UUID
+    attempt_id: Optional[UUID] = None
+    ai_interview_session_id: Optional[UUID] = None
     event_type: str
     severity: str
     timestamp: datetime
@@ -628,6 +629,8 @@ class ProctoringEventWithContext(ProctoringEventResponse):
     candidate_email: Optional[str] = None
     assessment_title: Optional[str] = None
     attempt_status: Optional[str] = None
+    # Populated for AI interview events (attempt_id is None for these)
+    source: Optional[str] = None  # "assessment" | "ai_interview"
 
 
 class ProctoringEventsListResponse(BaseModel):
