@@ -969,6 +969,108 @@ class MessageHandler:
         except Exception as e:
             logger.debug(f"[DB] Failed to save skill_coverage_map: {e}")
 
+    # ── Server-authoritative coverage-event emission ─────────────────────
+    # The session buffers events via InterviewSession.emit_coverage_event(...)
+    # with (qNum, skill, kind) dedupe. These helpers diff skill_coverage_map
+    # pre/post, drain the buffer into the DB coverage_events JSONB column,
+    # and broadcast the new events over WS so the live panel updates without
+    # the frontend having to re-derive them from skill_coverage_update.
+    #
+    # Replaces the previous frontend-driven POST /coverage-events writer,
+    # which could silently drop events on network failures and duplicate
+    # on retry (no idempotency key) — see divergence discussion.
+
+    def _emit_coverage_transitions(
+        self,
+        pre_state: Dict[str, str],
+        question_number: int,
+    ) -> None:
+        """Diff skill_coverage_map pre/post this turn and emit level events.
+
+        Called just before the skill_coverage_update WS broadcast, after all
+        mark_skill_covered() mutations for the turn have run. Emits one event
+        per skill whose UI level transitioned to covered / medium / low during
+        this turn. (qNum, skill, kind) dedupe prevents double-emit on retries.
+        """
+        _ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
+        _UI_KIND = {"covered": "covered", "medium": "medium", "low": "low"}
+        post = self.session.skill_coverage_map or {}
+        for skill, new_level in post.items():
+            kind = _UI_KIND.get(new_level)
+            if not kind:
+                continue
+            old_level = pre_state.get(skill, "not_started")
+            if _ORDER.get(new_level, 0) > _ORDER.get(old_level, 0):
+                self.session.emit_coverage_event(
+                    kind,
+                    skill=skill,
+                    q_num=question_number,
+                )
+
+    async def _flush_coverage_events(self) -> None:
+        """Persist buffered coverage events to DB and broadcast over WS.
+
+        Atomically drains the session buffer before any await point so two
+        concurrent flushes (e.g. timer_started + evaluator on the same turn)
+        can't snapshot the same events and double-broadcast. The session-level
+        (qNum, skill, kind) dedupe in emit_coverage_event prevents duplicate
+        emits; this drain prevents duplicate flushes of the same event.
+
+        DB failure is logged but not retried — canonical state lives in
+        ai_evaluation.skill_coverage_map; the event log is a best-effort
+        timeline, and retrying risks re-broadcasting to the UI.
+        """
+        session = self.session
+        # ── Atomic drain (no awaits between read and reset) ───────────────
+        pending = session._pending_coverage_events
+        if not pending:
+            return
+        session._pending_coverage_events = []
+
+        # Broadcast first — cheap, keeps UI snappy even if DB is slow.
+        ws_payload = {"type": "coverage_events_appended", "events": pending}
+        try:
+            await self.send_json(ws_payload)
+            if self.connection_manager and session.interview_id:
+                try:
+                    await self.connection_manager.broadcast_to_monitors(
+                        str(session.interview_id), ws_payload
+                    )
+                except Exception as e:
+                    logger.debug(f"[Monitor] coverage_events_appended broadcast error: {e}")
+        except Exception as e:
+            logger.debug(f"[WS] coverage_events_appended send error: {e}")
+
+        # Persist to DB via append concat on JSONB column.
+        if not session.interview_id:
+            return
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            from sqlalchemy import text as sql_text
+
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                session.db_name,
+                session.schema_name,
+                session.db_host,
+                session.db_port,
+                "SCHEMA" if session.schema_name else "DATABASE",
+            ) as db:
+                await db.execute(
+                    sql_text(
+                        "UPDATE ai_interview_sessions "
+                        "SET coverage_events = COALESCE(coverage_events, '[]'::jsonb) || :events::jsonb, "
+                        "    updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "events": json.dumps(pending),
+                        "id": session.interview_id,
+                    },
+                )
+                await db.commit()
+        except Exception as e:
+            logger.debug(f"[DB] Failed to persist coverage_events: {e}")
+
     async def _save_long_answer_summary_to_db(self, summary_entry: dict) -> None:
         """Append a long answer summary entry into ai_evaluation['long_answer_summaries'] in DB.
 
@@ -1105,6 +1207,11 @@ class MessageHandler:
                 return
             result_dict["question_number"] = question_number
             self.session.add_evaluator_result(result_dict)
+
+            # Snapshot coverage state BEFORE any mark_skill_covered() calls in
+            # this turn so _emit_coverage_transitions can diff post-state and
+            # emit covered/medium/low events for newly-transitioned skills.
+            _pre_skill_state = dict(self.session.skill_coverage_map or {})
 
             topic = result_dict.get("topic", "") or ""
             score = result_dict.get("score", 0) or 0
@@ -1679,6 +1786,12 @@ class MessageHandler:
                             f"Blocked Nice-to-Have skills: {', '.join(_seen_locked[:12])}."
                         )
 
+            # Emit server-authoritative coverage events for any skills that
+            # transitioned to covered/medium/low this turn. Done BEFORE the
+            # skill_coverage_update broadcast so events land alongside the
+            # snapshot (frontend filters dupes via (kind, qNum, skill)).
+            self._emit_coverage_transitions(_pre_skill_state, question_number)
+
             # Send coverage update to candidate frontend
             coverage = self.session.get_skill_coverage_for_ws()
             if coverage:
@@ -1696,6 +1809,8 @@ class MessageHandler:
                 # Persist skill_coverage_map to DB so REST polling returns fresh data
                 # during in_progress (otherwise recruiter view shows stale coverage)
                 asyncio.create_task(self._save_skill_coverage_to_db())
+                # Flush buffered coverage events (WS + DB append).
+                asyncio.create_task(self._flush_coverage_events())
 
             # Inject skill coverage context into Linda's conversation for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -1826,6 +1941,10 @@ class MessageHandler:
                 return
             result_dict["question_number"] = question_number
             self.session.add_evaluator_result(result_dict)
+
+            # Snapshot coverage state BEFORE any mark_skill_covered() calls in
+            # this turn so _emit_coverage_transitions can diff and emit events.
+            _pre_skill_state = dict(self.session.skill_coverage_map or {})
 
             topic = result_dict.get("topic", "") or ""
             score = result_dict.get("score", 0) or 0
@@ -1984,6 +2103,10 @@ class MessageHandler:
                         )
                         print(f"[PerSkillBudget] '{topic}' × {_count} → next: '{_next[0]}'")
 
+            # Emit server-authoritative coverage events for any skills that
+            # transitioned to covered/medium/low this turn (timed mode).
+            self._emit_coverage_transitions(_pre_skill_state, question_number)
+
             # ── Send WS coverage update + inject coverage context ─────────────
             coverage = self.session.get_skill_coverage_for_ws()
             if coverage:
@@ -1997,6 +2120,7 @@ class MessageHandler:
                     except Exception:
                         pass
                 asyncio.create_task(self._save_skill_coverage_to_db())
+                asyncio.create_task(self._flush_coverage_events())
 
             # Inject skill coverage context for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -2849,7 +2973,11 @@ class MessageHandler:
 
         # Mark first uncovered skill as low coverage (Req 14c)
         _skip_type = "timeout" if source == "timer_expired" else ("low_coverage" if source == "silence" else "skipped")
+        # Snapshot so we can emit a coverage event if mark_uncovered_skill_as_skipped
+        # transitions a skill's UI level (e.g. not_started → low).
+        _pre_skip_state = dict(self.session.skill_coverage_map or {})
         skipped_skill = self.session.mark_uncovered_skill_as_skipped()
+        self._emit_coverage_transitions(_pre_skip_state, self.session.question_count)
 
         # Record in question history
         _cur_rtype = ""
@@ -3010,6 +3138,7 @@ class MessageHandler:
                 except Exception:
                     pass
             asyncio.create_task(self._save_skill_coverage_to_db())
+            asyncio.create_task(self._flush_coverage_events())
 
         # TTS — speak Linda's response
         if full_response.strip() and not self.session.is_cancelled():
@@ -3724,6 +3853,19 @@ class MessageHandler:
                 "question_count": self.session.question_count,
                 "duration_minutes": round(self.session.get_elapsed_minutes(), 1),
             })
+            # CRITICAL: inject a wrap-up directive so the LLM generates a
+            # farewell, NOT another question. Without this, Linda was
+            # continuing to ask additional questions after Q15 was answered —
+            # which produced the "I appreciate your time today…" message
+            # rendering as Q15 in the UI (because it was actually the 16th/17th
+            # assistant message, beyond the real final question). Match the
+            # handle_skip_question wrap-up system message exactly.
+            self.session.add_system_message(
+                "[SYSTEM] All questions have been asked and the interview time is up. "
+                "Thank the candidate warmly for their time, give a very brief closing remark "
+                "(1–2 sentences maximum), and say goodbye. Do NOT ask any more questions."
+            )
+            print(f"[EndTurn] Injected closing directive: {closing_reason}")
 
         # Post-closing turn limit: after closing initiated, allow 1 farewell turn
         # then force-end to prevent endless back-and-forth
@@ -3999,6 +4141,28 @@ class MessageHandler:
             return
         elif text and text.strip() and not self.session.is_cancelled():
             await self._speak(text)
+        elif self.session.closing_initiated:
+            # Closing is initiated but the LLM returned empty/null text — which
+            # is exactly how the "Q15 ended without any Thank You" bug surfaces.
+            # Fall back to a hardcoded farewell so the candidate always hears a
+            # proper closing before the WebSocket disconnects. Also add it to
+            # the transcript as an interstitial so the saved conversation reads
+            # naturally.
+            fallback_closing = (
+                "Thank you so much for your time and thoughtful answers today. "
+                "We appreciate you completing the interview — our team will be "
+                "in touch with next steps. All the best!"
+            )
+            print("[Interview] LLM returned empty closing text — using fallback Thank You")
+            await self.send_json({
+                "type": "interstitial_prompt",
+                "text": fallback_closing,
+                "kind": "closing_fallback",
+            })
+            self.session.add_interstitial_assistant_message(
+                fallback_closing, kind="closing_fallback"
+            )
+            await self._speak(fallback_closing)
         else:
             # No text to speak — send paired events so frontend clears processing state
             await self.send_json({"type": "speaking_started"})

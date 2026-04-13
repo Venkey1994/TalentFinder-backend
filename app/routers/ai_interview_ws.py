@@ -281,7 +281,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 return
 
             # Step 3: Verify status
+            # Accept IN_PROGRESS directly. Also self-heal SYSTEM_CHECK rows that already
+            # passed the system check — POST /start can leave status unchanged for rows
+            # whose service-layer transition was skipped (see service.start_interview);
+            # rather than reject the candidate here, transition to IN_PROGRESS now.
             status_val = interview.status.value if hasattr(interview.status, 'value') else str(interview.status)
+            if status_val == "system_check" and getattr(interview, "system_check_passed", False):
+                from app.models.ai_interview import AIInterviewStatus
+                logger.warning(
+                    f"[AI-WS] self-heal token={token}: status=system_check but system_check_passed=True; transitioning to in_progress"
+                )
+                interview.status = AIInterviewStatus.IN_PROGRESS
+                if not getattr(interview, "started_at", None):
+                    interview.started_at = tz_now()
+                interview.updated_at = tz_now()
+                await db.commit()
+                status_val = "in_progress"
             if status_val != "in_progress":
                 logger.warning(f"[AI-WS] reject token={token}: status={status_val} (expected in_progress)")
                 await websocket.close(code=4003, reason=f"Interview not in progress (status: {status_val})")
@@ -612,6 +627,13 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # Fired by frontend 'playback_complete' message — signals actual audio playback
         # ended on the client so _auto_skip starts counting from the right moment.
         playback_done_event = asyncio.Event()
+        # Fired by frontend 'mic_listening' message — signals the candidate's mic is
+        # open AND past its VAD warmup window, so we are *actually* listening. Without
+        # this, the 8-second silence clock starts at playback_complete, but the client
+        # still needs ~800 ms to open the mic and another ~600 ms for the echo
+        # canceller / VAD to warm up — shaving almost 1.4 s off the candidate's
+        # thinking time. Waiting for mic_listening makes the 8 s a real 8 s.
+        mic_listening_event = asyncio.Event()
 
         # Periodic check to reset stuck speaking state
         async def _check_speaking_state():
@@ -1016,6 +1038,17 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         current_skills=_fu_skills,
                     ).model_dump()
                 )
+                # Emit a server-authoritative 'question' event for the follow-up
+                # so the post-interview activity feed reflects what was asked.
+                # Clarifications don't count as new questions — skip those.
+                if not _is_clarif:
+                    session.emit_coverage_event(
+                        "question",
+                        skill=_fu_skill or "",
+                        q_num=_display_q_num,
+                        is_follow_up=True,
+                    )
+                    asyncio.create_task(handler._flush_coverage_events())
                 return
 
             # ── Main question (first speak): start fresh 2-min window ──
@@ -1052,8 +1085,21 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 is_follow_up=False,
             )
 
-            # Global timer snap: each question gets a fixed slot.
-            # Q1 → total*slot, Q2 → (total-1)*slot, QN → (total-N+1)*slot
+            # Global timer snap — slot-based.
+            #
+            # Design: total interview = max_questions × QUESTION_DURATION_SECONDS
+            # (e.g. 15 × 120 s = 30 min). When Q{N} starts, the global timer
+            # snaps to the number of slots NOT YET STARTED × slot duration, so:
+            #   Q1 → 15 × 120 = 30:00
+            #   Q6 → 10 × 120 = 20:00
+            #   Q15 → 1 × 120 = 2:00
+            # This is the INTENDED product behavior — if the candidate answered
+            # a question in 30 s, the remaining 1:30 is NOT rolled over into
+            # the global budget; the next question just gets its own fresh
+            # 2 min. Between snaps, both the global and per-question timers
+            # tick at the same 1-Hz rate (frontend gates both on the same
+            # clarification flag), so their countdowns stay visually aligned
+            # until the next question boundary re-snaps the global.
             # Use _display_q_num (capped) so Q16 shows as Q15 and doesn't break the formula.
             _global_remaining = max(0, (session.max_questions - (_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
 
@@ -1074,11 +1120,26 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     current_skills=_main_skills,
                 ).model_dump()
             )
+            # Emit a server-authoritative 'question' event for this main Q so the
+            # post-interview activity timeline is populated without depending on
+            # the candidate's browser POSTing them back (source: skill_coverage
+            # dual-storage fix — see InterviewSession.emit_coverage_event).
+            session.emit_coverage_event(
+                "question",
+                skill=_main_skill or "",
+                q_num=_display_q_num,
+                is_follow_up=False,
+            )
+            asyncio.create_task(handler._flush_coverage_events())
             print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s, cluster={_main_cluster_id}, skill={_main_skill}, skills={_main_skills}")
 
             # Arm the playback event so _auto_skip waits until the frontend signals
             # that TalkingHead has actually finished playing Linda's audio.
             playback_done_event.clear()
+            # Also arm the mic_listening event so the 8 s silence clock starts from the
+            # moment the candidate's mic is ACTUALLY listening (post-warmup), not from
+            # the moment Linda stopped streaming audio.
+            mic_listening_event.clear()
 
             async def _auto_skip():
                 # Wait for frontend playback to finish before starting the silence clock.
@@ -1086,9 +1147,19 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 # speaking on the client. 30s safety-timeout in case the message is lost.
                 try:
                     await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=30.0)
-                    print(f"[Timed] playback_complete received — starting 8s silence clock, session {session_id}")
+                    print(f"[Timed] playback_complete received — waiting for mic_listening, session {session_id}")
                 except asyncio.TimeoutError:
-                    print(f"[Timed] playback_complete timeout — starting silence clock anyway, session {session_id}")
+                    print(f"[Timed] playback_complete timeout — proceeding anyway, session {session_id}")
+                # ALSO wait for the client to report its mic is past VAD warmup. Bounded
+                # at 3 s so a buggy client can't stall the silence clock indefinitely —
+                # that's enough slack for the 0.8 s mic-open delay + 0.6 s warmup plus
+                # network round-trip, but short enough to not perturb the user-visible
+                # "~8 s" guarantee by more than a second on worst-case links.
+                try:
+                    await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=3.0)
+                    print(f"[Timed] mic_listening received — starting 8s silence clock, session {session_id}")
+                except asyncio.TimeoutError:
+                    print(f"[Timed] mic_listening timeout — starting 8s silence clock anyway, session {session_id}")
 
                 # Phase 1 — 8s silence → Linda asks "Are you there?"
                 SILENCE_WAIT_1 = 8
@@ -1216,7 +1287,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # DON'T reset question_start_time — preserve original main question timer
             # session.start_question_timer()  ← intentionally removed (Point 4)
 
-            # Send as follow-up so frontend keeps its interval running from current value
+            # Send as follow-up so frontend keeps its interval running from current value.
+            # Global timer: slot-based snap, mirroring the main _start_question_timer path.
+            # A speech-triggered restart never advances the question number, so this
+            # reuses the same formula anchored on the current question_count.
             _rstart_display_q_num = min(session.question_count, session.max_questions)
             _global_remaining = max(0, (session.max_questions - (_rstart_display_q_num - 1)) * QUESTION_DURATION_SECONDS)
             _resume_cluster_id, _resume_skill, _resume_skills = _get_active_cluster_and_skill(session)
@@ -1434,6 +1508,14 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     # Unblock _auto_skip so it starts counting silence from the right moment.
                     playback_done_event.set()
                     print(f"[AI-WS] playback_complete — unlocking silence timer, session {session_id}")
+
+                elif msg_type == "mic_listening":
+                    # Frontend signals the candidate's mic is open AND past its VAD
+                    # warmup window — the real beginning of the candidate's listening
+                    # window. Gates the 8 s silence clock so it's a real 8 s, not an
+                    # 8 s that includes mic-open + echo-canceller warmup time.
+                    mic_listening_event.set()
+                    print(f"[AI-WS] mic_listening — candidate is now actually audible, session {session_id}")
 
                 elif msg_type == "ping":
                     await handler.send_json({"type": "pong"})

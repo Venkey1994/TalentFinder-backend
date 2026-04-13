@@ -1228,17 +1228,21 @@ async def update_interview(
 @router.post("/{interview_id}/coverage-events", response_model=AIInterviewResponse)
 async def append_coverage_events(
     interview_id: UUID,
-    data: AppendCoverageEventsRequest,
+    data: AppendCoverageEventsRequest,  # kept for backwards-compat request shape
     current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:update")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """Append live coverage activity events to a session for persistent post-completion display."""
+    """Deprecated — coverage events are now emitted and persisted server-side.
+
+    The backend evaluator + question-timer pipeline writes `coverage_events`
+    directly (see MessageHandler._flush_coverage_events). Accepting writes here
+    would reintroduce the dual-storage divergence between ai_evaluation.skill_coverage_map
+    and coverage_events. The endpoint is preserved as a no-op so older clients
+    still receive a 200 with the current interview state.
+    """
+    del data  # explicitly discard — no longer persisted from this endpoint
     service = AIInterviewService(db)
-    interview = await service.append_coverage_events(
-        interview_id=interview_id,
-        tenant_id=current_user.tenant_id,
-        events=data.events,
-    )
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
     return interview

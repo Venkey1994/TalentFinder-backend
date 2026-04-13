@@ -39,7 +39,7 @@ class AutonomousQuestionAgent:
             raise ValueError("[AUTONOMOUS_AGENT] OpenAI API key not configured!")
 
         # AS-09/AS-83: Track AI model version for audit
-        self.model_version = "gpt-4o-mini"
+        self.model_version = "gpt-5.4-mini"
         self.client = AsyncOpenAI(api_key=api_key)
 
         print(f"[AUTONOMOUS_AGENT] Initialized with model: {self.model_version}")
@@ -925,7 +925,7 @@ RULES:
                 _api_key = _settings.OPENAI_API_KEY or __import__('os').getenv("OPENAI_API_KEY")
                 sync_client = OpenAI(api_key=_api_key)
                 resp = sync_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model="gpt-5.4-mini",
                     messages=[
                         {"role": "system", "content": "You are a precise JSON generator. Output ONLY valid JSON, nothing else."},
                         {"role": "user", "content": retry_prompt},

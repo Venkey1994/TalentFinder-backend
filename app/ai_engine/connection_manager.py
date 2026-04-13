@@ -196,6 +196,18 @@ class InterviewSession:
     # Fixed/timed mode: never populated.
     _deep_dived_skills: Set[str] = field(default_factory=set)
 
+    # ── Coverage-event log (server-authoritative) ─────────────────────────
+    # Buffered activity events (question asked / skill reached covered/medium/low).
+    # Appended by emit_coverage_event() and flushed to the DB coverage_events JSONB
+    # column by _save_coverage_events_to_db() after every evaluator run.
+    # Replaces the previous frontend-driven POST /coverage-events writer so the
+    # timeline stays consistent with ai_evaluation.skill_coverage_map.
+    _pending_coverage_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Dedupe keys of already-emitted events in this session ("<qNum>|<skill>|<kind>").
+    # Guarantees a given (qNum, skill, kind) is only emitted once — even across
+    # evaluator retries, resumes, or WS reconnects within the same session.
+    _emitted_coverage_event_keys: Set[str] = field(default_factory=set)
+
     # Per-question accumulated candidate answers (main + follow-up combined).
     # Cleared on each new main question; used by background evaluator so that
     # follow-up answers are scored in context of the full exchange, not in isolation.
@@ -1960,6 +1972,42 @@ class InterviewSession:
                     self.topic_coverage[cluster_topic] = level
                     print(f"[HRCoverage] Marked {level}: {cluster_topic} (from evaluator topic: {topic})")
                 break
+
+    def emit_coverage_event(
+        self,
+        kind: str,
+        *,
+        skill: str = "",
+        q_num: int = 0,
+        is_follow_up: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Append a coverage event to the pending buffer with (qNum, skill, kind) dedupe.
+
+        Returns the event dict if it was newly emitted, or None if it was a duplicate.
+        The flush to DB / WS happens in MessageHandler._save_coverage_events_to_db()
+        after each evaluator run (and after each QuestionTimerStarted send).
+
+        kind: 'question' | 'covered' | 'medium' | 'low'
+        """
+        if kind not in ("question", "covered", "medium", "low"):
+            return None
+        # Normalize for dedupe key so empty strings still collide uniquely per qNum.
+        key = f"{int(q_num or 0)}|{(skill or '').strip().lower()}|{kind}"
+        if key in self._emitted_coverage_event_keys:
+            return None
+        self._emitted_coverage_event_keys.add(key)
+        event: Dict[str, Any] = {
+            "kind": kind,
+            "ts": int(time.time() * 1000),  # ms since epoch, same shape as frontend used
+        }
+        if skill:
+            event["skill"] = skill
+        if q_num:
+            event["qNum"] = int(q_num)
+        if is_follow_up:
+            event["isFollowUp"] = True
+        self._pending_coverage_events.append(event)
+        return event
 
     def mark_skill_covered(self, topic: str, level: str = "covered") -> None:
         """Mark a skill as covered using fuzzy match on evaluator topic string.
