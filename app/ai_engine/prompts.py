@@ -2464,6 +2464,7 @@ def build_skill_coverage_injection(
     medium_covered_skills: List[str] = None,
     low_covered_skills: List[str] = None,
     forbidden_skills: List[str] = None,
+    skill_scores: dict = None,
 ) -> str:
     """Real-time skill coverage injection — tells Linda which skills to prioritize next.
 
@@ -2476,6 +2477,10 @@ def build_skill_coverage_injection(
 
     forbidden_skills: skills belonging to OTHER sections (e.g. NHS during MHS round).
     Listed explicitly so the LLM doesn't drift across section boundaries.
+
+    skill_scores: optional {skill_name: best_score} dict. When all skills are
+    medium/covered and questions remain, Linda is told to probe the weakest-scored
+    covered skills deeper instead of improvising aimlessly.
 
     Guardrail:
     In flexible mode, do not move from Must-Have to Nice-to-Have just because a
@@ -2559,6 +2564,41 @@ def build_skill_coverage_injection(
         # All "not_started" done — next priority is the lowest-covered skill
         next_low = low_covered_skills[0]
         parts.append(f"All uncovered skills addressed. Probe deeper on: {next_low}.")
+    elif not uncovered_skills and not low_covered_skills and covered_skills and questions_remaining > 0:
+        # ── All skills at medium+ and questions remain — probe weakest covered ──
+        # Without this, Linda gets zero guidance and improvises aimlessly.
+        # Rank covered skills by score (ascending) to find the weakest ones,
+        # then tell Linda to deepen those with follow-up / scenario questions.
+        if skill_scores:
+            # Sort by score ascending — weakest first
+            ranked = sorted(
+                [(sk, skill_scores.get(sk, 99)) for sk in covered_skills],
+                key=lambda x: x[1],
+            )
+            # Pick top 2-3 weakest
+            weakest = [sk for sk, sc in ranked[:min(3, questions_remaining)] if sc < 99]
+            if weakest:
+                weakest_str = ", ".join(
+                    f"'{sk}' (score {skill_scores.get(sk, '?')}/5)" for sk in weakest
+                )
+                parts.append(
+                    f"ALL SKILLS COVERED — {questions_remaining} question(s) remain. "
+                    f"Use them to probe deeper on the weakest-scored skills: {weakest_str}. "
+                    f"Ask a scenario-based or problem-solving question to validate depth. "
+                    f"Do NOT repeat questions you already asked — approach from a new angle."
+                )
+            else:
+                parts.append(
+                    f"ALL SKILLS COVERED — {questions_remaining} question(s) remain. "
+                    f"Ask deeper scenario or system-design questions on skills the candidate "
+                    f"seemed least confident about. Do NOT repeat earlier questions."
+                )
+        else:
+            parts.append(
+                f"ALL SKILLS COVERED — {questions_remaining} question(s) remain. "
+                f"Ask deeper scenario or problem-solving questions on the skills the candidate "
+                f"answered most briefly. Do NOT repeat earlier questions."
+            )
 
     return " ".join(parts)
 

@@ -1248,6 +1248,65 @@ async def append_coverage_events(
     return interview
 
 
+@router.get("/{interview_id}/reports/{report_type}")
+async def download_report(
+    interview_id: UUID,
+    report_type: str,
+    format: str = Query("pdf", regex="^(pdf|excel|json)$"),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Download a Skill Coverage or Evaluation report for a completed interview.
+
+    report_type: 'coverage' or 'evaluation'
+    format: 'pdf', 'excel', or 'json'
+
+    Reports are generated on-demand from ai_evaluation JSONB and cached in MinIO.
+    """
+    if report_type not in ("coverage", "evaluation"):
+        raise HTTPException(status_code=400, detail="report_type must be 'coverage' or 'evaluation'")
+
+    service = AIInterviewService(db)
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    if interview.status != "completed":
+        raise HTTPException(status_code=400, detail="Reports are only available for completed interviews")
+
+    from app.services.ai_interview_report_service import AIInterviewReportService
+    from fastapi.responses import StreamingResponse
+    import io
+
+    # Build the interview dict the report service expects.
+    interview_data = {
+        "candidate_name": interview.candidate_name,
+        "position": interview.position or getattr(interview, "jd_title", ""),
+        "jd_title": getattr(interview, "jd_title", ""),
+        "completed_at": interview.completed_at.isoformat() if interview.completed_at else "",
+        "ai_evaluation": interview.ai_evaluation or {},
+    }
+
+    # Generate on the fly — no MinIO caching (reports are fast, <2s).
+    report_svc = AIInterviewReportService()
+    try:
+        data = report_svc.generate(interview_data, report_type, format)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    filename = report_svc.filename(
+        candidate=interview.candidate_name or "Candidate",
+        report_type=report_type,
+        fmt=format,
+    )
+    content_type = report_svc.content_type(format)
+
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type=content_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.delete("/{interview_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_interview(
     interview_id: UUID,

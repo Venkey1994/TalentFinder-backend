@@ -992,7 +992,17 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
 
             # Also write to proctoring_events table so admin review UI can surface this event.
             # Uses raw SQL (same pattern as above) to avoid ORM loading issues across routers.
-            event_timestamp = (data.timestamp or tz_now())
+            # asyncpg requires actual datetime objects for timestamp columns —
+            # passing .isoformat() strings causes DataError.
+            from datetime import datetime as _dt
+            _raw_ts = data.timestamp
+            if isinstance(_raw_ts, str):
+                # Handle ISO strings like "2026-04-14T09:20:55.535000+00:00"
+                event_timestamp = _dt.fromisoformat(_raw_ts)
+            elif isinstance(_raw_ts, _dt):
+                event_timestamp = _raw_ts
+            else:
+                event_timestamp = tz_now()
             await db.execute(
                 text(
                     "INSERT INTO proctoring_events "
@@ -1007,9 +1017,9 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                     "tenant_id": str(interview.tenant_id),
                     "event_type": event_type,
                     "severity": severity,
-                    "timestamp": event_timestamp.isoformat(),
+                    "timestamp": event_timestamp,
                     "details": json.dumps(data.details or {}),
-                    "created_at": tz_now().isoformat(),
+                    "created_at": tz_now(),
                 },
             )
             await db.commit()

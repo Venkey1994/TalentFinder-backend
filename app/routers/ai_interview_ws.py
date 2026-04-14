@@ -1038,17 +1038,6 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         current_skills=_fu_skills,
                     ).model_dump()
                 )
-                # Emit a server-authoritative 'question' event for the follow-up
-                # so the post-interview activity feed reflects what was asked.
-                # Clarifications don't count as new questions — skip those.
-                if not _is_clarif:
-                    session.emit_coverage_event(
-                        "question",
-                        skill=_fu_skill or "",
-                        q_num=_display_q_num,
-                        is_follow_up=True,
-                    )
-                    asyncio.create_task(handler._flush_coverage_events())
                 return
 
             # ── Main question (first speak): start fresh 2-min window ──
@@ -1120,17 +1109,6 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     current_skills=_main_skills,
                 ).model_dump()
             )
-            # Emit a server-authoritative 'question' event for this main Q so the
-            # post-interview activity timeline is populated without depending on
-            # the candidate's browser POSTing them back (source: skill_coverage
-            # dual-storage fix — see InterviewSession.emit_coverage_event).
-            session.emit_coverage_event(
-                "question",
-                skill=_main_skill or "",
-                q_num=_display_q_num,
-                is_follow_up=False,
-            )
-            asyncio.create_task(handler._flush_coverage_events())
             print(f"[Timed] Sent question_timer_started: Q#{session.question_count}/{session.max_questions}, window={candidate_window}s, global_remaining={_global_remaining}s, cluster={_main_cluster_id}, skill={_main_skill}, skills={_main_skills}")
 
             # Arm the playback event so _auto_skip waits until the frontend signals

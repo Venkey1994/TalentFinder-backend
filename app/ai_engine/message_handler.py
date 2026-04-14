@@ -748,6 +748,11 @@ class MessageHandler:
         self._save_results_started: bool = False
         self._save_results_completed: bool = False
 
+        # Track background sentiment tasks so _save_interview_results can await
+        # them before reading session.sentiment_results. Without this, a race
+        # condition leaves the sentiment tab empty when the interview ends quickly.
+        self._pending_sentiment_tasks: list[asyncio.Task] = []
+
     # ─────────────────────────────────────────────────────────────
     # LANGUAGE ENFORCEMENT
     # ─────────────────────────────────────────────────────────────
@@ -930,55 +935,19 @@ class MessageHandler:
             logger.warning(f"[DB] Failed to save transcript: {e}")
 
     async def _save_skill_coverage_to_db(self) -> None:
-        """Persist current skill_coverage_map into ai_evaluation in the DB.
+        """No-op — per-turn DB writes of skill_coverage_map removed.
 
-        Called after each evaluator run so the REST API returns fresh coverage
-        during in_progress sessions (not just after completion).
+        Coverage is now computed once at interview end in _save_interview_results()
+        (batch model). The in-memory session.skill_coverage_map is still maintained
+        for Linda's adaptive questioning via _emit_coverage_transitions().
         """
-        session = self.session
-        if not session.interview_id or not session.skill_coverage_map:
-            return
-        try:
-            from app.tenant_db import TenantDatabaseManager
-            from sqlalchemy import text as sql_text
-
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                session.db_name,
-                session.schema_name,
-                session.db_host,
-                session.db_port,
-                "SCHEMA" if session.schema_name else "DATABASE",
-            ) as db:
-                # Merge skill_coverage_map into existing ai_evaluation JSON
-                await db.execute(
-                    sql_text(
-                        "UPDATE ai_interview_sessions "
-                        "SET ai_evaluation = COALESCE(ai_evaluation, '{}'::jsonb) || :patch, "
-                        "    updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "patch": json.dumps({
-                            "skill_coverage_map": session.skill_coverage_map,
-                            "structured_skill_map": session.get_structured_skill_map_snapshot(),
-                        }),
-                        "id": session.interview_id,
-                    }
-                )
-                await db.commit()
-        except Exception as e:
-            logger.debug(f"[DB] Failed to save skill_coverage_map: {e}")
+        return
 
     # ── Server-authoritative coverage-event emission ─────────────────────
-    # The session buffers events via InterviewSession.emit_coverage_event(...)
-    # with (qNum, skill, kind) dedupe. These helpers diff skill_coverage_map
-    # pre/post, drain the buffer into the DB coverage_events JSONB column,
-    # and broadcast the new events over WS so the live panel updates without
-    # the frontend having to re-derive them from skill_coverage_update.
-    #
-    # Replaces the previous frontend-driven POST /coverage-events writer,
-    # which could silently drop events on network failures and duplicate
-    # on retry (no idempotency key) — see divergence discussion.
+    # Coverage transitions are still tracked in memory for Linda's adaptive
+    # questioning. WS broadcasts + per-turn DB writes are removed — the final
+    # coverage state is computed once at interview end in _save_interview_results()
+    # using the accumulated session.evaluator_results + question_history.
 
     def _emit_coverage_transitions(
         self,
@@ -1008,68 +977,367 @@ class MessageHandler:
                 )
 
     async def _flush_coverage_events(self) -> None:
-        """Persist buffered coverage events to DB and broadcast over WS.
+        """No-op — per-turn WS broadcast + DB write of coverage_events removed.
 
-        Atomically drains the session buffer before any await point so two
-        concurrent flushes (e.g. timer_started + evaluator on the same turn)
-        can't snapshot the same events and double-broadcast. The session-level
-        (qNum, skill, kind) dedupe in emit_coverage_event prevents duplicate
-        emits; this drain prevents duplicate flushes of the same event.
-
-        DB failure is logged but not retried — canonical state lives in
-        ai_evaluation.skill_coverage_map; the event log is a best-effort
-        timeline, and retrying risks re-broadcasting to the UI.
+        Coverage events are now built once at interview end from accumulated
+        session.evaluator_results + question_history and stored in
+        ai_evaluation.coverage_trail by _save_interview_results() (batch model).
         """
-        session = self.session
-        # ── Atomic drain (no awaits between read and reset) ───────────────
-        pending = session._pending_coverage_events
-        if not pending:
-            return
-        session._pending_coverage_events = []
+        return
 
-        # Broadcast first — cheap, keeps UI snappy even if DB is slow.
-        ws_payload = {"type": "coverage_events_appended", "events": pending}
-        try:
-            await self.send_json(ws_payload)
-            if self.connection_manager and session.interview_id:
-                try:
-                    await self.connection_manager.broadcast_to_monitors(
-                        str(session.interview_id), ws_payload
-                    )
-                except Exception as e:
-                    logger.debug(f"[Monitor] coverage_events_appended broadcast error: {e}")
-        except Exception as e:
-            logger.debug(f"[WS] coverage_events_appended send error: {e}")
+    # ── Batch evaluation helpers (Phase 2) ─────────────────────────────
+    # Called once at interview end inside _save_interview_results() to produce
+    # the v2 ai_evaluation keys: coverage_trail, skill_score_cards, scoring_formula.
+    # All pure data transforms — no LLM calls, no DB writes, no WS sends.
 
-        # Persist to DB via append concat on JSONB column.
-        if not session.interview_id:
-            return
-        try:
-            from app.tenant_db import TenantDatabaseManager
-            from sqlalchemy import text as sql_text
+    @staticmethod
+    def _build_coverage_trail(
+        evaluator_results: list,
+        question_history: list,
+        skill_coverage_map: dict,
+    ) -> dict:
+        """Build per-skill state-transition trail from accumulated session data.
 
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                session.db_name,
-                session.schema_name,
-                session.db_host,
-                session.db_port,
-                "SCHEMA" if session.schema_name else "DATABASE",
-            ) as db:
-                await db.execute(
-                    sql_text(
-                        "UPDATE ai_interview_sessions "
-                        "SET coverage_events = COALESCE(coverage_events, '[]'::jsonb) || :events::jsonb, "
-                        "    updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "events": json.dumps(pending),
-                        "id": session.interview_id,
-                    },
+        Returns: {"Python": [{"state": "asked", "q_num": 3, "ts": "...", ...}, ...], ...}
+        The trail tells the story of each skill: when it was first asked, what the
+        initial score was, and how follow-ups changed the coverage level.
+        """
+        _LEVEL_ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
+
+        def _score_to_level(score) -> str:
+            s = float(score) if isinstance(score, (int, float)) else 0.0
+            if s >= 4:
+                return "covered"
+            elif s >= 3:
+                return "medium"
+            elif s >= 1:
+                return "low"
+            return "not_started"
+
+        # Index question_history by (question_number, topic) for fast lookup.
+        qh_by_skill: dict = {}  # skill_lower → [qh_entry, ...]
+        for qh in (question_history or []):
+            topic = (qh.get("topic") or "").strip()
+            if topic:
+                qh_by_skill.setdefault(topic.lower(), []).append(qh)
+
+        # Index evaluator_results by topic.
+        er_by_skill: dict = {}  # skill_lower → [er_entry, ...]
+        for er in (evaluator_results or []):
+            topic = (er.get("topic") or "").strip()
+            if topic:
+                er_by_skill.setdefault(topic.lower(), []).append(er)
+
+        trail: dict = {}
+        for skill, final_level in (skill_coverage_map or {}).items():
+            skill_lower = skill.lower()
+            entries = []
+            best_level_order = 0
+
+            # Walk question_history for this skill (chronological).
+            for qh in sorted(qh_by_skill.get(skill_lower, []), key=lambda x: x.get("question_number", 0)):
+                q_num = qh.get("question_number", 0)
+                ts = qh.get("timestamp", "")
+                is_follow_up = qh.get("question_intent") in ("follow_up", "probe", "deep_dive")
+                response_type = qh.get("response_type", "answered")
+
+                # "asked" entry — skill entered the trail.
+                entries.append({
+                    "state": "asked",
+                    "q_num": q_num,
+                    "ts": ts,
+                    "score": None,
+                    "is_follow_up": is_follow_up,
+                })
+
+                # Find matching evaluator result for this question.
+                er_match = next(
+                    (er for er in er_by_skill.get(skill_lower, [])
+                     if er.get("question_number") == q_num),
+                    None,
                 )
-                await db.commit()
-        except Exception as e:
-            logger.debug(f"[DB] Failed to persist coverage_events: {e}")
+                if er_match:
+                    _raw_s = er_match.get("score")
+                    score = float(_raw_s) if isinstance(_raw_s, (int, float)) else 0.0
+                    level = _score_to_level(score)
+                    level_order = _LEVEL_ORDER.get(level, 0)
+                    # Only record forward transitions (never downgrade).
+                    if level_order > best_level_order:
+                        best_level_order = level_order
+                        entries.append({
+                            "state": level,
+                            "q_num": q_num,
+                            "ts": ts,
+                            "score": score,
+                            "is_follow_up": is_follow_up,
+                        })
+                elif response_type in ("skipped", "timeout"):
+                    entries.append({
+                        "state": "skipped",
+                        "q_num": q_num,
+                        "ts": ts,
+                        "score": None,
+                        "is_follow_up": False,
+                    })
+
+            # If no question_history matched (rare edge case — skill was covered
+            # via multi-skill text detection, not a direct question), record the
+            # final level as a single-entry trail.
+            if not entries and final_level != "not_started":
+                entries.append({
+                    "state": final_level,
+                    "q_num": 0,
+                    "ts": "",
+                    "score": None,
+                    "is_follow_up": False,
+                })
+
+            trail[skill] = entries
+
+        return trail
+
+    @staticmethod
+    def _build_skill_score_cards(
+        evaluator_results: list,
+        question_history: list,
+        skill_coverage_map: dict,
+        skill_priority_map: dict,
+        skill_cluster_map: dict,
+    ) -> list:
+        """Build per-skill score cards with formula transparency.
+
+        Returns: [{skill, cluster, priority, base_score, modifiers, final_score, final_pct, formula, questions}, ...]
+        """
+        # Aggregate best score per skill from evaluator_results.
+        best_scores: dict = {}   # skill_lower → best score (0-10 flex, 1-5 timed)
+        skill_questions: dict = {}  # skill_lower → [q_nums]
+        for er in (evaluator_results or []):
+            topic = (er.get("topic") or "").strip()
+            if not topic:
+                continue
+            topic_lower = topic.lower()
+            _raw_s = er.get("score")
+            score = float(_raw_s) if isinstance(_raw_s, (int, float)) else 0.0
+            if topic_lower not in best_scores or score > best_scores[topic_lower]:
+                best_scores[topic_lower] = score
+            q_num = er.get("question_number", 0)
+            if q_num:
+                skill_questions.setdefault(topic_lower, []).append(q_num)
+
+        # Check question_history for modifiers.
+        has_follow_up: dict = {}   # skill_lower → bool
+        has_idk: dict = {}         # skill_lower → bool
+        has_deep_dive: dict = {}   # skill_lower → bool
+        for qh in (question_history or []):
+            topic = (qh.get("topic") or "").strip().lower()
+            if not topic:
+                continue
+            intent = qh.get("question_intent", "")
+            rtype = qh.get("response_type", "")
+            if intent in ("follow_up", "probe"):
+                has_follow_up[topic] = True
+            if intent == "deep_dive":
+                has_deep_dive[topic] = True
+            if rtype in ("skipped", "timeout"):
+                has_idk[topic] = True
+
+        cards = []
+        for skill, final_level in (skill_coverage_map or {}).items():
+            skill_lower = skill.lower()
+            base = best_scores.get(skill_lower, 0.0)
+
+            # Modifiers (applied to the 0-10 scale).
+            follow_up_bonus = 0.5 if has_follow_up.get(skill_lower) and base >= 3 else 0.0
+            depth_bonus = 1.0 if has_deep_dive.get(skill_lower) and base >= 4 else 0.0
+            idk_penalty = -1.0 if has_idk.get(skill_lower) else 0.0
+
+            final_score = max(0.0, min(10.0, base + follow_up_bonus + depth_bonus + idk_penalty))
+            final_pct = round(final_score * 10, 1)
+
+            # Build human-readable formula string.
+            parts = [f"base({base})"]
+            if follow_up_bonus:
+                parts.append(f"follow_up(+{follow_up_bonus})")
+            if depth_bonus:
+                parts.append(f"depth(+{depth_bonus})")
+            if idk_penalty:
+                parts.append(f"idk({idk_penalty})")
+            formula = " + ".join(parts) + f" = {final_score}/10 → {final_pct}%"
+
+            cards.append({
+                "skill": skill,
+                "cluster": skill_cluster_map.get(skill, ""),
+                "priority": skill_priority_map.get(skill, "must_have"),
+                "base_score": base,
+                "modifiers": {
+                    "follow_up_bonus": follow_up_bonus,
+                    "depth_bonus": depth_bonus,
+                    "idk_penalty": idk_penalty,
+                },
+                "final_score": round(final_score, 1),
+                "final_pct": final_pct,
+                "formula": formula,
+                "questions": sorted(set(skill_questions.get(skill_lower, []))),
+                "coverage_level": final_level,
+            })
+
+        # Sort: must_have first, then by final_score descending.
+        _priority_order = {"must_have": 0, "nice_to_have": 1}
+        cards.sort(key=lambda c: (_priority_order.get(c["priority"], 2), -c["final_score"]))
+        return cards
+
+    @staticmethod
+    def _build_scoring_formula(
+        section_scores: dict,
+        cluster_insights: list,
+        capability_score: float,
+    ) -> dict:
+        """Build the overall scoring formula with full transparency.
+
+        Returns: {sections: [...], overall_score, recommendation, recommendation_band, formula_text}
+        """
+        WEIGHTS = {"mth": 60, "nth": 30, "hr": 10}
+        WEIGHT_KEYS = {
+            "must_have_skills": "mth",
+            "mth": "mth",
+            "nice_to_have_skills": "nth",
+            "nth": "nth",
+            "hr": "hr",
+        }
+        SECTION_NAMES = {
+            "mth": "Must Have Skills",
+            "nth": "Nice to Have Skills",
+            "hr": "HR / Cultural",
+        }
+        BANDS = {"STRONG_YES": 80, "YES": 65, "MAYBE": 50, "NO": 0}
+
+        sections = []
+        total_contribution = 0.0
+
+        for raw_key, section_data in (section_scores or {}).items():
+            key = WEIGHT_KEYS.get(raw_key, raw_key)
+            weight = WEIGHTS.get(key, 10)
+            score = 0.0
+            if isinstance(section_data, dict):
+                _raw = section_data.get("score")
+                score = float(_raw) if isinstance(_raw, (int, float)) else 0.0
+            elif isinstance(section_data, (int, float)):
+                score = float(section_data)
+
+            # Normalize: if section_data uses 0-10 scale, convert to 0-100.
+            if score <= 10:
+                score = score * 10
+
+            contribution = round(score * weight / 100, 1)
+            total_contribution += contribution
+
+            # Find clusters for this section from cluster_insights.
+            section_clusters = []
+            for ci in (cluster_insights or []):
+                ci_cat = ci.get("category", "")
+                if ci_cat == key or WEIGHT_KEYS.get(ci_cat) == key:
+                    _bs = ci.get("band_score")
+                    _bs = float(_bs) if isinstance(_bs, (int, float)) else 0.0
+                    section_clusters.append({
+                        "name": ci.get("cluster_name", ""),
+                        "score": round(_bs * 10, 1) if _bs <= 10 else _bs,
+                        "weight": ci.get("weight") or 0,
+                        "priority": ci.get("priority") or 3,
+                    })
+
+            sections.append({
+                "name": SECTION_NAMES.get(key, raw_key),
+                "key": key,
+                "score": round(score, 1),
+                "weight": weight,
+                "contribution": contribution,
+                "clusters": section_clusters,
+            })
+
+        _cap = float(capability_score) if isinstance(capability_score, (int, float)) and capability_score else 0.0
+        overall = round(total_contribution, 1) if total_contribution > 0 else round(_cap * 10, 1) if _cap > 0 else 0.0
+        # Cap at 100.
+        overall = min(100.0, overall)
+
+        # Derive recommendation from overall score.
+        recommendation = "NO"
+        for band, threshold in sorted(BANDS.items(), key=lambda x: -x[1]):
+            if overall >= threshold:
+                recommendation = band
+                break
+
+        # Build formula text.
+        formula_parts = [f"{s['name'][:3].upper()}({s['score']}) × {s['weight']}%" for s in sections]
+        formula_text = " + ".join(formula_parts) + f" = {overall}/100"
+
+        return {
+            "sections": sections,
+            "overall_score": overall,
+            "recommendation": recommendation,
+            "recommendation_band": {b: f">={t}" for b, t in BANDS.items()},
+            "formula_text": formula_text,
+        }
+
+    @staticmethod
+    def _build_question_groups(question_history: list) -> list:
+        """Group follow-up questions under their parent main question.
+
+        Returns: [
+          {
+            "q_num": 3, "skill": "Python", "round_type": "must_have_skills",
+            "question": "Tell me about ...", "answer": "I use ...",
+            "score": 4, "timestamp": "...", "response_type": "answered",
+            "follow_ups": [
+              {"q_num": 4, "question": "Can you elaborate ...", "answer": "...",
+               "score": 3, "question_intent": "follow_up", ...},
+            ]
+          }, ...
+        ]
+
+        Grouping rule: a question is a follow-up if its question_intent is in
+        (follow_up, probe, deep_dive) AND it shares the same topic as the
+        preceding main question. Otherwise it starts a new group.
+        """
+        groups: list = []
+        current_group: dict | None = None
+
+        for qh in sorted(question_history or [], key=lambda x: x.get("question_number", 0)):
+            intent = qh.get("question_intent", "explore")
+            is_followup = intent in ("follow_up", "probe", "deep_dive")
+            topic = (qh.get("topic") or "").strip().lower()
+
+            # Attach as follow-up if: flagged as follow-up AND same topic as current group
+            if is_followup and current_group and topic == (current_group.get("_topic_lower") or ""):
+                current_group.setdefault("follow_ups", []).append({
+                    "q_num": qh.get("question_number", 0),
+                    "question": qh.get("question", ""),
+                    "answer": qh.get("answer", ""),
+                    "score": qh.get("score"),
+                    "timestamp": qh.get("timestamp", ""),
+                    "response_type": qh.get("response_type", ""),
+                    "question_intent": intent,
+                })
+            else:
+                # Start a new main-question group
+                current_group = {
+                    "q_num": qh.get("question_number", 0),
+                    "skill": qh.get("topic", ""),
+                    "round_type": qh.get("round_type", ""),
+                    "question": qh.get("question", ""),
+                    "answer": qh.get("answer", ""),
+                    "score": qh.get("score"),
+                    "timestamp": qh.get("timestamp", ""),
+                    "response_type": qh.get("response_type", ""),
+                    "follow_ups": [],
+                    "_topic_lower": topic,  # internal, stripped before output
+                }
+                groups.append(current_group)
+
+        # Strip internal keys
+        for g in groups:
+            g.pop("_topic_lower", None)
+
+        return groups
 
     async def _save_long_answer_summary_to_db(self, summary_entry: dict) -> None:
         """Append a long answer summary entry into ai_evaluation['long_answer_summaries'] in DB.
@@ -1786,38 +2054,17 @@ class MessageHandler:
                             f"Blocked Nice-to-Have skills: {', '.join(_seen_locked[:12])}."
                         )
 
-            # Emit server-authoritative coverage events for any skills that
-            # transitioned to covered/medium/low this turn. Done BEFORE the
-            # skill_coverage_update broadcast so events land alongside the
-            # snapshot (frontend filters dupes via (kind, qNum, skill)).
+            # Update in-memory coverage transitions (feeds Linda's adaptive context).
+            # WS broadcasts + per-turn DB writes removed — coverage is computed
+            # once at interview end in _save_interview_results() (batch model).
             self._emit_coverage_transitions(_pre_skill_state, question_number)
-
-            # Send coverage update to candidate frontend
-            coverage = self.session.get_skill_coverage_for_ws()
-            if coverage:
-                await self.send_json({"type": "skill_coverage_update", **coverage})
-                # Broadcast same update to any recruiter monitor WebSockets
-                if self.connection_manager and self.session.interview_id:
-                    try:
-                        await self.connection_manager.broadcast_to_monitors(
-                            str(self.session.interview_id),
-                            {"type": "skill_coverage_update", **coverage},
-                        )
-                    except Exception as _e:
-                        logger.debug(f"[Monitor] broadcast_to_monitors error: {_e}")
-
-                # Persist skill_coverage_map to DB so REST polling returns fresh data
-                # during in_progress (otherwise recruiter view shows stale coverage)
-                asyncio.create_task(self._save_skill_coverage_to_db())
-                # Flush buffered coverage events (WS + DB append).
-                asyncio.create_task(self._flush_coverage_events())
 
             # Inject skill coverage context into Linda's conversation for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
             if self.session.current_round_index >= 0 and self.session.round_budgets:
                 current = self.session.round_budgets[self.session.current_round_index]
                 round_type = current.get("type", "")
-                if round_type in ("must_have_skills", "nice_to_have_skills") and (uncovered or coverage.get("low_covered")):
+                if round_type in ("must_have_skills", "nice_to_have_skills"):
                     q_remaining = max(0, current.get("planned_questions", 0) - self.session.round_question_count)
                     all_round_skills = (current.get("jd_skills") or []) + (current.get("custom_skills") or [])
                     nice_to_have = [s for s in all_round_skills if self.session.skill_priority_map.get(s) == "nice_to_have"]
@@ -1835,6 +2082,24 @@ class MessageHandler:
                                     s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
                                     if s not in _bg_forbidden
                                 )
+                    # Build per-skill best scores from evaluator results so the
+                    # prompt can rank weakest-covered skills for deeper probing
+                    # when all skills are already at medium+ coverage.
+                    _skill_best: dict = {}
+                    for _er in (self.session.evaluator_results or []):
+                        _t = (_er.get("topic") or "").strip()
+                        _s = _er.get("score")
+                        if _t and isinstance(_s, (int, float)):
+                            _t_lower = _t.lower()
+                            if _t_lower not in _skill_best or _s > _skill_best[_t_lower]:
+                                _skill_best[_t_lower] = _s
+                    # Map back to original-case skill names for display
+                    _skill_scores_for_prompt: dict = {}
+                    for _sk in all_round_skills:
+                        _sc = _skill_best.get(_sk.lower())
+                        if _sc is not None:
+                            _skill_scores_for_prompt[_sk] = _sc
+
                     coverage_msg = build_skill_coverage_injection(
                         round_name=current.get("display_name", round_type),
                         covered_skills=_medium_plus,
@@ -1844,6 +2109,7 @@ class MessageHandler:
                         medium_covered_skills=coverage.get("medium_covered", []),
                         low_covered_skills=_low_covered,
                         forbidden_skills=_bg_forbidden[:10] or None,
+                        skill_scores=_skill_scores_for_prompt or None,
                     )
                     self.session.add_system_message(coverage_msg)
                     print(
@@ -2103,24 +2369,10 @@ class MessageHandler:
                         )
                         print(f"[PerSkillBudget] '{topic}' × {_count} → next: '{_next[0]}'")
 
-            # Emit server-authoritative coverage events for any skills that
-            # transitioned to covered/medium/low this turn (timed mode).
+            # Update in-memory coverage transitions (timed mode).
+            # WS broadcasts + per-turn DB writes removed (batch model).
             self._emit_coverage_transitions(_pre_skill_state, question_number)
-
-            # ── Send WS coverage update + inject coverage context ─────────────
             coverage = self.session.get_skill_coverage_for_ws()
-            if coverage:
-                await self.send_json({"type": "skill_coverage_update", **coverage})
-                if self.connection_manager and self.session.interview_id:
-                    try:
-                        await self.connection_manager.broadcast_to_monitors(
-                            str(self.session.interview_id),
-                            {"type": "skill_coverage_update", **coverage},
-                        )
-                    except Exception:
-                        pass
-                asyncio.create_task(self._save_skill_coverage_to_db())
-                asyncio.create_task(self._flush_coverage_events())
 
             # Inject skill coverage context for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -2158,18 +2410,33 @@ class MessageHandler:
                                     s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
                                     if s not in _forbidden_skills
                                 )
-                    if uncovered or _low_for_injection or coverage.get("low_covered") or q_remaining > 0:
-                        coverage_msg = build_skill_coverage_injection(
-                            round_name=current.get("display_name", round_type),
-                            covered_skills=_medium_plus,
-                            uncovered_skills=uncovered,
-                            questions_remaining=q_remaining,
-                            nice_to_have_skills=nice_to_have,
-                            medium_covered_skills=coverage.get("medium_covered", []),
-                            low_covered_skills=_low_for_injection if self.session.timed_mode else coverage.get("low_covered", []),
-                            forbidden_skills=_forbidden_skills[:10] or None,
-                        )
-                        self.session.add_system_message(coverage_msg)
+                    # Build per-skill best scores for weakest-covered probing
+                    _skill_best_timed: dict = {}
+                    for _er in (self.session.evaluator_results or []):
+                        _t = (_er.get("topic") or "").strip()
+                        _s = _er.get("score")
+                        if _t and isinstance(_s, (int, float)):
+                            _t_lower = _t.lower()
+                            if _t_lower not in _skill_best_timed or _s > _skill_best_timed[_t_lower]:
+                                _skill_best_timed[_t_lower] = _s
+                    _skill_scores_timed: dict = {}
+                    for _sk in all_round_skills:
+                        _sc = _skill_best_timed.get(_sk.lower())
+                        if _sc is not None:
+                            _skill_scores_timed[_sk] = _sc
+
+                    coverage_msg = build_skill_coverage_injection(
+                        round_name=current.get("display_name", round_type),
+                        covered_skills=_medium_plus,
+                        uncovered_skills=uncovered,
+                        questions_remaining=q_remaining,
+                        nice_to_have_skills=nice_to_have,
+                        medium_covered_skills=coverage.get("medium_covered", []),
+                        low_covered_skills=_low_for_injection if self.session.timed_mode else coverage.get("low_covered", []),
+                        forbidden_skills=_forbidden_skills[:10] or None,
+                        skill_scores=_skill_scores_timed or None,
+                    )
+                    self.session.add_system_message(coverage_msg)
 
             # ── Inject [SYSTEM FOLLOW-UP DECISION] into conversation ──────────
             if decision.should_follow_up:
@@ -2669,10 +2936,8 @@ class MessageHandler:
         self.session.flexible_live_answer_decision = action
         self.session.flexible_live_answer_reason = reason
 
-        coverage_snapshot = self.session.get_skill_coverage_for_ws()
-        if coverage_snapshot:
-            await self.send_json({"type": "skill_coverage_update", **coverage_snapshot})
-        await self._save_skill_coverage_to_db()
+        # Coverage WS broadcast + per-turn DB write removed (batch model).
+        # In-memory state still updated above for Linda's adaptive logic.
 
         payload = {
             "type": "long_answer_batch_processed",
@@ -3125,20 +3390,8 @@ class MessageHandler:
             self.session.add_assistant_message(full_response)
             await self._save_transcript_to_db()
 
-        # Send coverage update after marking skill as low
-        coverage = self.session.get_skill_coverage_for_ws()
-        if coverage:
-            await self.send_json({"type": "skill_coverage_update", **coverage})
-            if self.connection_manager and self.session.interview_id:
-                try:
-                    await self.connection_manager.broadcast_to_monitors(
-                        str(self.session.interview_id),
-                        {"type": "skill_coverage_update", **coverage},
-                    )
-                except Exception:
-                    pass
-            asyncio.create_task(self._save_skill_coverage_to_db())
-            asyncio.create_task(self._flush_coverage_events())
+        # Coverage WS broadcast + per-turn DB write removed (batch model).
+        # Skill marked as low in memory above for Linda's context.
 
         # TTS — speak Linda's response
         if full_response.strip() and not self.session.is_cancelled():
@@ -3766,11 +4019,11 @@ class MessageHandler:
                     known_skills=_known_skills,
                 )
                 # Sentiment still fires non-blocking (doesn't affect Linda's response)
-                asyncio.create_task(self._run_background_sentiment(
+                self._pending_sentiment_tasks.append(asyncio.create_task(self._run_background_sentiment(
                     question=_prev_question_for_eval,
                     answer=final_transcript,
                     question_number=self.session.question_count + 1,
-                ))
+                )))
             elif self.session.is_flexible:
                 # ── FLEXIBLE MODE: sequential evaluator (awaited before LLM) ────────
                 # Same as timed mode — evaluator runs FIRST so that all [SYSTEM] hints
@@ -3785,11 +4038,11 @@ class MessageHandler:
                     known_skills=_known_skills,
                 )
                 # Sentiment fires non-blocking (doesn't affect Linda's response)
-                asyncio.create_task(self._run_background_sentiment(
+                self._pending_sentiment_tasks.append(asyncio.create_task(self._run_background_sentiment(
                     question=_prev_question_for_eval,
                     answer=final_transcript,
                     question_number=self.session.question_count + 1,
-                ))
+                )))
             else:
                 # ── OTHER MODE: background evaluator ────────────────────────────────
                 asyncio.create_task(self._run_background_evaluator(
@@ -3798,11 +4051,11 @@ class MessageHandler:
                     question_number=self.session.question_count + 1,
                     known_skills=_known_skills,
                 ))
-                asyncio.create_task(self._run_background_sentiment(
+                self._pending_sentiment_tasks.append(asyncio.create_task(self._run_background_sentiment(
                     question=_prev_question_for_eval,
                     answer=final_transcript,
                     question_number=self.session.question_count + 1,
-                ))
+                )))
 
         # Record answered questions in history (skips + clarifications are already recorded above)
         if not _is_skip and not _is_clarification and _prev_question_for_eval.strip():
@@ -3901,10 +4154,8 @@ class MessageHandler:
                 known_skills=_known_skills,
             )
             # Send updated coverage to frontend if batches updated the skill map
-            if _la_applied:
-                _la_coverage = self.session.get_skill_coverage_for_ws()
-                if _la_coverage:
-                    await self.send_json({"type": "skill_coverage_update", **_la_coverage})
+            # Coverage WS broadcast removed (batch model). In-memory state
+            # already updated above for Linda's adaptive questioning.
 
         await self.send_json({"type": "processing", "user_text": final_transcript})
 
@@ -4266,6 +4517,22 @@ class MessageHandler:
             return
 
         self._save_results_started = True
+
+        # ── Drain pending background sentiment tasks ──────────────────
+        # Sentiment analysis runs as fire-and-forget per turn. Without waiting,
+        # _save_interview_results reads session.sentiment_results before the
+        # last few tasks complete → Sentiment tab shows empty/incomplete data.
+        # Await all pending tasks with a 10s timeout (typical: 1-3s per call).
+        if self._pending_sentiment_tasks:
+            pending = [t for t in self._pending_sentiment_tasks if not t.done()]
+            if pending:
+                print(f"[Save] Waiting for {len(pending)} pending sentiment tasks...")
+                try:
+                    await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=10.0)
+                    print(f"[Save] Sentiment tasks completed — {len(self.session.sentiment_results)} results available")
+                except asyncio.TimeoutError:
+                    print(f"[Save] Sentiment tasks timed out after 10s — saving with {len(self.session.sentiment_results)} results")
+            self._pending_sentiment_tasks.clear()
 
         try:
             transcript = [
@@ -4972,6 +5239,40 @@ class MessageHandler:
                             qh["topic"] = er.get("topic") or qh.get("topic") or ""
                             break
 
+            # ── Build v2 batch evaluation artifacts ─────────────────────
+            # Wrapped in try/except so a v2 helper failure NEVER kills the
+            # v1 save — the interview_summary, strengths, weaknesses,
+            # cluster_insights, sentiment, etc. must always be persisted.
+            _coverage_trail = None
+            _skill_score_cards = None
+            _scoring_formula = None
+            _question_groups = None
+            _v2_ok = False
+            try:
+                _coverage_trail = self._build_coverage_trail(
+                    evaluator_results=session.evaluator_results,
+                    question_history=session.question_history,
+                    skill_coverage_map=session.skill_coverage_map,
+                )
+                _skill_score_cards = self._build_skill_score_cards(
+                    evaluator_results=session.evaluator_results,
+                    question_history=session.question_history,
+                    skill_coverage_map=session.skill_coverage_map,
+                    skill_priority_map=session.skill_priority_map,
+                    skill_cluster_map=session.skill_cluster_map,
+                )
+                _scoring_formula = self._build_scoring_formula(
+                    section_scores=section_scores_summary,
+                    cluster_insights=cluster_insights,
+                    capability_score=capability_score,
+                )
+                _question_groups = self._build_question_groups(
+                    question_history=session.question_history,
+                )
+                _v2_ok = True
+            except Exception as _v2_err:
+                print(f"[Save] v2 batch helpers failed (non-fatal, v1 data preserved): {_v2_err}")
+
             ai_evaluation = {
                 "candidate_summary": candidate_summary,
                 "evaluations": evaluations,
@@ -5001,6 +5302,12 @@ class MessageHandler:
                     "total_violations": _total_viol,
                     "auto_terminated": session.closing_reason == "proctor_auto_terminate",
                 },
+                # ── v2 batch evaluation keys (None if helpers failed) ─────
+                "evaluation_version": 2 if _v2_ok else 1,
+                "coverage_trail": _coverage_trail,
+                "skill_score_cards": _skill_score_cards,
+                "scoring_formula": _scoring_formula,
+                "question_groups": _question_groups,
             }
 
             from app.tenant_db import TenantDatabaseManager
