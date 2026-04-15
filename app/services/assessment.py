@@ -32,6 +32,7 @@ from app.models.job_description import JobDescription
 from app.models.user import User
 from app.models.unit_pool import UnitConsumptionLog, ConsumptionStatus
 from app.services.jd_analyzer import JDAnalyzerService
+from app.utils.mcq import mcq_single_choice_is_correct
 
 
 async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID, assessment_id: UUID) -> Tuple[int, str]:
@@ -1430,7 +1431,11 @@ class AssessmentService:
 
         # Auto-grade MCQ
         if question.question_type in ["mcq", "single_choice"] and question.correct_answer:
-            question.is_correct = answer == question.correct_answer
+            question.is_correct = mcq_single_choice_is_correct(
+                answer,
+                question.correct_answer,
+                question.options if isinstance(question.options, list) else None,
+            )
             question.points_earned = question.points if question.is_correct else 0
             question.score = 100 if question.is_correct else 0
 

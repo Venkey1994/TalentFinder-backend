@@ -39,6 +39,7 @@ from app.database import get_db, AsyncSessionLocal
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_client_ip
+from app.utils.mcq import mcq_single_choice_is_correct
 from app.utils.privacy import mask_email, mask_candidate_name
 from app.services.assessment import generate_candidate_display_id
 
@@ -6092,6 +6093,7 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
 
             # Build question evaluations
             question_evaluations = []
+            question_eval_map: Dict[str, Dict[str, Any]] = {}
             for q in questions:
                 # Format correct_answer as list
                 correct_ans = None
@@ -6128,15 +6130,38 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                         feedback_text = q.feedback or ""
                         feedback_summary = q.feedback or ""
 
+                response_score = float(q.score or 0)
+                response_points = float(q.points_earned or 0)
+                response_is_correct = q.is_correct or False
+                q_type = (q.question_type or "").lower()
+                q_points = float(q.points or 10)
+
+                if q_type in ("mcq", "single_choice") and q.candidate_selected_options and q.correct_answer:
+                    corrected_is_correct = mcq_single_choice_is_correct(
+                        q.candidate_selected_options,
+                        q.correct_answer,
+                        q.options if isinstance(q.options, list) else None,
+                    )
+                    if corrected_is_correct:
+                        response_score = 100.0
+                        response_points = q_points
+                        response_is_correct = True
+
+                question_eval_map[str(q.id)] = {
+                    "score": response_score,
+                    "points_earned": response_points,
+                    "is_correct": response_is_correct,
+                }
+
                 question_evaluations.append(QuestionEvaluationResponse(
                     question_id=str(q.id),
                     question_text=q.question_text or "",
                     round_type=q.round_type,
                     question_type=q.question_type or "text",
-                    score=float(q.score or 0),
-                    points_earned=float(q.points_earned or 0),
-                    points_possible=float(q.points or 10),
-                    is_correct=q.is_correct or False,
+                    score=response_score,
+                    points_earned=response_points,
+                    points_possible=q_points,
+                    is_correct=response_is_correct,
                     feedback=feedback_text,
                     feedback_summary=feedback_summary,
                     ideal_answer=ideal_answer,
@@ -6165,8 +6190,12 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 round_questions = [q for q in questions if q.round_type == round_type]
                 if round_questions:
                     total_points = sum(q.points or 10 for q in round_questions)
-                    # Use points_earned (actual points) instead of score (percentage)
-                    earned_points = sum(q.points_earned or 0 for q in round_questions)
+                    # Use the response-corrected values so legacy bad MCQ rows do not
+                    # keep showing false zeroes in result summaries.
+                    earned_points = sum(
+                        question_eval_map.get(str(q.id), {}).get("points_earned", float(q.points_earned or 0))
+                        for q in round_questions
+                    )
                     raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
                     # Count correct answers based on question type
                     # MCQ: must be 100% correct (exact match)
@@ -6174,9 +6203,9 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     # Coding: must score >= 70% (equivalent to 7/10)
                     # Note: q.score is a percentage (0-100)
                     def is_correct(q):
-                        score = q.score or 0  # This is percentage 0-100
+                        score = question_eval_map.get(str(q.id), {}).get("score", q.score or 0)
                         q_type = (q.question_type or "").lower()
-                        if q_type in ("single_choice", "multiple_choice"):
+                        if q_type in ("mcq", "single_choice", "multiple_choice"):
                             # MCQ must be ~100% (allow tiny float errors)
                             return score >= 99
                         elif q_type in ("behavioral", "situational", "text"):

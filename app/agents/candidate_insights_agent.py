@@ -116,7 +116,7 @@ class CandidateInsightsAgent:
                 question_entry["candidate_answer"] = qa.candidate_code_submission
                 question_entry["language"] = qa.candidate_code_language
                 question_entry["test_results"] = qa.candidate_test_results
-            elif qa.question_type in ["single_choice", "multiple_choice"]:
+            elif qa.question_type in ["mcq", "single_choice", "multiple_choice"]:
                 question_entry["candidate_answer"] = qa.candidate_selected_options
                 question_entry["correct_answer"] = qa.correct_answer
             else:

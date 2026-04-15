@@ -18,6 +18,7 @@ from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.utils.privacy import mask_email, mask_candidate_name
+from app.utils.mcq import mcq_correct_answer_labels
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -3695,15 +3696,11 @@ async def get_result_details(
 
         # For MCQ questions, build correct answer text from options if available
         correct_answer_display = q.correct_answer
-        if q.question_type in ("single_choice", "multiple_choice") and q.options and q.correct_answer:
+        if q.question_type in ("mcq", "single_choice", "multiple_choice") and q.options and q.correct_answer:
             # Map option IDs to their text for display
             try:
                 options_list = q.options if isinstance(q.options, list) else []
-                correct_ids = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
-                correct_texts = []
-                for opt in options_list:
-                    if isinstance(opt, dict) and opt.get("id") in correct_ids:
-                        correct_texts.append(f"({opt.get('id')}) {opt.get('text', '')}")
+                correct_texts = mcq_correct_answer_labels(q.correct_answer, options_list)
                 if correct_texts:
                     correct_answer_display = correct_texts
             except Exception:

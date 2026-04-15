@@ -1336,8 +1336,22 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 await _stop_question_timer()  # kill any running _auto_skip() immediately
                 await asyncio.sleep(2)
                 break
+            # Check if closing was initiated outside the pipeline (e.g. via _auto_skip
+            # → handle_skip_question when all questions were asked). Without this,
+            # the loop stays blocked at websocket.receive() because
+            # active_pipeline_task is None (no end_turn pipeline was running) and the
+            # only exit is the frontend disconnecting. If the frontend misses the
+            # closing events, the interview hangs indefinitely.
+            if session.closing_initiated and active_pipeline_task is None:
+                # Give the closing events a moment to reach the frontend
+                await _stop_question_timer()
+                await asyncio.sleep(2)
+                break
             try:
-                message = await websocket.receive()
+                message = await asyncio.wait_for(websocket.receive(), timeout=5.0)
+            except asyncio.TimeoutError:
+                # Periodic check — re-evaluate closing conditions at top of loop
+                continue
             except WebSocketDisconnect:
                 print(f"[AI-WS] Client disconnected: {session_id}")
                 break

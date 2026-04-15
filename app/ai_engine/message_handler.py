@@ -2215,6 +2215,36 @@ class MessageHandler:
             topic = result_dict.get("topic", "") or ""
             score = result_dict.get("score", 0) or 0
 
+            # ── Validate topic belongs to the current round ──────────────────
+            # The evaluator LLM can return ANY skill name — including NHS skills
+            # during the MHS round or HR topics during a technical round. When
+            # this happens, the follow-up decision targets the wrong-round skill
+            # and Linda asks an out-of-order question (e.g. HR question mid-MHS).
+            # Fix: reject topics not in the current round's skill list and fall
+            # back to the first uncovered skill for this round.
+            if topic and _cur_round_type not in ("hr",) and known_skills:
+                # Case-insensitive match: evaluator may return "python" vs "Python"
+                _known_lower = {s.lower().strip(): s for s in known_skills}
+                _topic_lower = topic.lower().strip()
+                if _topic_lower not in _known_lower:
+                    # Check substring match (evaluator returns "Python programming" vs skill "Python")
+                    _matched = None
+                    for _kl, _kv in _known_lower.items():
+                        if _topic_lower in _kl or _kl in _topic_lower:
+                            _matched = _kv
+                            break
+                    if _matched:
+                        print(f"[TimedEval] topic fuzzy match: '{topic}' → '{_matched}'")
+                        topic = _matched
+                    else:
+                        _timed_uncovered = self.session.get_uncovered_skills_for_current_round()
+                        _fallback = _timed_uncovered[0] if _timed_uncovered else (known_skills[0] if known_skills else "")
+                        print(
+                            f"[TimedEval] topic '{topic}' not in current round skills "
+                            f"({_cur_round_type}) — corrected to '{_fallback}'"
+                        )
+                        topic = _fallback
+
             # Fix: when evaluator returns empty topic, fall back to first uncovered skill
             if not topic and _cur_round_type != "hr":
                 _timed_uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -2337,6 +2367,42 @@ class MessageHandler:
                     else:
                         self.session.mark_skill_covered(topic, level=level)
                         print(f"[Coverage] skill='{topic}' attempts={_attempt_count + 1} status={level} round='{_round_name}'")
+
+            # ── Multi-skill: evaluator additional_skills (LLM-scored) ────────────
+            # When the evaluator detects the candidate addressed multiple skills
+            # in one answer, map coverage for each additional skill using the
+            # LLM-assigned score (same 1-5 scale as primary topic).
+            # This is more reliable than text-match because the LLM understands
+            # whether the candidate genuinely demonstrated the skill.
+            _additional = result_dict.get("additional_skills") or []
+            if _cur_round_type != "hr" and _additional and known_skills:
+                _known_lower_set = {s.lower().strip() for s in known_skills}
+                for _add in _additional:
+                    _add_skill = (_add.get("skill") or "").strip()
+                    _add_score = _add.get("score", 0) or 0
+                    if not _add_skill or _add_skill.lower() == topic.lower():
+                        continue
+                    # Validate additional skill is in current round
+                    if _add_skill.lower().strip() not in _known_lower_set:
+                        # Fuzzy: check substring
+                        _add_matched = None
+                        for _ks in known_skills:
+                            if _add_skill.lower() in _ks.lower() or _ks.lower() in _add_skill.lower():
+                                _add_matched = _ks
+                                break
+                        if not _add_matched:
+                            continue
+                        _add_skill = _add_matched
+                    if _add_score >= 4:
+                        _add_level = "covered"
+                    elif _add_score >= 3:
+                        _add_level = "medium"
+                    elif _add_score >= 2:
+                        _add_level = "low"
+                    else:
+                        continue  # score 1: no credit
+                    self.session.mark_skill_covered(_add_skill, level=_add_level)
+                    print(f"[Coverage] Timed multi-skill (evaluator): '{_add_skill}' → {_add_level} (score={_add_score})")
 
             # ── Multi-skill: text-match fallback for timed mode ──────────────────
             # When Linda's question covers 2-3 skills at once and the candidate

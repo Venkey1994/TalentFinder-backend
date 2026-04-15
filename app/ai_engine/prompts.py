@@ -1088,20 +1088,31 @@ def build_round_start_message(
     all_skills_listed = []
     if jd_skills:
         jd_names = (
-            jd_skills[:15] if isinstance(jd_skills[0], str)
-            else [s.get("name", str(s)) for s in jd_skills[:15]]
+            jd_skills if isinstance(jd_skills[0], str)
+            else [s.get("name", str(s)) for s in jd_skills]
         )
         all_skills_listed.extend(jd_names)
     if custom_skills:
         cs_names = (
-            custom_skills[:15] if isinstance(custom_skills[0], str)
-            else [s.get("name", str(s)) for s in custom_skills[:15]]
+            custom_skills if isinstance(custom_skills[0], str)
+            else [s.get("name", str(s)) for s in custom_skills]
         )
         all_skills_listed.extend(cs_names)
 
     if all_skills_listed:
         checklist = " | ".join(f"☐ {s}" for s in all_skills_listed)
         parts.append(f"MUST-COVER SKILLS ({len(all_skills_listed)} total): {checklist}.")
+        # When there are more skills than questions, instruct Linda to combine skills
+        if len(all_skills_listed) > planned_questions:
+            skills_per_q = max(2, min(4, -(-len(all_skills_listed) // planned_questions)))  # ceiling division, capped 2-4
+            parts.append(
+                f"IMPORTANT: You have {len(all_skills_listed)} skills but only {planned_questions} questions. "
+                f"You MUST combine {skills_per_q} related skills into each question to maximize coverage. "
+                f"For example, instead of asking about 'Python' alone, ask: "
+                f"'Can you describe how you would build a REST API using Python and deploy it with Docker?' — "
+                f"this covers Python, REST APIs, and Docker in one question. "
+                f"Design EVERY question to naturally span multiple skills from the list above."
+            )
         parts.append(
             f"Every skill above needs at least one question. "
             f"If candidate says IDK, probe from a different angle — do NOT skip to the next round. "
@@ -1479,8 +1490,8 @@ def build_evaluator_turn_prompt(
 
     skills_hint = ""
     if known_skills:
-        skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
-        skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
+        skills_list = ", ".join(f'"{s}"' for s in known_skills)
+        skills_hint = f'\nSkills being assessed in the CURRENT round: [{skills_list}]. You MUST use one of these exact strings as "topic" and "additional_skills.skill". Even if the candidate discusses other skills not in this list, return the closest matching skill from this list. Never return a skill or topic that is not in this list.'
 
     # Build seniority calibration hint so the LLM adjusts expectations per level
     seniority_hint = ""
@@ -1523,8 +1534,10 @@ Scoring guide (calibrate based on the candidate's experience level above):
 
 Important: Be fair but realistic. A correct, well-explained answer that directly addresses the question should score 4, not 3. Reserve score 3 for answers that are clearly incomplete or missing important concepts. Reserve score 2 for answers that show minimal understanding.
 
+When the question covers multiple skills and the candidate demonstrably addressed more than one, include those in "additional_skills" — one entry per extra skill assessed, with its own 1-5 score. Omit skills the candidate did not address. If only one skill was assessed, use an empty array [].
+
 Return ONLY valid JSON:
-{{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment"}}"""
+{{"topic": "main topic assessed", "score": 1-5, "strength": "strong" or "average" or "weak", "one_line_note": "one sentence assessment", "additional_skills": [{{"skill": "skill name", "score": 1-5}}]}}"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1610,8 +1623,8 @@ def build_flexible_evaluator_turn_prompt(
     skills_hint = ""
     primary_skill = ""
     if known_skills:
-        skills_list = ", ".join(f'"{s}"' for s in known_skills[:20])
-        skills_hint = f'\nKnown skills being assessed: [{skills_list}]. Use one of these exact strings as "topic" if the question relates to that skill.'
+        skills_list = ", ".join(f'"{s}"' for s in known_skills)
+        skills_hint = f'\nSkills being assessed in the CURRENT round: [{skills_list}]. You MUST use one of these exact strings as "topic" and "additional_skills.skill". Even if the candidate discusses other skills not in this list, return the closest matching skill from this list. Never return a skill or topic that is not in this list.'
         primary_skill = known_skills[0]
 
     target_hint = (
@@ -2540,18 +2553,20 @@ def build_skill_coverage_injection(
         parts.append(f"~{questions_remaining} question slot(s) remaining.")
 
     if uncovered_skills:
-        # When more uncovered skills remain than question slots, combine 2 per question
+        # When more uncovered skills remain than question slots, combine multiple per question
         if questions_remaining > 0 and len(uncovered_skills) > questions_remaining:
-            pairs = []
-            for i in range(0, min(len(uncovered_skills), questions_remaining * 2), 2):
-                if i + 1 < len(uncovered_skills):
-                    pairs.append(f"'{uncovered_skills[i]}' + '{uncovered_skills[i+1]}'")
-                else:
-                    pairs.append(f"'{uncovered_skills[i]}'")
+            # How many skills per question to cover them all
+            skills_per_q = max(2, -(-len(uncovered_skills) // questions_remaining))  # ceiling division
+            skills_per_q = min(skills_per_q, 4)  # cap at 4 to keep questions coherent
+            groups = []
+            for i in range(0, len(uncovered_skills), skills_per_q):
+                group = uncovered_skills[i:i + skills_per_q]
+                groups.append(" + ".join(f"'{s}'" for s in group))
             parts.append(
-                f"MORE SKILLS THAN SLOTS — combine 2 skills per question: "
-                + ", ".join(f"Q{j+1}: {p}" for j, p in enumerate(pairs))
-                + ". Ask one natural question that covers both skills together."
+                f"MORE SKILLS THAN SLOTS ({len(uncovered_skills)} skills, {questions_remaining} slots) — "
+                f"combine ~{skills_per_q} skills per question: "
+                + ", ".join(f"Q{j+1}: {g}" for j, g in enumerate(groups[:questions_remaining]))
+                + ". Design each question to naturally span all listed skills together."
             )
         else:
             next_skill = uncovered_skills[0]

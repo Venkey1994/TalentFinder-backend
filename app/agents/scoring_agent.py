@@ -23,6 +23,7 @@ import os
 openai_key = os.getenv("OPENAI_API_KEY")
 
 from app.config import settings
+from app.utils.mcq import canonicalize_mcq_values
 
 # Timeout for OpenAI API calls (in seconds)
 # Increased to allow thorough, accurate evaluation - quality over speed
@@ -722,13 +723,17 @@ class ScoringAgent:
         passing_threshold = assessment_config.get('passing_score_percent', 70)
         questions = questions_with_answers.get('questions', [])
 
-        # IMPORTANT: Validate and fix MCQ scores - AI sometimes gives wrong scores
+        # IMPORTANT: Validate and fix MCQ scores - AI sometimes gives wrong scores.
+        # Older records may use question_type="mcq" and may store answers as either
+        # option ids ("a") or full option text. Canonicalize both forms before
+        # comparing so correct answers do not get zeroed out by format mismatches.
         question_evaluations = result.get('question_evaluations', [])
         for i, q in enumerate(questions):
             q_type = q.get('question_type', '')
             candidate_answer = q.get('candidate_answer', {})
             correct_answer = q.get('correct_answer')
             max_points = q.get('points', 10)
+            options = q.get('options') or []
 
             # Find corresponding evaluation
             q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
@@ -736,15 +741,11 @@ class ScoringAgent:
                 continue
 
             # Validate MCQ scoring
-            if q_type in ['single_choice', 'multiple_choice']:
-                selected = candidate_answer.get('selected_options', [])
-                if isinstance(selected, str):
-                    selected = [selected]
+            if q_type in ['mcq', 'single_choice', 'multiple_choice']:
+                selected = canonicalize_mcq_values(candidate_answer.get('selected_options', []), options)
+                correct = canonicalize_mcq_values(correct_answer, options)
 
-                # Normalize correct answer to list
-                correct = correct_answer if isinstance(correct_answer, list) else [correct_answer] if correct_answer else []
-
-                if q_type == 'single_choice':
+                if q_type in ['mcq', 'single_choice']:
                     # Single choice: 100% if correct, 0% if wrong
                     if selected and correct:
                         is_correct = selected[0] == correct[0] if len(selected) > 0 and len(correct) > 0 else False
@@ -753,11 +754,15 @@ class ScoringAgent:
 
                         if actual_score != expected_score:
                             print(f"[SCORING_AGENT] Correcting MCQ score for Q{i+1}: AI gave {actual_score}, should be {expected_score}")
+                            q_eval['score'] = 100 if is_correct else 0
                             q_eval['points_earned'] = expected_score
+                            q_eval['points_possible'] = max_points
                             q_eval['is_correct'] = is_correct
                     else:
                         # No answer selected
+                        q_eval['score'] = 0
                         q_eval['points_earned'] = 0
+                        q_eval['points_possible'] = max_points
                         q_eval['is_correct'] = False
 
                 elif q_type == 'multiple_choice':
@@ -779,7 +784,9 @@ class ScoringAgent:
                         actual_score = q_eval.get('points_earned', 0)
                         if abs(actual_score - expected_score) > 0.5:  # Allow small rounding differences
                             print(f"[SCORING_AGENT] Correcting Multiple Choice score for Q{i+1}: AI gave {actual_score}, calculated {expected_score}")
+                            q_eval['score'] = round(score_percent, 2)
                             q_eval['points_earned'] = expected_score
+                            q_eval['points_possible'] = max_points
                             q_eval['is_correct'] = score_percent >= 70
 
         # Validate CODING scores using the authoritative judged rubric:
