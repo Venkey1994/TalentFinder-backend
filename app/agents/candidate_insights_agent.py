@@ -164,7 +164,7 @@ Be concise, professional, and actionable. Ensure the response is valid JSON."""
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.7,
-                max_tokens=1000
+                max_completion_tokens=1000
             )
             if self.tenant_id:
                 track_openai_chat_sync(self.tenant_id, AIModule.ASSESSMENTS, response, self.model, int((time.time() - _start) * 1000), resource_id=self.resource_id)

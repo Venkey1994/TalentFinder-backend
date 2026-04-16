@@ -607,7 +607,7 @@ Generate the assessment now."""
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=0.7,
-                max_tokens=16000,
+                max_completion_tokens=16000,
             )
             content = response.choices[0].message.content or ""
             print(f"[AUTONOMOUS_AGENT] Received response, content length: {len(content)} chars")
@@ -931,7 +931,7 @@ RULES:
                         {"role": "user", "content": retry_prompt},
                     ],
                     temperature=0.3,
-                    max_tokens=1000,
+                    max_completion_tokens=1000,
                 )
                 content = (resp.choices[0].message.content or "").strip()
 

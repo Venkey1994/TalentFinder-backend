@@ -441,7 +441,8 @@ class TenantDatabaseManager:
             """
             CREATE TABLE IF NOT EXISTS proctoring_events (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                attempt_id UUID NOT NULL,
+                attempt_id UUID,  -- nullable: set for assessment attempts, null for AI interview sessions
+                ai_interview_session_id UUID,  -- nullable: set for AI interview events
                 tenant_id UUID,
                 event_type VARCHAR(50) NOT NULL,
                 severity VARCHAR(20) DEFAULT 'low',
@@ -1890,7 +1891,8 @@ class TenantDatabaseManager:
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_events (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                attempt_id UUID NOT NULL,
+                attempt_id UUID,  -- nullable: set for assessment attempts, null for AI interview sessions
+                ai_interview_session_id UUID,  -- nullable: set for AI interview events
                 tenant_id UUID,
                 event_type VARCHAR(50) NOT NULL,
                 severity VARCHAR(20) DEFAULT 'low',
@@ -3080,7 +3082,12 @@ class TenantDatabaseManager:
 
                     yield session
                 finally:
-                    await session.close()
+                    try:
+                        await session.close()
+                    except Exception as close_err:
+                        # Connection may already be dead (client disconnect, pool eviction, etc.)
+                        # Rolling back on a dead connection raises ConnectionDoesNotExistError — swallow it.
+                        print(f"[SCHEMA] session.close() suppressed error: {type(close_err).__name__}")
         else:
             # Connect to dedicated database
             async with cls.get_tenant_session(database_name, database_host, database_port) as session:

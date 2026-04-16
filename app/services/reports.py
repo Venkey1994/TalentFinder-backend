@@ -691,11 +691,19 @@ class ReportService:
                 return 'N/A'
             return _format_ist_util(dt, fmt='%b %d, %Y at %I:%M %p IST')
 
-        # Calculate time taken
+        # Calculate time taken.
+        # Prefer attempt.time_spent_seconds (effective elapsed, pause-adjusted) so
+        # the PDF matches the results dashboard. Fall back to wall-clock only if
+        # the stored field is missing (legacy attempts).
         time_taken = "N/A"
-        if primary_result.attempt.started_at and primary_result.attempt.completed_at:
+        total_seconds: Optional[int] = None
+        if primary_result.attempt.time_spent_seconds is not None:
+            total_seconds = int(primary_result.attempt.time_spent_seconds)
+        elif primary_result.attempt.started_at and primary_result.attempt.completed_at:
             delta = primary_result.attempt.completed_at - primary_result.attempt.started_at
             total_seconds = int(delta.total_seconds())
+
+        if total_seconds is not None and total_seconds >= 0:
             hours = total_seconds // 3600
             minutes = (total_seconds % 3600) // 60
             seconds = total_seconds % 60

@@ -131,10 +131,15 @@ def compute_proctoring_risk(
         key=lambda v: v.get("timestamp") or "",
     )
 
-    # Count occurrences per event type
+    # Count occurrences per event type. "info"-severity events (session_paused /
+    # session_resumed and any future informational timeline markers) are
+    # excluded so they don't inflate the flags list OR the risk score.
     violation_counts: dict[str, int] = {}
     for v in sorted_violations:
         et = v.get("event_type") or ""
+        raw_sev = (v.get("severity") or "low").lower()
+        if raw_sev == "info":
+            continue
         violation_counts[et] = violation_counts.get(et, 0) + 1
 
     # Score each violation in chronological order
@@ -144,6 +149,10 @@ def compute_proctoring_risk(
     for v in sorted_violations:
         et = v.get("event_type") or ""
         raw_sev = (v.get("severity") or "low").lower()
+        # Skip informational events — they are recorded for timeline display
+        # only and must not contribute to the candidate's risk score.
+        if raw_sev == "info":
+            continue
         seen_per_type[et] = seen_per_type.get(et, 0) + 1
         occurrence = seen_per_type[et]
 

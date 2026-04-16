@@ -3396,7 +3396,7 @@ async def preview_resume(
     from fastapi.responses import FileResponse, Response as RawResponse
     from app.utils.storage_helper import get_storage_helper
     import os
-    import subprocess
+    import asyncio
     import tempfile
     import shutil
 
@@ -3511,30 +3511,43 @@ async def preview_resume(
             env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             env["HOME"] = temp_dir  # LibreOffice needs HOME directory
 
-            # Create a unique user profile for this conversion to avoid locking issues
-            user_profile = os.path.join(temp_dir, "profile")
-            os.makedirs(user_profile, exist_ok=True)
+            # Reuse a persistent user profile to skip LibreOffice cold-start initialization
+            # (fresh profiles take 30-120s to initialize on first run — the main cause of timeouts)
+            persistent_profile = "/tmp/lo_profile_preview"
+            os.makedirs(persistent_profile, exist_ok=True)
 
-            result = subprocess.run(
-                [
-                    libreoffice_path,
-                    "--headless",
-                    "--nofirststartwizard",
-                    "--nologo",
-                    "--norestore",
-                    f"-env:UserInstallation=file://{user_profile}",
-                    "--convert-to", "pdf",
-                    "--outdir", temp_dir,
-                    temp_source
-                ],
-                capture_output=True,
-                timeout=120,
+            # Use async subprocess so we don't block the event loop during conversion
+            proc = await asyncio.create_subprocess_exec(
+                libreoffice_path,
+                "--headless",
+                "--nofirststartwizard",
+                "--nologo",
+                "--norestore",
+                f"-env:UserInstallation=file://{persistent_profile}",
+                "--convert-to", "pdf",
+                "--outdir", temp_dir,
+                temp_source,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=temp_dir  # Run from temp dir
+                cwd=temp_dir,
             )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
 
-            print(f"[PREVIEW] LibreOffice stdout: {result.stdout.decode()}")
-            print(f"[PREVIEW] LibreOffice stderr: {result.stderr.decode()}")
+            class _R:
+                pass
+            result = _R()
+            result.stdout = stdout
+            result.stderr = stderr
+            result.returncode = proc.returncode
+
+            print(f"[PREVIEW] LibreOffice stdout: {result.stdout.decode(errors='replace')}")
+            print(f"[PREVIEW] LibreOffice stderr: {result.stderr.decode(errors='replace')}")
             print(f"[PREVIEW] LibreOffice return code: {result.returncode}")
 
             pdf_path = os.path.join(temp_dir, pdf_filename)
@@ -3584,7 +3597,7 @@ async def preview_resume(
                         "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
-        except subprocess.TimeoutExpired:
+        except asyncio.TimeoutError:
             print(f"[PREVIEW] LibreOffice timed out, returning original file")
             return FileResponse(
                 file_path,

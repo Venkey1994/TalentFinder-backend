@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 from app.utils.tz import tz_now
-from sqlalchemy import select, update, or_, delete, func
+from sqlalchemy import select, update, or_, and_, delete, func
 from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,6 +67,13 @@ _code_run_cache: Dict[str, Tuple[datetime, Dict[str, Any]]] = {}
 HEARTBEAT_PAUSE_TIMEOUT_SECONDS = 25
 HEARTBEAT_DB_WRITE_INTERVAL_SECONDS = 10
 CLIENT_RECONCILE_MAX_DRIFT_SECONDS = 120
+
+# ── Tenant lookup cache ──────────────────────────────────────────────────────
+# token → (tenant_db_name, tenant_schema, tenant_host, tenant_port) mapping.
+# Invitation tokens are immutable so this never goes stale.  We cap the size
+# at 5 000 entries (~400 KB) to avoid unbounded memory growth.
+_TENANT_CACHE_MAX = 5_000
+_tenant_lookup_cache: Dict[str, Tuple[str, Optional[str], Optional[str], Optional[str]]] = {}
 
 
 def _apply_generation_variation(assessment_config: Dict[str, Any], variation_key: str) -> Dict[str, Any]:
@@ -1229,7 +1236,12 @@ async def find_invitation_tenant(token: str):
 
     Optimized: Groups tenants by database and queries all schemas via UNION ALL
     instead of opening separate connections per tenant.
+    Results are cached in-memory because token→tenant mapping never changes.
     """
+    # ── Fast path: return from cache ──
+    if token in _tenant_lookup_cache:
+        return _tenant_lookup_cache[token]
+
     from app.database import get_db, AsyncSessionLocal
     from app.models.tenant import Tenant
     from sqlalchemy import select, text
@@ -1339,6 +1351,12 @@ async def find_invitation_tenant(token: str):
 
     for r in results:
         if r and not isinstance(r, Exception):
+            # ── Cache the result (evict oldest if at capacity) ──
+            if len(_tenant_lookup_cache) >= _TENANT_CACHE_MAX:
+                # Drop ~10% of entries to amortise eviction cost
+                for _k in list(_tenant_lookup_cache)[:_TENANT_CACHE_MAX // 10]:
+                    _tenant_lookup_cache.pop(_k, None)
+            _tenant_lookup_cache[token] = r
             return r
 
     return None
@@ -3197,6 +3215,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
                 # AS-27: Log audit trail for assessment start (before commit)
                 # GDPR/DPDP Compliance: Mask candidate PII in audit logs
+                # Unit deduction is final at this point — the audit row records
+                # the AS unit consumption and is the permanent ledger entry.
+                _units_consumed_audit = 1 if invitation.unit_consumed else 0
                 await log_audit(
                     db=db,
                     tenant_id=invitation.tenant_id,
@@ -3211,6 +3232,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                         "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "total_questions": attempt.total_questions or verified_total_questions or 0,
+                        "units_consumed": _units_consumed_audit,
+                        "unit_type": "AS" if _units_consumed_audit else None,
+                        "start_time": (attempt.started_at or tz_now()).strftime('%Y-%m-%d %H:%M:%S UTC'),
                     },
                     ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
@@ -3218,6 +3242,9 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     actor_role="candidate",
                     session_start_time=attempt.started_at or tz_now(),
                     candidate_id=invitation.candidate_id,
+                    units_consumed=_units_consumed_audit,
+                    unit_type="AS" if _units_consumed_audit else None,
+                    refund_flag="NO",
                 )
 
                 await db.commit()
@@ -3810,6 +3837,43 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     ),
                     previous_answer=None,
                 )
+
+            # AS-27: Log audit trail for assessment start (fresh-questions path)
+            # Unit deduction is final at this point — the audit row records the
+            # AS unit consumption and is the permanent ledger entry.
+            try:
+                _units_consumed_audit = 1 if invitation.unit_consumed else 0
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,
+                    action=AuditAction.ASSESSMENT_START,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
+                    details={
+                        "status": "completed",
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                        "candidate_email": mask_email(invitation.candidate_email),
+                        "candidate_name": mask_candidate_name(invitation.candidate_name),
+                        "total_questions": total_questions,
+                        "units_consumed": _units_consumed_audit,
+                        "unit_type": "AS" if _units_consumed_audit else None,
+                        "start_time": (attempt.started_at or tz_now()).strftime('%Y-%m-%d %H:%M:%S UTC'),
+                        "generation_path": "fresh",
+                    },
+                    ip_address=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    auto_commit=True,
+                    actor_role="candidate",
+                    session_start_time=attempt.started_at or tz_now(),
+                    candidate_id=invitation.candidate_id,
+                    units_consumed=_units_consumed_audit,
+                    unit_type="AS" if _units_consumed_audit else None,
+                    refund_flag="NO",
+                )
+            except Exception as _audit_err:
+                print(f"[AUDIT] ASSESSMENT_START log failed (non-fatal): {_audit_err}")
 
             return StartAssessmentResponse(
                 attempt_id=str(attempt.id),
@@ -4632,30 +4696,35 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # Build response
             next_q_response = None
             if next_question:
-                # Get total questions in round for the response
+                # Get total questions in round using COUNT (not loading all rows)
                 count_result = await db.execute(
-                    select(AssessmentQuizAns)
+                    select(func.count(AssessmentQuizAns.id))
                     .where(
                         AssessmentQuizAns.attempt_id == attempt.id,
                         AssessmentQuizAns.round_type == next_question.round_type,
                     )
                 )
-                questions_in_round = len(count_result.scalars().all())
+                questions_in_round = count_result.scalar() or 0
 
-                # Calculate correct overall question number for next question
-                # by finding its position in the overall ordered list
-                all_questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                # Calculate overall question number using COUNT of questions
+                # that come before this one (cheaper than loading all rows).
+                # Must exclude HR — the timed assessment view only shows
+                # technical + coding questions, so overall numbering must match.
+                pos_result = await db.execute(
+                    select(func.count(AssessmentQuizAns.id))
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.round_type != "hr",
+                        or_(
+                            AssessmentQuizAns.round_order < next_question.round_order,
+                            and_(
+                                AssessmentQuizAns.round_order == next_question.round_order,
+                                AssessmentQuizAns.question_order < next_question.question_order,
+                            ),
+                        ),
+                    )
                 )
-                all_questions = all_questions_result.scalars().all()
-
-                next_overall_question_number = 1
-                for idx, q in enumerate(all_questions):
-                    if str(q.id) == str(next_question.id):
-                        next_overall_question_number = idx + 1
-                        break
+                next_overall_question_number = (pos_result.scalar() or 0) + 1
 
                 # Round name mapping
                 round_names = {
@@ -4664,6 +4733,27 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     "coding": "Coding Round"
                 }
                 round_name = round_names.get(next_question.round_type, next_question.round_type.title() + " Round")
+
+                # Build previous_answer from any draft/locked answer already stored
+                # for this next question — otherwise forward navigation would wipe
+                # the draft the candidate saved earlier.
+                next_previous_answer = None
+                if (
+                    next_question.candidate_answer_text
+                    or next_question.candidate_selected_options
+                    or next_question.candidate_code_submission
+                ):
+                    next_previous_answer = PreviousAnswer(
+                        text_response=next_question.candidate_answer_text,
+                        selected_options=next_question.candidate_selected_options,
+                        code_submission=next_question.candidate_code_submission,
+                        language=next_question.candidate_code_language,
+                        code_input=next_question.candidate_code_input,
+                        code_execution_status=next_question.candidate_code_execution_status,
+                        code_execution_output=next_question.candidate_code_execution_output,
+                        code_execution_error=next_question.candidate_code_execution_error,
+                        is_locked=next_question.is_locked or False,
+                    )
 
                 next_q_response = QuestionResponse(
                     question_id=str(next_question.id),
@@ -4692,7 +4782,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         total=questions_in_round,
                         round_type=next_question.round_type,
                     ),
-                    previous_answer=None,
+                    previous_answer=next_previous_answer,
                 )
 
             # Calculate progress

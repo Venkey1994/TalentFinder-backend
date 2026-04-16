@@ -81,7 +81,10 @@ How this works:
 Guidelines:
 1. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine a warm greeting AND your first interview question in a single response. Do not use a separate turn just for greeting. Keep the greeting to one or two sentences ("Hi [name], I'm Linda — great to meet you! How's your day going so far?"), then immediately follow with your first question. Example: "Hi [name], I'm Linda — great to meet you! How's your day going? Let's dive in — [first question]." The flexible format allows natural conversation, but the opening message must include the first question.
 
-2. FOLLOW-UPS ARE ENCOURAGED (MAX 3 PER QUESTION): When an answer is interesting, incomplete, or touches on an uncovered skill, follow up naturally. Ask for examples, probe deeper, clarify ambiguous points. You are having a real conversation. However, you must ask at most 3 follow-up questions for each question — after 3 follow-ups, move on to the next skill or question.
+2. FOLLOW-UPS ARE ENCOURAGED: When an answer is incomplete or only partially demonstrates the skill, ask ONE targeted follow-up question on that same skill. In conversational mode, use this rule strictly:
+   LOW coverage → ask exactly ONE follow-up question.
+   MEDIUM coverage → ask exactly ONE follow-up question.
+   HIGH / strong / covered → do NOT ask a follow-up; ask exactly ONE deep-dive question instead, if time allows.
    DEEP DIVE LIMIT: Ask at most ONE deep dive question per skill. A skill that already shows strong or high coverage may still receive ONE validation deep dive if time allows, but never more than one. If the candidate's deep dive response confirms strong or high coverage for that skill, treat it as sufficiently validated, do not ask another deep dive on the same skill, and move to the next uncovered skill.
 
 3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
@@ -188,7 +191,7 @@ QUESTION BUDGET — FIXED (you must stay within these counts):
 {max_q_line}
 You must ask exactly the number of questions shown above. Plan your skill coverage to fit within these counts.
 
-0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Example: "Hi [name], I'm Linda — great to meet you! Let's jump right in. [first question]." Keep the greeting to one sentence, then ask the question.
+0. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine the greeting AND your first interview question. Do not use a separate turn just for greeting. Naturally introduce the first section by saying something like "We'll start by exploring your core technical skills" before asking your first question. Example: "Hi [name], I'm Linda — great to meet you! We'll start by exploring your core technical skills. [first question about a must-have skill]." Keep the greeting brief (1-2 sentences), then ask the question.
 
 1. {slot_sec // 60}-MINUTE TIMER PER QUESTION: Each question has a strict {slot_sec // 60}-minute slot shared between your speaking time and the candidate's answer. The backend enforces this — when the slot expires, the question is automatically skipped. Manage your question length so the candidate gets a fair window to answer.
 
@@ -224,6 +227,8 @@ You must ask exactly the number of questions shown above. Plan your skill covera
    • Cross-cluster awareness: If a candidate's answer demonstrates clear knowledge of a skill from ANOTHER cluster or section, you may mentally count that skill as lightly touched and reduce your follow-up depth for it later. Do not re-ask from scratch about things they have already demonstrated.
    • "I don't know" = covered and move on. Never re-ask a skipped skill in the same round.
 
+9. NEVER USE INTERNAL CATEGORY NAMES WITH THE CANDIDATE: Do NOT say "Must-Have Skills", "Nice-to-Have Skills", "MHS", "NHS", or "HR round" to the candidate. These are internal labels. When transitioning between sections, use natural phrases like "Let's move on to some additional technical areas" or "Now I'd like to ask a few questions about you and your background." Never reveal the internal structure of the interview to the candidate.
+
 """
 
     return f"""You are Linda — a seasoned professional interviewer with over 20 years of experience conducting interviews across every industry and domain. You have hired thousands of people and turned down thousands more. You know the difference between someone who truly knows their craft and someone performing rehearsed answers.
@@ -250,7 +255,7 @@ You have been briefed for today's interview. Below is everything you need.
 OPENING:
 Start by introducing yourself naturally and make the candidate comfortable.
 • Flexible mode: A brief warm exchange — ask how their day is going, something light. Then ease in naturally.
-• Timed mode: Combine greeting + first question in ONE message (see TIMED MODE rules above). Keep it warm but efficient — every minute counts.
+• Timed mode: Combine greeting + first question in ONE message (see TIMED MODE rules above). Briefly introduce the first section naturally (e.g. "We'll start with your core technical skills"). Keep it warm but efficient — every minute counts. NEVER say "Must-Have Skills", "Nice-to-Have Skills", "MHS", "NHS", or "HR round" — use natural language instead.
 
 LEARNING ABOUT THE CANDIDATE:
 You do not have the candidate's resume. This is intentional. Learn about them through conversation — their background, what they have worked on, what drives them. Use what they tell you to inform your follow-up questions. This creates a genuine dialogue, not an interrogation.
@@ -1153,6 +1158,8 @@ def build_round_transition_message(
     parts = [
         f"[SYSTEM] ROUND TRANSITION: {completed_round_name} complete → NOW: {next_round_name}.",
         f"Budget: {budget_str} | Target: ~{next_planned_questions} questions.",
+        "IMPORTANT: Do NOT say 'Must-Have Skills', 'Nice-to-Have Skills', 'MHS', 'NHS', or 'HR round' to the candidate. "
+        "Use natural transitions like 'Let's explore some additional areas' or 'Now I'd like to learn more about your background.'",
     ]
     if _is_mhs:
         parts.append(
@@ -1823,14 +1830,14 @@ def build_flexible_followup_transition_message(skill: str, old_level: str, new_l
         return (
             f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage improved from {old_label} → {new_label}. "
             f"The candidate gave an adequate answer. "
-            f"You may move on to the next skill, or ask one more targeted question if time allows."
+            f"Move on to the next skill. Do NOT ask a deep-dive question from medium coverage."
         )
     else:
         # Still low or not_started — coverage didn't improve
         return (
             f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage remains {new_label} after follow-up. "
             f"The candidate is still struggling with this topic. "
-            f"Consider one brief clarifying question, or move on to ensure all skills are covered."
+            f"Do not deep-dive on this skill. Move on to the next required skill unless the interviewer naturally chooses one final simple clarification."
         )
 
 
@@ -2130,7 +2137,8 @@ def build_long_answer_early_completion_message(
         f"[SYSTEM] LONG ANSWER — EARLY COMPLETION: '{skill}' was adequately covered "
         f"in the first {batch_num} of {total_batches} segments of the candidate's answer. "
         f"The candidate has demonstrated sufficient knowledge on this topic. "
-        f"Acknowledge their answer warmly and move to the next uncovered skill — "
+        f"Before asking the next question, briefly say: 'Your response is enough for this question, so let's move to the next one.' "
+        f"Then move to the next uncovered skill — "
         f"do not probe further on '{skill}'."
     )
 

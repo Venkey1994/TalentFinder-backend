@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from uuid import UUID, uuid4
 from datetime import datetime
-from app.utils.tz import tz_now
+from app.utils.tz import tz_now, TIMEZONE
 from sqlalchemy import text, select
 import logging
 import os
@@ -119,6 +119,9 @@ class CandidateInterviewInfo(BaseModel):
     interview_mode: Optional[str] = None
     # Proctoring
     copy_paste_blocking: Optional[bool] = True
+    # Expiry timestamp for client-side expiry checks (e.g. when the tab has been
+    # idle past expires_at but the backend hasn't flipped status yet).
+    expires_at: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -256,6 +259,7 @@ async def _build_candidate_info(interview, db=None) -> CandidateInterviewInfo:
         identity_name=getattr(interview, 'identity_name', None),
         interview_mode=_parse_interview_mode(interview.special_instructions),
         copy_paste_blocking=copy_paste_blocking,
+        expires_at=interview.expires_at.isoformat() if getattr(interview, 'expires_at', None) else None,
         **jd_data,
     )
 
@@ -932,8 +936,18 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 "face_mismatch", "voice_mismatch",
                 "gaze_away",
             }
+            # Informational events — persisted for the recruiter's timeline
+            # but NOT counted against the candidate's proctoring risk score.
+            # The risk-score computation in app/utils/proctoring.py ignores
+            # events with severity "info".
+            info_severity = {
+                "session_paused",
+                "session_resumed",
+            }
             event_type = data.event_type
-            if event_type in high_severity:
+            if event_type in info_severity:
+                severity = "info"
+            elif event_type in high_severity:
                 severity = "high"
             elif event_type in medium_severity:
                 severity = "medium"
@@ -974,6 +988,13 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             # Use CAST(:param AS jsonb) instead of :param::jsonb — the :: syntax
             # confuses SQLAlchemy's named-parameter parser and the parameter is
             # left unsubstituted, causing a PostgresSyntaxError from asyncpg.
+            # Short lock_timeout — proctor events must not block the interview
+            # pipeline's row locks on ai_interview_sessions. If busy, drop the
+            # event rather than stall (it's a violation counter, not critical).
+            try:
+                await db.execute(text("SET LOCAL lock_timeout = '2s'"))
+            except Exception:
+                pass
             await db.execute(
                 text(
                     "UPDATE ai_interview_sessions "
@@ -1003,6 +1024,26 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 event_timestamp = _raw_ts
             else:
                 event_timestamp = tz_now()
+            # Normalise to naive IST to match created_at (tz_now() returns naive).
+            # asyncpg rejects mixing offset-aware and offset-naive datetimes.
+            if event_timestamp.tzinfo is not None:
+                event_timestamp = event_timestamp.astimezone(TIMEZONE).replace(tzinfo=None)
+            # Self-heal: alembic migration `add_ai_interview_session_id_proctoring_events`
+            # was supposed to drop the legacy NOT NULL on attempt_id (a leftover from
+            # when proctoring_events only stored assessment-attempt rows), but it
+            # didn't run on every tenant schema. AI interview rows have no
+            # attempt_id, so the insert below fails with NotNullViolationError on
+            # any schema that's still on the old DDL. Run an idempotent
+            # `ALTER COLUMN attempt_id DROP NOT NULL` here — Postgres treats this
+            # as a no-op when the column is already nullable, so the cost on
+            # already-migrated schemas is one cheap catalog lookup.
+            try:
+                await db.execute(text(
+                    "ALTER TABLE proctoring_events ALTER COLUMN attempt_id DROP NOT NULL"
+                ))
+            except Exception as _alter_err:
+                logger.debug(f"[PROCTOR-EVENT] DROP NOT NULL skipped: {_alter_err}")
+
             await db.execute(
                 text(
                     "INSERT INTO proctoring_events "

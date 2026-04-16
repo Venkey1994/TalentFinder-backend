@@ -806,12 +806,27 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                             ]
                             if hr_rounds:
                                 session._flex_hr_triggered = True
-                                hr_display = hr_rounds[0].get("display_name", "HR")
-                                buffer_lines.append(
-                                    f"6. HR COMPRESSION: Combine all {hr_display} topics "
-                                    f"(background, why this role, strengths/weaknesses, salary expectations, "
-                                    f"notice period, relocation) into 1–2 focused questions. Keep them brief."
-                                )
+                                hr_round = hr_rounds[0]
+                                hr_display = hr_round.get("display_name", "HR")
+                                hr_questions = hr_round.get("hr_questions") or []
+                                if hr_questions:
+                                    selected_text = " | ".join(
+                                        (q.get("question_text") or "").strip()
+                                        for q in hr_questions
+                                        if (q.get("question_text") or "").strip()
+                                    )
+                                    buffer_lines.append(
+                                        f"6. HR PRIORITY: The {hr_display} round is still pending. "
+                                        f"Ask the selected HR questions now, in order, using short wording. "
+                                        f"Selected questions: {selected_text}. "
+                                        f"If time is extremely tight, merge them into 1–2 concise questions without skipping their intent."
+                                    )
+                                else:
+                                    buffer_lines.append(
+                                        f"6. HR COMPRESSION: Combine all {hr_display} topics "
+                                        f"(background, why this role, strengths/weaknesses, salary expectations, "
+                                        f"notice period, relocation) into 1–2 focused questions. Keep them brief."
+                                    )
                                 print(f"[AI-WS][Buffer] Force-triggered HR compression for: {hr_display}")
                         buffer_lines.append(
                             "After addressing the above, close the interview warmly with the standard closing message."
@@ -953,12 +968,27 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                         ]
                         if hr_rounds:
                             session._flex_hr_triggered = True
-                            hr_display = hr_rounds[0].get("display_name", "HR")
-                            buffer_lines.append(
-                                f"6. HR COMPRESSION: Combine all {hr_display} topics "
-                                f"(background, why this role, strengths/weaknesses, salary expectations, "
-                                f"notice period, relocation) into 1–2 focused questions. Keep them brief."
-                            )
+                            hr_round = hr_rounds[0]
+                            hr_display = hr_round.get("display_name", "HR")
+                            hr_questions = hr_round.get("hr_questions") or []
+                            if hr_questions:
+                                selected_text = " | ".join(
+                                    (q.get("question_text") or "").strip()
+                                    for q in hr_questions
+                                    if (q.get("question_text") or "").strip()
+                                )
+                                buffer_lines.append(
+                                    f"6. HR PRIORITY: The {hr_display} round is still pending. "
+                                    f"Ask the selected HR questions now, in order, using short wording. "
+                                    f"Selected questions: {selected_text}. "
+                                    f"If time is extremely tight, merge them into 1–2 concise questions without skipping their intent."
+                                )
+                            else:
+                                buffer_lines.append(
+                                    f"6. HR COMPRESSION: Combine all {hr_display} topics "
+                                    f"(background, why this role, strengths/weaknesses, salary expectations, "
+                                    f"notice period, relocation) into 1–2 focused questions. Keep them brief."
+                                )
                             print(f"[AI-WS][Buffer] Force-triggered HR compression for: {hr_display}")
 
                     buffer_lines.append(
@@ -1142,7 +1172,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 # Phase 1 — 8s silence → Linda asks "Are you there?"
                 SILENCE_WAIT_1 = 8
                 await asyncio.sleep(SILENCE_WAIT_1)
-                if session.closing_initiated or session.question_candidate_responded:
+                if session.closing_initiated or session.question_candidate_responded or session.session_paused:
                     return
                 print(f"[Timed] 8s silence — asking 'Are you there?', session {session_id}")
                 await handler.send_json(
@@ -1179,7 +1209,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 except asyncio.TimeoutError:
                     print(f"[Timed] 'Are you there?' playback timeout — starting silence window anyway, session {session_id}")
                 await asyncio.sleep(SILENCE_WAIT_2)
-                if session.closing_initiated or session.question_candidate_responded:
+                if session.closing_initiated or session.question_candidate_responded or session.session_paused:
                     return
                 if session.is_user_speaking:
                     await asyncio.sleep(5)
@@ -1208,7 +1238,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 _phase3_delay = max(0, candidate_window - SILENCE_WAIT_1 - LINDA_EST - SILENCE_WAIT_2 - 3)
                 if _phase3_delay > 0:
                     await asyncio.sleep(_phase3_delay)
-                if session.closing_initiated or session.question_candidate_responded:
+                if session.closing_initiated or session.question_candidate_responded or session.session_paused:
                     return
                 if session.is_user_speaking:
                     await asyncio.sleep(5)
@@ -1508,6 +1538,31 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     # 8 s that includes mic-open + echo-canceller warmup time.
                     mic_listening_event.set()
                     print(f"[AI-WS] mic_listening — candidate is now actually audible, session {session_id}")
+
+                elif msg_type == "session_pause":
+                    # Frontend signals the session should be frozen (candidate
+                    # exited fullscreen, interview is behind the "Fullscreen
+                    # Required" overlay). Cancel any in-flight silence clock
+                    # so "Are you there?" / skip / farewell can't fire while
+                    # the candidate is outside fullscreen, and set a pause
+                    # flag so new Linda speaks don't auto-generate either.
+                    reason = data.get("reason", "unknown")
+                    session.session_paused = True
+                    if question_timer_task and not question_timer_task.done():
+                        question_timer_task.cancel()
+                        try:
+                            await question_timer_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        question_timer_task = None
+                    print(f"[AI-WS] session_pause — reason={reason}, session {session_id}")
+
+                elif msg_type == "session_resume":
+                    # Frontend signals the candidate returned to fullscreen.
+                    # Clear the pause flag so downstream flows can continue
+                    # whenever the next event fires.
+                    session.session_paused = False
+                    print(f"[AI-WS] session_resume — session {session_id}")
 
                 elif msg_type == "ping":
                     await handler.send_json({"type": "pong"})
