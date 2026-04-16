@@ -600,7 +600,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         # can give natural long answers without the client ending the turn after a
         # short pause. Keep timed/fixed mode unchanged.
         if session.is_flexible:
-            _vad_silence_ms = max(_vad_silence_ms, 7000)
+            _vad_silence_ms = max(_vad_silence_ms, 9000)
         print(f"[AI-WS] VAD config: threshold={_vad_silence_threshold}, silence_ms={_vad_silence_ms}")
         print(f"[AI-WS] Initial speaking state: is_ai_speaking={session.is_ai_speaking}, is_user_speaking={session.is_user_speaking}")
         # Compute actual remaining seconds — accounts for time already elapsed in resumed sessions.
