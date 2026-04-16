@@ -817,11 +817,10 @@ class InterviewSession:
         allowed to ask that round's questions within its allocated window.
 
         Buffer (when buffer_enabled=True, conversational mode only):
-        A fixed buffer is added to each round's effective budget:
-          must_have_skills  → +2 min
-          nice_to_have_skills → +2 min
-          hr                → +1 min
-        Total interview duration becomes base + 5 min (e.g. 30 → 35 min).
+        The interview still starts with its normal 30-minute base duration.
+        The optional 5-minute buffer begins only after the base duration ends.
+        Buffer time must NOT be pre-added into per-round budgets, otherwise the
+        interview behaves like it started at 35 minutes instead of 30.
         """
         # Idempotency guard — skip if already initialized (e.g. WS reconnect)
         if self.round_budgets:
@@ -834,13 +833,6 @@ class InterviewSession:
         enabled_rounds = self.get_enabled_rounds()
         if not enabled_rounds:
             return
-
-        # Per-round buffer minutes added when buffer_enabled (conversational mode only)
-        _ROUND_BUFFER_MINUTES = {
-            "must_have_skills": 2,
-            "nice_to_have_skills": 2,
-            "hr": 1,
-        }
 
         # Static question budget for timed mode — falls back to computed distribution
         # if planned_questions is not set in the round config.
@@ -880,14 +872,9 @@ class InterviewSession:
                 planned_questions = max(2, round(pct / 100 * _total_q))
                 leftover_seconds = 0
 
-            # Buffer: add per-round extra time when buffer_enabled (conversational only).
-            # Timed mode never uses per-round buffers.
-            buffer_extra = (
-                _ROUND_BUFFER_MINUTES.get(raw_type, 0)
-                if (self.buffer_enabled and not self.timed_mode)
-                else 0
-            )
-            effective_budget = computed_budget + buffer_extra
+            # Conversational buffer time is activated only after the base interview
+            # duration expires. Do not pre-extend per-round budgets with buffer time.
+            effective_budget = computed_budget
 
             display_name = ROUND_DISPLAY_NAMES.get(
                 raw_type, raw_type.replace("_", " ").title()
@@ -935,13 +922,23 @@ class InterviewSession:
                     self.topic_coverage[topic] = "not_started"
                     self._topic_mention_count[topic] = 0
 
-        # Initialize skill coverage for all skills across all rounds
+        # Initialize skill coverage for all skills across all rounds.
+        # Use case-insensitive dedup to prevent "Python" and "python" being
+        # tracked as separate skills with independent coverage.
+        _seen_skill_lower: dict = {}  # lower → canonical key already in map
         for budget in self.round_budgets:
             round_type = budget.get("type", "")
             priority = "nice_to_have" if round_type == "nice_to_have_skills" else "must_have"
             for skill in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
+                if not skill or not skill.strip():
+                    continue
+                skill_lower = skill.lower().strip()
+                if skill_lower in _seen_skill_lower:
+                    # Case variant already tracked — skip to avoid duplicates
+                    continue
                 if skill not in self.skill_coverage_map:
                     self.skill_coverage_map[skill] = "not_started"
+                _seen_skill_lower[skill_lower] = skill
                 self.skill_priority_map[skill] = priority
                 self._ensure_skill_entry(
                     skill,
@@ -1143,7 +1140,7 @@ class InterviewSession:
             return False
         covered_count = sum(
             1 for s in all_skills
-            if self.skill_coverage_map.get(s, "not_started") == "covered"
+            if self._get_skill_level(s) == "covered"
         )
         result = (covered_count / len(all_skills)) >= threshold
         if result:
@@ -1173,7 +1170,7 @@ class InterviewSession:
         accepted = accepted_levels or {"covered"}
         return [
             skill for skill in self._get_round_skills(budget)
-            if self.skill_coverage_map.get(skill, "not_started") not in accepted
+            if self._get_skill_level(skill) not in accepted
         ]
 
     def check_round_milestones(self) -> Optional[str]:
@@ -1282,7 +1279,7 @@ class InterviewSession:
                 urgent_uncovered = self.get_uncovered_skills_for_current_round()
                 urgent_low = [
                     skill for skill in self._get_round_skills(current)
-                    if self.skill_coverage_map.get(skill, "not_started") == "low"
+                    if self._get_skill_level(skill) == "low"
                 ]
                 urgent_targets: List[str] = []
                 for skill in urgent_uncovered + urgent_low:
@@ -1381,7 +1378,8 @@ class InterviewSession:
         # ── Flexible mode: Must-Have priority enforcement [#11] ──
         # Block transition to NHS if any MHS round still lacks strong coverage.
         # A Must-Have skill is only considered complete here when it reaches full
-        # "covered" status. Low/medium are still incomplete for section transition.
+        # "covered" status or has been explicitly skipped. Low/medium are still
+        # incomplete for section transition.
         # Fixed/timed mode: this block never runs.
         # Conversational mode: section timebox must NOT push the interview into
         # Nice-to-Have while Must-Have still has not_started/low skills remaining.
@@ -1394,7 +1392,7 @@ class InterviewSession:
                         mhs_incomplete.extend(
                             self._get_incomplete_skills_for_round(
                                 budget,
-                                accepted_levels={"medium", "covered", "skipped"},
+                                accepted_levels={"covered", "skipped"},
                             )
                         )
                 if mhs_incomplete:
@@ -1408,7 +1406,7 @@ class InterviewSession:
                     return (
                         f"[SYSTEM] Must-Have skills are not sufficiently covered yet. "
                         f"Do NOT move to Nice-to-Have topics. Return to these Must-Have skills now: "
-                        f"{', '.join(mhs_incomplete[:5])}. Ask targeted follow-up questions until they reach at least medium coverage."
+                        f"{', '.join(mhs_incomplete[:5])}. Ask targeted follow-up questions until they are properly covered."
                     )
 
         if not remaining_rounds:
@@ -1506,7 +1504,7 @@ class InterviewSession:
             )
             if _next_skills and self.skill_coverage_map:
                 _next_skill_coverage = {
-                    s: self.skill_coverage_map.get(s, "not_started")
+                    s: self._get_skill_level(s)
                     for s in _next_skills
                 }
                 _low_count = sum(1 for lvl in _next_skill_coverage.values() if lvl == "low")
@@ -1780,7 +1778,7 @@ class InterviewSession:
                 if _sk not in _seen_s:
                     _all_s.append(_sk)
                     _seen_s.add(_sk)
-            _uncov_s = [s for s in _all_s if self.skill_coverage_map.get(s, "not_started") not in ("skipped", "low", "medium", "covered")]
+            _uncov_s = [s for s in _all_s if self._get_skill_level(s) not in ("skipped", "low", "medium", "covered")]
             self.current_slot_skill = (_uncov_s or [""])[0]
         else:
             self.current_slot_skill = (self.get_uncovered_skills_for_current_round() or [""])[0]
@@ -1906,8 +1904,8 @@ class InterviewSession:
             print(f"[Coverage] Marked low (multi-skill skip): {_marked_extra}")
 
         # Prefer the skill Linda was actually asking about this slot
-        if self.current_slot_skill and self.skill_coverage_map.get(self.current_slot_skill) == "not_started":
-            skill = self.current_slot_skill
+        if self.current_slot_skill and self._get_skill_level(self.current_slot_skill) == "not_started":
+            skill = self._resolve_skill_key(self.current_slot_skill)
             self._sync_skill_maps(skill, legacy_status="low", reason="skip")
             print(f"[Coverage] Marked low (skip): {skill}")
             return skill
@@ -1916,8 +1914,8 @@ class InterviewSession:
         uncovered = self.get_uncovered_skills_for_current_round()
         if not uncovered:
             return _marked_extra[0] if _marked_extra else None
-        skill = uncovered[0]
-        if self.skill_coverage_map.get(skill) == "not_started":
+        skill = self._resolve_skill_key(uncovered[0])
+        if self._get_skill_level(skill) == "not_started":
             self._sync_skill_maps(skill, legacy_status="low", reason="skip")
             print(f"[Coverage] Marked low (skip/fallback): {skill}")
         return skill
@@ -2020,7 +2018,10 @@ class InterviewSession:
         """True if skill and topic refer to the same domain.
 
         Uses tiered matching:
-        1. Exact substring (fast path — handles short/specific names)
+        0. Exact match (case-insensitive, fast path)
+        1. Substring match — only when the shorter string is long enough
+           relative to the longer to avoid false positives like
+           "Java" matching "JavaScript".
         2. Significant keyword overlap — catches cases where evaluator uses a
            shorter label like "Cloud Platforms Experience" for the full JD skill
            "Familiarity with cloud platforms such as AWS, Azure, or Google Cloud".
@@ -2028,9 +2029,27 @@ class InterviewSession:
         s, t = skill.lower().strip(), topic.lower().strip()
         if not s or not t:
             return False
-        # Tier 1: substring in either direction
-        if s in t or t in s:
+        # Tier 0: exact match
+        if s == t:
             return True
+        # Tier 1: substring in either direction, but the shorter string must be
+        # at least 60% of the longer OR at least 4 chars and the longer must
+        # not be more than 2× the length. This prevents "Java" matching
+        # "JavaScript" or "Go" matching "Google Cloud".
+        shorter, longer = (s, t) if len(s) <= len(t) else (t, s)
+        if shorter in longer:
+            ratio = len(shorter) / len(longer) if len(longer) > 0 else 0
+            if ratio >= 0.6 or (len(shorter) >= 4 and longer.startswith(shorter + " ")):
+                return True
+            # Also allow match when shorter is a parenthetical or slash-delimited
+            # component, e.g. "AWS" inside "Cloud Infrastructure (AWS/Azure)"
+            if len(shorter) >= 2 and (
+                f"({shorter}" in longer
+                or f"/{shorter}" in longer
+                or f"{shorter}/" in longer
+                or f"{shorter})" in longer
+            ):
+                return True
         # Tier 2: keyword overlap (stop-words excluded, min 3 chars)
         _STOP = {
             "a", "an", "the", "and", "or", "in", "of", "to", "for", "with",
@@ -2044,6 +2063,39 @@ class InterviewSession:
         overlap = s_words & t_words
         # Match if ≥2 keywords overlap, OR topic words ≥50% covered by skill words
         return len(overlap) >= 2 or (len(overlap) / len(t_words)) >= 0.5
+
+    def _resolve_skill_key(self, skill_name: str) -> str:
+        """Find the canonical key in skill_coverage_map for a skill name.
+
+        Tries exact match first, then case-insensitive, then stripped match.
+        Returns the original skill_name if no match found.
+        """
+        if not self.skill_coverage_map:
+            return skill_name
+        # Exact match
+        if skill_name in self.skill_coverage_map:
+            return skill_name
+        # Case-insensitive match
+        name_lower = skill_name.lower().strip()
+        for key in self.skill_coverage_map:
+            if key.lower().strip() == name_lower:
+                return key
+        return skill_name
+
+    def _get_skill_level(self, skill_name: str) -> str:
+        """Look up a skill's coverage level with case-insensitive fallback."""
+        if not self.skill_coverage_map:
+            return "not_started"
+        # Exact match (fast path)
+        level = self.skill_coverage_map.get(skill_name)
+        if level is not None:
+            return level
+        # Case-insensitive fallback
+        name_lower = skill_name.lower().strip()
+        for key, lvl in self.skill_coverage_map.items():
+            if key.lower().strip() == name_lower:
+                return lvl
+        return "not_started"
 
     def mark_hr_topic_covered(self, topic: str, level: str) -> None:
         """Update HR topic coverage using LLM-driven score, not hardcoded counts.
@@ -2106,11 +2158,39 @@ class InterviewSession:
 
         level = 'low' (score 2), 'medium' (score 3), or 'covered' (score 4-5).
         Coverage only upgrades: not_started → low → medium → covered. Never downgrades.
+
+        Matching strategy:
+        1. Exact case-insensitive match (most precise, preferred)
+        2. Fuzzy match via _skills_topic_match (substring + keyword overlap)
+        If an exact match is found, only that skill is updated.
+        If no exact match, all fuzzy-matching skills are updated.
         """
         _ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
         if not topic or not self.skill_coverage_map:
             return
+
+        topic_lower = topic.lower().strip()
+
+        # Pass 1: exact case-insensitive match
+        exact_match = None
         for skill in self.skill_coverage_map:
+            if skill.lower().strip() == topic_lower:
+                exact_match = skill
+                break
+
+        if exact_match:
+            current = self.skill_coverage_map[exact_match]
+            if _ORDER.get(level, 0) > _ORDER.get(current, 0):
+                self._sync_skill_maps(
+                    exact_match,
+                    legacy_status=level,
+                    reason=f"exact_match:{topic}",
+                )
+                print(f"[Coverage] Marked {level}: {exact_match} (exact match from topic: {topic})")
+            return
+
+        # Pass 2: fuzzy match — update all matching skills
+        for skill in list(self.skill_coverage_map.keys()):
             if self._skills_topic_match(skill, topic):
                 current = self.skill_coverage_map[skill]
                 if _ORDER.get(level, 0) > _ORDER.get(current, 0):
@@ -2119,7 +2199,7 @@ class InterviewSession:
                         legacy_status=level,
                         reason=f"topic_match:{topic}",
                     )
-                    print(f"[Coverage] Marked {level}: {skill} (from topic: {topic})")
+                    print(f"[Coverage] Marked {level}: {skill} (fuzzy match from topic: {topic})")
 
     def get_cluster_coverage(self, skill: str) -> tuple[str, float, int]:
         """Return (cluster_name, coverage_ratio, cluster_priority) for a skill.
@@ -2146,7 +2226,7 @@ class InterviewSession:
         for candidate in self.related_skill_map.get(skill, []):
             if candidate in current_round_skills:
                 continue
-            if self.skill_coverage_map.get(candidate, "not_started") in ("not_started", "skipped", "low", "medium"):
+            if self._get_skill_level(candidate) in ("not_started", "skipped", "low", "medium"):
                 related.append(candidate)
         return related
 
@@ -2160,10 +2240,11 @@ class InterviewSession:
         _seen: set = set()
         all_skills: list = []
         for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
-            if _s not in _seen:
+            _s_lower = _s.lower().strip() if _s else ""
+            if _s and _s_lower not in _seen:
                 all_skills.append(_s)
-                _seen.add(_s)
-        uncovered = [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") not in ("skipped", "low", "medium", "covered")]
+                _seen.add(_s_lower)
+        uncovered = [s for s in all_skills if self._get_skill_level(s) not in ("skipped", "low", "medium", "covered")]
         if current.get("type") == "nice_to_have_skills" and self.deferred_nice_to_have_skills:
             deferred_first = [s for s in uncovered if s in self.deferred_nice_to_have_skills]
             remaining = [s for s in uncovered if s not in self.deferred_nice_to_have_skills]
@@ -2180,10 +2261,11 @@ class InterviewSession:
         _seen: set = set()
         all_skills: list = []
         for _s in (current.get("jd_skills") or []) + (current.get("custom_skills") or []):
-            if _s not in _seen:
+            _s_lower = _s.lower().strip() if _s else ""
+            if _s and _s_lower not in _seen:
                 all_skills.append(_s)
-                _seen.add(_s)
-        return [s for s in all_skills if self.skill_coverage_map.get(s, "not_started") in ("skipped", "low", "medium", "covered")]
+                _seen.add(_s_lower)
+        return [s for s in all_skills if self._get_skill_level(s) in ("skipped", "low", "medium", "covered")]
 
     def get_skill_coverage_for_ws(self) -> dict:
         """Return ALL clusters with coverage status for the live panel.
@@ -2203,28 +2285,39 @@ class InterviewSession:
             round_type = budget.get("type", "")
             round_name = budget.get("display_name") or round_type.replace("_", " ").title()
 
+            # Unified display labels for skill proficiency:
+            # internal "covered" → "High", "medium" → "Medium", "low" → "Low",
+            # "not_started"/"skipped" → "Not Covered"
+            _DISPLAY_LEVEL = {
+                "covered": "High",
+                "medium": "Medium",
+                "low": "Low",
+                "skipped": "Not Covered",
+                "not_started": "Not Covered",
+            }
+
             # HR round: use topics instead of skills
             if round_type == "hr":
                 topics = budget.get("topics") or []
                 skill_items = []
-                # Map topic_coverage levels to frontend-compatible skill levels:
-                # "completed" → "covered", "partially_covered" → "medium"
-                _hr_level_map = {"completed": "covered", "partially_covered": "medium", "not_started": "not_started"}
+                _hr_level_map = {"completed": "High", "partially_covered": "Medium", "not_started": "Not Covered"}
                 for topic in topics:
                     raw = self.topic_coverage.get(topic, "not_started") if self.topic_coverage else "not_started"
-                    level = _hr_level_map.get(raw, "not_started")
+                    level = _hr_level_map.get(raw, "Not Covered")
                     skill_items.append({"skill": topic, "level": level, "is_hr": True})
             else:
-                # Collect all skills for this cluster, deduplicated
+                # Collect all skills for this cluster, deduplicated (case-insensitive)
                 seen: set = set()
                 all_skills: list = []
                 for s in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
-                    if s and s not in seen:
+                    s_lower = s.lower().strip() if s else ""
+                    if s and s_lower not in seen:
                         all_skills.append(s)
-                        seen.add(s)
+                        seen.add(s_lower)
                 skill_items = []
                 for skill in all_skills:
-                    level = self.skill_coverage_map.get(skill, "not_started") if self.skill_coverage_map else "not_started"
+                    raw_level = self._get_skill_level(skill)
+                    level = _DISPLAY_LEVEL.get(raw_level, "Not Covered")
                     skill_items.append({"skill": skill, "level": level, "is_hr": False})
 
             planned_q = budget.get("planned_questions", 0)
@@ -2252,13 +2345,30 @@ class InterviewSession:
         type_order = {"must_have_skills": 0, "nice_to_have_skills": 1, "hr": 2}
         clusters.sort(key=lambda c: type_order.get(c["round_type"], 3))
 
-        # Legacy flat lists for backward compatibility
+        # Legacy flat lists for backward compatibility.
+        # Deduplicate by lowercase to avoid showing case variants separately.
         _cmap = self.skill_coverage_map or {}
-        all_covered = [s for s, lvl in _cmap.items() if lvl == "covered"]
-        all_medium = [s for s, lvl in _cmap.items() if lvl == "medium"]
-        all_low = [s for s, lvl in _cmap.items() if lvl == "low"]
-        all_skipped = [s for s, lvl in _cmap.items() if lvl == "skipped"]
-        all_uncovered = [s for s, lvl in _cmap.items() if lvl == "not_started"]
+        _legacy_seen: set = set()
+        all_covered: list = []
+        all_medium: list = []
+        all_low: list = []
+        all_skipped: list = []
+        all_uncovered: list = []
+        for s, lvl in _cmap.items():
+            s_lower = s.lower().strip()
+            if s_lower in _legacy_seen:
+                continue
+            _legacy_seen.add(s_lower)
+            if lvl == "covered":
+                all_covered.append(s)
+            elif lvl == "medium":
+                all_medium.append(s)
+            elif lvl == "low":
+                all_low.append(s)
+            elif lvl == "skipped":
+                all_skipped.append(s)
+            else:
+                all_uncovered.append(s)
 
         # Legacy: nice_to_have_skills from skill_priority_map
         nice_to_have_skills = [s for s, p in (self.skill_priority_map or {}).items() if p == "nice_to_have"]

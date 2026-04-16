@@ -412,7 +412,7 @@ class TenantUserService:
                 SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
                        phone, role, permissions, is_active, last_login, created_at,
                        {perm_cols_sql}
-                FROM users WHERE email = :email
+                FROM users WHERE LOWER(email) = LOWER(:email)
             """)
             result = await self.db.execute(sql, {"email": email})
             row = result.fetchone()
@@ -821,6 +821,9 @@ class TenantUserService:
 
     async def create_user(self, data: UserCreate, tenant_id=None) -> Dict[str, Any]:
         """Create a new user in tenant database"""
+        # Normalize email to lowercase before storing
+        data.email = data.email.lower()
+
         # Get the current schema from search_path
         current_schema = await self._get_current_schema()
         print(f"[DEBUG] Creating user in schema: {current_schema}")

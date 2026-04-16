@@ -231,7 +231,8 @@ def _build_strict_deep_dive_message(skill: str, intent: str, role_band: str) -> 
         f"[SYSTEM] DEEP DIVE: '{skill}' has enough baseline coverage for an advanced follow-up. "
         f"{form} Keep it anchored to '{skill}'. Primary deep-dive intent: {intent}. "
         f"Do NOT ask generic prompts like 'tell me more' or 'elaborate'. "
-        f"The question must be harder than the previous one and clearly technical."
+        f"The question must be harder than the previous one and clearly technical. "
+        f"This is mandatory — ask the deep-dive question now, do not skip it."
     )
 
 
@@ -1033,18 +1034,24 @@ class MessageHandler:
         Returns: {"Python": [{"state": "asked", "q_num": 3, "ts": "...", ...}, ...], ...}
         The trail tells the story of each skill: when it was first asked, what the
         initial score was, and how follow-ups changed the coverage level.
+
+        Display labels: High, Medium, Low, Not Covered (not internal covered/medium/low).
         """
-        _LEVEL_ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
+        _LEVEL_ORDER = {"Not Covered": 0, "Low": 1, "Medium": 2, "High": 3}
+        _INTERNAL_TO_DISPLAY = {
+            "covered": "High", "medium": "Medium", "low": "Low",
+            "skipped": "Not Covered", "not_started": "Not Covered",
+        }
 
         def _score_to_level(score) -> str:
             s = float(score) if isinstance(score, (int, float)) else 0.0
             if s >= 4:
-                return "covered"
+                return "High"
             elif s >= 3:
-                return "medium"
+                return "Medium"
             elif s >= 1:
-                return "low"
-            return "not_started"
+                return "Low"
+            return "Not Covered"
 
         # Index question_history by (question_number, topic) for fast lookup.
         qh_by_skill: dict = {}  # skill_lower → [qh_entry, ...]
@@ -1105,7 +1112,7 @@ class MessageHandler:
                         })
                 elif response_type in ("skipped", "timeout"):
                     entries.append({
-                        "state": "skipped",
+                        "state": "Not Covered",
                         "q_num": q_num,
                         "ts": ts,
                         "score": None,
@@ -1115,9 +1122,10 @@ class MessageHandler:
             # If no question_history matched (rare edge case — skill was covered
             # via multi-skill text detection, not a direct question), record the
             # final level as a single-entry trail.
-            if not entries and final_level != "not_started":
+            display_final = _INTERNAL_TO_DISPLAY.get(final_level, "Not Covered")
+            if not entries and display_final != "Not Covered":
                 entries.append({
-                    "state": final_level,
+                    "state": display_final,
                     "q_num": 0,
                     "ts": "",
                     "score": None,
@@ -1196,6 +1204,10 @@ class MessageHandler:
                 parts.append(f"idk({idk_penalty})")
             formula = " + ".join(parts) + f" = {final_score}/10 → {final_pct}%"
 
+            _INTERNAL_TO_DISPLAY = {
+                "covered": "High", "medium": "Medium", "low": "Low",
+                "skipped": "Not Covered", "not_started": "Not Covered",
+            }
             cards.append({
                 "skill": skill,
                 "cluster": skill_cluster_map.get(skill, ""),
@@ -1210,7 +1222,7 @@ class MessageHandler:
                 "final_pct": final_pct,
                 "formula": formula,
                 "questions": sorted(set(skill_questions.get(skill_lower, []))),
-                "coverage_level": final_level,
+                "coverage_level": _INTERNAL_TO_DISPLAY.get(final_level, "Not Covered"),
             })
 
         # Sort: must_have first, then by final_score descending.
@@ -1270,11 +1282,14 @@ class MessageHandler:
                 if ci_cat == key or WEIGHT_KEYS.get(ci_cat) == key:
                     _bs = ci.get("band_score")
                     _bs = float(_bs) if isinstance(_bs, (int, float)) else 0.0
+                    _ci_pri = ci.get("priority") or 3
+                    _PRI_LABEL = {3: "High", 2: "Medium", 1: "Low"}
                     section_clusters.append({
                         "name": ci.get("cluster_name", ""),
                         "score": round(_bs * 10, 1) if _bs <= 10 else _bs,
                         "weight": ci.get("weight") or 0,
-                        "priority": ci.get("priority") or 3,
+                        "priority": _ci_pri,
+                        "priority_label": ci.get("priority_label") or _PRI_LABEL.get(_ci_pri, "Medium"),
                     })
 
             sections.append({
@@ -1443,9 +1458,7 @@ class MessageHandler:
             if self.session.is_flexible and self.session.flexible_followup_skill:
                 _flex_followup_skill = self.session.flexible_followup_skill
                 _flex_followup_type = self.session.flexible_followup_type
-                _flex_old_coverage = self.session.skill_coverage_map.get(
-                    _flex_followup_skill, "not_started"
-                )
+                _flex_old_coverage = self.session._get_skill_level(_flex_followup_skill)
 
             # ── Flexible mode: capture pre-update deep dive coverage for AC9 result logic ──
             # If a deep dive was triggered for a skill, capture its coverage BEFORE this
@@ -1560,10 +1573,15 @@ class MessageHandler:
             # Fixed mode additionally requires score >= 2 to update (score=1 = too weak).
             else:
                 if self.session.is_flexible:
+                    # Conversational evaluator uses a 0–10 score.
+                    # Map it consistently:
+                    #   1–4  = low / weak
+                    #   5–7  = medium
+                    #   8–10 = covered / high
                     if topic and score >= 1:
-                        if score >= 4:
+                        if score >= 8:
                             level = "covered"
-                        elif score >= 3:
+                        elif score >= 5:
                             level = "medium"
                         else:
                             level = "low"
@@ -1632,9 +1650,7 @@ class MessageHandler:
                 and _flex_old_coverage is not None
                 and not self.session.closing_initiated
             ):
-                _flex_new_coverage = self.session.skill_coverage_map.get(
-                    _flex_followup_skill, "not_started"
-                )
+                _flex_new_coverage = self.session._get_skill_level(_flex_followup_skill)
                 if _flex_new_coverage != _flex_old_coverage:
                     # Coverage changed after follow-up → inject transition guidance
                     transition_msg = build_flexible_followup_transition_message(
@@ -1656,6 +1672,38 @@ class MessageHandler:
                         f"[FlexibleMode][FollowUp] No improvement: {_flex_followup_skill} "
                         f"still {_flex_new_coverage}"
                     )
+                # If the follow-up improved the skill to covered/high and the skill
+                # has not yet had its one compulsory deep dive, force that next.
+                if (
+                    _flex_new_coverage == "covered"
+                    and _flex_followup_skill
+                    and _flex_followup_skill not in self.session._deep_dived_skills
+                    and float(self.session.get_remaining_minutes()) >= 6
+                ):
+                    _dd_intent = _derive_deep_dive_intent(
+                        _flex_followup_skill,
+                        self.session.experience_level,
+                        self.session.position,
+                    )
+                    _dd_role_band = _infer_role_band(
+                        self.session.experience_level,
+                        self.session.position,
+                    )
+                    self.session._deep_dived_skills.add(_flex_followup_skill)
+                    self.session.flexible_deepdive_skill = _flex_followup_skill
+                    self.session.flexible_deepdive_old_coverage = _flex_new_coverage
+                    self.session.add_system_message(
+                        _build_strict_deep_dive_message(
+                            skill=_flex_followup_skill,
+                            intent=_dd_intent,
+                            role_band=_dd_role_band,
+                        )
+                    )
+                    print(
+                        f"[FlexibleMode][DeepDive] Forced after follow-up improvement — "
+                        f"skill: {_flex_followup_skill}, coverage: {_flex_new_coverage}"
+                    )
+
                 # Clear follow-up tracking — this follow-up cycle is complete
                 self.session.flexible_followup_skill = ""
                 self.session.flexible_followup_type = ""
@@ -1671,9 +1719,7 @@ class MessageHandler:
                 and _flex_deepdive_skill
                 and not self.session.closing_initiated
             ):
-                _flex_deepdive_new_coverage = self.session.skill_coverage_map.get(
-                    _flex_deepdive_skill, "not_started"
-                )
+                _flex_deepdive_new_coverage = self.session._get_skill_level(_flex_deepdive_skill)
                 dd_result_msg = build_deepdive_result_message(
                     _flex_deepdive_skill,
                     _flex_deepdive_old_coverage,
@@ -1719,16 +1765,8 @@ class MessageHandler:
 
                     # No follow-up for high coverage: skip detection when skill is already
                     # well covered — there is nothing to probe and it would feel forced.
-                    _current_topic_coverage = self.session.skill_coverage_map.get(topic, "not_started")
+                    _current_topic_coverage = self.session._get_skill_level(topic)
                     _skip_followup = _current_topic_coverage == "covered"
-
-                    # Cluster-based guard: if the skill's cluster is majority covered (≥60%),
-                    # skip deep follow-ups and let Linda move to a less-covered cluster.
-                    if not _skip_followup:
-                        _cl_name, _cl_ratio, _cl_priority = self.session.get_cluster_coverage(topic)
-                        if _cl_name and _cl_ratio >= 0.6:
-                            _skip_followup = True
-                            print(f"[FlexibleMode][Cluster] Skipping follow-up — cluster '{_cl_name}' is {_cl_ratio:.0%} covered")
 
                     # Max 3 follow-ups per main question in flexible mode.
                     # Exception: if the active skill is still at LOW coverage,
@@ -1755,10 +1793,11 @@ class MessageHandler:
                         self.session.flexible_followup_count += 1
                         print(f"[FlexibleMode][Misaligned] Detected for topic: {topic} (alignment={_alignment}, followup_count={self.session.flexible_followup_count})")
 
-                    elif not _skip_followup and not _is_complete and score <= 3:
+                    elif not _skip_followup and not _is_complete and _current_topic_coverage in ("low", "medium"):
                         # Incomplete response — candidate gave a partial or shallow answer.
-                        # score 1-2: mention-only / shallow → always needs follow-up.
-                        # score 3: adequate but LLM flagged missing aspects → targeted follow-up.
+                        # Conversational mode uses normalized coverage states here,
+                        # not raw score cutoffs, so 0–10 evaluator scores map
+                        # consistently into low/medium/covered follow-up behavior.
                         self.session.add_system_message(
                             build_flexible_incomplete_message(topic, _missing_aspects)
                         )
@@ -1768,7 +1807,7 @@ class MessageHandler:
                         self.session.flexible_followup_count += 1
                         print(
                             f"[FlexibleMode][Incomplete] Detected for topic: {topic} "
-                            f"(score={score}, missing='{_missing_aspects[:60]}', followup_count={self.session.flexible_followup_count})"
+                            f"(coverage={_current_topic_coverage}, missing='{_missing_aspects[:60]}', followup_count={self.session.flexible_followup_count})"
                         )
                     elif _skip_followup:
                         print(f"[FlexibleMode][FollowUp] Skipped — '{topic}' already well covered")
@@ -1794,18 +1833,9 @@ class MessageHandler:
                             None,
                         )
                         if _dd_matched:
-                            _dd_coverage = self.session.skill_coverage_map.get(_dd_matched, "not_started")
-                            _dd_elapsed = self.session.get_elapsed_minutes()
-                            _dd_total = self.session.max_duration_minutes or 30
-                            _dd_remaining = _dd_total - _dd_elapsed
+                            _dd_coverage = self.session._get_skill_level(_dd_matched)
+                            _dd_remaining = float(self.session.get_remaining_minutes())
                             _dd_already_dived = _dd_matched in self.session._deep_dived_skills
-
-                            # Cluster-based guard: skip deep dive if this skill's cluster
-                            # is already majority covered — move to a less-covered cluster.
-                            _dd_cl_name, _dd_cl_ratio, _ = self.session.get_cluster_coverage(_dd_matched)
-                            if _dd_cl_name and _dd_cl_ratio >= 0.6 and _dd_coverage != "covered":
-                                print(f"[FlexibleMode][Cluster] Skipping deep dive — cluster '{_dd_cl_name}' is {_dd_cl_ratio:.0%} covered for skill: {_dd_matched}")
-                                _dd_already_dived = True  # treat as dived to prevent re-check
 
                             # Task 19 / Task 5: Time constraint — <5 min → suppress deep dives globally
                             if _dd_remaining <= 5:
@@ -1854,6 +1884,13 @@ class MessageHandler:
                                     self.session.flexible_deepdive_skill = _dd_matched
                                     self.session.flexible_deepdive_old_coverage = _dd_coverage
                                     self.session.flexible_followup_count += 1
+                                    if len((answer or "").strip()) >= 300:
+                                        self.session.add_system_message(
+                                            "[SYSTEM] The candidate already gave a long and sufficient answer. "
+                                            "Before asking anything else, briefly say exactly: "
+                                            "'Your response is good enough for the question, so let's move to the next question.' "
+                                            "Then ask the required deep-dive question."
+                                        )
                                     self.session.add_system_message(
                                         _build_strict_deep_dive_message(
                                             skill=_dd_matched,
@@ -1889,6 +1926,21 @@ class MessageHandler:
                             elif _dd_already_dived:
                                 print(f"[FlexibleMode][DeepDive] Skipped — already deep-dived: {_dd_matched}")
 
+            # Long, clearly complete answers should get the explicit transition
+            # phrase before Linda moves on. Only set this when the answer is
+            # genuinely long, already covered, and no forced follow-up/deep-dive
+            # action is pending for the same turn.
+            if (
+                self.session.is_flexible
+                and topic
+                and len((answer or "").strip()) >= 300
+                and self.session._get_skill_level(topic) == "covered"
+                and not self.session.flexible_followup_skill
+                and not self.session.flexible_deepdive_skill
+                and not self.session.closing_initiated
+            ):
+                self.session.flexible_long_answer_move_on_skill = topic
+
             # ── Step B: Detect cross-cluster skills (Req 10) ─────────────────
             # Skills mentioned that belong to a DIFFERENT round than the current one.
             # Flexible mode only — fixed/timed mode must not inject cross-cluster hints
@@ -1903,7 +1955,7 @@ class MessageHandler:
                 for skill_name, _level in mentioned_skills:
                     if skill_name not in current_round_skills:
                         # It's from a different round — check if it still needs coverage
-                        latest_level = self.session.skill_coverage_map.get(skill_name, "not_started")
+                        latest_level = self.session._get_skill_level(skill_name)
                         if latest_level in ("not_started", "low", "medium"):
                             cross_cluster_candidates.append((skill_name, latest_level))
                             seen_cross_cluster.add(skill_name)
@@ -1915,7 +1967,7 @@ class MessageHandler:
                     ):
                         if related_skill in seen_cross_cluster:
                             continue
-                        latest_level = self.session.skill_coverage_map.get(related_skill, "not_started")
+                        latest_level = self.session._get_skill_level(related_skill)
                         cross_cluster_candidates.append((related_skill, latest_level))
                         seen_cross_cluster.add(related_skill)
 
@@ -1942,6 +1994,20 @@ class MessageHandler:
                                 reason="mentioned_during_mhs_round",
                             )
                         print(f"[FlexibleMode] Deferred NHS cross-cluster skills (will cover in NHS round): {deferred}")
+                elif cur_rnd.get("type") == "nice_to_have_skills":
+                    # Once NHS begins, do not pull Linda back into Must-Have topics.
+                    # The Must-Have gating already ensured MHS coverage was complete.
+                    mhs_skill_set = set()
+                    for b in self.session.round_budgets:
+                        if b.get("type") == "must_have_skills":
+                            mhs_skill_set.update(b.get("jd_skills") or [])
+                            mhs_skill_set.update(b.get("custom_skills") or [])
+                    before = len(cross_cluster_candidates)
+                    cross_cluster_candidates = [
+                        (s, l) for s, l in cross_cluster_candidates if s not in mhs_skill_set
+                    ]
+                    if before != len(cross_cluster_candidates):
+                        print("[FlexibleMode] NHS active — suppressing Must-Have cross-cluster return prompts")
 
             # ── Step C: Optional conditional follow-up hint (Req 11) ─────────
             # Inject a soft [SYSTEM] suggestion if Linda hasn't already done a
@@ -2058,6 +2124,7 @@ class MessageHandler:
             # WS broadcasts + per-turn DB writes removed — coverage is computed
             # once at interview end in _save_interview_results() (batch model).
             self._emit_coverage_transitions(_pre_skill_state, question_number)
+            coverage = self.session.get_skill_coverage_for_ws()
 
             # Inject skill coverage context into Linda's conversation for skill rounds
             uncovered = self.session.get_uncovered_skills_for_current_round()
@@ -2321,12 +2388,12 @@ class MessageHandler:
             # ── Current round info for debug logs ────────────────────────────
             _round_name = ""
             _mth_complete = all(
-                self.session.skill_coverage_map.get(s, "not_started") in ("covered", "medium", "low")
+                self.session._get_skill_level(s) in ("covered", "medium", "low")
                 for b in (self.session.round_budgets or []) if b.get("type") == "must_have_skills"
                 for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or [])
             ) if self.session.round_budgets else False
             _nth_complete = all(
-                self.session.skill_coverage_map.get(s, "not_started") in ("covered", "medium", "low")
+                self.session._get_skill_level(s) in ("covered", "medium", "low")
                 for b in (self.session.round_budgets or []) if b.get("type") == "nice_to_have_skills"
                 for s in (b.get("jd_skills") or []) + (b.get("custom_skills") or [])
             ) if self.session.round_budgets else False
@@ -2471,7 +2538,7 @@ class MessageHandler:
                     # than drifting to the next round's topics.
                     _skipped_low = [
                         s for s in all_round_skills
-                        if self.session.skill_coverage_map.get(s, "not_started") in ("skipped", "low")
+                        if self.session._get_skill_level(s) in ("skipped", "low")
                         and s not in uncovered
                     ] if self.session.timed_mode else []
                     _low_for_injection = _skipped_low if (self.session.timed_mode and not uncovered) else []
@@ -2791,9 +2858,7 @@ class MessageHandler:
         # 1. Mid-answer clarification detected → clarification hint takes priority
         if clarification_in_batch:
             _cb_num, _cb_type = clarification_in_batch
-            _cb_remaining = (
-                (self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes()
-            )
+            _cb_remaining = float(self.session.get_remaining_minutes())
             self.session.add_system_message(
                 build_flexible_clarification_hint(
                     clarification_type=_cb_type,
@@ -2845,7 +2910,7 @@ class MessageHandler:
             s for s, lv in batch_skills_accumulated.items() if lv in ("medium", "covered")
         ]
         primary_skill_level = (
-            self.session.skill_coverage_map.get(primary_skill, "not_started")
+            self.session._get_skill_level(primary_skill)
             if primary_skill else "not_started"
         )
         if (
@@ -2914,6 +2979,27 @@ class MessageHandler:
             if self.session.flexible_live_answer_text else text
         )
         self.session.flexible_live_answer_total_chars = len(self.session.flexible_live_answer_text)
+
+        # Live-batch intervention is only for genuine long answers. Short and
+        # medium responses should be allowed to finish naturally and be handled
+        # by the normal end-turn evaluator so Linda does not interrupt them.
+        if self.session.flexible_live_answer_total_chars < 300:
+            self.session.flexible_live_answer_decision = "continue"
+            self.session.flexible_live_answer_reason = "below_long_answer_threshold"
+            return {
+                "type": "long_answer_batch_processed",
+                "action": "continue",
+                "reason": "below_long_answer_threshold",
+                "batch_num": self.session.flexible_live_answer_batch_index,
+                "trigger": trigger,
+                "batch_char_count": len(text),
+                "total_chars": self.session.flexible_live_answer_total_chars,
+                "intent": "answer",
+                "covered_skills": [],
+                "primary_skill": self.session.flexible_live_answer_primary_skill,
+                "primary_skill_coverage": self.session._get_skill_level(self.session.flexible_live_answer_primary_skill)
+                if self.session.flexible_live_answer_primary_skill else "not_started",
+            }
 
         mentioned = self.session.detect_mentioned_skills(text)
         batch_skill_updates: dict[str, str] = {}
@@ -2986,7 +3072,7 @@ class MessageHandler:
         action = "continue"
         reason = "awaiting_more_detail"
         primary_skill = self.session.flexible_live_answer_primary_skill
-        primary_coverage = self.session.skill_coverage_map.get(primary_skill, "not_started") if primary_skill else "not_started"
+        primary_coverage = self.session._get_skill_level(primary_skill) if primary_skill else "not_started"
         covered_now = [
             s for s, level in self.session.flexible_live_answer_skill_accumulated.items()
             if level in ("medium", "covered")
@@ -3001,7 +3087,7 @@ class MessageHandler:
                     is_relevant=True,
                     current_question=prev_question,
                     clarification_count=self.session.flexible_clarification_count + 1,
-                    remaining_minutes=(self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes(),
+                    remaining_minutes=float(self.session.get_remaining_minutes()),
                 )
             )
         elif self.session.flexible_live_answer_has_question_to_interviewer:
@@ -4045,9 +4131,7 @@ class MessageHandler:
                     )
 
                     # Inject typed [SYSTEM] hint for Linda (context-aware, time-aware)
-                    _clarif_remaining = (
-                        (self.session.max_duration_minutes or 30) - self.session.get_elapsed_minutes()
-                    )
+                    _clarif_remaining = float(self.session.get_remaining_minutes())
                     _clarif_hint = build_flexible_clarification_hint(
                         clarification_type=_clarif_type,
                         is_relevant=_clarif_relevant,
@@ -4368,7 +4452,7 @@ class MessageHandler:
         # or statements without a question.
         # When the evaluator DID inject a specific action, skip this block
         # entirely — Linda already has clear instructions.
-        if self.session.is_flexible and not self.session.closing_initiated:
+        if self.session.is_flexible and not self.session.closing_initiated and not _is_clarification:
             _flex_cur_idx = self.session.current_round_index
             if _flex_cur_idx >= 0 and self.session.round_budgets:
                 _flex_round = self.session.round_budgets[_flex_cur_idx]
@@ -4409,7 +4493,7 @@ class MessageHandler:
                                 _flex_next_msg = (
                                     f"[SYSTEM] The candidate's long answer on '{_long_answer_move_on_skill}' was good enough. "
                                     f"Before asking anything else, briefly say: "
-                                    f"'Your response is enough for this question, so let's move to the next one.' "
+                                    f"'Your response is good enough for the question, so let's move to the next question.' "
                                     f"Then ask exactly ONE question targeting '{_flex_next_skill}' "
                                     f"({_flex_cluster} section). {_action_clause} {_depth_clause} "
                                     f"Keep it natural and {_role_band}-level."
@@ -4723,6 +4807,140 @@ class MessageHandler:
             except Exception:
                 pass
 
+    def _reconcile_skill_coverage(self) -> None:
+        """Post-interview reconciliation of skill_coverage_map against evaluator results.
+
+        During the interview, per-turn fuzzy matching can mis-map evaluator topics
+        to the wrong JD skill (e.g. "React" updating "React Native" instead of "React.js").
+        This method walks ALL evaluator results and re-applies coverage using the
+        improved matching logic, ensuring the final coverage map is accurate.
+
+        Called once at interview end, before scoring/saving.
+        """
+        session = self.session
+        if not session.evaluator_results or not session.skill_coverage_map:
+            return
+
+        # Collect ALL JD skills from round_budgets (canonical list).
+        all_jd_skills: list = []
+        _seen_lower: set = set()
+        for budget in (session.round_budgets or []):
+            for s in (budget.get("jd_skills") or []) + (budget.get("custom_skills") or []):
+                s_lower = s.lower().strip() if s else ""
+                if s and s_lower not in _seen_lower:
+                    all_jd_skills.append(s)
+                    _seen_lower.add(s_lower)
+
+        if not all_jd_skills:
+            return
+
+        # Build best score per JD skill from evaluator results.
+        # For each evaluator result, find the best matching JD skill.
+        _ORDER = {"not_started": 0, "skipped": 0, "low": 1, "medium": 2, "covered": 3}
+        corrections = 0
+
+        # Flexible mode uses 0-10, fixed/timed uses 1-5
+        def _score_to_level_flex(score: float) -> str:
+            if score >= 8:
+                return "covered"
+            elif score >= 5:
+                return "medium"
+            elif score >= 1:
+                return "low"
+            return "not_started"
+
+        def _score_to_level_fixed(score: float) -> str:
+            if score >= 4:
+                return "covered"
+            elif score >= 3:
+                return "medium"
+            elif score >= 2:
+                return "low"
+            return "not_started"
+
+        score_to_level = _score_to_level_flex if session.is_flexible else _score_to_level_fixed
+
+        # Per-skill: accumulate the BEST level seen across all evaluator results.
+        best_level_per_skill: dict = {}  # canonical skill name → best level
+
+        for er in session.evaluator_results:
+            topic = (er.get("topic") or "").strip()
+            score = er.get("score")
+            if not topic or not isinstance(score, (int, float)):
+                continue
+            level = score_to_level(float(score))
+            if _ORDER.get(level, 0) == 0:
+                continue  # not_started doesn't upgrade anything
+
+            topic_lower = topic.lower().strip()
+
+            # Find best matching JD skill for this evaluator topic.
+            # Priority: exact match > fuzzy match
+            matched_skill = None
+
+            # Pass 1: exact case-insensitive
+            for jd_skill in all_jd_skills:
+                if jd_skill.lower().strip() == topic_lower:
+                    matched_skill = jd_skill
+                    break
+
+            # Pass 2: fuzzy match via _skills_topic_match
+            if not matched_skill:
+                for jd_skill in all_jd_skills:
+                    if session._skills_topic_match(jd_skill, topic):
+                        matched_skill = jd_skill
+                        break
+
+            if not matched_skill:
+                continue
+
+            # Track best level for this skill
+            current_best = best_level_per_skill.get(matched_skill, "not_started")
+            if _ORDER.get(level, 0) > _ORDER.get(current_best, 0):
+                best_level_per_skill[matched_skill] = level
+
+            # Also handle additional_skills from the evaluator result
+            for add_entry in (er.get("additional_skills") or []):
+                add_topic = (add_entry.get("skill") or "").strip()
+                add_score = add_entry.get("score", 0.0) or 0.0
+                if not add_topic or not isinstance(add_score, (int, float)):
+                    continue
+                add_level = score_to_level(float(add_score))
+                if _ORDER.get(add_level, 0) == 0:
+                    continue
+                add_topic_lower = add_topic.lower().strip()
+                add_matched = None
+                for jd_skill in all_jd_skills:
+                    if jd_skill.lower().strip() == add_topic_lower:
+                        add_matched = jd_skill
+                        break
+                if not add_matched:
+                    for jd_skill in all_jd_skills:
+                        if session._skills_topic_match(jd_skill, add_topic):
+                            add_matched = jd_skill
+                            break
+                if add_matched:
+                    current_best = best_level_per_skill.get(add_matched, "not_started")
+                    if _ORDER.get(add_level, 0) > _ORDER.get(current_best, 0):
+                        best_level_per_skill[add_matched] = add_level
+
+        # Apply corrections: for each skill with a reconciled level > current map level
+        for skill, reconciled_level in best_level_per_skill.items():
+            canonical_key = session._resolve_skill_key(skill)
+            current_level = session.skill_coverage_map.get(canonical_key, "not_started")
+            if _ORDER.get(reconciled_level, 0) > _ORDER.get(current_level, 0):
+                session.skill_coverage_map[canonical_key] = reconciled_level
+                corrections += 1
+                print(
+                    f"[Reconcile] Corrected coverage: {canonical_key} "
+                    f"{current_level} → {reconciled_level}"
+                )
+
+        if corrections > 0:
+            print(f"[Reconcile] Fixed {corrections} skill coverage mismatches")
+        else:
+            print("[Reconcile] Skill coverage map verified — no corrections needed")
+
     async def _save_interview_results(self) -> None:
         """Evaluate all Q&A pairs and save final results to DB."""
         session = self.session
@@ -4731,6 +4949,15 @@ class MessageHandler:
             return
 
         self._save_results_started = True
+
+        # ── Reconcile skill coverage before scoring ─────────────────────
+        # Per-turn fuzzy matching can mis-map evaluator topics to wrong JD skills.
+        # Re-walk all evaluator results and correct the coverage map so final
+        # scores reflect what was actually discussed.
+        try:
+            self._reconcile_skill_coverage()
+        except Exception as _recon_err:
+            print(f"[Reconcile] Error (non-fatal): {_recon_err}")
 
         # ── Drain pending background sentiment tasks ──────────────────
         # Sentiment analysis runs as fire-and-forget per turn. Without waiting,
@@ -4942,9 +5169,9 @@ class MessageHandler:
                 avg = round(data["total_score"] / n, 2) if n else 0
                 data["avg_score"] = avg
                 data["coverage"] = (
-                    "strong" if avg >= 4 else
-                    "adequate" if avg >= 3 else
-                    "weak" if avg >= 2 else "not_covered"
+                    "High" if avg >= 8 else
+                    "Medium" if avg >= 5 else
+                    "Low" if avg > 0 else "Not Covered"
                 )
                 del data["total_score"], data["scores"]  # remove working fields
             # Also include skills that were skipped (low coverage from map)
@@ -4953,7 +5180,7 @@ class MessageHandler:
                     cluster_evaluations[skill] = {
                         "questions_asked": 0,
                         "avg_score": 0,
-                        "coverage": "not_covered",
+                        "coverage": "Not Covered",
                     }
 
             # ── Build cluster_insights from round_budgets + cluster_evaluations ──
@@ -4961,10 +5188,10 @@ class MessageHandler:
             # including fallback to session.jd_skills / session.jd_nice_to_have_skills
             # when the round config didn't explicitly list skills.
             def _band_from_score(s: float) -> str:
-                if s >= 80: return "Strong"
-                if s >= 60: return "Proficient"
-                if s >= 40: return "Developing"
-                return "Weak"
+                if s >= 80: return "High"
+                if s >= 50: return "Medium"
+                if s > 0: return "Low"
+                return "Not Covered"
 
             # Build a lowercase index for fuzzy topic matching.
             # The LLM evaluator freely generates topic strings (e.g. "Python programming")
@@ -5102,17 +5329,13 @@ class MessageHandler:
                 def _skill_band(sk: str, sc) -> str:
                     """Return display band for a skill.
 
-                    Flexible mode: score=0 from _lookup_skill_010 means the skill
-                    was never covered (not_started). Show "Not Covered" instead of
-                    "Weak" so recruiters see the correct label (AC spec: Not Covered=0).
-                    Fixed/timed mode: None → "Not Evaluated", otherwise standard band.
+                    Uses unified labels: High (≥80), Medium (≥50), Low (>0), Not Covered (0).
+                    Fixed/timed mode: None → "Not Covered" (skill was never evaluated).
                     """
                     if sc is None:
-                        return "Not Evaluated"
-                    if session.is_flexible and sc == 0.0:
-                        cov = session.skill_coverage_map.get(sk, "not_started")
-                        if cov == "not_started":
-                            return "Not Covered"
+                        return "Not Covered"
+                    if sc == 0.0:
+                        return "Not Covered"
                     return _to_band(sc)
 
                 def _cluster_note(rows: list, c_name: str) -> str:
@@ -5159,9 +5382,12 @@ class MessageHandler:
                             if r["score"] is not None and (r["score"] > 0 or not session.is_flexible)
                         )
                         c_note = _cluster_note(rows, c.get("name", ""))
+                        _pri_num = int(c.get("priority", 1))
+                        _PRI_LABEL = {3: "High", 2: "Medium", 1: "Low"}
                         entries.append({
                             "cluster_name": c.get("name", ""),
-                            "priority": int(c.get("priority", 1)),
+                            "priority": _pri_num,
+                            "priority_label": _PRI_LABEL.get(_pri_num, "Low" if _pri_num <= 1 else "High" if _pri_num >= 3 else "Medium"),
                             "band_score": round(c_score * 10, 1) if c_score is not None else None,
                             "band": _to_band(c_score) if c_score is not None else "Not Covered",
                             "skill_scores": rows,
@@ -5181,9 +5407,10 @@ class MessageHandler:
                         e["weight"] = 0.0  # default for unevaluated
                     if n > 0:
                         total_weight = n * (n + 1) // 2  # sum(1..N)
-                        sorted_eval = sorted(evaluated, key=lambda e: e["priority"])
+                        # Sort descending by priority so P3 (highest) gets most weight
+                        sorted_eval = sorted(evaluated, key=lambda e: e["priority"], reverse=True)
                         for rank, e in enumerate(sorted_eval, 1):
-                            inv_rank = n + 1 - rank  # priority 1 → rank 1 → inv_rank N (most weight)
+                            inv_rank = n + 1 - rank  # P3 → rank 1 → inv_rank N (most weight)
                             e["weight"] = round(inv_rank / total_weight * 100, 1)
                     # Section score = weighted sum of cluster scores (0-10)
                     sec_score = (
@@ -5211,6 +5438,7 @@ class MessageHandler:
                     entries = [{
                         "cluster_name": "All Skills",
                         "priority": 1,
+                        "priority_label": "Low",
                         "weight": 100.0,
                         "band_score": round(sec_score * 10, 1) if sec_score is not None else None,
                         "band": _to_band(sec_score) if sec_score is not None else "Not Covered",
@@ -5359,17 +5587,18 @@ class MessageHandler:
             if session.is_flexible and cluster_insights:
                 _mth_top = [c for c in cluster_insights if c.get("category") == "mth" and c.get("priority") is not None]
                 if _mth_top:
-                    _top_c = min(_mth_top, key=lambda c: c.get("priority", 99))
+                    # Highest priority number = highest importance (P3=High, P2=Medium, P1=Low)
+                    _top_c = max(_mth_top, key=lambda c: c.get("priority", 0))
                     _top_band = _top_c.get("band", "")
                     _top_name = _top_c.get("cluster_name", "highest priority cluster")
-                    if _top_band == "Strong":
+                    if _top_band == "High":
                         performance_note = f"Strong performance on the highest priority cluster ({_top_name})"
-                    elif _top_band == "Proficient":
-                        performance_note = f"Proficient performance on the highest priority cluster ({_top_name})"
-                    elif _top_band == "Developing":
-                        performance_note = f"Developing performance on the highest priority cluster ({_top_name}) — key skills need improvement"
+                    elif _top_band == "Medium":
+                        performance_note = f"Moderate performance on the highest priority cluster ({_top_name})"
+                    elif _top_band == "Low":
+                        performance_note = f"Low performance on the highest priority cluster ({_top_name}) — key skills need improvement"
                     else:
-                        performance_note = f"Limited performance on the highest priority cluster ({_top_name}) — critical skills not demonstrated"
+                        performance_note = f"Skills not covered in the highest priority cluster ({_top_name}) — critical skills not demonstrated"
 
             # Prefer capability_score (cluster-weighted, spec-aligned) as the primary
             # final score. The old avg_score formula is a per-round raw average that
@@ -5531,73 +5760,99 @@ class MessageHandler:
             from uuid import UUID
             from sqlalchemy import text as sql_text
 
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                session.db_name,
-                session.schema_name,
-                session.db_host,
-                session.db_port,
-                "SCHEMA" if session.schema_name else "DATABASE",
-            ) as db:
-                service = AIInterviewService(db)
+            # Retry loop: the transcript UPDATE and complete_interview touch the
+            # same ai_interview_sessions row that periodic _save_transcript_to_db
+            # and the disconnect handler may also be writing.  A short lock_timeout
+            # + retry with backoff avoids blocking the event loop for 30s on the
+            # default pool timeout.
+            _MAX_SAVE_RETRIES = 3
+            for _save_attempt in range(1, _MAX_SAVE_RETRIES + 1):
+              try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    session.db_name,
+                    session.schema_name,
+                    session.db_host,
+                    session.db_port,
+                    "SCHEMA" if session.schema_name else "DATABASE",
+                ) as db:
+                    # Short lock_timeout — fail fast and retry rather than
+                    # blocking the event loop behind a concurrent transcript write.
+                    try:
+                        await db.execute(sql_text("SET LOCAL lock_timeout = '5s'"))
+                    except Exception:
+                        pass
 
-                # Final transcript save + complete interview in ONE transaction
-                # (no intermediate commit — prevents search_path loss on pooled connections)
-                from sqlalchemy import text as sql_text
-                await db.execute(
-                    sql_text(
-                        "UPDATE ai_interview_sessions "
-                        "SET conversation_transcript = :transcript "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "transcript": json.dumps(transcript),
-                        "id": session.interview_id,
-                    }
-                )
+                    service = AIInterviewService(db)
 
-                await service.complete_interview(
-                    interview_id=UUID(session.interview_id),
-                    tenant_id=UUID(session.tenant_id),
-                    score=avg_score,
-                    ai_evaluation=ai_evaluation,
-                )
-
-                _session_end = tz_now()
-                _duration_minutes = round(session.get_elapsed_minutes(), 1)
-                try:
-                    from sqlalchemy import text as _sql_text
-                    _cid_row = (await db.execute(
-                        _sql_text("SELECT candidate_id FROM ai_interview_sessions WHERE id = CAST(:id AS uuid)"),
-                        {"id": session.interview_id},
-                    )).fetchone()
-                    _candidate_id = _cid_row[0] if _cid_row else None
-                    await log_audit(
-                        db=db,
-                        tenant_id=UUID(session.tenant_id),
-                        user_id=None,
-                        action=AuditAction.AI_INTERVIEW_COMPLETE,
-                        entity_type="ai_interview_session",
-                        entity_id=session.interview_id,
-                        details={
-                            "candidate_name": mask_candidate_name(session.candidate_name) if session.candidate_name else None,
-                            "position": session.position or None,
-                            "questions_asked": session.question_count,
-                            "duration_minutes": _duration_minutes,
-                            "score": avg_score,
-                            "end_reason": session.closing_reason or "candidate_ended",
-                        },
-                        module_type="AI_INTERVIEW",
-                        session_start_time=session.created_at,
-                        session_end_time=_session_end,
-                        total_session_duration=int(_duration_minutes),
-                        error_origin="NONE",
-                        refund_flag="NO",
-                        ip_address=None,
-                        auto_commit=True,
-                        candidate_id=_candidate_id,
+                    # Final transcript save + complete interview in ONE transaction
+                    # (no intermediate commit — prevents search_path loss on pooled connections)
+                    await db.execute(
+                        sql_text(
+                            "UPDATE ai_interview_sessions "
+                            "SET conversation_transcript = :transcript "
+                            "WHERE id = :id"
+                        ),
+                        {
+                            "transcript": json.dumps(transcript),
+                            "id": session.interview_id,
+                        }
                     )
-                except Exception as _audit_err:
-                    print(f"[Save] Audit log error (non-fatal): {_audit_err}")
+
+                    await service.complete_interview(
+                        interview_id=UUID(session.interview_id),
+                        tenant_id=UUID(session.tenant_id),
+                        score=avg_score,
+                        ai_evaluation=ai_evaluation,
+                    )
+
+                    _session_end = tz_now()
+                    _duration_minutes = round(session.get_elapsed_minutes(), 1)
+                    try:
+                        _cid_row = (await db.execute(
+                            sql_text("SELECT candidate_id FROM ai_interview_sessions WHERE id = CAST(:id AS uuid)"),
+                            {"id": session.interview_id},
+                        )).fetchone()
+                        _candidate_id = _cid_row[0] if _cid_row else None
+                        await log_audit(
+                            db=db,
+                            tenant_id=UUID(session.tenant_id),
+                            user_id=None,
+                            action=AuditAction.AI_INTERVIEW_COMPLETE,
+                            entity_type="ai_interview_session",
+                            entity_id=session.interview_id,
+                            details={
+                                "candidate_name": mask_candidate_name(session.candidate_name) if session.candidate_name else None,
+                                "position": session.position or None,
+                                "questions_asked": session.question_count,
+                                "duration_minutes": _duration_minutes,
+                                "score": avg_score,
+                                "end_reason": session.closing_reason or "candidate_ended",
+                            },
+                            module_type="AI_INTERVIEW",
+                            session_start_time=session.created_at,
+                            session_end_time=_session_end,
+                            total_session_duration=int(_duration_minutes),
+                            error_origin="NONE",
+                            refund_flag="NO",
+                            ip_address=None,
+                            auto_commit=True,
+                            candidate_id=_candidate_id,
+                        )
+                    except Exception as _audit_err:
+                        print(f"[Save] Audit log error (non-fatal): {_audit_err}")
+
+                # Success — break out of retry loop
+                break
+
+              except Exception as _lock_err:
+                _is_lock = "LockNotAvailable" in type(_lock_err).__name__ or "lock timeout" in str(_lock_err).lower()
+                if _is_lock and _save_attempt < _MAX_SAVE_RETRIES:
+                    print(f"[Save] Lock timeout on attempt {_save_attempt}/{_MAX_SAVE_RETRIES}, retrying after backoff")
+                    import asyncio as _aio
+                    await _aio.sleep(1.0 * _save_attempt)
+                    continue
+                # Not a lock error, or final attempt — re-raise to outer handler
+                raise
 
             print(f"[Save] Done: score={avg_score}, evals={len(evaluations)}, rounds={len(round_scores)}")
             self._save_results_completed = True

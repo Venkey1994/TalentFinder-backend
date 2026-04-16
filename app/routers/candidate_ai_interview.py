@@ -984,65 +984,39 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
 
             current_violations = list(current_violations) + [violation]
 
-            # Update DB via raw SQL (reliable for JSONB append).
-            # Use CAST(:param AS jsonb) instead of :param::jsonb — the :: syntax
-            # confuses SQLAlchemy's named-parameter parser and the parameter is
-            # left unsubstituted, causing a PostgresSyntaxError from asyncpg.
-            # Short lock_timeout — proctor events must not block the interview
-            # pipeline's row locks on ai_interview_sessions. If busy, drop the
-            # event rather than stall (it's a violation counter, not critical).
-            try:
-                await db.execute(text("SET LOCAL lock_timeout = '2s'"))
-            except Exception:
-                pass
-            await db.execute(
-                text(
-                    "UPDATE ai_interview_sessions "
-                    "SET tab_switch_count = :tab, copy_paste_count = :copy, "
-                    "proctoring_violations = CAST(:violations AS jsonb) "
-                    "WHERE id = :id"
-                ),
-                {
-                    "tab": tab_switch_count,
-                    "copy": copy_paste_count,
-                    "violations": json.dumps(current_violations),
-                    "id": str(interview.id),
-                },
-            )
-            await db.commit()
-
-            # Also write to proctoring_events table so admin review UI can surface this event.
-            # Uses raw SQL (same pattern as above) to avoid ORM loading issues across routers.
-            # asyncpg requires actual datetime objects for timestamp columns —
-            # passing .isoformat() strings causes DataError.
+            # Update ai_interview_sessions with the latest violation list +
+            # counters. This row is also locked by the main WS pipeline
+            # (handle_end_turn → _save_transcript_to_db, etc.), so we use
+            # `SKIP LOCKED` semantics via a short advisory-lock attempt.
+            # If the row is busy, we DON'T stall and DON'T error — the
+            # event is still persisted in `proctoring_events` below which
+            # has no contention. The session-row JSONB will be rebuilt from
+            # proctoring_events at completion time anyway.
+            # Parse timestamp early (used by both session-row update and proctoring_events INSERT).
             from datetime import datetime as _dt
             _raw_ts = data.timestamp
             if isinstance(_raw_ts, str):
-                # Handle ISO strings like "2026-04-14T09:20:55.535000+00:00"
                 event_timestamp = _dt.fromisoformat(_raw_ts)
             elif isinstance(_raw_ts, _dt):
                 event_timestamp = _raw_ts
             else:
                 event_timestamp = tz_now()
-            # Normalise to naive IST to match created_at (tz_now() returns naive).
-            # asyncpg rejects mixing offset-aware and offset-naive datetimes.
             if event_timestamp.tzinfo is not None:
                 event_timestamp = event_timestamp.astimezone(TIMEZONE).replace(tzinfo=None)
-            # Self-heal: alembic migration `add_ai_interview_session_id_proctoring_events`
-            # was supposed to drop the legacy NOT NULL on attempt_id (a leftover from
-            # when proctoring_events only stored assessment-attempt rows), but it
-            # didn't run on every tenant schema. AI interview rows have no
-            # attempt_id, so the insert below fails with NotNullViolationError on
-            # any schema that's still on the old DDL. Run an idempotent
-            # `ALTER COLUMN attempt_id DROP NOT NULL` here — Postgres treats this
-            # as a no-op when the column is already nullable, so the cost on
-            # already-migrated schemas is one cheap catalog lookup.
+
+            # Write to proctoring_events table FIRST — this is the authoritative
+            # record and has no contention (INSERT into a separate table).
+            # Self-heal: ensure attempt_id is nullable for AI interview rows.
             try:
                 await db.execute(text(
                     "ALTER TABLE proctoring_events ALTER COLUMN attempt_id DROP NOT NULL"
                 ))
             except Exception as _alter_err:
                 logger.debug(f"[PROCTOR-EVENT] DROP NOT NULL skipped: {_alter_err}")
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
 
             await db.execute(
                 text(
@@ -1064,6 +1038,37 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 },
             )
             await db.commit()
+
+            # Best-effort update of the session-row summary counters.
+            # Use a short lock timeout so we fail fast rather than block
+            # when the WS pipeline holds the row lock. The event is already
+            # persisted in proctoring_events above; session-row JSONB is
+            # rebuilt from proctoring_events at completion time anyway.
+            try:
+                await db.execute(text("SET LOCAL lock_timeout = '2s'"))
+                await db.execute(
+                    text(
+                        "UPDATE ai_interview_sessions "
+                        "SET tab_switch_count = :tab, copy_paste_count = :copy, "
+                        "proctoring_violations = CAST(:violations AS jsonb) "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "tab": tab_switch_count,
+                        "copy": copy_paste_count,
+                        "violations": json.dumps(current_violations),
+                        "id": str(interview.id),
+                    },
+                )
+                await db.commit()
+            except Exception as _update_err:
+                logger.warning(
+                    f"[PROCTOR-EVENT] Session-row update skipped (row locked): {_update_err}"
+                )
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
 
             violation_count = len(current_violations)
             warning_issued = severity in ("medium", "high")

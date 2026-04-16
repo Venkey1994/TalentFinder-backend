@@ -73,7 +73,7 @@ router = APIRouter()
 MAX_VERSIONS_PER_RESUME = 5
 
 # How long a "pending" batch item may sit in the queue before being auto-failed
-STUCK_QUEUE_TIMEOUT_SECONDS = 30
+STUCK_QUEUE_TIMEOUT_SECONDS = 3600
 
 
 async def _auto_fail_stuck_items(

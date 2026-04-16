@@ -318,12 +318,18 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             #                 'flexible' = global timer only, free follow-ups
             # Legacy: duration_minutes == 0 = unlimited flexible (no global timer)
             _interview_mode: str = _si_cfg.get("interview_mode", "fixed")
+            _buffer_enabled: bool = bool(_si_cfg.get("buffer_enabled", True))  # default True (backwards compat)
             is_flexible = _interview_mode == "flexible" or (interview.duration_minutes or 0) == 0
-            # For unlimited legacy flexible, use generous safety net; otherwise use configured duration
-            duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
+            # Conversational mode always uses a 30-minute base duration.
+            # The optional 5-minute buffer starts only AFTER the 30-minute base ends;
+            # it must not inflate the visible starting timer to 35 minutes.
+            # Keep a fallback for legacy records with duration_minutes=0.
+            if is_flexible:
+                duration_minutes = 30
+            else:
+                duration_minutes = interview.duration_minutes if interview.duration_minutes else settings.AI_MAX_DURATION_MINUTES
             total_questions = interview.total_questions or 15
             _per_question_seconds: int = int(_si_cfg.get("per_question_seconds", 120))
-            _buffer_enabled: bool = bool(_si_cfg.get("buffer_enabled", True))  # default True (backwards compat)
             rounds_config = AIInterviewService._migrate_legacy_rounds(interview.rounds_config or [])
             # Round order: MTH=1 (first), NTH=2, HR=3 (last — behavioral wrap-up)
             _ORDER_MAP = {"must_have_skills": 1, "nice_to_have_skills": 2, "hr": 3}
@@ -564,7 +570,7 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         if session.round_budgets:
             total_planned = sum(b["planned_questions"] for b in session.round_budgets)
             session.max_questions = max(session.max_questions, total_planned)
-        _mode_label = "Flexible (30-min global)" if (interview.duration_minutes or 0) > 0 else "Flexible (unlimited)"
+        _mode_label = "Flexible (30-min base)" if session.is_flexible else "Flexible"
         print(f"[AI-WS] {_mode_label}: {session.max_questions} questions planned, no per-question timer")
 
     # Step 9: Create message handler
@@ -599,7 +605,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         print(f"[AI-WS] Initial speaking state: is_ai_speaking={session.is_ai_speaking}, is_user_speaking={session.is_user_speaking}")
         # Compute actual remaining seconds — accounts for time already elapsed in resumed sessions.
         _remaining_for_display = duration_minutes * 60
-        if is_resuming and interview.started_at:
+        if session.is_flexible and interview.started_at:
+            from app.utils.tz import tz_now as _tz_now_conn
+            _elapsed_conn = max(0, int((_tz_now_conn() - interview.started_at).total_seconds()))
+            _remaining_for_display = max(0, duration_minutes * 60 - _elapsed_conn)
+        elif is_resuming and interview.started_at:
             from app.utils.tz import tz_now as _tz_now_conn
             _elapsed_conn = max(0, int((_tz_now_conn() - interview.started_at).total_seconds()))
             _remaining_for_display = max(0, duration_minutes * 60 - _elapsed_conn)
@@ -682,12 +692,11 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                     await asyncio.sleep(2)
                     _speak_wait += 1
 
-                if session.is_user_speaking and not session.closing_initiated:
+                # Closing was already initiated above. The interview must still be
+                # terminated explicitly after the grace window ends.
+                if session.is_user_speaking:
                     await handler.send_json({"type": "force_mic_off"})
-                    session.initiate_closing("flexible_time_limit")
-                    await handler.handle_end_interview()
-                elif session.is_user_speaking:
-                    await handler.send_json({"type": "force_mic_off"})
+                await handler.handle_end_interview()
                 return
 
             print("[AI-WS][FlexibleMode] Buffer expired with no active candidate answer — closing interview")

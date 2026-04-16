@@ -1035,15 +1035,25 @@ class ResumeService:
         return resume_dict, resume_id
 
     async def _update_folder_count(self, folder_id: UUID):
-        """Update resume count in folder"""
-        count_result = await self.db.execute(
-            select(func.count()).where(Resume.folder_id == folder_id, Resume.is_active == True)
-        )
-        count = count_result.scalar()
-
-        await self.db.execute(
-            update(Folder).where(Folder.id == folder_id).values(resume_count=count)
-        )
+        """Update resume count in folder using atomic subquery to avoid lock contention."""
+        try:
+            count_subq = (
+                select(func.count())
+                .where(Resume.folder_id == folder_id, Resume.is_active == True)
+                .correlate(None)
+                .scalar_subquery()
+            )
+            await self.db.execute(
+                update(Folder)
+                .where(Folder.id == folder_id)
+                .values(resume_count=count_subq)
+            )
+        except Exception as e:
+            print(f"[FOLDER-COUNT] Failed to update folder count for {folder_id}: {e}")
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
 
     async def reprocess_resume(
         self, resume_id: UUID, tenant_id: UUID

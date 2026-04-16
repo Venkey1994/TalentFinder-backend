@@ -4,7 +4,7 @@ User Service
 from typing import Optional, List, Dict, Set
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from fastapi import HTTPException
 
 from app.models.user import User
@@ -114,7 +114,7 @@ class UserService:
 
     async def get_user_by_email(self, email: str, tenant_id: UUID) -> Optional[User]:
         result = await self.db.execute(
-            select(User).where(User.email == email, User.tenant_id == tenant_id)
+            select(User).where(func.lower(User.email) == email.lower(), User.tenant_id == tenant_id)
         )
         return result.scalar_one_or_none()
 
@@ -187,7 +187,7 @@ class UserService:
         user = User(
             tenant_id=tenant_id,
             user_display_id=user_display_id,
-            email=data.email,
+            email=data.email.lower(),
             password_hash=auth_service.hash_password(data.password),
             name=data.name,
             role=role_value,

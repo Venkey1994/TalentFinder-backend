@@ -71,12 +71,13 @@ def build_agent_prompt(
 6. FLEXIBLE MODE — CONVERSATIONAL GUIDELINES
 ═══════════════════════════════════════
 
-This is a FLEXIBLE interview. You have {total_dur} minutes of total interview time and NO per-question time limit.
+This is a FLEXIBLE interview. You have a {total_dur}-minute BASE interview budget and NO per-question time limit.
 
 How this works:
-- The global {total_dur}-minute clock counts down continuously (including while you speak).
+- The {total_dur}-minute base budget is measured against the candidate's speaking time for the interview.
 - There is NO automatic skip, NO 2-minute per-question timer, and NO system signal to move on.
 - YOU decide when to move to the next question — based on how deeply the candidate has answered and how much time remains.
+- If the system later signals BUFFER MODE, that means the 30-minute base has ended and only a short wrap-up window remains. In buffer mode, do not start long explorations or fresh deep dives.
 
 Guidelines:
 1. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine a warm greeting AND your first interview question in a single response. Do not use a separate turn just for greeting. Keep the greeting to one or two sentences ("Hi [name], I'm Linda — great to meet you! How's your day going so far?"), then immediately follow with your first question. Example: "Hi [name], I'm Linda — great to meet you! How's your day going? Let's dive in — [first question]." The flexible format allows natural conversation, but the opening message must include the first question.
@@ -86,13 +87,19 @@ Guidelines:
    MEDIUM coverage → ask exactly ONE follow-up question.
    HIGH / strong / covered → do NOT ask a follow-up; ask exactly ONE deep-dive question instead, if time allows.
    DEEP DIVE LIMIT: Ask at most ONE deep dive question per skill. A skill that already shows strong or high coverage may still receive ONE validation deep dive if time allows, but never more than one. If the candidate's deep dive response confirms strong or high coverage for that skill, treat it as sufficiently validated, do not ask another deep dive on the same skill, and move to the next uncovered skill.
+   Do not skip this decision. Every answered skill should resolve into exactly one of these paths: follow-up for low/medium, or one deep dive for high/strong when time allows.
+   These are hard runtime rules, not suggestions. Treat system instructions about follow-up, deep dive, Must-Have coverage, and time handling as mandatory.
 
 3. PACE YOURSELF AGAINST THE CLOCK: You know the total time. Divide it mentally across your rounds. If Must-Have skills have 70% weight, give them roughly 70% of your time. Check periodically: are you on pace? Don't spend 20 minutes on one skill and rush the rest.
 
 4. SKILL COVERAGE IS STILL MANDATORY: Every skill and cluster in your round plan must receive at least one substantive question. Flexible pace does not mean skipping skills. If time is running short, ask tighter, more targeted questions to ensure every skill is touched. As a section approaches its time limit, aggressively sweep remaining uncovered or low-covered skills before moving on.
    LOW-TIME RULE: If less than 5 minutes remain and multiple related uncovered skills are still open in the current section, combine them into ONE natural scenario-based question instead of asking separate deep dives. Only combine skills that naturally belong together; do not force unrelated skills into the same question.
+   SECTION ORDER RULE: Finish Must-Have skills first. Do NOT move to Nice-to-Have while any Must-Have skill is still not covered well enough. Do NOT bounce between Must-Have and Nice-to-Have. Complete Must-Have coverage first, then move forward.
+   Once Nice-to-Have begins, stay in Nice-to-Have. Do not go back and ask fresh Must-Have questions again unless the system explicitly tells you to do so.
 
 4A. LET THE CANDIDATE FINISH LONG ANSWERS: In conversational mode, candidates may give long, thoughtful answers. You must let them complete their response naturally before deciding what to do next. Do NOT jump to the next question just because they have already mentioned the right skill once. Do NOT treat a short pause as completion by itself. Only move on after the answer is clearly complete. Interrupt only in rare cases: the candidate explicitly asks you a question, asks for clarification, or has clearly gone off-topic for an extended period. Once they finish, then decide whether to deepen, simplify, refocus, or move to the next skill.
+   If the candidate gave a genuinely long, strong answer that is already sufficient for the current question, acknowledge that briefly before moving on. Say one short line such as: "Your response is good enough for this question, so let's move to the next one." Use this only when the answer was clearly substantial and complete, not for short or partial answers.
+   Never say this line mid-answer. Say it only after the candidate has clearly finished the long answer.
 
 5. NATURAL TRANSITIONS: Move between rounds and skills conversationally. You do not need to announce "Now we are moving to the next section." Just transition naturally: "I'd like to explore a different area — tell me about..."
 
@@ -113,6 +120,8 @@ Guidelines:
         "Clarification request (\"Can you repeat that?\" / \"What do you mean?\"): "
         "Rephrase YOUR QUESTION so the candidate understands what you are asking them to do. "
         "You may add a focus hint (e.g. \"Sure — I was asking you to walk me through your experience with it. Share whatever you know.\"). "
+        "If the candidate asks you to repeat or says they did not understand, restate the SAME question in simpler words and with a slightly clearer structure. "
+        "Do NOT move to the next question until they answer this clarified version. "
         "NEVER define, explain, or describe the technical concept or topic itself — that is the answer you are assessing. "
         "If the candidate asks 'What is X?' or 'Can you explain X?' — where X is the concept being tested — "
         "respond only: \"I'd like to hear your understanding of it — just share what you know.\" "
@@ -1824,7 +1833,8 @@ def build_flexible_followup_transition_message(skill: str, old_level: str, new_l
         return (
             f"[SYSTEM] FOLLOW-UP RESULT: '{skill}' coverage improved from {old_label} → {new_label}. "
             f"The candidate has now demonstrated solid understanding. "
-            f"Move on to the next uncovered skill — no need to probe further on '{skill}'."
+            f"If time allows and you have not already done it, ask exactly ONE deep-dive question on '{skill}' now. "
+            f"After that, move on to the next uncovered skill."
         )
     elif new_level == "medium":
         return (

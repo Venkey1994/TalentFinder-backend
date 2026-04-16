@@ -335,6 +335,17 @@ MIGRATION_TABLES = {
             user_agent TEXT,
             units_consumed INTEGER DEFAULT 0,
             unit_type VARCHAR(50),
+            category VARCHAR(100),
+            actor_role VARCHAR(100),
+            module_type VARCHAR(100),
+            session_start_time TIMESTAMP WITH TIME ZONE,
+            interruption_time TIMESTAMP WITH TIME ZONE,
+            session_end_time TIMESTAMP WITH TIME ZONE,
+            total_session_duration DECIMAL(10,2),
+            error_origin VARCHAR(100),
+            error_code VARCHAR(100),
+            refund_flag VARCHAR(10) DEFAULT 'NO',
+            candidate_id UUID,
             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         )
     """,
@@ -3445,6 +3456,13 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
                     print(f"[MIGRATION] Set search_path to: {schema_name}, public")
 
+                # Use short lock_timeout so DDL doesn't block other tenants' queries.
+                # CREATE TABLE IF NOT EXISTS is fast when uncontested; if a lock can't
+                # be acquired in 5s it's better to skip and retry than to block the
+                # entire shared database for minutes.
+                await conn.execute(text("SET lock_timeout = '5s'"))
+                await conn.execute(text("SET statement_timeout = '30s'"))
+
                 # Create tables in dependency order using raw SQL, with per-table indexes
                 for table_name, create_sql in MIGRATION_TABLES.items():
                     try:
@@ -3678,6 +3696,19 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         -- ── unit_consumption_logs plan context ────────────────────────────────
                         ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_id INTEGER;
                         ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100);
+
+                        -- ── audit_logs ─────────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(100);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS actor_role VARCHAR(100);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS module_type VARCHAR(100);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS session_start_time TIMESTAMP WITH TIME ZONE;
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS interruption_time TIMESTAMP WITH TIME ZONE;
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS session_end_time TIMESTAMP WITH TIME ZONE;
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS total_session_duration DECIMAL(10,2);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS error_origin VARCHAR(100);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS error_code VARCHAR(100);
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS refund_flag VARCHAR(10) DEFAULT 'NO';
+                        ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS candidate_id UUID;
 
                         -- ── timestamp timezone fix ────────────────────────────────────────────
                         ALTER TABLE IF EXISTS audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
@@ -4056,10 +4087,11 @@ async def copy_tenant_admin_to_users(
             admin_id = str(uuid4())
             await conn.execute(
                 text("""
-                    INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified, user_display_id)
-                    VALUES (:id, :email, :password, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE, :user_display_id)
+                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, user_display_id)
+                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE, :user_display_id)
                     ON CONFLICT (email) DO UPDATE SET
                         password = EXCLUDED.password,
+                        password_hash = EXCLUDED.password_hash,
                         full_name = EXCLUDED.full_name,
                         role = EXCLUDED.role,
                         permissions = EXCLUDED.permissions,
@@ -4070,6 +4102,7 @@ async def copy_tenant_admin_to_users(
                     "id": admin_id,
                     "email": admin_email,
                     "password": password_hash,
+                    "password_hash": password_hash,
                     "full_name": admin_name,
                     "role": "tenant_admin",
                     "permissions": json.dumps(permissions),

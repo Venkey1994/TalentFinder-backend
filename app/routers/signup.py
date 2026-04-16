@@ -292,7 +292,7 @@ async def register_tenant(
     # Send verification email (stores OTP in database)
     success, message = await send_otp_email_db(
         db=db,
-        email=payload.email,
+        email=email_lower,
         full_name=payload.full_name,
         ip_address=ip_address,
         user_agent=user_agent,
@@ -419,7 +419,7 @@ async def resend_verification(
     # Send new verification email (stores OTP in database)
     success, message = await send_otp_email_db(
         db=db,
-        email=request.email,
+        email=email_lower,
         full_name=registration_data.full_name or "",
         ip_address=ip_address,
         user_agent=user_agent,
@@ -431,11 +431,11 @@ async def resend_verification(
             detail=f"Failed to send verification email: {message}"
         )
 
-    logger.info(f"Verification email resent to {request.email}")
+    logger.info(f"Verification email resent to {email_lower}")
 
     return {
         "message": "Verification code sent successfully",
-        "email": request.email
+        "email": email_lower
     }
 
 
@@ -597,7 +597,9 @@ async def complete_registration(
         print(f"\n[DEBUG] Calling external API: {target_url}")
         print(f"[DEBUG] Payload: {payload_dict}\n")
 
-        async with httpx.AsyncClient(timeout=300, verify=False) as client:
+        # Timeout reduced from 300s: CP calls back to DP /migrations/apply which
+        # does the heavy lifting. 120s is generous for CP + migration callback.
+        async with httpx.AsyncClient(timeout=120, verify=False) as client:
             response = await client.post(
                 target_url,
                 json=payload_dict,
@@ -623,15 +625,20 @@ async def complete_registration(
                 detail=error_detail
             )
 
-        # After successful registration, create tables and copy admin user
+        # After successful registration, handle post-setup tasks.
+        # NOTE: Migrations, RBAC seeding, master data seeding, Alembic stamp/migrations,
+        # and admin user copy are ALREADY done by the control plane during public-register
+        # (CP calls back to DP's /migrations/apply endpoint). We skip those here to avoid
+        # duplicate work that was doubling signup time (~50s of wasted operations).
         tenant_row = None
         tenant_uuid = None
+        migration_done = False
         try:
             data = response.json()
             tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
 
-            print(f"[SIGNUP] Setting up tenant database for tenant_id: {tenant_id_str}")
-            logger.info(f"Setting up tenant database for tenant_id: {tenant_id_str}")
+            print(f"[SIGNUP] Post-setup for tenant_id: {tenant_id_str}")
+            logger.info(f"Post-setup for tenant_id: {tenant_id_str} (migrations already done by CP→DP callback)")
 
             if tenant_id_str:
                 # Convert string to UUID
@@ -642,123 +649,136 @@ async def complete_registration(
                     tenant_uuid = tenant_id_str
 
                 # Lookup tenant info from landlord database
-                # The httpx call above may have taken a long time — rollback the idle session
-                # so SQLAlchemy checks out a fresh connection from the pool.
+                # The httpx call above may have taken a long time — the DB session
+                # connection may have gone stale. Try rollback, but if the connection
+                # is dead, close and re-acquire from the pool.
                 from sqlalchemy import text
-                await db.rollback()
-                result = await db.execute(
-                    text("SELECT database_name, schema_name, admin_email, admin_name, password, database_host, database_port, isolation_type FROM tenants WHERE id = :id"),
-                    {"id": tenant_uuid}
-                )
-                tenant_row = result.fetchone()
+                try:
+                    await db.rollback()
+                except Exception:
+                    try:
+                        await db.close()
+                    except Exception:
+                        pass
+
+                try:
+                    result = await db.execute(
+                        text("SELECT database_name, schema_name, admin_email, admin_name, password, database_host, database_port, isolation_type FROM tenants WHERE id = :id"),
+                        {"id": tenant_uuid}
+                    )
+                    tenant_row = result.fetchone()
+                except Exception as db_err:
+                    # Connection truly dead — get a fresh session
+                    logger.warning(f"[SIGNUP] DB session dead after CP call, getting fresh connection: {db_err}")
+                    from app.database import AsyncSessionLocal
+                    async with AsyncSessionLocal() as fresh_db:
+                        result = await fresh_db.execute(
+                            text("SELECT database_name, schema_name, admin_email, admin_name, password, database_host, database_port, isolation_type FROM tenants WHERE id = :id"),
+                            {"id": tenant_uuid}
+                        )
+                        tenant_row = result.fetchone()
 
                 print(f"[SIGNUP] Tenant lookup result: {tenant_row}")
 
                 if tenant_row and tenant_row[0]:
                     database_name = tenant_row[0]
                     schema_name = tenant_row[1]
-                    admin_email = tenant_row[2] or registration_data.email
-                    admin_name = tenant_row[3] or registration_data.full_name
+                    admin_email = tenant_row[2] or email_lower
+                    admin_name = tenant_row[3] or actual_full_name
                     password_hash = tenant_row[4]
                     database_host = tenant_row[5] or settings.DATABASE_HOST
                     database_port = tenant_row[6] or settings.DATABASE_PORT
                     isolation_type = tenant_row[7] or "DATABASE"
 
-                    # STEP 1: Create all tables in tenant schema
-                    print(f"[SIGNUP] Creating tables for {database_name}.{schema_name}")
-                    from app.routers.migrations import run_migrations, seed_rbac_data, seed_master_data
+                    # Migrations, RBAC, master data, Alembic, and admin user copy
+                    # are normally handled by the CP during public-register.
+                    # We verify that migrations completed; if not (CP migration failed),
+                    # we run them as a fallback to avoid leaving the tenant unprovisioned.
+                    from app.routers.migrations import check_migration_complete, run_migrations, seed_rbac_data, seed_master_data
 
-                    try:
-                        table_results = await run_migrations(database_name, schema_name)
-                        print(f"[SIGNUP] Created {len(table_results)} tables")
-                        logger.info(f"Created {len(table_results)} tables for tenant {subdomain}")
-                    except Exception as e:
-                        print(f"[SIGNUP] Error creating tables: {e}")
-                        logger.error(f"Error creating tables for tenant {subdomain}: {e}")
-                        raise
-
-                    # STEP 1.5: Seed RBAC data (permissions, roles, role-permissions)
-                    print(f"[SIGNUP] Seeding RBAC data for {database_name}.{schema_name}")
-                    try:
-                        rbac_results = await seed_rbac_data(database_name, schema_name)
-                        print(f"[SIGNUP] RBAC seeding completed: {len(rbac_results)} components")
-                        for idx, r in enumerate(rbac_results):
-                            if hasattr(r, 'status') and hasattr(r, 'name'):
-                                status_icon = "✓" if r.status != "error" else "✗"
-                                print(f"[SIGNUP]   [{idx+1}] {status_icon} {r.name}: {r.status}")
-                                if hasattr(r, 'message'):
-                                    print(f"[SIGNUP]       {r.message}")
-                        logger.info(f"RBAC seeded for tenant {subdomain}: {len(rbac_results)} components")
-                    except Exception as e:
-                        print(f"[SIGNUP] Error seeding RBAC data: {e}")
-                        logger.error(f"Error seeding RBAC data for tenant {subdomain}: {e}")
-                        import traceback
-                        traceback.print_exc()
-                        # Continue anyway - RBAC can be seeded manually later
-
-                    # STEP 1.6: Seed master data (experience levels, education levels, etc.)
-                    print(f"[SIGNUP] Seeding master data for {database_name}.{schema_name}")
-                    try:
-                        master_results = await seed_master_data(database_name, schema_name)
-                        print(f"[SIGNUP] Master data seeding completed: {len(master_results)} components")
-                        for idx, r in enumerate(master_results):
-                            if hasattr(r, 'status') and hasattr(r, 'name'):
-                                status_icon = "✓" if r.status != "error" else "✗"
-                                print(f"[SIGNUP]   [{idx+1}] {status_icon} {r.name}: {r.status}")
-                        logger.info(f"Master data seeded for tenant {subdomain}: {len(master_results)} components")
-                    except Exception as e:
-                        print(f"[SIGNUP] Error seeding master data: {e}")
-                        logger.error(f"Error seeding master data for tenant {subdomain}: {e}")
-                        # Continue anyway - master data can be seeded manually later
-
-                    # STEP 1.7: Stamp Alembic version (so future migrations know current state)
-                    if schema_name:
-                        print(f"[SIGNUP] Stamping Alembic version for {database_name}.{schema_name}")
-                        try:
-                            import asyncio
-                            from app.alembic_runner import stamp_tenant_schema
-                            await asyncio.get_event_loop().run_in_executor(
-                                None,
-                                stamp_tenant_schema,
-                                database_name,
-                                schema_name
-                            )
-                            print(f"[SIGNUP] ✓ Stamped {database_name}.{schema_name} at Alembic head")
-                            logger.info(f"Stamped {database_name}.{schema_name} at Alembic head")
-                        except Exception as e:
-                            print(f"[SIGNUP] Warning: Could not stamp Alembic version: {e}")
-                            logger.warning(f"Could not stamp Alembic version for {subdomain}: {e}")
-
-                    # STEP 1.8: Run Alembic migrations (for any additional schema changes)
-                    print(f"[SIGNUP] Running Alembic migrations for {database_name}.{schema_name or 'public'}")
-                    try:
-                        from app.routers.migrations import run_alembic_migrations_for_tenant
-                        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
-                        print(f"[SIGNUP] Alembic migrations: {alembic_result['status']} - {alembic_result['message']}")
-                        logger.info(f"Alembic migrations for {subdomain}: {alembic_result['status']}")
-                    except Exception as e:
-                        print(f"[SIGNUP] Warning: Alembic migrations error: {e}")
-                        logger.warning(f"Alembic migrations error for {subdomain}: {e}")
-
-                    # STEP 2: Copy admin user to tenant's users table
-                    if password_hash:
-                        print(f"[SIGNUP] Copying admin user {admin_email}")
-                        from app.routers.migrations import copy_tenant_admin_to_users
-
-                        admin_result = await copy_tenant_admin_to_users(
-                            database_name=database_name,
-                            schema_name=schema_name,
-                            admin_email=admin_email,
-                            admin_name=admin_name,
-                            password_hash=password_hash,
-                        )
-                        logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
-                        print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
+                    migration_done = await check_migration_complete(database_name, schema_name)
+                    if migration_done:
+                        print(f"[SIGNUP] ✓ Migrations already complete (done by CP) — skipping")
+                        logger.info(f"Migrations verified complete for {database_name}.{schema_name}")
                     else:
-                        print(f"[SIGNUP] No password hash found, skipping admin copy")
+                        # CP migration failed or didn't run — schedule as background task
+                        # so the HTTP response returns immediately. The migration runs
+                        # independently of the client connection (won't die on disconnect).
+                        import asyncio as _aio
 
-                    # STEP 3: For paid signups, store selected plan info (payment will be processed separately)
-                    if is_paid_signup and selected_plan_id and selected_plan_id > 1:
+                        async def _fallback_migration(db_name, sch_name, pw_hash, adm_email, adm_name, sub):
+                            """Run full migration as a detached background task."""
+                            try:
+                                print(f"[SIGNUP-BG] Starting fallback migration for {db_name}.{sch_name}")
+                                from app.routers.migrations import (
+                                    run_migrations as _run_mig,
+                                    seed_rbac_data as _seed_rbac,
+                                    seed_master_data as _seed_master,
+                                    run_alembic_migrations_for_tenant as _run_alembic,
+                                    copy_tenant_admin_to_users as _copy_admin,
+                                )
+                                try:
+                                    tbl = await _run_mig(db_name, sch_name)
+                                    print(f"[SIGNUP-BG] Fallback: created {len(tbl)} tables")
+                                except Exception as e:
+                                    print(f"[SIGNUP-BG] Fallback migration error: {e}")
+                                    logger.error(f"BG fallback migration error for {sub}: {e}")
+
+                                try:
+                                    await _seed_rbac(db_name, sch_name)
+                                    print(f"[SIGNUP-BG] Fallback: RBAC seeded")
+                                except Exception as e:
+                                    print(f"[SIGNUP-BG] Fallback RBAC error (non-fatal): {e}")
+
+                                try:
+                                    await _seed_master(db_name, sch_name)
+                                    print(f"[SIGNUP-BG] Fallback: master data seeded")
+                                except Exception as e:
+                                    print(f"[SIGNUP-BG] Fallback master data error (non-fatal): {e}")
+
+                                if sch_name:
+                                    try:
+                                        from app.alembic_runner import stamp_tenant_schema
+                                        await _aio.get_event_loop().run_in_executor(
+                                            None, stamp_tenant_schema, db_name, sch_name
+                                        )
+                                        print(f"[SIGNUP-BG] Fallback: Alembic stamped")
+                                    except Exception as e:
+                                        print(f"[SIGNUP-BG] Fallback Alembic stamp error (non-fatal): {e}")
+
+                                try:
+                                    await _run_alembic(db_name, sch_name)
+                                    print(f"[SIGNUP-BG] Fallback: Alembic migrations done")
+                                except Exception as e:
+                                    print(f"[SIGNUP-BG] Fallback Alembic migrations error (non-fatal): {e}")
+
+                                if pw_hash:
+                                    try:
+                                        await _copy_admin(
+                                            database_name=db_name, schema_name=sch_name,
+                                            admin_email=adm_email, admin_name=adm_name,
+                                            password_hash=pw_hash,
+                                        )
+                                        print(f"[SIGNUP-BG] Fallback: admin user copied")
+                                    except Exception as e:
+                                        print(f"[SIGNUP-BG] Fallback admin copy error (non-fatal): {e}")
+
+                                print(f"[SIGNUP-BG] ✓ Fallback migration complete for {db_name}.{sch_name}")
+                            except Exception as bg_err:
+                                print(f"[SIGNUP-BG] ✗ Fallback migration failed: {bg_err}")
+                                logger.error(f"BG fallback migration failed for {sub}: {bg_err}")
+
+                        print(f"[SIGNUP] ⚠ Migrations NOT complete — scheduling background fallback")
+                        logger.warning(f"CP migration incomplete for {database_name}.{schema_name}, scheduling background fallback")
+                        _aio.get_event_loop().create_task(
+                            _fallback_migration(database_name, schema_name, password_hash, admin_email, admin_name, subdomain)
+                        )
+
+                    # For paid signups, store selected plan info (payment will be processed separately)
+                    # Skip if migration is running in background — company_settings table
+                    # may not exist yet. CP already has all billing info; process-payment
+                    # will handle plan activation when the user completes payment.
+                    if is_paid_signup and selected_plan_id and selected_plan_id > 1 and migration_done:
                         print(f"[SIGNUP] Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
                         logger.info(f"Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
 
@@ -846,9 +866,9 @@ async def complete_registration(
 
                                     # Log audit entry for paid signup (payment pending)
                                     try:
-                                        # Get admin user ID for audit log
+                                        # Get admin user ID for audit log (case-insensitive)
                                         user_result = await tenant_db.execute(
-                                            text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                                            text("SELECT id FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1"),
                                             {"email": admin_email}
                                         )
                                         user_row = user_result.fetchone()
@@ -923,16 +943,22 @@ async def complete_registration(
                 pass
 
         # Clean up pending registration ONLY after successful registration
+        # Use a fresh session to avoid hanging on the stale db session
         from sqlalchemy import delete
-        await db.execute(
-            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
-        )
-        await db.commit()
-        logger.info(f"Cleaned up pending registration for {email_lower}")
+        try:
+            from app.database import AsyncSessionLocal
+            async with AsyncSessionLocal() as fresh_db:
+                await fresh_db.execute(
+                    delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+                )
+                await fresh_db.commit()
+                logger.info(f"Cleaned up pending registration for {email_lower}")
+        except Exception as cleanup_err:
+            logger.warning(f"[SIGNUP] Cleanup failed (non-fatal, will expire): {cleanup_err}")
 
         # Welcome notification created on first dashboard login (see POST /notifications/welcome)
-        # Log audit entry for trial signup
-        if not is_paid_signup and tenant_row and tenant_row[0]:
+        # Log audit entry for trial signup (skip if migration running in background)
+        if not is_paid_signup and tenant_row and tenant_row[0] and migration_done:
             try:
                 from app.tenant_db import TenantDatabaseManager
                 async with TenantDatabaseManager.get_tenant_session_with_schema(
@@ -942,9 +968,9 @@ async def complete_registration(
                     database_port=database_port,
                     isolation_type=isolation_type,
                 ) as tenant_db:
-                    # Get the admin user ID from tenant database
+                    # Get the admin user ID from tenant database (case-insensitive)
                     user_result = await tenant_db.execute(
-                        text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                        text("SELECT id FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1"),
                         {"email": admin_email}
                     )
                     user_row = user_result.fetchone()
@@ -984,33 +1010,39 @@ async def complete_registration(
                 logger.warning(f"[SIGNUP] Trial audit log setup failed (non-fatal): {audit_setup_err}")
 
         # Accept all current legal documents on behalf of the new tenant (non-fatal)
+        # Parallelized: fetch all 3 doc types concurrently, then accept concurrently
         try:
+            import asyncio as _asyncio
             resp_data = response.json()
             new_tenant_id = resp_data.get("data", {}).get("tenant_id") or resp_data.get("tenant_id")
             if new_tenant_id:
                 admin_headers = {"X-Internal-API-Key": settings.ADMIN_API_KEY}
                 doc_types = ["TERMS_AND_CONDITIONS", "PRIVACY_POLICY", "COOKIES_POLICY"]
+
+                async def _accept_doc(tc_client: httpx.AsyncClient, doc_type: str):
+                    """Fetch current doc and accept it for the tenant."""
+                    try:
+                        current_res = await tc_client.get(
+                            f"{settings.ADMIN_API_URL}/public/terms-and-conditions/current?document_type={doc_type}",
+                            headers=admin_headers,
+                        )
+                        if current_res.status_code == 200:
+                            doc_data = current_res.json()
+                            doc = doc_data.get("data") or doc_data
+                            terms_id = doc.get("id")
+                            if terms_id:
+                                accept_res = await tc_client.post(
+                                    f"{settings.ADMIN_API_URL}/public/terms-and-conditions/tenant/{new_tenant_id}/accept"
+                                    f"?email={email_lower}&name={actual_full_name or ''}",
+                                    headers=admin_headers,
+                                    json={"terms_id": terms_id},
+                                )
+                                print(f"[SIGNUP] Accepted {doc_type} (terms_id={terms_id}) for tenant {new_tenant_id}: {accept_res.status_code}")
+                    except Exception as doc_err:
+                        logger.warning(f"[SIGNUP] Failed to accept {doc_type}: {doc_err}")
+
                 async with httpx.AsyncClient(timeout=10.0, verify=False) as tc_client:
-                    for doc_type in doc_types:
-                        try:
-                            current_res = await tc_client.get(
-                                f"{settings.ADMIN_API_URL}/public/terms-and-conditions/current?document_type={doc_type}",
-                                headers=admin_headers,
-                            )
-                            if current_res.status_code == 200:
-                                doc_data = current_res.json()
-                                doc = doc_data.get("data") or doc_data
-                                terms_id = doc.get("id")
-                                if terms_id:
-                                    accept_res = await tc_client.post(
-                                        f"{settings.ADMIN_API_URL}/public/terms-and-conditions/tenant/{new_tenant_id}/accept"
-                                        f"?email={registration_data.email}&name={actual_full_name or ''}",
-                                        headers=admin_headers,
-                                        json={"terms_id": terms_id},
-                                    )
-                                    print(f"[SIGNUP] Accepted {doc_type} (terms_id={terms_id}) for tenant {new_tenant_id}: {accept_res.status_code}")
-                        except Exception as doc_err:
-                            logger.warning(f"[SIGNUP] Failed to accept {doc_type}: {doc_err}")
+                    await _asyncio.gather(*[_accept_doc(tc_client, dt) for dt in doc_types])
         except Exception as tc_err:
             logger.warning(f"[SIGNUP] Terms acceptance post-signup failed (non-fatal): {tc_err}")
 
@@ -2331,7 +2363,7 @@ async def public_register_tenant(
     register_request = TenantRegisterRequest(
         company_name=payload.company_name,
         subdomain=payload.subdomain.lower(),
-        admin_email=payload.email,
+        admin_email=payload.email.lower(),
         admin_name=payload.full_name,
         admin_password=payload.password,
         plan_id=validated_plan_id,

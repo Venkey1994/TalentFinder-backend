@@ -409,7 +409,7 @@ async def login(
             subdomain = hostname[: -(len(base) + 1)]  # strip ".talentflow.io"
 
     auth_service = AuthService(db)
-    result = await auth_service.login(request.email, request.password, subdomain=subdomain)
+    result = await auth_service.login(request.email.lower(), request.password, subdomain=subdomain)
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):
@@ -627,7 +627,7 @@ async def login_form(
     OAuth2 compatible login endpoint.
     """
     auth_service = AuthService(db)
-    result = await auth_service.login(form_data.username, form_data.password)
+    result = await auth_service.login(form_data.username.lower(), form_data.password)
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):

@@ -8,7 +8,7 @@ from uuid import UUID
 from jose import jwt, JWTError
 import bcrypt
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, text
+from sqlalchemy import select, update, text, func
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -102,7 +102,7 @@ class AuthService:
 
     async def get_user_by_email(self, email: str) -> Optional[User]:
         result = await self.db.execute(
-            select(User).where(User.email == email, User.is_active == True)
+            select(User).where(func.lower(User.email) == email.lower(), User.is_active == True)
         )
         return result.scalar_one_or_none()
 
@@ -156,12 +156,12 @@ class AuthService:
             return 1  # Default to 1 if error
 
     async def get_tenant_by_admin_email(self, email: str) -> Optional[Tenant]:
-        """Get tenant by admin_email for tenant login.
+        """Get tenant by admin_email for tenant login (case-insensitive).
         If multiple tenants have the same admin_email, returns the most recently created one.
         """
         result = await self.db.execute(
             select(Tenant)
-            .where(Tenant.admin_email == email)
+            .where(func.lower(Tenant.admin_email) == email.lower())
             .order_by(Tenant.created_at.desc())
             .limit(1)
         )
@@ -244,8 +244,8 @@ class AuthService:
                     if tenant.schema_name:
                         await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
 
-                    # Check if user exists in this tenant's users table
-                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    # Check if user exists in this tenant's users table (case-insensitive)
+                    sql = text("SELECT 1 FROM users WHERE LOWER(email) = LOWER(:email) AND is_active = true LIMIT 1")
                     check_result = await tenant_db.execute(sql, {"email": email})
                     if check_result.fetchone():
                         print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
@@ -298,8 +298,8 @@ class AuthService:
                     if tenant.schema_name:
                         await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
 
-                    # Check if user exists in this tenant's users table
-                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    # Check if user exists in this tenant's users table (case-insensitive)
+                    sql = text("SELECT 1 FROM users WHERE LOWER(email) = LOWER(:email) AND is_active = true LIMIT 1")
                     check_result = await tenant_db.execute(sql, {"email": email})
                     if check_result.fetchone():
                         print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
@@ -489,7 +489,7 @@ class AuthService:
                                    can_archive_jd, can_disable_jd,
                                    COALESCE(must_reset_password, false) as must_reset_password
                             FROM users
-                            WHERE email = :email
+                            WHERE LOWER(email) = LOWER(:email)
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -522,7 +522,7 @@ class AuthService:
                                    can_archive_jd, can_disable_jd,
                                    COALESCE(must_reset_password, false) as must_reset_password
                             FROM users
-                            WHERE email = :email
+                            WHERE LOWER(email) = LOWER(:email)
                             LIMIT 1
                         """)
                         result = await tenant_db.execute(sql, {"email": email})
@@ -990,7 +990,7 @@ class AuthService:
                     await session.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
 
                 result = await session.execute(
-                    text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                    text("SELECT id FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1"),
                     {"email": tenant.admin_email}
                 )
                 row = result.fetchone()

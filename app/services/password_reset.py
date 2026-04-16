@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, text, delete
 from jose import jwt
 
+from sqlalchemy import func
+
 from app.config import settings
 from app.models.tenant import Tenant
 from app.models.password_reset_rate_limit import PasswordResetRateLimit
@@ -74,10 +76,10 @@ class PasswordResetService:
         Returns (user_type, user_data) where user_type is 'tenant_admin' or 'tenant_user'
         user_data contains: tenant_id, tenant info, and other relevant data
         """
-        # Step 1: Check if email is a tenant admin
+        # Step 1: Check if email is a tenant admin (case-insensitive)
         result = await self.db.execute(
             select(Tenant)
-            .where(Tenant.admin_email == email)
+            .where(func.lower(Tenant.admin_email) == email.lower())
             .order_by(Tenant.created_at.desc())
             .limit(1)
         )
@@ -127,11 +129,11 @@ class PasswordResetService:
                     if t.schema_name:
                         await tenant_db.execute(text(f'SET search_path TO "{t.schema_name}", public'))
 
-                    # Check if user exists
+                    # Check if user exists (case-insensitive)
                     sql = text("""
                         SELECT id, email, full_name
                         FROM users
-                        WHERE email = :email AND is_active = true
+                        WHERE LOWER(email) = LOWER(:email) AND is_active = true
                         LIMIT 1
                     """)
                     check_result = await tenant_db.execute(sql, {"email": email})
