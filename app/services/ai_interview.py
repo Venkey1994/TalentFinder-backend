@@ -11,7 +11,8 @@ from decimal import Decimal
 import asyncio
 import logging
 
-from app.services.interview_evaluation import FinalEvaluationService
+# FinalEvaluationService removed — evaluation is now handled by
+# TranscriptEvaluationService (v3 multi-agent) in message_handler.py
 
 from app.models.ai_interview import (
     AIInterviewSession,
@@ -588,6 +589,27 @@ class AIInterviewService:
         if not interview:
             return False
 
+        # Prevent deletion if any candidate has started an interview session for this config
+        started_statuses = [
+            AIInterviewStatus.CONSENT_PENDING,
+            AIInterviewStatus.SYSTEM_CHECK,
+            AIInterviewStatus.IN_PROGRESS,
+            AIInterviewStatus.COMPLETED,
+        ]
+        child_count_result = await self.db.execute(
+            select(func.count(AIInterviewSession.id)).where(
+                and_(
+                    AIInterviewSession.config_id == interview_id,
+                    AIInterviewSession.status.in_(started_statuses),
+                )
+            )
+        )
+        started_count = child_count_result.scalar() or 0
+        if started_count > 0:
+            raise ValueError(
+                f"Cannot delete — {started_count} candidate(s) have already started this interview"
+            )
+
         await self.db.delete(interview)
         await self.db.commit()
         return True
@@ -855,33 +877,8 @@ class AIInterviewService:
 
         await self.db.commit()
 
-        # AIU53/AIU54/AIU45: Auto-trigger evaluation if ai_evaluation was not provided
-        if not ai_evaluation:
-            try:
-                from app.config import settings
-                openai_api_key = getattr(settings, 'OPENAI_API_KEY', None) or __import__('os').getenv('OPENAI_API_KEY')
-                if openai_api_key:
-                    eval_service = FinalEvaluationService(openai_api_key=openai_api_key)
-                    session_data = {
-                        'rounds_config': interview.rounds_config or [],
-                        'skip_count': 0,
-                        'idk_count': 0,
-                        'tab_switch_count': interview.tab_switch_count or 0,
-                        'proctoring_violations': len(interview.proctoring_violations or []),
-                    }
-                    evaluation_result = await eval_service.generate_evaluation(
-                        session_data=session_data,
-                        conversation_transcript=interview.conversation_transcript or [],
-                        coverage_events=interview.coverage_events or [],
-                        jd_title=interview.jd_title or interview.position or "",
-                        jd_description=interview.jd_description or "",
-                        experience_level=interview.jd_experience_level or "",
-                    )
-                    interview.ai_evaluation = evaluation_result
-                    await self.db.commit()
-                    logger.info(f"[EVALUATE] Auto-evaluation completed for interview {interview_id}")
-            except Exception as eval_err:
-                logger.error(f"[EVALUATE] Auto-evaluation failed for {interview_id}: {eval_err}")
+        # NOTE: ai_evaluation is always provided by TranscriptEvaluationService (v3).
+        # The old FinalEvaluationService fallback has been removed — single source of truth.
 
         return interview
 

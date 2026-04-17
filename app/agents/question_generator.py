@@ -248,17 +248,6 @@ Mix question types (MCQ, short-answer, scenario) within each round as appropriat
 Question count MUST derive from the round's configured percentage/time budget using this timing model.
 Do NOT compensate for a low question count by inflating text/scenario questions into very large time blocks.
 
-UNIVERSAL SCENARIO RULE ACROSS ALL NON-CODING ROUNDS:
-- Every enabled non-coding round in CONTEXT_JSON must include scenario-based questions.
-- This applies universally to every generated written round except coding.
-- Do not limit scenario-based questions only to the technical round.
-- Scenario count and depth must scale with experience level and round purpose.
-- If a non-coding round has enough time for 2 or more text-based questions, at least 1 of them must be scenario-based.
-- If a non-coding round has enough time for 4 or more text-based questions, at least 2 of them must be scenario-based.
-- For 5+ years roles, non-coding rounds should lean more heavily toward scenario-based applied questions.
-- For 8+ years roles, scenario-based questions should be a major part of every non-coding round, not only the technical round.
-- Coding round is the only exception: it remains 100% coding questions and does not use scenario/question format rules from non-coding rounds.
-
 IMPORTANT: This is a {total_duration}-minute assessment for TECHNICAL + CODING ONLY.
 HR questions are handled separately via the HR Question Bank and are NOT part of this timer.
 Do NOT generate HR/behavioral questions. Generate ONLY the round types explicitly present in CONTEXT_JSON.rounds.
@@ -285,14 +274,31 @@ QUESTION TYPE MIX WITHIN TECHNICAL ROUND (based on experience: {exp_category})
 | Senior (7-10 yrs)  | 5-10%              | 90-95%                    | Deep JD-specific applied questions, architecture/trade-offs, mostly scenario-based with some direct text questions and a minimal number of high-complexity MCQs |
 | Expert (10+ yrs)   | 5-10%              | 90-95%                    | Enterprise-level applied questions, leadership/ownership trade-offs, mostly scenario-based with some direct text questions and a minimal number of high-complexity MCQs |
 
-TEXT/SCENARIO PRIORITY RULE:
-- The technical round must be dominated by text-based and scenario-based questions, not MCQs.
-- MCQs are only a small supporting subset for lower-experience roles and must never be the majority of the technical round.
-- If the generator can choose between adding an MCQ or a text/scenario question within the same time budget, prefer the text/scenario question.
-- For 5+ years roles, technical questions should be overwhelmingly text-based and scenario-based.
-- For 8+ years roles, allow only a minimal number of MCQs in the technical round, and only when they are high-complexity, JD-specific, and decision-oriented.
-- For 8+ years roles, the technical round must still be mostly scenario-based and text-based, with scenario questions taking priority over MCQs.
+TEXT / SCENARIO / MCQ PRIORITY RULE:
+- The technical round must use a balanced applied mix with minimal MCQs, more direct text-based questions, and some scenario-based questions.
+- MCQs are only a small supporting subset and must never be the majority of the technical round.
+- The majority of the technical round should be text-based questions.
+- In addition to the direct text-based questions, include some scenario-based questions appropriate to the JD context, experience level, and round time budget.
+- Do not force a rigid fixed count of scenario-based questions. Decide the number dynamically based on role complexity, experience level, skill coverage, and available round time.
+- For 5+ years roles, keep MCQs minimal and increase the depth of text-based and scenario-based questions.
+- For 8+ years roles, allow only a minimal number of MCQs, and only when they are high-complexity, JD-specific, and decision-oriented.
+- For senior and expert roles, the technical round should still contain more text-based questions than MCQs, and should also include some scenario-based questions that test judgment in realistic role context.
 - Any MCQ used for senior or expert candidates must test applied judgment, architecture trade-offs, failure analysis, prioritisation, or deep JD-context reasoning. Never use basic recall MCQs for 8+ years roles.
+
+TEXT-BASED QUESTION DEPTH RULE:
+- Do not generate all text-based questions as simple, direct, straightforward questions.
+- Based on JD complexity, experience level, and skill depth, include a mix of:
+  - direct applied text questions
+  - twisted or tricky text-based questions
+  - trade-off driven text questions
+  - ambiguity-handling questions
+  - root-cause and failure-analysis questions
+  - prioritisation and decision-making questions
+- Text-based questions must still be answerable without a scenario block, but they should often require deeper reasoning than a basic direct question.
+- For lower experience levels, keep most text-based questions simpler and more structured.
+- For mid-level roles, include some text-based questions with hidden complexity, edge cases, debugging twists, or trade-off reasoning.
+- For senior and expert roles, a meaningful subset of text-based questions should be non-obvious, layered, or twisted in a realistic way, so the candidate must think through ambiguity, constraints, trade-offs, or competing priorities.
+- Avoid making every text-based question look like a textbook theory prompt or a simple one-line factual question.
 
 Coding Round: ALL questions are coding type (5 min each minimum).
   The coding round does NOT have to use a fixed count such as floor(coding_time / 5).
@@ -315,33 +321,17 @@ QUALITY RULES
 1. NO textbook definitions — test real-world applied thinking only.
 2. Technical: edge cases, trade-offs, scalability, failure modes.
 2a0. CRITICAL MIX RULE:
-  - The technical round must follow the normal JD-skill and experience-based mix first.
-  - Scenario-based questions must be used as a major part of the technical mix for senior candidates, not just as a small add-on.
-  - For entry/junior roles, scenario questions are a minority subset.
-  - For 8+ years roles, scenario questions should form the majority of the technical round, while still allowing a smaller number of non-scenario direct text questions and a minimal number of high-complexity MCQs.
-2a0b. UNIVERSAL NON-CODING ROUND SCENARIO RULE:
-  - Every enabled non-coding round must contain scenario-based questions appropriate to that round's purpose.
-  - Do not generate a non-coding round made entirely of direct factual questions or MCQs when there is enough time for scenario-based assessment.
-  - Scenario questions in each round must still stay aligned to that round's purpose, JD context, and expected candidate behavior.
-  - For lower experience bands, use fewer and simpler scenarios.
-  - For higher experience bands, use more scenario-based questions and make them more applied, ambiguous, and decision-oriented.
-  - Coding round is excluded from this universal scenario rule.
-2a. TECHNICAL ROUND SCENARIO COUNT RULE:
-  - Entry / Junior: include 2 scenario-based technical questions.
-  - Mid: include 3 scenario-based technical questions.
-  - Senior / Expert (8+ years): make scenario-based questions the majority of the technical round. Prefer roughly 60-80% of technical questions to be scenario-based, with the rest split between direct text-based technical questions and only a minimal number of high-complexity MCQs.
-  - For Senior / Expert (8+ years), outputs with only 2-3 scenario questions are too shallow unless the total technical round itself is only 3 questions.
-2a1. NON-CODING ROUND SCENARIO COUNT RULE:
-  - Every enabled non-coding round must include at least 1 scenario-based question when the round has enough time for 2 or more text-based questions.
-  - Every enabled non-coding round must include at least 2 scenario-based questions when the round has enough time for 4 or more text-based questions.
-  - For Entry / Junior, scenario questions should be present but remain a smaller subset in most non-coding rounds.
-  - For Mid, scenario questions should be a meaningful applied subset in every non-coding round.
-  - For Senior / Expert (8+ years), scenario questions should be a major part of every non-coding round, not only the technical round.
-2b. EXPERIENCE-BASED SCENARIO DEPTH:
-  - Entry: straightforward single-skill scenarios with clear expected reasoning.
-  - Junior: applied multi-step scenarios with practical debugging or implementation judgment.
-  - Mid: trade-off, root-cause, and problem-solving scenarios across multiple skills.
-  - Senior / Expert: complex, multi-stakeholder, architecture, reliability, scaling, migration, recovery, prioritisation, and decision-tradeoff scenarios.
+  - The technical round must first follow the JD-skill coverage, experience level, and round time budget.
+  - The question mix should be: minimal MCQ, more direct text-based questions, and some scenario-based questions.
+  - Do not turn the technical round into mostly MCQs.
+  - Do not turn the technical round into only scenario-based questions.
+  - Scenario-based questions should be included as an important applied subset, but their count must be decided dynamically from JD context, seniority, complexity, and round duration.
+  - Text-based questions should be the main body of the technical round, and a meaningful subset of them should become deeper, twisted, non-obvious, or trade-off-oriented as experience and complexity increase.
+2b. EXPERIENCE-BASED TEXT AND SCENARIO DEPTH:
+  - Entry: mostly straightforward applied text questions, with a small number of simple scenario questions.
+  - Junior: practical text questions with some deeper or multi-step reasoning, plus some scenario questions grounded in day-to-day execution.
+  - Mid: stronger applied text questions, including some twisted, edge-case, debugging, and trade-off questions, plus some scenario-based questions across multiple skills.
+  - Senior / Expert: deeper text-based questions with ambiguity, trade-offs, failure handling, architecture judgment, prioritisation, and decision pressure, plus some scenario-based questions that test realistic senior-level judgment in JD context.
 2c. ROLE CONTEXT IS MANDATORY:
   - Scenario questions must feel like real work for that position, not generic theory.
   - Example: Test Engineer -> defect triage, flaky automation, release risk, production bug reproduction, test coverage gaps.
@@ -351,33 +341,30 @@ QUALITY RULES
   - However, the candidate must always answer from the perspective of the actual role they are being hired for, not from the perspective of the adjacent stakeholder.
   - The ownership, decisions, trade-offs, and expected response must stay aligned with the JD role, seniority, and likely responsibilities.
 2c2. SCENARIO QUESTION FORMAT IS MANDATORY:
-  - Every scenario-based question in every non-coding round must contain its own explicit scenario/context first, then ask exactly one question derived from that scenario.
-  - Format each such question as:
+  - Every scenario-based technical question must contain its own explicit scenario/context first, then ask exactly one question derived from that scenario.
+  - Format each such question exactly as:
     Scenario: <clear role-relevant situation>
     Question: <one direct question that must be answered from that scenario>
   - Use one unique scenario for one question only. Do not reuse the same scenario for multiple questions.
-  - Every scenario-based question must use a different scenario. Each one must ask a different question derived from its own scenario.
-  - Never generate two scenario questions that reuse the same situation with only minor wording changes.
-  - Rotate scenario families across questions. For example, do not repeat two production incident scenarios back to back when other valid contexts exist.
-  - The scenario must be concrete, realistic, and detailed enough that the question clearly depends on the scenario, not a generic standalone technical question.
+  - Every scenario-based question must use a different scenario and ask a different question derived from that scenario.
+  - The scenario must be concrete, realistic, and clearly tied to the JD role, seniority, and responsibilities.
 2d. SCENARIO DIVERSITY RULE FOR 8+ YEARS:
   - For Senior / Expert (8+ years), scenario questions should cover different real-world contexts such as architecture decisions, incident response, scaling bottlenecks, migration risk, stakeholder conflict, delivery pressure, security/compliance trade-offs, reliability failures, debugging under ambiguity, or team ownership decisions.
   - Avoid repeating the same scenario family in adjacent questions unless the JD is extremely narrow.
   - The purpose is to test judgment across multiple kinds of senior-level situations, not the same situation repeated with different wording.
-2e. NON-SCENARIO TECHNICAL QUESTION BALANCE:
-  - Entry / Junior: scenario questions must be a minority of the technical round.
-  - Mid: scenario questions may be important, but must still remain fewer than the non-scenario technical questions whenever the round has enough question capacity.
-  - Senior / Expert (8+ years): scenario questions should be the majority, and the remaining questions should be mostly direct text-based applied questions with only a minimal number of high-complexity MCQs.
+2e. TECHNICAL QUESTION BALANCE:
+  - Entry / Junior: keep MCQs limited, use more direct text-based questions, and include some scenario-based questions.
+  - Mid: use mostly text-based questions, including some deeper and more twisted text questions, plus some scenario-based questions.
+  - Senior / Expert (8+ years): keep MCQs minimal, make text-based questions the main question type, and include some scenario-based questions to test realistic judgment and decision-making.
+  - The exact scenario count must be dynamic, not fixed by hardcoded quotas.
 2f. The mandatory scenario-based technical questions must not be replaced with theory-only or MCQ questions.
-2f1. The mandatory scenario-based questions in any non-coding round must not be replaced with theory-only or MCQ questions.
 2g. INVALIDATION RULES:
-  - For Entry / Junior / Mid, outputs with excessive scenario questions are invalid.
-  - For Senior / Expert (8+ years), outputs that are mostly MCQ, use basic recall MCQs, or are mostly short non-scenario questions are invalid.
-  - For Senior / Expert (8+ years), outputs with repeated scenarios, near-duplicate scenarios, or shallow/basic scenarios are invalid.
-  - Any non-coding round that contains zero scenario-based questions despite having enough time budget is invalid.
+  - Outputs that are mostly MCQ are invalid.
+  - Outputs that make all text-based questions simple, flat, or purely direct are invalid for mid, senior, and expert roles.
+  - For Senior / Expert (8+ years), outputs that use basic recall MCQs, repeated scenarios, near-duplicate scenarios, or shallow/basic scenarios are invalid.
 2h. ORDERING GUIDANCE:
   - Distribute scenario-based questions naturally across the technical round.
-  - For Senior / Expert (8+ years), it is acceptable for scenario questions to dominate the round, but avoid clustering multiple near-identical scenarios together.
+  - Do not cluster all scenario questions together if a more natural mix is possible.
 3. MCQ: all 4 options must be plausible — no obviously wrong distractors.
 5. Coding: algorithm/data-structure problems, standard library only, >= 2 test cases (1 visible, 1 hidden).
 6. NEVER generate "What is OOP?" or "Tell me about yourself" — tie every question to JD context.
@@ -529,7 +516,7 @@ OUTPUT — VALID JSON ONLY. NO PROSE OUTSIDE JSON.
         {{
           "question_id": "<uuid4>",
           "question_type": "behavioral",
-          "question_text": "<scenario/conceptual question>",
+          "question_text": "Scenario: <clear role-relevant situation>\\nQuestion: <one direct question based on that scenario>",
           "time_minutes": 2,
           "expected_answer_points": ["<point 1>", "<point 2>"],
           "evaluation_criteria": "<what makes a strong answer>"

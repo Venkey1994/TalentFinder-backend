@@ -721,58 +721,55 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             async def enforce_hard_cutoff():
                 """Hard cutoff — gives a 5-min buffer per MOM spec, then ends interview.
 
-                AC9 (flexible mode): waits until the candidate has spoken for
-                max_duration_minutes, not wall-clock time. Linda's speech, silence,
-                and processing time are excluded from the budget.
-                Fixed/timed mode: uses wall-clock sleep as before.
+                Both flexible and timed mode now use WALL-CLOCK elapsed so that the
+                backend's buffer trigger stays in sync with the frontend countdown
+                timer. Previously flexible mode used candidate speaking time, which
+                drifted well past wall-clock and made the visible timer hit 0:00
+                long before buffer started — candidates saw "35 min" of interview
+                even with buffer_enabled=False.
                 """
                 if session.is_flexible:
-                    # ── AC9: poll candidate speaking time ──────────────────────
-                    POLL_SECONDS = 10
                     flex_total = session.max_duration_minutes or 30
-                    while True:
-                        await asyncio.sleep(POLL_SECONDS)
-                        if session.closing_initiated:
-                            return
-                        spoken_minutes = session.get_candidate_speaking_minutes()
-                        if spoken_minutes >= flex_total:
-                            print(
-                                f"[AI-WS][FlexibleMode] Candidate speaking time reached "
-                                f"{spoken_minutes:.1f} min (limit: {flex_total} min) — starting buffer"
-                            )
-                            break
+                    elapsed_sec = session.get_elapsed_minutes() * 60
+                    remaining = max(0, flex_total * 60 - elapsed_sec)
+                    await asyncio.sleep(remaining)
+                    if session.closing_initiated:
+                        return
+                    print(
+                        f"[AI-WS][FlexibleMode] Wall-clock reached {flex_total} min "
+                        f"(elapsed={session.get_elapsed_minutes():.1f}) — starting buffer handoff"
+                    )
                 else:
                     await asyncio.sleep(session.max_duration_minutes * 60)
                 if not session.closing_initiated:
-                    # ── AC2: Wait for candidate to finish current answer ──────────
-                    _speak_wait = 0
-                    while session.is_user_speaking and _speak_wait < 30 and not session.closing_initiated:
-                        await asyncio.sleep(2)
-                        _speak_wait += 1
-                    if session.closing_initiated:
-                        return
-                    if session.is_user_speaking:
-                        print(f"[AI-WS][Buffer] Candidate still speaking after 60s wait — activating buffer anyway")
-
-                    # ── Buffer enabled/disabled check (flexible mode only) ───────
+                    # ── Buffer DISABLED: end interview at 30 min with closing ─────
+                    # Inject a closing directive and trigger Linda's closing turn
+                    # via handle_end_interview() — this feeds a synthetic
+                    # "wrap up the interview now" transcript so Linda actually
+                    # speaks her goodbye phrase before the mic is force-closed.
                     if session.is_flexible and not session.buffer_enabled:
                         print(f"[AI-WS] Time limit reached: {session.max_duration_minutes} min — buffer disabled, ending interview")
                         session.add_system_message(
                             f"[SYSTEM] The {session.max_duration_minutes}-minute interview time has ended. "
-                            "Close the interview immediately and warmly. Do not ask any more questions."
+                            "Say a short, warm closing message (2 sentences max) now and say goodbye. "
+                            "Do NOT ask any more questions."
                         )
-                        # Wait for Linda to finish speaking before force-stopping mic (max 45s)
                         _linda_wait = 0
-                        while session.is_ai_speaking and _linda_wait < 45 and not session.closing_initiated:
+                        while session.is_ai_speaking and _linda_wait < 20 and not session.closing_initiated:
                             await asyncio.sleep(1)
                             _linda_wait += 1
-                        await asyncio.sleep(2)  # brief grace after Linda stops
                         if not session.closing_initiated:
                             await handler.send_json({"type": "force_mic_off"})
                             session.initiate_closing("hard_time_limit")
                             await handler.handle_end_interview()
                         return
 
+                    # ── Buffer ENABLED: fire buffer_started IMMEDIATELY at 30:00 ──
+                    # Frontend needs this event the instant wall-clock hits 0:00 so
+                    # its countdown resets to 5:00 — otherwise the timer sticks at
+                    # 0:00 while we wait for the candidate to finish. The buffer
+                    # prompt itself already tells Linda to let the candidate finish
+                    # their current answer before proceeding, so no pre-wait needed.
                     print(f"[AI-WS] Time limit reached: {session.max_duration_minutes} min — starting {BUFFER_MINUTES}-min buffer")
                     session.is_in_buffer = True
                     await handler.send_json({
@@ -866,12 +863,15 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             # Flexible sessions may store duration_minutes=0; this ensures the
             # 30+5 min time envelope is always enforced for conversational mode.
             async def enforce_flexible_cutoff():
-                """Flexible mode hard cutoff — 30-min candidate speaking time + 5-min buffer.
+                """Flexible mode hard cutoff — 30-min wall-clock + 5-min buffer.
 
-                AC9: Time budget counts only candidate speaking time — Linda's speech,
-                silence between turns, and processing time are excluded.
+                Uses wall-clock elapsed (not candidate speaking time) so the
+                backend's cutoff aligns with the frontend countdown. The frontend
+                shows a 30-minute wall-clock timer; if we used speaking time here,
+                buffer would activate well past the visible 0:00, making the
+                interview feel like it silently ran to 35+ minutes.
 
-                Buffer mode rules (30–35 min candidate speaking):
+                Buffer mode rules (30–35 min wall-clock):
                 - No new deep-dive or long questions
                 - Short targeted questions only
                 - Prioritise uncovered MHS skills
@@ -879,59 +879,38 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 - Let any ongoing candidate response finish before enforcing
                 """
                 flex_total = session.max_duration_minutes or 30
-                # ── AC9: Poll candidate speaking time instead of wall-clock sleep ──
-                # Checks every 10 seconds; exits as soon as candidate has spoken
-                # for flex_total minutes OR the session is already closing.
-                # Fixed/timed mode never reaches this branch.
-                POLL_SECONDS = 10
-                while True:
-                    await asyncio.sleep(POLL_SECONDS)
-                    if session.closing_initiated:
-                        return
-                    spoken_minutes = session.get_candidate_speaking_minutes()
-                    if spoken_minutes >= flex_total:
-                        print(
-                            f"[AI-WS][FlexibleMode] Candidate speaking time reached "
-                            f"{spoken_minutes:.1f} min (limit: {flex_total} min) — starting buffer"
-                        )
-                        break
+                elapsed_sec = session.get_elapsed_minutes() * 60
+                remaining = max(0, flex_total * 60 - elapsed_sec)
+                await asyncio.sleep(remaining)
+                if session.closing_initiated:
+                    return
+                print(
+                    f"[AI-WS][FlexibleMode] Wall-clock reached {flex_total} min "
+                    f"(elapsed={session.get_elapsed_minutes():.1f}) — starting buffer handoff"
+                )
                 if not session.closing_initiated:
-                    # ── AC2: Wait for candidate to finish current answer ──────────
-                    # If candidate is mid-answer when base time expires, let them
-                    # complete before activating buffer — no mid-sentence cut-off.
-                    # Max wait: 60 seconds (safety net to avoid hanging forever).
-                    _speak_wait = 0
-                    while session.is_user_speaking and _speak_wait < 30 and not session.closing_initiated:
-                        await asyncio.sleep(2)
-                        _speak_wait += 1
-                    if session.is_user_speaking:
-                        print(f"[AI-WS][Buffer] Candidate still speaking after 60s wait — proceeding anyway")
-                    else:
-                        print(f"[AI-WS][Buffer] Candidate finished speaking — proceeding at {flex_total}-min mark")
-
-                    if session.closing_initiated:
-                        return
-
-                    # ── Buffer enabled/disabled check ────────────────────────────
+                    # ── Buffer DISABLED: end at 30 min with a spoken goodbye ──────
                     if not session.buffer_enabled:
-                        # Buffer disabled: hard stop at 30 min, no extension
                         print(f"[AI-WS] Flexible mode: {flex_total}-min limit reached — buffer disabled, ending interview")
                         session.add_system_message(
                             f"[SYSTEM] The {flex_total}-minute interview time has ended. "
-                            "Close the interview immediately and warmly. Do not ask any more questions."
+                            "Say a short, warm closing message (2 sentences max) now and say goodbye. "
+                            "Do NOT ask any more questions."
                         )
-                        # Wait for Linda to finish speaking before force-stopping mic (max 45s)
                         _linda_wait = 0
-                        while session.is_ai_speaking and _linda_wait < 45 and not session.closing_initiated:
+                        while session.is_ai_speaking and _linda_wait < 20 and not session.closing_initiated:
                             await asyncio.sleep(1)
                             _linda_wait += 1
-                        await asyncio.sleep(2)  # brief grace after Linda stops
                         if not session.closing_initiated:
                             await handler.send_json({"type": "force_mic_off"})
                             session.initiate_closing("flexible_time_limit")
                             await handler.handle_end_interview()
                         return
 
+                    # ── Buffer ENABLED: fire buffer_started IMMEDIATELY at 30:00 ──
+                    # No pre-wait — the frontend timer must reset from 0:00 to 5:00
+                    # the instant wall-clock hits the base limit. Candidate-speaking
+                    # grace is handled inside the buffer rules, not before them.
                     print(f"[AI-WS] Flexible mode: {flex_total}-min mark reached — starting {BUFFER_MINUTES}-min buffer")
 
                     # Mark session as in buffer mode (used by deep-dive / follow-up logic)
@@ -1018,6 +997,67 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
             cutoff_task = asyncio.create_task(enforce_flexible_cutoff())
 
+        async def _flexible_silence_watch():
+            """Flexible-mode silence watcher: 5s → "Are you there?" → 5s → skip.
+
+            Fires after Linda asks a fresh main question. If the candidate
+            doesn't speak within 5 s we prompt "Are you there?". If they're
+            still silent 5 s after that prompt we call handle_skip_question
+            with source='silence_skip', which increments consecutive_skips.
+            Three such strikes in a row ends the interview via the existing
+            `consecutive_silence` cutoff in check_closing_conditions.
+            """
+            try:
+                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=30.0)
+            except asyncio.TimeoutError:
+                print(f"[Flex][Silence] playback_complete timeout — proceeding anyway, session {session_id}")
+            try:
+                await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+
+            SILENCE_WAIT_1 = 5
+            await asyncio.sleep(SILENCE_WAIT_1)
+            if (session.closing_initiated or session.question_candidate_responded
+                    or session.session_paused or session.is_user_speaking):
+                return
+            print(f"[Flex][Silence] {SILENCE_WAIT_1}s silence — asking 'Are you there?', session {session_id}")
+            await handler.send_json(
+                SilenceDetectedMessage(seconds_elapsed=SILENCE_WAIT_1).model_dump()
+            )
+            playback_done_event.clear()
+            silence_prompt_text = (
+                "Are you there? Take your time — share whatever comes to mind, "
+                "or say 'skip' to move on to the next question."
+            )
+            await handler.send_json({
+                "type": "interstitial_prompt",
+                "text": silence_prompt_text,
+                "kind": "silence_nudge",
+            })
+            session.add_interstitial_assistant_message(silence_prompt_text, kind="silence_nudge")
+            await handler._speak(silence_prompt_text)
+
+            SILENCE_WAIT_2 = 5
+            try:
+                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=15.0)
+            except asyncio.TimeoutError:
+                pass
+            await asyncio.sleep(SILENCE_WAIT_2)
+            if (session.closing_initiated or session.question_candidate_responded
+                    or session.session_paused):
+                return
+            if session.is_user_speaking:
+                await asyncio.sleep(5)
+                if session.closing_initiated or session.is_user_speaking:
+                    return
+
+            print(f"[Flex][Silence] Still silent after 'Are you there?' — skipping question, "
+                  f"consecutive_skips will be {session.consecutive_skips + 1}, session {session_id}")
+            if session.closing_initiated:
+                return
+            await handler.handle_skip_question(source="silence_skip")
+
         # Question timer helpers (timed mode only)
         async def _start_question_timer():
             nonlocal question_timer_task
@@ -1029,7 +1069,24 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             session.increment_exchange_count()
 
             # Flexible/conversational mode: no per-question timer — global clock only.
+            # However, we DO run a silence watcher (5s → "Are you there?" → 5s →
+            # auto-skip) so the interview moves on if the candidate is unresponsive.
             if not session.timed_mode:
+                # Don't start a watcher for follow-ups / acks / clarifications;
+                # only fresh main questions should arm silence detection.
+                if session.question_exchange_count > 1:
+                    return
+                # Cancel any prior watcher before arming a new one.
+                if question_timer_task and not question_timer_task.done():
+                    question_timer_task.cancel()
+                    try:
+                        await question_timer_task
+                    except asyncio.CancelledError:
+                        pass
+                playback_done_event.clear()
+                mic_listening_event.clear()
+                session.question_candidate_responded = False
+                question_timer_task = asyncio.create_task(_flexible_silence_watch())
                 return
 
             # ── Greeting phase: question_count == 0 after greeting ──
@@ -1178,12 +1235,12 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 except asyncio.TimeoutError:
                     print(f"[Timed] mic_listening timeout — starting 8s silence clock anyway, session {session_id}")
 
-                # Phase 1 — 8s silence → Linda asks "Are you there?"
-                SILENCE_WAIT_1 = 8
+                # Phase 1 — 5s silence → Linda asks "Are you there?"
+                SILENCE_WAIT_1 = 5
                 await asyncio.sleep(SILENCE_WAIT_1)
                 if session.closing_initiated or session.question_candidate_responded or session.session_paused:
                     return
-                print(f"[Timed] 8s silence — asking 'Are you there?', session {session_id}")
+                print(f"[Timed] {SILENCE_WAIT_1}s silence — asking 'Are you there?', session {session_id}")
                 await handler.send_json(
                     SilenceDetectedMessage(seconds_elapsed=SILENCE_WAIT_1).model_dump()
                 )

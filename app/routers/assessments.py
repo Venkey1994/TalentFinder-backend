@@ -2246,13 +2246,19 @@ async def delete_assessment(
     Delete an assessment.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    success = await assessment_service.delete_assessment(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        deleted_by=current_user.id,
-        actor_role=current_user.role,
-        ip_address=get_client_ip(http_request),
-    )
+    try:
+        success = await assessment_service.delete_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            deleted_by=current_user.id,
+            actor_role=current_user.role,
+            ip_address=get_client_ip(http_request),
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
 
     if not success:
         raise HTTPException(

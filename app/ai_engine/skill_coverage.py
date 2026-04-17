@@ -233,11 +233,17 @@ class SkillCoverageMap:
     # ── Queries ───────────────────────────────────────────────────────────────
 
     def get_coverage_percentage(self, cluster_id: str) -> float:
-        """Return the fraction of skills in a cluster that are COVERED or PARTIALLY_COVERED."""
+        """Return the fraction of skills in a cluster that are fully COVERED.
+
+        Strict version — PARTIALLY_COVERED no longer counts toward the
+        completion percentage. A cluster with 80% weakly-covered skills must
+        not be treated as done (that previously let Linda jump to Nice-to-Have
+        while Must-Have skills still lacked real coverage).
+        """
         cluster = self.clusters.get(cluster_id)
         if not cluster or not cluster.skills:
             return 0.0
-        countable = {CoverageState.COVERED, CoverageState.PARTIALLY_COVERED}
+        countable = {CoverageState.COVERED, CoverageState.SKIPPED}
         covered_count = sum(
             1 for s in cluster.skills.values() if s.state in countable
         )
@@ -248,9 +254,11 @@ class SkillCoverageMap:
     ) -> tuple[bool, str]:
         """Return ``(is_complete, reason)`` for a cluster.
 
-        A cluster is complete when ≥ ``threshold`` fraction of its skills are
-        in COVERED or PARTIALLY_COVERED state, OR when all skills have been
-        asked at least once (questions_asked ≥ 1) and none remain NOT_STARTED.
+        A cluster is complete only when:
+          • ≥ ``threshold`` of its skills are fully COVERED/SKIPPED, AND
+          • no skill remains WEAK / NOT_COVERED_IDK / UNCLEAR / IN_PROGRESS.
+        PARTIALLY_COVERED alone is not enough — those skills still need a
+        follow-up before the cluster counts as done.
         """
         cluster = self.clusters.get(cluster_id)
         if not cluster or not cluster.skills:
@@ -259,12 +267,18 @@ class SkillCoverageMap:
         skills = list(cluster.skills.values())
         pct = self.get_coverage_percentage(cluster_id)
 
-        if pct >= threshold:
-            return True, f"coverage_threshold_{int(threshold * 100)}pct"
+        blocking_states = {
+            CoverageState.NOT_STARTED,
+            CoverageState.IN_PROGRESS,
+            CoverageState.WEAK,
+            CoverageState.NOT_COVERED_IDK,
+            CoverageState.UNCLEAR,
+            CoverageState.PARTIALLY_COVERED,
+        }
+        has_blocker = any(s.state in blocking_states for s in skills)
 
-        not_started = [s for s in skills if s.state == CoverageState.NOT_STARTED]
-        if not not_started and all(s.questions_asked >= 1 for s in skills):
-            return True, "all_skills_attempted"
+        if pct >= threshold and not has_blocker:
+            return True, f"coverage_threshold_{int(threshold * 100)}pct"
 
         return False, ""
 

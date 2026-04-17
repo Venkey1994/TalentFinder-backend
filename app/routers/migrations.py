@@ -2228,6 +2228,36 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # Global candidate identity — one row per unique email per tenant
+    # Links a global CID (e.g. "CID-0001") to a candidate across all modules
+    # Previously only created via Alembic migration; added here so every new
+    # tenant gets it via run_migrations() regardless of provisioning path.
+    "entity_display_id_sequences": """
+        CREATE TABLE IF NOT EXISTS entity_display_id_sequences (
+            tenant_id UUID NOT NULL,
+            prefix VARCHAR(20) NOT NULL,
+            last_seq INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (tenant_id, prefix)
+        )
+    """,
+
+    "candidates": """
+        CREATE TABLE IF NOT EXISTS candidates (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            email VARCHAR(255) NOT NULL,
+            name VARCHAR(255),
+            phone VARCHAR(50),
+            cid_seq_no INTEGER NOT NULL,
+            cid VARCHAR(20) NOT NULL,
+            first_seen_in VARCHAR(50),
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT uq_candidates_tenant_email UNIQUE (tenant_id, email),
+            CONSTRAINT uq_candidates_tenant_cid_seq UNIQUE (tenant_id, cid_seq_no)
+        )
+    """,
 }
 
 # ALTER TABLE migrations — column additions for existing tenants (applied during catch-up)
@@ -3007,6 +3037,10 @@ TABLE_INDEXES: dict = {
         "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)",
         "CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id)",
     ],
+    "candidates": [
+        "CREATE INDEX IF NOT EXISTS ix_candidates_tenant_id ON candidates(tenant_id)",
+        "CREATE INDEX IF NOT EXISTS ix_candidates_tenant_cid ON candidates(tenant_id, cid)",
+    ],
     "resumes": [
         "CREATE INDEX IF NOT EXISTS idx_resumes_candidate_email ON resumes(candidate_email)",
         "CREATE INDEX IF NOT EXISTS idx_resumes_status ON resumes(status)",
@@ -3696,6 +3730,19 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         -- ── unit_consumption_logs plan context ────────────────────────────────
                         ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_id INTEGER;
                         ALTER TABLE IF EXISTS unit_consumption_logs ADD COLUMN IF NOT EXISTS plan_name VARCHAR(100);
+
+                        -- ── user_settings ─────────────────────────────────────────────────
+                        ALTER TABLE IF EXISTS user_settings ALTER COLUMN id SET DEFAULT gen_random_uuid();
+
+                        -- ── candidate_id FK columns on dependent tables ───────────────────
+                        ALTER TABLE IF EXISTS assessment_invitations ADD COLUMN IF NOT EXISTS candidate_id UUID;
+                        ALTER TABLE IF EXISTS ai_interview_sessions ADD COLUMN IF NOT EXISTS candidate_id UUID;
+                        ALTER TABLE IF EXISTS ai_interview_invitations ADD COLUMN IF NOT EXISTS candidate_id UUID;
+                        ALTER TABLE IF EXISTS resumes ADD COLUMN IF NOT EXISTS candidate_id UUID;
+                        CREATE INDEX IF NOT EXISTS ix_assessment_invitations_candidate_id ON assessment_invitations(candidate_id);
+                        CREATE INDEX IF NOT EXISTS ix_ai_interview_sessions_candidate_id ON ai_interview_sessions(candidate_id);
+                        CREATE INDEX IF NOT EXISTS ix_ai_interview_invitations_candidate_id ON ai_interview_invitations(candidate_id);
+                        CREATE INDEX IF NOT EXISTS ix_resumes_candidate_id ON resumes(candidate_id);
 
                         -- ── audit_logs ─────────────────────────────────────────────────────
                         ALTER TABLE IF EXISTS audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(100);
@@ -7602,9 +7649,10 @@ async def run_alembic_migrations_for_tenant(
 
         print(f"[ALEMBIC] Running migrations from: {project_root}")
 
-        # Run Alembic upgrade head
+        # Run Alembic upgrade head — use current interpreter (works in venv and system)
+        import sys as _sys
         result = subprocess.run(
-            ["python", "-m", "alembic", "upgrade", "head"],
+            [_sys.executable, "-m", "alembic", "upgrade", "head"],
             cwd=project_root,
             env=env,
             capture_output=True,

@@ -308,6 +308,12 @@ class InterviewSession:
     flexible_clarification_count: int = 0    # clarifications on current question
     flexible_total_clarifications: int = 0   # total across entire interview
 
+    # Skill the candidate last asked a clarification for. While this is non-empty,
+    # the next-action builder must anchor to this skill — Linda must rephrase the
+    # SAME question, not drift to another skill. Cleared when the candidate's
+    # answer to the rephrased question comes in.
+    pending_clarification_skill: str = ""
+
     # ── Flexible mode follow-up question count (per main question) ──
     # Tracks how many follow-up questions Linda has asked for the current main question.
     # Resets in start_main_question() when a new main question begins.
@@ -1485,6 +1491,16 @@ class InterviewSession:
         # confused by conflicting MHS follow-up + NHS transition system messages).
         self.timed_followup_pending = False
         self.timed_slot_had_followup = False
+        self.flexible_followup_skill = ""
+        self.flexible_followup_type = ""
+        self.flexible_followup_missing_aspects = ""
+        self.flexible_deepdive_skill = ""
+        self.flexible_deepdive_old_coverage = ""
+        self.flexible_adaptive_target_skill = ""
+        self.flexible_adaptive_target_cluster = ""
+        self.flexible_adaptive_next_action = "move_next_skill"
+        self.flexible_adaptive_next_depth = "same"
+        self.flexible_long_answer_move_on_skill = ""
 
         print(
             f"[Rounds] Started round {self.current_round_index}: {next_budget['display_name']} "
@@ -1936,6 +1952,38 @@ class InterviewSession:
             return "deep_dive"
         return "explore"
 
+    def _is_duplicate_question(self, candidate: str, threshold: float = 0.65) -> Optional[str]:
+        """Return the prior question if ``candidate`` is a near-duplicate.
+
+        Uses Jaccard similarity over lowercased word tokens (ignoring very
+        short stop-ish words). Returns the matched prior question string
+        or ``None`` when nothing similar is found.
+        """
+        if not candidate or not self.question_history:
+            return None
+        import re as _re_dup
+        _tok = lambda s: {
+            w for w in _re_dup.findall(r"[a-z0-9]+", (s or "").lower())
+            if len(w) >= 3
+        }
+        cand_tokens = _tok(candidate)
+        if len(cand_tokens) < 3:
+            return None
+        for entry in self.question_history:
+            prior = entry.get("question") or ""
+            if not prior:
+                continue
+            prior_tokens = _tok(prior)
+            if len(prior_tokens) < 3:
+                continue
+            overlap = len(cand_tokens & prior_tokens)
+            union = len(cand_tokens | prior_tokens)
+            if union == 0:
+                continue
+            if overlap / union >= threshold:
+                return prior
+        return None
+
     def add_question_history_entry(
         self,
         question: str,
@@ -1952,6 +2000,28 @@ class InterviewSession:
         is_follow_up: when True the entry shares its parent's question_number
         so follow-up exchanges are not counted as separate questions in reports.
         """
+        # Duplicate-question detection — if Linda just repeated herself,
+        # inject a forceful SYSTEM correction so her NEXT question differs.
+        # Skip this for follow-ups (they legitimately target the same topic)
+        # and for very short / greeting-style turns.
+        if question and not is_follow_up and len(question.strip()) >= 20:
+            _dup = self._is_duplicate_question(question)
+            if _dup:
+                self.add_system_message(
+                    "[SYSTEM] DUPLICATE QUESTION DETECTED: Your last question was "
+                    "substantially the same as an earlier one:\n"
+                    f"  Earlier: {_dup}\n"
+                    f"  Just asked: {question}\n"
+                    "Do NOT repeat this kind of question again. For every future "
+                    "turn, pick a DIFFERENT angle, a different skill, or a new "
+                    "scenario. Always cross-check your next question against the "
+                    "non-repetition list before speaking."
+                )
+                print(
+                    f"[NonRepetition] Duplicate detected — matched prior question. "
+                    f"candidate=\"{question[:80]}...\""
+                )
+
         if is_follow_up:
             # Follow-up answers share the parent question's number.
             # Find the last non-follow-up entry's question_number, or fall back
@@ -2244,7 +2314,12 @@ class InterviewSession:
             if _s and _s_lower not in _seen:
                 all_skills.append(_s)
                 _seen.add(_s_lower)
-        uncovered = [s for s in all_skills if self._get_skill_level(s) not in ("skipped", "low", "medium", "covered")]
+        if self.is_flexible:
+            # Conversational mode must keep low/medium skills active until they
+            # are fully closed out.
+            uncovered = [s for s in all_skills if self._get_skill_level(s) not in ("skipped", "covered")]
+        else:
+            uncovered = [s for s in all_skills if self._get_skill_level(s) not in ("skipped", "low", "medium", "covered")]
         if current.get("type") == "nice_to_have_skills" and self.deferred_nice_to_have_skills:
             deferred_first = [s for s in uncovered if s in self.deferred_nice_to_have_skills]
             remaining = [s for s in uncovered if s not in self.deferred_nice_to_have_skills]
@@ -2505,11 +2580,11 @@ class InterviewSession:
             if elapsed >= self.max_duration_minutes:
                 return f"time_limit: {elapsed:.1f} minutes"
 
-        # Consecutive silence cutoff — if the candidate is silent for 4+
+        # Consecutive silence cutoff — if the candidate is silent for 3+
         # questions in a row, close the interview. Prevents the runaway loop
         # where Linda keeps firing questions back-to-back without answers,
         # inflating question_count and producing empty coverage data.
-        if self.consecutive_skips >= 4:
+        if self.consecutive_skips >= 3:
             return f"consecutive_silence: {self.consecutive_skips} skipped questions"
 
         return None

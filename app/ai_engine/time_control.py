@@ -63,9 +63,12 @@ class InterviewTimeStructure:
                 allocated_seconds=allocated_sec,
                 question_count=round_cfg.get('planned_questions', 0),
             ))
-        total_with_buffer = total_allocated + buffer_seconds
+        # total_duration_seconds is the BASE duration only. The buffer is tracked
+        # separately and activated after the base expires — it must not inflate
+        # the session's total timer upfront (that caused the interview to behave
+        # like it started at 35 min instead of 30).
         return cls(
-            total_duration_seconds=total_with_buffer,
+            total_duration_seconds=total_allocated,
             buffer_seconds=buffer_seconds,
             clusters=clusters,
         )
@@ -74,10 +77,10 @@ class InterviewTimeStructure:
         """Returns list of validation errors"""
         errors = []
         cluster_total = sum(c.allocated_seconds for c in self.clusters)
-        if cluster_total + self.buffer_seconds != self.total_duration_seconds:
+        if cluster_total != self.total_duration_seconds:
             errors.append(
-                f"Cluster total {cluster_total}s + buffer {self.buffer_seconds}s "
-                f"!= total {self.total_duration_seconds}s"
+                f"Cluster total {cluster_total}s "
+                f"!= base total {self.total_duration_seconds}s"
             )
         return errors
 

@@ -291,6 +291,8 @@ def _build_role_appropriate_fallback_question(session) -> str:
     target_skill = uncovered[0] if uncovered else (current_round_skills[0] if current_round_skills else "this area")
     followup_skill = session.flexible_followup_skill or session.flexible_deepdive_skill
     target = followup_skill or target_skill
+    if current_round_skills and target not in current_round_skills:
+        target = target_skill
 
     if session.flexible_deepdive_skill:
         if role_band == "architect":
@@ -1533,6 +1535,31 @@ class MessageHandler:
             _adaptive_target_skill = result_dict.get("target_skill", "") if isinstance(result_dict, dict) else ""
             _adaptive_target_cluster = result_dict.get("target_cluster", "") if isinstance(result_dict, dict) else ""
 
+            # ── Deterministic action override (flexible mode, skill rounds) ──────
+            # The evaluator LLM sometimes picks "move_next_skill" even when the
+            # numeric score clearly warrants either a deep dive (strong answer)
+            # or a follow-up (weak/medium answer). Force the action from the
+            # score so every answered skill resolves into exactly one path:
+            #   score ≥ 8  → deep dive (covered/high)
+            #   score 3-7  → follow-up on the same skill (weak/medium)
+            #   score 1-2  → follow-up with a simpler angle
+            # Score 0 or unknown keeps the evaluator's choice (usually refocus).
+            if (
+                self.session.is_flexible
+                and _cur_round_type in ("must_have_skills", "nice_to_have_skills")
+                and isinstance(score, (int, float))
+                and score >= 1
+            ):
+                if score >= 8:
+                    _adaptive_action = "deepen"
+                    _adaptive_depth = "higher"
+                elif score >= 3:
+                    _adaptive_action = "continue_same_skill"
+                    _adaptive_depth = "same"
+                else:
+                    _adaptive_action = "continue_same_skill"
+                    _adaptive_depth = "same"
+
             # Fix: when evaluator returns empty topic, fall back to first uncovered skill
             # so coverage map is always updated even if LLM couldn't identify the topic.
             if not topic and _cur_round_type != "hr":
@@ -1930,10 +1957,14 @@ class MessageHandler:
             # phrase before Linda moves on. Only set this when the answer is
             # genuinely long, already covered, and no forced follow-up/deep-dive
             # action is pending for the same turn.
+            # Tightened thresholds (issue 4): short/medium answers were triggering
+            # the "good enough" line too eagerly. Now require BOTH a genuinely
+            # long answer (≥500 chars) AND a strong evaluator score (≥8/10).
             if (
                 self.session.is_flexible
                 and topic
-                and len((answer or "").strip()) >= 300
+                and len((answer or "").strip()) >= 500
+                and isinstance(score, (int, float)) and score >= 8
                 and self.session._get_skill_level(topic) == "covered"
                 and not self.session.flexible_followup_skill
                 and not self.session.flexible_deepdive_skill
@@ -2063,6 +2094,10 @@ class MessageHandler:
                     or (_cur_round.get("display_name", "") if _cur_round_type else "")
                 )
                 _adaptive_missing = result_dict.get("missing_aspects", "") if isinstance(result_dict, dict) else ""
+                _current_round_skills = (
+                    (_cur_round.get("jd_skills") or []) +
+                    (_cur_round.get("custom_skills") or [])
+                )
 
                 # Runtime overrides based on stronger local state.
                 if self.session.flexible_deepdive_skill:
@@ -2081,6 +2116,44 @@ class MessageHandler:
                     elif self.session.flexible_followup_type in ("incomplete",):
                         _adaptive_action_final = "continue_same_skill"
                         _adaptive_depth_final = "same"
+
+                if (
+                    _cur_round_type == "nice_to_have_skills"
+                    and _adaptive_skill_final
+                    and _current_round_skills
+                    and _adaptive_skill_final not in _current_round_skills
+                ):
+                    _current_open = self.session.get_uncovered_skills_for_current_round()
+                    _adaptive_skill_final = _current_open[0] if _current_open else _current_round_skills[0]
+                    _adaptive_action_final = "move_next_skill"
+                    _adaptive_depth_final = "same"
+
+                if (
+                    _cur_round_type == "must_have_skills"
+                    and _adaptive_skill_final
+                    and _current_round_skills
+                    and _adaptive_skill_final not in _current_round_skills
+                ):
+                    _current_open = self.session.get_uncovered_skills_for_current_round()
+                    _redirect_skill = _current_open[0] if _current_open else _current_round_skills[0]
+                    self.session.add_system_message(
+                        "[SYSTEM] MUST-HAVE REDIRECT: Your next question was drifting to a skill outside the "
+                        "Must-Have section. Must-Have is not fully covered yet. "
+                        f"Ask your next question about '{_redirect_skill}' instead. "
+                        "Do not switch to Nice-to-Have or HR until every Must-Have skill is properly covered."
+                    )
+                    _adaptive_skill_final = _redirect_skill
+                    _adaptive_action_final = "move_next_skill"
+                    _adaptive_depth_final = "same"
+                    print(
+                        f"[FlexibleMode][MHS-Gate] Redirected Linda from out-of-scope skill to: {_redirect_skill}"
+                    )
+
+                if self.session.pending_clarification_skill:
+                    _adaptive_skill_final = self.session.pending_clarification_skill
+                    _adaptive_action_final = "refocus"
+                    _adaptive_depth_final = "same"
+                    self.session.pending_clarification_skill = ""
 
                 self.session.flexible_adaptive_target_skill = _adaptive_skill_final or ""
                 self.session.flexible_adaptive_target_cluster = _adaptive_cluster_final or ""
@@ -2184,13 +2257,13 @@ class MessageHandler:
                         f"low={len(_low_covered)}, uncovered={len(uncovered)}"
                     )
 
-                    # ── Flexible mode: non-repetition guard ──────────────────────────
-                    # Injects recently asked questions so Linda avoids exact or semantic
-                    # repeats. Only fires in flexible mode, only in skill rounds, only
-                    # after 2+ questions. Fixed/timed mode: this block never runs.
+                    # ── Non-repetition guard ─────────────────────────────────────────
+                    # Injects every prior asked question so Linda never repeats
+                    # or rephrases a question. Fires from the 2nd question onward
+                    # in BOTH flexible and timed modes (user-requested: "the ai
+                    # should not ask repeated questions").
                     if (
-                        self.session.is_flexible
-                        and len(self.session.question_history) >= 2
+                        len(self.session.question_history) >= 1
                         and not self.session.closing_initiated
                     ):
                         _asked_qs = [
@@ -2200,7 +2273,7 @@ class MessageHandler:
                         if _asked_qs:
                             non_rep_msg = build_non_repetition_injection(_asked_qs)
                             self.session.add_system_message(non_rep_msg)
-                            print(f"[FlexibleMode][NonRepetition] Injected guard — {len(_asked_qs)} prior questions listed.")
+                            print(f"[NonRepetition] Injected guard — {len(_asked_qs)} prior questions listed.")
 
         except Exception as e:
             logger.warning(f"[Eval] Background evaluator error: {e}")
@@ -2913,11 +2986,18 @@ class MessageHandler:
             self.session._get_skill_level(primary_skill)
             if primary_skill else "not_started"
         )
+        # Tightened gate (issue 4): only fire the "good enough" move-on when
+        # the answer is truly substantial. Require covered coverage + at least
+        # 3 batches + a minimum transcript length, so short/medium answers
+        # don't accidentally trip the interrupt line.
+        _transcript_len = len((transcript or "").strip())
         if (
             primary_skill
             and primary_skill_level == "covered"
             and not clarification_in_batch
             and not _llm_question_batches
+            and len(batches) >= 3
+            and _transcript_len >= 500
         ):
             self.session.flexible_long_answer_move_on_skill = primary_skill
             self.session.add_system_message(
@@ -3027,6 +3107,36 @@ class MessageHandler:
             logger.warning(f"[FlexibleMode][LiveBatch] LLM batch analysis failed: {e}")
 
         llm_intent = (llm_result.get("intent") or "answer").strip().lower()
+
+        # Regex fallback for clarification intent (issue 5):
+        # Short phrases like "come again", "repeat that", "say again", "pardon",
+        # "didn't get it", "what do you mean" are often misclassified as plain
+        # answers by the batch LLM. Detect them deterministically so Linda
+        # always rephrases the question instead of moving on.
+        if llm_intent != "clarification":
+            _clar_pat = (
+                r"\b("
+                r"can you (please )?repeat( that| it)?|"
+                r"repeat (the |that |your )?question|"
+                r"say (that|it) again|"
+                r"come again|"
+                r"(i )?(did ?n'?t|could ?n'?t|can ?no?t) (understand|get|catch|hear) (that|it|you|the question)|"
+                r"i don'?t understand|"
+                r"what (do|did) you mean|"
+                r"pardon( me)?|"
+                r"sorry,? (what|come again)|"
+                r"could you (please )?(rephrase|clarify|explain the question)|"
+                r"(please )?rephrase( (that|the question))?"
+                r")\b"
+            )
+            import re as _re_clar
+            if _re_clar.search(_clar_pat, (text or "").lower()):
+                llm_intent = "clarification"
+                print(
+                    f"[FlexibleMode][LiveBatch] Clarification detected by regex fallback: "
+                    f"'{(text or '')[:80]}'"
+                )
+
         llm_skills = llm_result.get("skills") or []
         for skill_candidate in llm_skills:
             matched = next(
@@ -3081,6 +3191,15 @@ class MessageHandler:
         if self.session.flexible_live_answer_has_clarification:
             action = "intervene"
             reason = "clarification_detected"
+            # Anchor Linda to the current skill so she rephrases the SAME
+            # question instead of drifting to another skill after clarifying.
+            _anchor_skill = (
+                self.session.flexible_live_answer_primary_skill
+                or self.session.flexible_adaptive_target_skill
+                or ""
+            )
+            if _anchor_skill:
+                self.session.pending_clarification_skill = _anchor_skill
             self.session.add_system_message(
                 build_flexible_clarification_hint(
                     clarification_type="question_clarification",
@@ -3090,6 +3209,14 @@ class MessageHandler:
                     remaining_minutes=float(self.session.get_remaining_minutes()),
                 )
             )
+            if _anchor_skill:
+                self.session.add_system_message(
+                    "[SYSTEM] CLARIFICATION ANCHOR: The candidate asked you to repeat or "
+                    f"clarify your question about '{_anchor_skill}'. Rephrase the SAME "
+                    "question in simpler, clearer words — keep the same topic and same "
+                    "question number. Do NOT move to a different skill until the "
+                    "candidate answers the rephrased question."
+                )
         elif self.session.flexible_live_answer_has_question_to_interviewer:
             action = "intervene"
             reason = "question_to_interviewer"
@@ -3106,13 +3233,14 @@ class MessageHandler:
             action = "continue"
             reason = "off_topic_suspected_keep_listening"
         else:
-            batch_count = len(self.session.flexible_live_answer_batches)
-            if primary_skill and primary_coverage in ("medium", "covered") and batch_count <= 2:
-                action = "continue"
-                reason = "coverage_reached_keep_listening"
-            elif primary_skill and primary_coverage in ("medium", "covered") and len(covered_now) >= 1:
-                action = "continue"
-                reason = "sufficient_coverage_keep_listening"
+            # Always keep listening until the candidate naturally finishes their
+            # answer. The "good enough / move on" interrupt must only fire after
+            # the full answer is in — see handle_long_answer_completion, which
+            # now requires covered coverage + ≥3 batches + ≥500 chars. Never
+            # interrupt mid-answer just because coverage reached medium/covered
+            # after 1–2 batches.
+            action = "continue"
+            reason = "keep_listening_until_answer_complete"
 
         self.session.flexible_live_answer_decision = action
         self.session.flexible_live_answer_reason = reason
@@ -4601,6 +4729,16 @@ class MessageHandler:
                     f"Target one of these skills: {', '.join(_retry_uncovered[:3]) if _retry_uncovered else _retry_cluster}. "
                     f"Do NOT repeat or rephrase earlier questions. Sound like a human interviewer."
                 )
+                if self.session.flexible_deepdive_skill:
+                    _correction_msg += (
+                        f" Ask exactly ONE advanced deep-dive question on "
+                        f"'{self.session.flexible_deepdive_skill}'. Do NOT switch skills."
+                    )
+                elif self.session.flexible_followup_skill:
+                    _correction_msg += (
+                        f" Ask exactly ONE focused follow-up question on "
+                        f"'{self.session.flexible_followup_skill}'. Do NOT switch skills."
+                    )
                 self.session.add_system_message(_correction_msg)
                 try:
                     _retry_response = await self.llm.get_response(
@@ -4981,777 +5119,55 @@ class MessageHandler:
                 if msg["role"] != "system"
             ]
 
-            pairs = []
-            for i, msg in enumerate(transcript):
-                if msg["role"] == "user":
-                    question = ""
-                    for j in range(i - 1, -1, -1):
-                        if transcript[j]["role"] == "assistant":
-                            question = transcript[j]["content"]
-                            break
-                    if question:
-                        pairs.append((question, msg["content"]))
+            # ── Multi-Agent Transcript Evaluation (v3) ──────────────────
+            # Instead of relying on real-time evaluator_results accumulated
+            # during the interview (which can have topic mismatches, missing
+            # scores, and fuzzy matching errors), we now run multiple parallel
+            # GPT-4o-mini agents on the SAVED transcript to produce fresh,
+            # accurate evaluation data for every aspect:
+            #   Agent 1: Per-Question Evaluation (scores each Q&A 0-10)
+            #   Agent 2: Sentiment Analysis (per-turn emotional state)
+            #   Agent 3: Interview Summary (recommendation + narrative)
+            # Deterministic scoring then computes: skill coverage, cluster
+            # insights, section scores, capability score, strengths/weaknesses.
 
-            print(f"[Eval] Found {len(pairs)} Q&A pairs to evaluate")
+            from app.services.transcript_evaluation_service import TranscriptEvaluationService
 
-            # Use accumulated evaluator results if available (saves N LLM calls)
-            evaluations = []
-            overall_scores = []
-
-            if session.evaluator_results:
-                print(f"[Eval] Using {len(session.evaluator_results)} accumulated evaluator results")
-                for pair_idx, (question, response) in enumerate(pairs):
-                    # Find matching evaluator result by question number
-                    eval_result = None
-                    for er in session.evaluator_results:
-                        if er.get("question_number") == pair_idx + 1:
-                            eval_result = er
-                            break
-
-                    evaluation = {
-                        "overall": eval_result.get("score", 3) if eval_result else 3,
-                        "topic": eval_result.get("topic", "general") if eval_result else "general",
-                        "strength": eval_result.get("strength", "average") if eval_result else "average",
-                        "brief_note": eval_result.get("one_line_note", "") if eval_result else "",
-                    }
-                    # Attach matching sentiment result
-                    sentiment_result = None
-                    for sr in (session.sentiment_results or []):
-                        if sr.get("turn_number") == pair_idx + 1:
-                            sentiment_result = {
-                                "confidence": sr.get("confidence", 3),
-                                "nervousness": sr.get("nervousness", 3),
-                                "engagement": sr.get("engagement", 3),
-                                "dominant_emotion": sr.get("dominant_emotion", "neutral"),
-                                "brief_note": sr.get("brief_note", ""),
-                            }
-                            break
-
-                    entry = {
-                        "question": question,
-                        "response": response,
-                        "evaluation": evaluation,
-                    }
-                    if sentiment_result:
-                        entry["sentiment"] = sentiment_result
-                    evaluations.append(entry)
-                    if isinstance(evaluation.get("overall"), (int, float)):
-                        overall_scores.append(evaluation["overall"])
-            else:
-                # Fallback: evaluate each Q&A pair individually (original flow)
-                for pair_idx, (question, response) in enumerate(pairs):
-                    try:
-                        evaluation = await asyncio.wait_for(
-                            self.llm.evaluate_response(
-                                question=question,
-                                response=response,
-                                position=session.position,
-                                experience_level=session.experience_level,
-                            ),
-                            timeout=30.0,
-                        )
-                        evaluations.append({
-                            "question": question,
-                            "response": response,
-                            "evaluation": evaluation,
-                        })
-                        if isinstance(evaluation.get("overall"), (int, float)):
-                            overall_scores.append(evaluation["overall"])
-                        print(f"[Eval] Pair {pair_idx + 1}/{len(pairs)}: score={evaluation.get('overall', 'N/A')}")
-                    except asyncio.TimeoutError:
-                        print(f"[Eval] Pair {pair_idx + 1} timed out after 30s — skipping")
-                    except Exception as e:
-                        print(f"[Eval] Error evaluating Q&A pair {pair_idx}: {e}")
-
-            avg_score = None
-            round_scores = []
-
-            enabled_rounds = session.get_enabled_rounds() if session.has_rounds() else []
-
-            if enabled_rounds and evaluations:
-                total_evals = len(evaluations)
-                eval_idx = 0
-                for round_cfg in enabled_rounds:
-                    pct = round_cfg.get("percentage", 0)
-                    round_eval_count = max(1, round(total_evals * pct / 100))
-                    round_evals = evaluations[eval_idx:eval_idx + round_eval_count]
-                    eval_idx += round_eval_count
-
-                    round_overall_scores = [
-                        e["evaluation"].get("overall", 0)
-                        for e in round_evals
-                        if isinstance(e.get("evaluation", {}).get("overall"), (int, float))
-                    ]
-
-                    round_avg = (sum(round_overall_scores) / len(round_overall_scores)) if round_overall_scores else 0
-                    round_scores.append({
-                        "type": round_cfg.get("type", "unknown"),
-                        "percentage": pct,
-                        "score": round(round_avg, 2),
-                        "questions_asked": len(round_evals),
-                        "evaluations": round_evals,
-                    })
-
-                avg_score = round(sum(
-                    (rs["score"] / 5.0 * 100) * rs["percentage"] / 100
-                    for rs in round_scores
-                    if rs["percentage"] > 0
-                ), 1)
-            elif overall_scores:
-                avg_score = round((sum(overall_scores) / len(overall_scores) / 5.0) * 100, 1)
-
-            interview_summary = None
-            try:
-                # 60s timeout: the OpenAI SDK default is 600s (10 min) which causes
-                # status to stay "in_progress" for 10 minutes if the API is slow.
-                interview_summary = await asyncio.wait_for(
-                    self.llm.generate_interview_summary(
-                        position=session.position or "General",
-                        experience_level=session.experience_level or "",
-                        candidate_name=session.candidate_name or "",
-                        round_scores=round_scores if round_scores else [],
-                        total_questions=session.question_count,
-                        duration_minutes=round(session.get_elapsed_minutes(), 1),
-                        jd_skills=session.jd_skills or None,
-                        candidate_skills=session.candidate_skills,
-                    ),
-                    timeout=60.0,
-                )
-                print(f"[Summary] recommendation={interview_summary.get('hiring_recommendation', 'N/A')}")
-            except asyncio.TimeoutError:
-                print("[Summary] Timed out after 60s — skipping summary")
-            except Exception as e:
-                print(f"[Summary] Error: {e}")
-
-            # Build round tracking data for evaluation output
-            round_tracking = None
-            if session.round_budgets:
-                round_tracking = [
-                    {
-                        "type": rb["type"],
-                        "display_name": rb["display_name"],
-                        "budget_minutes": rb["budget_minutes"],
-                        "effective_budget_minutes": round(rb["effective_budget_minutes"], 1),
-                        "actual_duration_minutes": round(rb["actual_duration_minutes"], 1),
-                        "planned_questions": rb["planned_questions"],
-                        "actual_questions_asked": rb["actual_questions_asked"],
-                        "completed": rb["completed"],
-                    }
-                    for rb in session.round_budgets
-                ]
-
-            # Compute proctoring risk level (AIU82)
-            _high_sev = session.high_severity_count
-            _total_viol = len(session.proctoring_alerts)
-            if _high_sev >= 6 or _total_viol >= 10:
-                _risk_level = "High"
-            elif _high_sev >= 3 or _total_viol >= 5:
-                _risk_level = "Medium"
-            else:
-                _risk_level = "Low"
-
-            # ── Build cluster_evaluations from evaluator_results (Req 17) ──
-            # Aggregates per-topic scores from all background evaluator turns.
-            cluster_evaluations: Dict[str, Any] = {}
-            for er in (session.evaluator_results or []):
-                topic = er.get("topic", "").strip()
-                score = er.get("score")
-                if not topic or not isinstance(score, (int, float)):
-                    continue
-                if topic not in cluster_evaluations:
-                    cluster_evaluations[topic] = {"questions_asked": 0, "total_score": 0.0, "scores": []}
-                cluster_evaluations[topic]["questions_asked"] += 1
-                cluster_evaluations[topic]["total_score"] += score
-                cluster_evaluations[topic]["scores"].append(score)
-            # Compute averages and map coverage level
-            for topic, data in cluster_evaluations.items():
-                n = data["questions_asked"]
-                avg = round(data["total_score"] / n, 2) if n else 0
-                data["avg_score"] = avg
-                data["coverage"] = (
-                    "High" if avg >= 8 else
-                    "Medium" if avg >= 5 else
-                    "Low" if avg > 0 else "Not Covered"
-                )
-                del data["total_score"], data["scores"]  # remove working fields
-            # Also include skills that were skipped (low coverage from map)
-            for skill, cov_level in (session.skill_coverage_map or {}).items():
-                if skill not in cluster_evaluations and cov_level in ("low", "not_started"):
-                    cluster_evaluations[skill] = {
-                        "questions_asked": 0,
-                        "avg_score": 0,
-                        "coverage": "Not Covered",
-                    }
-
-            # ── Build cluster_insights from round_budgets + cluster_evaluations ──
-            # Use round_budgets (not rounds_config) — budgets have resolved jd_skills
-            # including fallback to session.jd_skills / session.jd_nice_to_have_skills
-            # when the round config didn't explicitly list skills.
-            def _band_from_score(s: float) -> str:
-                if s >= 80: return "High"
-                if s >= 50: return "Medium"
-                if s > 0: return "Low"
-                return "Not Covered"
-
-            # Build a lowercase index for fuzzy topic matching.
-            # The LLM evaluator freely generates topic strings (e.g. "Python programming")
-            # that may not exactly match the JD skill name (e.g. "Python"). We do
-            # case-insensitive substring matching to find the best match.
-            _eval_lower: dict[str, dict] = {k.lower().strip(): v for k, v in cluster_evaluations.items()}
-
-            def _find_topic_data(skill: str) -> dict:
-                sl = skill.lower().strip()
-                # 1. Exact match
-                if skill in cluster_evaluations:
-                    return cluster_evaluations[skill]
-                # 2. Case-insensitive exact match
-                if sl in _eval_lower:
-                    return _eval_lower[sl]
-                # 3. Substring: skill is contained in topic or topic is contained in skill
-                for kl, v in _eval_lower.items():
-                    if sl in kl or kl in sl:
-                        return v
-                return {}
-
-            # ── NEW SCORING ALGORITHM ──
-            # Skills (0-10) → Cluster score (avg of asked skills only)
-            # → Section score (priority-weighted clusters) → Final score (0-100)
-
-            # Step 1: Build skill → score (0-10) from per-turn evaluator results.
-            # Flexible mode: LLM returns 0–10 directly (document spec) — use as-is.
-            # Fixed/timed mode: LLM returns 1–5 — convert via discrete map so scores
-            # land in the correct bands: Not Covered=0, Low=2-4, Medium=5-7, High=8-10.
-            # (Linear formula puts score 4 at 7.5 = Medium band — discrete map fixes this.)
-            _TIMED_SCORE_MAP = {1: 0.0, 2: 3.0, 3: 6.0, 4: 8.5, 5: 10.0}
-
-            # _topic_score_notes: topic → list of (score_010, note) tuples
-            # Keeps score and note together so explainability note always matches
-            # the evaluation that produced the final score.
-            _topic_score_notes: dict[str, list] = {}
-            for er in (session.evaluator_results or []):
-                _t = er.get("topic", "").strip().lower()
-                _s_raw = er.get("score")
-                if not _t or not isinstance(_s_raw, (int, float)):
-                    continue
-                if session.is_flexible:
-                    # 0–10 from LLM directly — clamp for safety
-                    s010 = max(0.0, min(10.0, float(_s_raw)))
-                else:
-                    # 1–5 from LLM — convert to 0–10
-                    s010 = _TIMED_SCORE_MAP.get(int(_s_raw), max(0.0, min(10.0, (float(_s_raw) - 1) / 4 * 10)))
-                note = er.get("one_line_note", "") if session.is_flexible else ""
-                _topic_score_notes.setdefault(_t, []).append((s010, note))
-
-            # Flexible mode: use MAX score per topic — conversational evaluation is
-            # progressive (Low→Medium→High), so the best demonstrated answer represents
-            # the candidate's true capability (spec: Initial→3, Follow-up→6, Deep Dive→9 → final=9).
-            # Fixed/timed mode: average scores (independent questions on the same skill).
-            _skill_score_010: dict[str, float] = {}
-            _skill_best_note: dict[str, str] = {}  # note from the max-scoring evaluation
-            for t, pairs in _topic_score_notes.items():
-                if session.is_flexible:
-                    best_pair = max(pairs, key=lambda p: p[0])
-                    _skill_score_010[t] = round(best_pair[0], 3)
-                    _skill_best_note[t] = best_pair[1]
-                else:
-                    scores = [p[0] for p in pairs]
-                    _skill_score_010[t] = round(sum(scores) / len(scores), 3)
-
-            def _lookup_skill_010(skill: str):
-                """Return 0-10 score or None if skill was never evaluated.
-
-                Flexible mode only: if the skill was never directly LLM-evaluated but
-                has a coverage level from batch processing or cross-skill mentions,
-                use a conservative coverage-level score so those skills still
-                contribute to the final aggregate (Step 7 / AC Skill Coverage Engine).
-                """
-                sl = skill.lower().strip()
-                if sl in _skill_score_010:
-                    return _skill_score_010[sl]
-                for kl, v in _skill_score_010.items():
-                    if sl in kl or kl in sl:
-                        return v
-                # Flexible mode: fall back to coverage-level score for unevaluated skills.
-                # Values aligned with spec bands: Not Covered=0, Low=2-4, Medium=5-7, High=8-10.
-                # not_started → 0.0 so the skill contributes 0 to the cluster average
-                # (spec AC3: "Not Covered = 0" must be included in cluster avg, not excluded).
-                if session.is_flexible:
-                    _cov_score = {"covered": 8.5, "medium": 6.0, "low": 3.0, "not_started": 0.0}
-                    # Exact match first; then case-insensitive fallback so "Python" in the
-                    # cluster config still finds "python" stored in skill_coverage_map.
-                    cov_level = session.skill_coverage_map.get(skill)
-                    if cov_level is None:
-                        _sl_ci = sl  # already skill.lower().strip()
-                        for _k, _v in session.skill_coverage_map.items():
-                            if _k.lower().strip() == _sl_ci:
-                                cov_level = _v
-                                break
-                    return _cov_score.get(cov_level or "not_started", 0.0)
-                return None
-
-            def _to_band(s010: float) -> str:
-                return _band_from_score(s010 * 10)
-
-            def _find_skill_note(skill: str) -> str:
-                """Return the evaluator note from the highest-scoring evaluation for a skill.
-
-                Note is always paired with the max-score evaluation so the recruiter
-                explanation matches the final score (AC – Score Explainability).
-                Only populated in flexible mode; returns "" for fixed/timed mode.
-                """
-                if not session.is_flexible:
-                    return ""
-                sl = skill.lower().strip()
-                if sl in _skill_best_note:
-                    return _skill_best_note[sl]
-                for kl, n in _skill_best_note.items():
-                    if (sl in kl or kl in sl) and n:
-                        return n
-                return ""
-
-            # Step 2: Parse cluster configs from special_instructions.
-            # Clusters: [{id, name, priority (1-5), skills}]
-            _si_parsed: dict = {}
-            try:
-                _si_parsed = json.loads(session.special_instructions or "{}")
-            except Exception:
-                pass
-            _mth_clusters_cfg = _si_parsed.get("mth_clusters") or []
-            _nth_clusters_cfg = _si_parsed.get("nth_clusters") or []
-
-            def _score_round_clusters(clusters_cfg: list, fallback_skills: list) -> tuple:
-                """
-                Score a section using its cluster configs.
-                Returns (section_score_0_10 or None, cluster_entries list).
-                Each entry: {cluster_name, priority, weight (%), band_score (0-100),
-                             band, skill_scores, evaluated, total, _c_score (0-10)}
-                """
-                def _skill_band(sk: str, sc) -> str:
-                    """Return display band for a skill.
-
-                    Uses unified labels: High (≥80), Medium (≥50), Low (>0), Not Covered (0).
-                    Fixed/timed mode: None → "Not Covered" (skill was never evaluated).
-                    """
-                    if sc is None:
-                        return "Not Covered"
-                    if sc == 0.0:
-                        return "Not Covered"
-                    return _to_band(sc)
-
-                def _cluster_note(rows: list, c_name: str) -> str:
-                    """Generate a one-line explainability note for the cluster (flexible mode, AC10).
-
-                    Reports how many skills were covered, lists not-covered skills, and
-                    shows the top-scored skill so the recruiter understands the cluster score.
-                    Fixed/timed mode: returns "" (no per-skill notes in that mode either).
-                    """
-                    if not session.is_flexible:
-                        return ""
-                    actually_scored = [r for r in rows if r.get("score") is not None and r["score"] > 0]
-                    not_covered = [r["skill"] for r in rows if r.get("band") == "Not Covered"]
-                    if not actually_scored:
-                        return f"No skills evaluated in '{c_name}'."
-                    top = max(actually_scored, key=lambda r: r["score"])
-                    note = f"{len(actually_scored)}/{len(rows)} skills covered"
-                    note += f"; highest: {top['skill']} ({top['score']}%)"
-                    if not_covered:
-                        note += f". Not covered: {', '.join(not_covered)}"
-                    return note + "."
-
-                if clusters_cfg:
-                    entries = []
-                    for c in clusters_cfg:
-                        c_skills = c.get("skills") or []
-                        rows = []
-                        for sk in c_skills:
-                            sc = _lookup_skill_010(sk)  # 0-10, or 0.0 for not_started (flex), or None (fixed)
-                            rows.append({
-                                "skill": sk,
-                                # store 0-100 for display; None = not evaluated (fixed mode only)
-                                "score": round(sc * 10, 1) if sc is not None else None,
-                                "band": _skill_band(sk, sc),
-                                # score reasoning for recruiter explainability (flexible mode, AC10)
-                                "note": _find_skill_note(sk),
-                            })
-                        # All non-None scores contribute to cluster avg (includes 0 for not_started in flex)
-                        asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
-                        c_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
-                        # evaluated = skills with an actual score > 0 (not-covered skills excluded from count)
-                        eval_count = sum(
-                            1 for r in rows
-                            if r["score"] is not None and (r["score"] > 0 or not session.is_flexible)
-                        )
-                        c_note = _cluster_note(rows, c.get("name", ""))
-                        _pri_num = int(c.get("priority", 1))
-                        _PRI_LABEL = {3: "High", 2: "Medium", 1: "Low"}
-                        entries.append({
-                            "cluster_name": c.get("name", ""),
-                            "priority": _pri_num,
-                            "priority_label": _PRI_LABEL.get(_pri_num, "Low" if _pri_num <= 1 else "High" if _pri_num >= 3 else "Medium"),
-                            "band_score": round(c_score * 10, 1) if c_score is not None else None,
-                            "band": _to_band(c_score) if c_score is not None else "Not Covered",
-                            "skill_scores": rows,
-                            "evaluated": eval_count,
-                            "total": len(c_skills),
-                            "cluster_note": c_note,
-                            "_c_score": c_score,
-                        })
-                    # Document spec: Cluster 1 (highest priority) gets the MOST weight.
-                    # For N evaluated clusters, sort by priority ascending and assign
-                    # descending ranks: rank 1 → weight N, rank 2 → weight N-1, ..., rank N → weight 1.
-                    # Weight_i = (N+1-rank_i) / sum(1..N)
-                    # Example (3 clusters): 3/6=50%, 2/6=33%, 1/6=17%  (Cluster 1 → 50%)
-                    evaluated = [e for e in entries if e["_c_score"] is not None]
-                    n = len(evaluated)
-                    for e in entries:
-                        e["weight"] = 0.0  # default for unevaluated
-                    if n > 0:
-                        total_weight = n * (n + 1) // 2  # sum(1..N)
-                        # Sort descending by priority so P3 (highest) gets most weight
-                        sorted_eval = sorted(evaluated, key=lambda e: e["priority"], reverse=True)
-                        for rank, e in enumerate(sorted_eval, 1):
-                            inv_rank = n + 1 - rank  # P3 → rank 1 → inv_rank N (most weight)
-                            e["weight"] = round(inv_rank / total_weight * 100, 1)
-                    # Section score = weighted sum of cluster scores (0-10)
-                    sec_score = (
-                        round(sum(e["_c_score"] * (e["weight"] / 100) for e in evaluated), 3)
-                        if evaluated else None
-                    )
-                else:
-                    # No clusters configured — flat average of all section skills
-                    rows = []
-                    for sk in fallback_skills:
-                        sc = _lookup_skill_010(sk)
-                        rows.append({
-                            "skill": sk,
-                            "score": round(sc * 10, 1) if sc is not None else None,
-                            "band": _skill_band(sk, sc),
-                            "note": _find_skill_note(sk),
-                        })
-                    asked_010 = [r["score"] / 10 for r in rows if r["score"] is not None]
-                    sec_score = round(sum(asked_010) / len(asked_010), 3) if asked_010 else None
-                    eval_count = sum(
-                        1 for r in rows
-                        if r["score"] is not None and (r["score"] > 0 or not session.is_flexible)
-                    )
-                    c_note = _cluster_note(rows, "All Skills")
-                    entries = [{
-                        "cluster_name": "All Skills",
-                        "priority": 1,
-                        "priority_label": "Low",
-                        "weight": 100.0,
-                        "band_score": round(sec_score * 10, 1) if sec_score is not None else None,
-                        "band": _to_band(sec_score) if sec_score is not None else "Not Covered",
-                        "skill_scores": rows,
-                        "evaluated": eval_count,
-                        "total": len(fallback_skills),
-                        "cluster_note": c_note,
-                        "_c_score": sec_score,
-                    }]
-                return sec_score, entries
-
-            # Step 3: Compute section scores; flatten into cluster_insights list
-            cluster_insights: list = []
-            _section_results: dict[str, dict] = {}
-
-            for round_cfg in (session.round_budgets or []):
-                rtype = round_cfg.get("type", "")
-                pct = round_cfg.get("percentage", 0)
-                display = round_cfg.get("display_name") or rtype.replace("_", " ").title()
-                fallback = list(dict.fromkeys(
-                    (round_cfg.get("jd_skills") or []) + (round_cfg.get("custom_skills") or [])
-                ))
-                if rtype == "must_have_skills":
-                    cat = "mth"
-                    sec_score, entries = _score_round_clusters(_mth_clusters_cfg, fallback)
-                elif rtype == "nice_to_have_skills":
-                    cat = "nth"
-                    sec_score, entries = _score_round_clusters(_nth_clusters_cfg, fallback)
-                else:
-                    cat = "hr"
-                    hr_topics = round_cfg.get("topics") or []
-                    sec_score, entries = _score_round_clusters([], hr_topics)
-
-                _section_results[cat] = {"score_010": sec_score, "pct": pct, "name": display}
-                for e in entries:
-                    cluster_insights.append({
-                        k: v for k, v in {
-                            **e,
-                            "category": cat,
-                            "section_name": display,
-                            "section_pct": pct,
-                        }.items() if k != "_c_score"
-                    })
-
-            # ── Fallback cluster_insights when the scoring loop produced nothing ──
-            # Covers two cases:
-            #   (a) interview has no rounds_config → round_budgets is empty → loop never ran
-            #   (b) round_budgets exist but all clusters had no skills (empty jd_skills + empty
-            #       cluster config) → all sec_score values are None → _section_results is empty
-            # In either case, derive a minimal cluster view from evaluator_results (most reliable)
-            # or from skill_coverage_map (fallback when LLM evaluations are also missing).
-            if not cluster_insights and not _section_results and session.is_flexible:
-                _cov_score_map = {"covered": 8.5, "medium": 6.0, "low": 3.0, "not_started": 0.0}
-                # Prefer LLM-scored evaluator results (0-10 scale, already in _skill_score_010)
-                _fb_source: dict[str, float] = {
-                    sk: sc for sk, sc in _skill_score_010.items() if sc > 0
-                }
-                # Secondary: use skill_coverage_map for skills the LLM never directly scored
-                if not _fb_source:
-                    for _sk, _cov in (session.skill_coverage_map or {}).items():
-                        _sc = _cov_score_map.get(_cov, 0.0)
-                        if _sc > 0:
-                            _fb_source[_sk.lower().strip()] = _sc
-                if _fb_source:
-                    _fb_rows = [
-                        {
-                            "skill": sk,
-                            "score": round(sc * 10, 1),
-                            "band": _to_band(sc),
-                            "note": _skill_best_note.get(sk, ""),
-                        }
-                        for sk, sc in sorted(_fb_source.items(), key=lambda kv: kv[1], reverse=True)
-                    ]
-                    _fb_scores_010 = [sc for sc in _fb_source.values()]
-                    _fb_c_score = round(sum(_fb_scores_010) / len(_fb_scores_010), 3)
-                    cluster_insights = [{
-                        "cluster_name": "Overall",
-                        "priority": 1,
-                        "weight": 100.0,
-                        "band_score": round(_fb_c_score * 10, 1),
-                        "band": _to_band(_fb_c_score),
-                        "skill_scores": _fb_rows,
-                        "evaluated": len(_fb_rows),
-                        "total": len(_fb_rows),
-                        "cluster_note": "",
-                        "category": "mth",
-                        "section_name": "Technical",
-                        "section_pct": 100,
-                    }]
-                    _section_results["mth"] = {
-                        "score_010": _fb_c_score,
-                        "pct": 100,
-                        "name": "Technical",
-                    }
-                    print(f"[Save] Fallback cluster_insights built from {len(_fb_rows)} evaluated skills "
-                          f"(cluster_score={round(_fb_c_score * 10, 1)})")
-
-            # Step 4: Final capability score (0-100)
-            # = (sum of section_score * section_pct) / covered_pct * 10
-            _num = sum(
-                res["score_010"] * res["pct"]
-                for res in _section_results.values()
-                if res["score_010"] is not None and res["pct"] > 0
+            # Get the API key from the existing LLM client or environment
+            _eval_api_key = getattr(self.llm.client, 'api_key', None)
+            if not _eval_api_key:
+                import os
+                _eval_api_key = os.getenv('OPENAI_API_KEY', '')
+            transcript_eval_service = TranscriptEvaluationService(
+                openai_api_key=_eval_api_key,
+                model="gpt-4o-mini",
             )
-            _denom = sum(
-                res["pct"]
-                for res in _section_results.values()
-                if res["score_010"] is not None and res["pct"] > 0
+
+            print("[Save] Running multi-agent transcript evaluation (v3)...")
+
+            ai_evaluation, avg_score = await asyncio.wait_for(
+                transcript_eval_service.evaluate_transcript(
+                    transcript=transcript,
+                    position=session.position or "",
+                    experience_level=session.experience_level or "",
+                    rounds_config=session.rounds_config or [],
+                    round_budgets=session.round_budgets or [],
+                    special_instructions=session.special_instructions or "",
+                    jd_skills=session.jd_skills or [],
+                    skill_priority_map=session.skill_priority_map or {},
+                    candidate_name=session.candidate_name or "",
+                    duration_minutes=session.get_elapsed_minutes(),
+                    closing_reason=session.closing_reason or "",
+                    question_history=session.question_history,
+                    proctoring_alerts=session.proctoring_alerts,
+                    high_severity_count=session.high_severity_count,
+                    is_flexible=session.is_flexible,
+                ),
+                timeout=120.0,
             )
-            capability_score = round(_num / _denom * 10, 1) if _denom > 0 else 0.0
 
-            # Section-level summary stored in ai_evaluation for the report
-            section_scores_summary = {
-                cat: {
-                    "score": round(res["score_010"] * 10, 1) if res["score_010"] is not None else None,
-                    "band": _to_band(res["score_010"]) if res["score_010"] is not None else "Not Covered",
-                    "section_pct": res["pct"],
-                    "section_name": res["name"],
-                }
-                for cat, res in _section_results.items()
-            }
-
-            # Step 4a: Final score reasoning (flexible mode, AC10 — Score Explainability).
-            # Generates a human-readable explanation of how capability_score was derived.
-            # Fixed/timed mode: omitted (no per-skill notes in that mode either).
-            if session.is_flexible:
-                _reasoning_parts = []
-                for cat, res in _section_results.items():
-                    if res["pct"] > 0:
-                        s_str = f"{round(res['score_010'] * 10, 1)}" if res["score_010"] is not None else "N/A"
-                        _reasoning_parts.append(
-                            f"{res['name']} ({res['pct']}% weight) = {s_str}/100"
-                        )
-                capability_score_reasoning = (
-                    "Final score = weighted average: "
-                    + "; ".join(_reasoning_parts)
-                    + f" → {capability_score}/100"
-                ) if _reasoning_parts else ""
-            else:
-                capability_score_reasoning = ""
-
-            # Step 4b: Performance note for highest-priority cluster (document spec).
-            # "Clear note: Strong performance on the highest priority cluster"
-            # Only for flexible mode — gives recruiter a quick summary insight.
-            performance_note = ""
-            if session.is_flexible and cluster_insights:
-                _mth_top = [c for c in cluster_insights if c.get("category") == "mth" and c.get("priority") is not None]
-                if _mth_top:
-                    # Highest priority number = highest importance (P3=High, P2=Medium, P1=Low)
-                    _top_c = max(_mth_top, key=lambda c: c.get("priority", 0))
-                    _top_band = _top_c.get("band", "")
-                    _top_name = _top_c.get("cluster_name", "highest priority cluster")
-                    if _top_band == "High":
-                        performance_note = f"Strong performance on the highest priority cluster ({_top_name})"
-                    elif _top_band == "Medium":
-                        performance_note = f"Moderate performance on the highest priority cluster ({_top_name})"
-                    elif _top_band == "Low":
-                        performance_note = f"Low performance on the highest priority cluster ({_top_name}) — key skills need improvement"
-                    else:
-                        performance_note = f"Skills not covered in the highest priority cluster ({_top_name}) — critical skills not demonstrated"
-
-            # Prefer capability_score (cluster-weighted, spec-aligned) as the primary
-            # final score. The old avg_score formula is a per-round raw average that
-            # doesn't reflect the cluster/section weighting described in the spec.
-            # Fall back to avg_score only when capability_score is unavailable (0).
-            # NOTE: avg_score initialises to None, not 0 — `not avg_score` catches both.
-            if capability_score > 0:
-                avg_score = capability_score
-            elif not avg_score:
-                avg_score = 0.0
-
-            # Step 4c: Candidate summary, strengths/weaknesses, narrative insight
-            # (flexible mode only — spec: Final Evaluation Report Generation)
-            candidate_summary = None
-            report_strengths: list = []
-            report_weaknesses: list = []
-            narrative_insight = ""
-
-            if session.is_flexible:
-                # Candidate summary — snapshot of who was interviewed
-                candidate_summary = {
-                    "name": session.candidate_name or "",
-                    "role": session.position or "",
-                    "mode": "Conversational",
-                    "duration_minutes": round(session.get_elapsed_minutes(), 1),
-                }
-
-                # Strengths/weaknesses — derived from skill_scores across all cluster_insights
-                _seen_skills: set = set()
-                for _ci in cluster_insights:
-                    for _sk in (_ci.get("skill_scores") or []):
-                        _sk_name = _sk.get("skill", "")
-                        _sk_band = _sk.get("band", "")
-                        _sk_score = _sk.get("score")
-                        if not _sk_name or _sk_name in _seen_skills:
-                            continue
-                        _seen_skills.add(_sk_name)
-                        entry = {
-                            "skill": _sk_name,
-                            "band": _sk_band,
-                            "score": _sk_score,
-                            "note": _sk.get("note", ""),
-                        }
-                        if _sk_band in ("Strong", "Proficient"):
-                            report_strengths.append(entry)
-                        elif _sk_band in ("Developing", "Weak", "Not Covered"):
-                            report_weaknesses.append(entry)
-                report_strengths.sort(key=lambda x: (x.get("score") or 0), reverse=True)
-                report_weaknesses.sort(key=lambda x: (x.get("score") or 0))
-
-                # LLM-generated narrative insight paragraph (60s timeout)
-                try:
-                    narrative_insight = await asyncio.wait_for(
-                        self.llm.generate_narrative_insight(
-                            candidate_name=session.candidate_name or "",
-                            position=session.position or "",
-                            experience_level=session.experience_level or "",
-                            capability_score=capability_score,
-                            section_scores=section_scores_summary,
-                            strengths=report_strengths,
-                            weaknesses=report_weaknesses,
-                            performance_note=performance_note,
-                            duration_minutes=round(session.get_elapsed_minutes(), 1),
-                        ),
-                        timeout=60.0,
-                    )
-                    print(f"[Narrative] Generated: {narrative_insight[:80]}...")
-                except asyncio.TimeoutError:
-                    print("[Narrative] Timed out after 60s — skipping narrative insight")
-                except Exception as _ne:
-                    print(f"[Narrative] Error generating narrative insight: {_ne}")
-
-            # ── Back-fill question history with scores from evaluator (Req 17) ──
-            for qh in session.question_history:
-                if qh.get("response_type") == "answered" and qh.get("score") is None:
-                    q_num = qh.get("question_number", 0)
-                    for er in (session.evaluator_results or []):
-                        if er.get("question_number") == q_num:
-                            qh["score"] = er.get("score")
-                            # Only overwrite pre-filled topic if evaluator returned non-empty
-                            qh["topic"] = er.get("topic") or qh.get("topic") or ""
-                            break
-
-            # ── Build v2 batch evaluation artifacts ─────────────────────
-            # Wrapped in try/except so a v2 helper failure NEVER kills the
-            # v1 save — the interview_summary, strengths, weaknesses,
-            # cluster_insights, sentiment, etc. must always be persisted.
-            _coverage_trail = None
-            _skill_score_cards = None
-            _scoring_formula = None
-            _question_groups = None
-            _v2_ok = False
-            try:
-                _coverage_trail = self._build_coverage_trail(
-                    evaluator_results=session.evaluator_results,
-                    question_history=session.question_history,
-                    skill_coverage_map=session.skill_coverage_map,
-                )
-                _skill_score_cards = self._build_skill_score_cards(
-                    evaluator_results=session.evaluator_results,
-                    question_history=session.question_history,
-                    skill_coverage_map=session.skill_coverage_map,
-                    skill_priority_map=session.skill_priority_map,
-                    skill_cluster_map=session.skill_cluster_map,
-                )
-                _scoring_formula = self._build_scoring_formula(
-                    section_scores=section_scores_summary,
-                    cluster_insights=cluster_insights,
-                    capability_score=capability_score,
-                )
-                _question_groups = self._build_question_groups(
-                    question_history=session.question_history,
-                )
-                _v2_ok = True
-            except Exception as _v2_err:
-                print(f"[Save] v2 batch helpers failed (non-fatal, v1 data preserved): {_v2_err}")
-
-            ai_evaluation = {
-                "candidate_summary": candidate_summary,
-                "evaluations": evaluations,
-                "round_scores": round_scores if round_scores else None,
-                "round_tracking": round_tracking,
-                "interview_summary": interview_summary,
-                "sentiment_summary": session.get_sentiment_averages() or None,
-                "sentiment_timeline": session.get_sentiment_timeline() or None,
-                "total_questions": session.question_count,
-                "duration_minutes": round(session.get_elapsed_minutes(), 1),
-                "closing_reason": session.closing_reason,
-                "skill_coverage_map": session.skill_coverage_map or None,
-                "skill_priority_map": session.skill_priority_map or None,
-                "cluster_evaluations": cluster_evaluations if cluster_evaluations else None,
-                "cluster_insights": cluster_insights if cluster_insights else None,
-                "section_scores": section_scores_summary if section_scores_summary else None,
-                "capability_score": capability_score if capability_score > 0 else None,
-                "capability_score_reasoning": capability_score_reasoning or None,
-                "performance_note": performance_note or None,
-                "strengths": report_strengths if report_strengths else None,
-                "weaknesses": report_weaknesses if report_weaknesses else None,
-                "narrative_insight": narrative_insight or None,
-                "question_history": session.question_history if session.question_history else None,
-                "proctoring_summary": {
-                    "risk_level": _risk_level,
-                    "high_severity_count": _high_sev,
-                    "total_violations": _total_viol,
-                    "auto_terminated": session.closing_reason == "proctor_auto_terminate",
-                },
-                # ── v2 batch evaluation keys (None if helpers failed) ─────
-                "evaluation_version": 2 if _v2_ok else 1,
-                "coverage_trail": _coverage_trail,
-                "skill_score_cards": _skill_score_cards,
-                "scoring_formula": _scoring_formula,
-                "question_groups": _question_groups,
-            }
+            print(f"[Save] Transcript evaluation complete: score={avg_score}, "
+                  f"version={ai_evaluation.get('evaluation_version')}")
 
             from app.tenant_db import TenantDatabaseManager
             from app.services.ai_interview import AIInterviewService
@@ -5854,7 +5270,7 @@ class MessageHandler:
                 # Not a lock error, or final attempt — re-raise to outer handler
                 raise
 
-            print(f"[Save] Done: score={avg_score}, evals={len(evaluations)}, rounds={len(round_scores)}")
+            print(f"[Save] Done: score={avg_score}, version={ai_evaluation.get('evaluation_version', 'N/A')}")
             self._save_results_completed = True
 
             # Flush buffered AI usage records for this interview session
@@ -5866,111 +5282,43 @@ class MessageHandler:
             import traceback
             print(f"[Save] Error in _save_interview_results: {e}")
             traceback.print_exc()
-            # ── Fallback save: mark interview completed even when scoring failed ──
-            # Ensures the session never stays stuck in in_progress after the WS closes.
-            # We build a minimal ai_evaluation from whatever was accumulated in memory
-            # (evaluator_results, skill_coverage_map, question_history) so recruiters
-            # still see the transcript, skill coverage, and Q&A data even if cluster
-            # scoring or LLM-generated insights failed.
+            # ── Error save: mark interview completed with error flag ──────
+            # Single source of truth: if transcript evaluation failed,
+            # save error state — do NOT reconstruct from old evaluator_results.
+            # The interview must still be marked completed so it doesn't stay
+            # stuck in in_progress.
             try:
                 from app.tenant_db import TenantDatabaseManager
                 from app.services.ai_interview import AIInterviewService
                 from uuid import UUID
 
-                # Build minimal evaluation from in-memory session data.
-                # Keep it simple — no complex transforms, no variable references that
-                # might not exist if the error happened early in the scoring block.
-                _fb_er = getattr(session, "evaluator_results", None) or []
-                _fallback_eval: Dict[str, Any] = {
-                    "skill_coverage_map": getattr(session, "skill_coverage_map", None),
-                    "question_history": getattr(session, "question_history", None),
+                _error_eval: Dict[str, Any] = {
+                    "evaluation_version": 3,
+                    "evaluation_method": "transcript_multi_agent",
+                    "evaluation_error": str(e)[:500],
                     "total_questions": getattr(session, "question_count", 0),
                     "closing_reason": getattr(session, "closing_reason", None),
-                    "evaluations": [
-                        {
-                            "question": er.get("question", ""),
-                            "response": er.get("response", ""),
-                            "evaluation": {
-                                "overall": er.get("score", 3),
-                                "topic": er.get("topic", "general"),
-                                "strength": er.get("strength", "average"),
-                                "brief_note": er.get("one_line_note", ""),
-                            },
-                        }
-                        for er in _fb_er
-                    ],
-                    "_save_error": str(e)[:500],
+                    "duration_minutes": round(session.get_elapsed_minutes(), 1),
                 }
-                # Best-effort cluster_insights from evaluator_results — gives the
-                # Evaluation tab something to show even when the main scoring path failed.
-                try:
-                    _is_flex = getattr(session, "is_flexible", False)
-                    if _fb_er and _is_flex:
-                        _fb_skill_scores: Dict[str, float] = {}
-                        for _er in _fb_er:
-                            _t = (_er.get("topic") or "").strip()
-                            _s = _er.get("score")
-                            if not _t or not isinstance(_s, (int, float)):
-                                continue
-                            _s010 = max(0.0, min(10.0, float(_s)))
-                            if _t not in _fb_skill_scores or _s010 > _fb_skill_scores[_t]:
-                                _fb_skill_scores[_t] = _s010
-                        if _fb_skill_scores:
-                            _BAND = lambda s: (
-                                "Strong" if s >= 8 else "Proficient" if s >= 6
-                                else "Developing" if s >= 4 else "Weak"
-                            )
-                            _fb_rows = [
-                                {"skill": sk, "score": round(sc * 10, 1), "band": _BAND(sc), "note": ""}
-                                for sk, sc in sorted(_fb_skill_scores.items(), key=lambda kv: kv[1], reverse=True)
-                            ]
-                            _avg010 = sum(_fb_skill_scores.values()) / len(_fb_skill_scores)
-                            _fallback_eval["cluster_insights"] = [{
-                                "cluster_name": "Overall",
-                                "priority": 1,
-                                "weight": 100.0,
-                                "band_score": round(_avg010 * 10, 1),
-                                "band": _BAND(_avg010),
-                                "skill_scores": _fb_rows,
-                                "evaluated": len(_fb_rows),
-                                "total": len(_fb_rows),
-                                "cluster_note": "",
-                                "category": "mth",
-                                "section_name": "Technical",
-                                "section_pct": 100,
-                            }]
-                            _fallback_eval["section_scores"] = {
-                                "mth": {
-                                    "score": round(_avg010 * 10, 1),
-                                    "band": _BAND(_avg010),
-                                    "section_pct": 100,
-                                    "section_name": "Technical",
-                                }
-                            }
-                            _fallback_score = round(_avg010 * 10, 1)
-                            _fallback_eval["capability_score"] = _fallback_score if _fallback_score > 0 else None
-                except Exception:
-                    pass  # cluster_insights just won't be in the fallback
 
-                _fb_score_final = _fallback_eval.get("capability_score") or 0.0
                 async with TenantDatabaseManager.get_tenant_session_with_schema(
                     session.db_name,
                     session.schema_name,
                     session.db_host,
                     session.db_port,
                     "SCHEMA" if session.schema_name else "DATABASE",
-                ) as _fb_db:
-                    _fb_service = AIInterviewService(_fb_db)
-                    await _fb_service.complete_interview(
+                ) as _err_db:
+                    _err_service = AIInterviewService(_err_db)
+                    await _err_service.complete_interview(
                         interview_id=UUID(session.interview_id),
                         tenant_id=UUID(session.tenant_id),
-                        score=_fb_score_final,
-                        ai_evaluation=_fallback_eval,
+                        score=0.0,
+                        ai_evaluation=_error_eval,
                     )
-                    print(f"[Save] Fallback save completed for interview {session.interview_id} "
-                          f"(score={_fb_score_final})")
-            except Exception as _fb_err:
-                print(f"[Save] Fallback save also failed: {_fb_err}")
+                    print(f"[Save] Error save completed for interview {session.interview_id} "
+                          f"(error={str(e)[:100]})")
+            except Exception as _err_save:
+                print(f"[Save] Error save also failed: {_err_save}")
 
     # ─────────────────────────────────────────────────────────────
     # DISCONNECT SAVE — partial data on abnormal disconnect
@@ -6112,11 +5460,21 @@ class MessageHandler:
             # completed, etc.) should mark the interview as COMPLETED even if the WS closed
             # before Linda finished her farewell. A bare network drop keeps it in_progress
             # so the candidate can reconnect and resume.
+            #
+            # ALSO treat as deliberate end if the interview substantially completed:
+            # enough questions were asked (≥50% of max) with evaluated answers. This
+            # prevents sessions from getting stuck in_progress when the browser closes
+            # right after the last question but before closing_initiated was set.
+            max_questions = session.max_questions or 15
+            enough_questions_asked = (
+                session.question_count >= max(3, max_questions * 0.5)
+                and len(evaluations) >= max(2, session.question_count - 2)
+            )
             is_deliberate_end = (
                 session.closing_initiated
                 and session.closing_reason
                 and session.closing_reason != "client_disconnected"
-            )
+            ) or enough_questions_asked
 
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 session.db_name,

@@ -2672,18 +2672,26 @@ def build_round_buffer_message(round_name: str, buffer_minutes: int = 5) -> str:
 
 
 def build_non_repetition_injection(asked_questions: List[str]) -> str:
-    """Non-repetition guard for flexible/conversational mode.
+    """Non-repetition guard.
 
-    Lists recently asked questions so Linda does not repeat or rephrase them.
-    Only called in flexible mode. Never used in fixed/timed mode.
+    Lists every prior asked question so Linda does not repeat, rephrase, or ask
+    a semantically similar one. Applies to both flexible and timed modes —
+    repeated questions are never allowed regardless of mode.
     """
     if not asked_questions:
         return ""
-    recent = asked_questions[-5:]
-    q_lines = "\n".join(f"  {i + 1}. {q}" for i, q in enumerate(recent))
+    # Show up to 20 prior questions (covers the full interview in practice).
+    shown = asked_questions[-20:]
+    q_lines = "\n".join(f"  {i + 1}. {q}" for i, q in enumerate(shown))
     return (
-        "[SYSTEM] NON-REPETITION GUARD: The following questions have already been asked. "
-        "Do NOT repeat, rephrase, or ask a semantically similar version of any of these:\n"
+        "[SYSTEM] NON-REPETITION GUARD — STRICT RULE:\n"
+        "The following questions have already been asked in this interview. "
+        "You MUST NOT repeat them, paraphrase them, or ask a question that "
+        "targets the same sub-topic with the same angle. Even if the answer "
+        "was weak, do NOT re-ask — ask a DIFFERENT angle, or move to another "
+        "uncovered skill.\n"
         f"{q_lines}\n"
-        "Your next question must explore a different angle or skill entirely."
+        "Before speaking, silently check your next question against this list. "
+        "If your next question is similar to any item above, rewrite it so it "
+        "explores a new angle, skill, or scenario."
     )

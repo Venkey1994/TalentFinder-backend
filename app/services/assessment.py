@@ -930,6 +930,26 @@ class AssessmentService:
         if not assessment:
             return False
 
+        # Prevent deletion if any candidate has started the assessment
+        started_statuses = [
+            InvitationStatus.STARTED,
+            InvitationStatus.COMPLETED,
+            InvitationStatus.ABANDONED,
+        ]
+        started_result = await self.db.execute(
+            select(func.count(AssessmentInvitation.id)).where(
+                and_(
+                    AssessmentInvitation.assessment_id == assessment_id,
+                    AssessmentInvitation.status.in_(started_statuses),
+                )
+            )
+        )
+        started_count = started_result.scalar() or 0
+        if started_count > 0:
+            raise ValueError(
+                f"Cannot delete — {started_count} candidate(s) have already started this assessment"
+            )
+
         # Log deletion BEFORE deleting (so we have access to assessment title)
         # Use log_audit (not direct AuditLog) so entity_id gets resolved to display ID (e.g. AS-001)
         try:

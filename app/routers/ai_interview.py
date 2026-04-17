@@ -1314,7 +1314,10 @@ async def delete_interview(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     service = AIInterviewService(db)
-    deleted = await service.delete(interview_id, current_user.tenant_id)
+    try:
+        deleted = await service.delete(interview_id, current_user.tenant_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail="Interview not found")
     try:
@@ -1976,6 +1979,136 @@ async def complete_interview(
         except Exception:
             pass
         raise
+
+
+@router.post("/{interview_id}/force-complete", response_model=AIInterviewResponse)
+async def force_complete_interview(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interview:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Force-complete a stuck in_progress session using its saved partial data.
+
+    This endpoint is designed for sessions where the candidate's interview
+    actually finished (questions were asked, answers given) but the WebSocket
+    disconnected before the status could transition to 'completed'.
+
+    It reads the session's existing ai_evaluation (partial data saved on
+    disconnect), marks the session as completed, and runs the batch
+    evaluation pipeline if a transcript is available.
+    """
+    from sqlalchemy import text as sql_text
+    from app.models.ai_interview import AIInterviewSession, AIInterviewStatus
+
+    service = AIInterviewService(db)
+    interview = await service.get_by_id(interview_id, current_user.tenant_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    if interview.status == AIInterviewStatus.COMPLETED:
+        return interview  # Already completed
+
+    # Read existing partial evaluation + transcript
+    existing_eval = interview.ai_evaluation or {}
+    transcript = interview.conversation_transcript or []
+    evaluations = existing_eval.get("evaluations", [])
+
+    # Compute score from partial evaluations
+    overall_scores = []
+    for e in evaluations:
+        ev = e.get("evaluation", {})
+        if isinstance(ev.get("overall"), (int, float)):
+            overall_scores.append(ev["overall"])
+    avg_score = round((sum(overall_scores) / len(overall_scores) / 5.0) * 100, 1) if overall_scores else None
+
+    # Try running full batch evaluation if transcript exists
+    if transcript and len(transcript) > 2:
+        try:
+            from app.services.transcript_evaluation_service import TranscriptEvaluationService
+
+            # Parse special_instructions for cluster config + round budgets
+            si_raw = interview.special_instructions or "{}"
+            import json as _json
+            si = _json.loads(si_raw) if isinstance(si_raw, str) else (si_raw or {})
+            round_budgets = si.get("rounds_config", [])
+            jd_skills = []
+            skill_priority_map = {}
+            for rb in round_budgets:
+                rtype = rb.get("type", "must_have_skills")
+                priority = "must_have" if "must_have" in rtype else ("nice_to_have" if "nice_to_have" in rtype else "must_have")
+                for sk in (rb.get("jd_skills", []) + rb.get("custom_skills", [])):
+                    jd_skills.append(sk)
+                    skill_priority_map[sk] = priority
+
+            # Determine interview mode
+            interview_mode = si.get("interview_mode", "flexible")
+            is_flexible = interview_mode == "flexible"
+
+            eval_service = TranscriptEvaluationService()
+            batch_result = await eval_service.evaluate_transcript(
+                transcript=transcript,
+                position=si.get("position", interview.candidate_name or ""),
+                experience_level=si.get("experience_level", ""),
+                rounds_config=round_budgets,
+                round_budgets=round_budgets,
+                special_instructions=si_raw if isinstance(si_raw, str) else _json.dumps(si_raw),
+                jd_skills=jd_skills,
+                skill_priority_map=skill_priority_map,
+                candidate_name=interview.candidate_name or "",
+                duration_minutes=existing_eval.get("duration_minutes", 0.0),
+                closing_reason="force_completed",
+                question_history=existing_eval.get("question_history"),
+                is_flexible=is_flexible,
+            )
+            if batch_result and batch_result.get("evaluations"):
+                # Merge batch results with existing partial data
+                batch_result["force_completed"] = True
+                batch_result["original_disconnect_reason"] = existing_eval.get("disconnect_reason")
+                batch_result["duration_minutes"] = existing_eval.get("duration_minutes")
+                batch_result["total_questions"] = existing_eval.get("total_questions")
+                if existing_eval.get("round_tracking"):
+                    batch_result["round_tracking"] = existing_eval["round_tracking"]
+                existing_eval = batch_result
+                # Recompute score from batch
+                batch_scores = []
+                for e in batch_result.get("evaluations", []):
+                    ev = e.get("evaluation", {})
+                    if isinstance(ev.get("overall"), (int, float)):
+                        batch_scores.append(ev["overall"])
+                if batch_scores:
+                    avg_score = round((sum(batch_scores) / len(batch_scores) / 5.0) * 100, 1)
+        except Exception as eval_err:
+            print(f"[ForceComplete] Batch evaluation failed (using partial): {eval_err}")
+            existing_eval["force_completed"] = True
+            existing_eval["batch_eval_error"] = str(eval_err)[:500]
+
+    else:
+        existing_eval["force_completed"] = True
+
+    # Remove the "partial" flag since we're finalizing
+    existing_eval.pop("partial", None)
+
+    completed = await service.complete_interview(
+        interview_id=interview_id,
+        tenant_id=current_user.tenant_id,
+        score=avg_score,
+        ai_evaluation=existing_eval,
+    )
+    if not completed:
+        raise HTTPException(status_code=500, detail="Failed to complete interview")
+
+    try:
+        await log_audit(
+            db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+            action=AuditAction.AI_INTERVIEW_COMPLETE,
+            entity_type="ai_interview_session", entity_id=interview_id,
+            details={"status": "force_completed", "score": avg_score, "reason": "stuck_in_progress"},
+            actor_role=current_user.role,
+            session_end_time=tz_now(),
+            candidate_id=interview.candidate_id,
+        )
+    except Exception:
+        pass
+    return completed
 
 
 @router.get("/{interview_id}/coverage-map")
