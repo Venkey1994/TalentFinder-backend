@@ -143,6 +143,13 @@ You are a Job Description Generator, tasked with creating structured, profession
 - If user ONLY says "experienced", "seasoned", "skilled" WITHOUT any number, do NOT add any year count
 - Examples of what to INCLUDE: "3+ years" → include "3+ years", "experience of 5 years" → include "5 years", "20,00,000 per annum" → include salary
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
+- **ABSOLUTELY CRITICAL — SALARY IS NOT EXPERIENCE:** "LPA", "lakhs", "₹", "Rs", "per annum", "per month", "CTC", "package", "salary", "sal" are ALL SALARY/COMPENSATION terms. NEVER put these values in the Years of Experience field.
+  * WRONG: "Years of Experience: 3 LPA" ← "3 LPA" is salary (₹3,00,000), NOT experience
+  * WRONG: "Years of Experience: 5 lakhs" ← this is a salary amount, not a year count
+  * WRONG: "Years of Experience: ₹5,00,000" ← this is a salary, not years
+  * CORRECT: "Years of Experience: 3 years" (only if user said "3 years of experience")
+  * CORRECT: OMIT the Years of Experience line entirely if user only provided a salary and no year count
+- If the user provided ONLY a salary (e.g., "3 LPA") and did NOT mention experience years, DO NOT include any Years of Experience line. Salary goes in the structured salary fields, NOT in the Experience section.
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
@@ -286,7 +293,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience years, verify your description includes Years of Experience. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (ONLY include if user gave a YEAR COUNT like "3 years", "5+ years". NEVER put salary values like "3 LPA", "5 lakhs", "₹X" here. OMIT entirely if user only gave salary or nothing)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience YEARS, verify your description includes Years of Experience as a year count (e.g., '5 years'). NEVER put salary terms (LPA, lakhs, ₹, per annum, CTC, package) in the Years of Experience line — salary belongs in the structured salary_min/salary_max fields only. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -440,7 +447,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.15,  # Low temperature for consistent output
-                max_completion_tokens=4000,  # Reduced from 16000 - JD only needs ~3-4k tokens for faster generation
+                max_completion_tokens=7000,  # Reduced from 16000 - JD only needs ~3-4k tokens for faster generation
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0
@@ -673,6 +680,13 @@ You are a Job Description Generator, tasked with creating structured, profession
 - If user ONLY says "experienced", "seasoned", "skilled" WITHOUT any number, do NOT add any year count
 - Examples of what to INCLUDE: "3+ years" → include "3+ years", "experience of 5 years" → include "5 years", "20,00,000 per annum" → include salary
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
+- **ABSOLUTELY CRITICAL — SALARY IS NOT EXPERIENCE:** "LPA", "lakhs", "₹", "Rs", "per annum", "per month", "CTC", "package", "salary", "sal" are ALL SALARY/COMPENSATION terms. NEVER put these values in the Years of Experience field.
+  * WRONG: "Years of Experience: 3 LPA" ← "3 LPA" is salary (₹3,00,000), NOT experience
+  * WRONG: "Years of Experience: 5 lakhs" ← this is a salary amount, not a year count
+  * WRONG: "Years of Experience: ₹5,00,000" ← this is a salary, not years
+  * CORRECT: "Years of Experience: 3 years" (only if user said "3 years of experience")
+  * CORRECT: OMIT the Years of Experience line entirely if user only provided a salary and no year count
+- If the user provided ONLY a salary (e.g., "3 LPA") and did NOT mention experience years, DO NOT include any Years of Experience line. Salary goes in the structured salary fields, NOT in the Experience section.
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
@@ -816,7 +830,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience years, verify your description includes Years of Experience. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience if user provided specific numbers. Do NOT mention salary or compensation in the markdown body.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (ONLY include if user gave a YEAR COUNT like "3 years", "5+ years". NEVER put salary values like "3 LPA", "5 lakhs", "₹X" here. OMIT entirely if user only gave salary or nothing)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned experience YEARS, verify your description includes Years of Experience as a year count (e.g., '5 years'). NEVER put salary terms (LPA, lakhs, ₹, per annum, CTC, package) in the Years of Experience line — salary belongs in the structured salary_min/salary_max fields only. Do NOT include a Compensation section in the markdown description. Do NOT skip user-provided values that belong in non-salary sections.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -972,7 +986,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.15,  # Low temperature for consistent output
-                max_completion_tokens=4000,  # Same as non-streaming
+                max_completion_tokens=7000,  # Same as non-streaming
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0,
@@ -1046,6 +1060,13 @@ You are a Job Description Generator, tasked with creating structured, profession
 - If user ONLY says "experienced", "seasoned", "skilled" WITHOUT any number, do NOT add any year count
 - Examples of what to INCLUDE: "3+ years" → include "3+ years", "experience of 5 years" → include "5 years", "20,00,000 per annum" → include salary
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
+- **ABSOLUTELY CRITICAL — SALARY IS NOT EXPERIENCE:** "LPA", "lakhs", "₹", "Rs", "per annum", "per month", "CTC", "package", "salary", "sal" are ALL SALARY/COMPENSATION terms. NEVER put these values in the Years of Experience field.
+  * WRONG: "Years of Experience: 3 LPA" ← "3 LPA" is salary (₹3,00,000), NOT experience
+  * WRONG: "Years of Experience: 5 lakhs" ← this is a salary amount, not a year count
+  * WRONG: "Years of Experience: ₹5,00,000" ← this is a salary, not years
+  * CORRECT: "Years of Experience: 3 years" (only if user said "3 years of experience")
+  * CORRECT: OMIT the Years of Experience line entirely if user only provided a salary and no year count
+- If the user provided ONLY a salary (e.g., "3 LPA") and did NOT mention experience years, DO NOT include any Years of Experience line. Salary goes in the structured salary fields, NOT in the Experience section.
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
@@ -2223,7 +2244,7 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
                 response_format=JDGeneratedOutput,
                 store=True,
                 temperature=0.15,
-                max_completion_tokens=3000,  # Reduced from 16000 - formatted JD only needs ~2-3k tokens
+                max_completion_tokens=7000,  # Reduced from 16000 - formatted JD only needs ~2-3k tokens
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0

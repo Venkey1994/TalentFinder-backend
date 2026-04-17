@@ -47,6 +47,14 @@ from sqlalchemy import text as sql_text_import
 router = APIRouter()
 
 
+# Module-level cache: schemas whose user_sessions table is confirmed ready for INSERT.
+# Without this cache, every login issues 11 DDL statements (CREATE TABLE + 9 ALTER ADD
+# COLUMN + 1 ALTER DROP NOT NULL) on user_sessions, each taking AccessExclusiveLock.
+# Concurrent logins then serialize on those locks and each login sees multi-second
+# delays. We cache per (engine URL, schema) — same pattern as audit._entity_id_migrated.
+_user_sessions_ready: set = set()
+
+
 async def get_location_from_ip(ip_address: str) -> str:
     """Get location from IP address using free geolocation API"""
     import httpx
@@ -94,54 +102,73 @@ async def create_user_session(
     device_info = parse_user_agent_for_device(user_agent) if user_agent else "Unknown Device"
     print(f"[SESSION] Device info: {device_info}")
 
-    # Get location from IP address
-    location = await get_location_from_ip(ip_address)
-    print(f"[SESSION] Location: {location}")
+    # Skip the blocking geo-IP lookup on the login path — it calls an external HTTP API
+    # (ip-api.com) with a 5-second timeout, adding up to 5s to every login on a slow
+    # network. Location is non-critical for session records and can be resolved lazily
+    # on session-listing UI if we ever need it.
+    location = "Unknown Location"
 
     # Run all DDL and DML in a single transaction to preserve the search_path.
     # SQLAlchemy releases the connection back to the pool after each commit(), which
     # loses the tenant search_path set by get_tenant_session_with_schema(). By keeping
     # everything in one transaction we stay on the same connection throughout.
     session_id = uuid.uuid4()
+
+    # Per-schema cache: schema_key identifies this engine+schema. If we've already
+    # ensured user_sessions is ready for INSERT on this worker, skip all 11 DDLs.
     try:
-        await tenant_db.execute(text("""
-            CREATE TABLE IF NOT EXISTS user_sessions (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                user_id UUID NOT NULL,
-                refresh_token VARCHAR(512),
-                is_valid BOOLEAN DEFAULT true,
-                device_info VARCHAR(255),
-                ip_address VARCHAR(50),
-                location VARCHAR(255),
-                user_agent TEXT,
-                is_current BOOLEAN DEFAULT false,
-                last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                expires_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """))
+        _engine = tenant_db.sync_session.get_bind()
+        _url_key = str(_engine.url)
+    except Exception:
+        _url_key = "default"
+    try:
+        _sp = await tenant_db.execute(text("SELECT current_schema()"))
+        _schema = _sp.scalar() or "public"
+    except Exception:
+        _schema = "unknown"
+    schema_key = f"{_url_key}#{_schema}"
 
-        # Ensure all expected columns exist (handles tables created before migrations added new columns).
-        expected_columns = [
-            ("refresh_token", "VARCHAR(512)"),
-            ("is_valid", "BOOLEAN DEFAULT true"),
-            ("device_info", "VARCHAR(255)"),
-            ("ip_address", "VARCHAR(50)"),
-            ("location", "VARCHAR(255)"),
-            ("user_agent", "TEXT"),
-            ("is_current", "BOOLEAN DEFAULT false"),
-            ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
-            ("expires_at", "TIMESTAMP"),
-        ]
-        for col_name, col_def in expected_columns:
-            await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+    try:
+        if schema_key not in _user_sessions_ready:
+            await tenant_db.execute(text("""
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    user_id UUID NOT NULL,
+                    refresh_token VARCHAR(512),
+                    is_valid BOOLEAN DEFAULT true,
+                    device_info VARCHAR(255),
+                    ip_address VARCHAR(50),
+                    location VARCHAR(255),
+                    user_agent TEXT,
+                    is_current BOOLEAN DEFAULT false,
+                    last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    expires_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
 
-        # Ensure refresh_token is nullable — older schemas created it with NOT NULL,
-        # which causes IntegrityError when a session is recorded without a token
-        # (e.g. set-password / account-activation flow).
-        await tenant_db.execute(text(
-            "ALTER TABLE user_sessions ALTER COLUMN refresh_token DROP NOT NULL"
-        ))
+            # Ensure all expected columns exist (handles tables created before migrations added new columns).
+            expected_columns = [
+                ("refresh_token", "VARCHAR(512)"),
+                ("is_valid", "BOOLEAN DEFAULT true"),
+                ("device_info", "VARCHAR(255)"),
+                ("ip_address", "VARCHAR(50)"),
+                ("location", "VARCHAR(255)"),
+                ("user_agent", "TEXT"),
+                ("is_current", "BOOLEAN DEFAULT false"),
+                ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+                ("expires_at", "TIMESTAMP"),
+            ]
+            for col_name, col_def in expected_columns:
+                await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+
+            # Ensure refresh_token is nullable — older schemas created it with NOT NULL,
+            # which causes IntegrityError when a session is recorded without a token
+            # (e.g. set-password / account-activation flow).
+            await tenant_db.execute(text(
+                "ALTER TABLE user_sessions ALTER COLUMN refresh_token DROP NOT NULL"
+            ))
+            _user_sessions_ready.add(schema_key)
 
         now = tz_now()
         insert_sql = text("""

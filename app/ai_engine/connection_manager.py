@@ -45,6 +45,12 @@ class InterviewSession:
     db_host: Optional[str] = None
     db_port: Optional[int] = None
 
+    # Actual moment the interview began (DB interview.started_at), NOT the WS
+    # connection time. On reconnects `created_at` is fresh while this stays
+    # pinned — used for all duration math so the 30-min cutoff tracks the
+    # original start, not the latest reconnect.
+    interview_started_at: Optional[datetime] = None
+
     # Interview context (kept for scoring/evaluation after interview)
     position: str = ""
     experience_level: str = ""
@@ -510,8 +516,10 @@ class InterviewSession:
         return self.cancel_event.is_set()
 
     def get_elapsed_minutes(self) -> float:
-        """Get interview duration in minutes."""
-        delta = tz_now() - self.created_at
+        """Get interview duration in minutes, measured from interview_started_at
+        when available (survives reconnects), else from WS created_at."""
+        anchor = self.interview_started_at or self.created_at
+        delta = tz_now() - anchor
         return delta.total_seconds() / 60.0
 
     def check_time_milestones(self) -> Optional[str]:
@@ -1392,28 +1400,41 @@ class InterviewSession:
         if self.is_flexible and remaining_rounds:
             next_round = remaining_rounds[0]
             if next_round.get("type") == "nice_to_have_skills":
-                mhs_incomplete = []
+                mhs_budget = None
+                mhs_incomplete: List[str] = []
                 for budget in self.round_budgets:
                     if budget.get("type") == "must_have_skills":
+                        mhs_budget = mhs_budget or budget
                         mhs_incomplete.extend(
                             self._get_incomplete_skills_for_round(
                                 budget,
                                 accepted_levels={"covered", "skipped"},
                             )
                         )
-                if mhs_incomplete:
+                if mhs_incomplete and mhs_budget is not None:
                     print(
                         f"[FlexibleMode] NHS blocked — {len(mhs_incomplete)} MHS skill(s) still incomplete: "
                         f"{mhs_incomplete[:3]}"
                     )
-                    # Un-complete current so it can be revisited
+                    # Reopen the MHS round AND reset current_round_index so the
+                    # whole session state (get_uncovered_skills_for_current_round,
+                    # coverage injections, skill-map targeting) actually moves
+                    # back to MHS. Previously only `current.completed` was
+                    # flipped, leaving current_round_index on NHS and causing
+                    # Linda to bounce between the two sections.
                     current["completed"] = False
+                    mhs_budget["completed"] = False
+                    self.current_round_index = mhs_budget.get("round_index", self.current_round_index)
                     self.round_question_count = 0
                     return (
                         f"[SYSTEM] Must-Have skills are not sufficiently covered yet. "
                         f"Do NOT move to Nice-to-Have topics. Return to these Must-Have skills now: "
-                        f"{', '.join(mhs_incomplete[:5])}. Ask targeted follow-up questions until they are properly covered."
+                        f"{', '.join(mhs_incomplete[:5])}. Ask targeted questions until they are properly covered."
                     )
+                # MHS is fully covered — lock it so we never bounce back.
+                for budget in self.round_budgets:
+                    if budget.get("type") == "must_have_skills":
+                        budget["finalized"] = True
 
         if not remaining_rounds:
             # All rounds done
@@ -1883,24 +1904,22 @@ class InterviewSession:
         self.flexible_long_answer_move_on_skill = ""
 
     def mark_uncovered_skill_as_skipped(self) -> Optional[str]:
-        """Mark the skill(s) being asked in the current 2-min slot as 'low' coverage.
+        """Mark the skill(s) being asked in the current question as 'skipped'.
 
-        Uses current_slot_skill (set when the question started) to avoid wrongly
-        marking the NEXT skill as skipped when the timer expires after the evaluator
-        already handled this slot's skill.
+        In flexible/conversational mode, `current_slot_skill` is empty (it is a
+        timed-mode field) so we fall back to the adaptive target skill — that
+        is, the skill Linda was actually asking about. If even that is unknown
+        we scan the question text, and only then fall back to the first
+        uncovered skill.
 
-        Multi-skill questions: when Linda asks one question covering multiple
-        skills ("experience with SQL and NoSQL?") and the candidate is silent,
-        ALL skills mentioned in the question should be marked low — otherwise
-        the un-named ones stay "not_started" and show as "Not Asked" even though
-        they were asked.
+        Skips mark the skill as SKIPPED (not low) so it is removed from the
+        uncovered list and will not be re-asked. Previously this used 'low',
+        which kept the skill in rotation and caused repeated questions after
+        a skip.
 
-        Falls back to first uncovered skill if current_slot_skill is unknown/already covered.
-        Called when the candidate says 'I don't know' or is auto-skipped.
-        Returns the primary skill name that was marked, or None.
+        Multi-skill questions: also marks every other skill explicitly named
+        inside the current question.
         """
-        # Scan the current question text for any other uncovered skills mentioned
-        # alongside current_slot_skill and mark them all.
         _question = (self.current_question or "").lower()
         _marked_extra = []
         if _question:
@@ -1909,31 +1928,36 @@ class InterviewSession:
                     continue
                 if _sk == self.current_slot_skill:
                     continue
-                # Word-boundary match — prevents false positives for short skill
-                # names like "Go" matching "go ahead" or "R" matching "are".
-                # re.escape handles special chars (C++, C#, Node.js, .NET).
                 _pattern = r'(?:^|[^a-z0-9+#.])' + re.escape(_sk.lower()) + r'(?:$|[^a-z0-9+#.])'
                 if re.search(_pattern, _question):
-                    self._sync_skill_maps(_sk, legacy_status="low", reason="skip_multiskill")
+                    self._sync_skill_maps(_sk, legacy_status="skipped", reason="skip_multiskill")
                     _marked_extra.append(_sk)
         if _marked_extra:
-            print(f"[Coverage] Marked low (multi-skill skip): {_marked_extra}")
+            print(f"[Coverage] Marked skipped (multi-skill skip): {_marked_extra}")
 
-        # Prefer the skill Linda was actually asking about this slot
-        if self.current_slot_skill and self._get_skill_level(self.current_slot_skill) == "not_started":
+        # Timed mode — prefer current_slot_skill
+        if self.current_slot_skill and self._get_skill_level(self.current_slot_skill) not in ("skipped", "covered"):
             skill = self._resolve_skill_key(self.current_slot_skill)
-            self._sync_skill_maps(skill, legacy_status="low", reason="skip")
-            print(f"[Coverage] Marked low (skip): {skill}")
+            self._sync_skill_maps(skill, legacy_status="skipped", reason="skip")
+            print(f"[Coverage] Marked skipped (slot): {skill}")
             return skill
 
-        # Fallback: first uncovered skill (only if current_slot_skill is already handled)
+        # Flexible mode — use the adaptive target skill (the one Linda was asking about).
+        _target = getattr(self, "flexible_adaptive_target_skill", "") or getattr(self, "flexible_followup_skill", "") or ""
+        if _target and self._get_skill_level(_target) not in ("skipped", "covered"):
+            skill = self._resolve_skill_key(_target)
+            self._sync_skill_maps(skill, legacy_status="skipped", reason="skip_flex_target")
+            print(f"[Coverage] Marked skipped (flex target): {skill}")
+            return skill
+
+        # Final fallback: first uncovered skill
         uncovered = self.get_uncovered_skills_for_current_round()
         if not uncovered:
             return _marked_extra[0] if _marked_extra else None
         skill = self._resolve_skill_key(uncovered[0])
-        if self._get_skill_level(skill) == "not_started":
-            self._sync_skill_maps(skill, legacy_status="low", reason="skip")
-            print(f"[Coverage] Marked low (skip/fallback): {skill}")
+        if self._get_skill_level(skill) not in ("skipped", "covered"):
+            self._sync_skill_maps(skill, legacy_status="skipped", reason="skip_fallback")
+            print(f"[Coverage] Marked skipped (fallback): {skill}")
         return skill
 
     @staticmethod
@@ -2000,11 +2024,15 @@ class InterviewSession:
         is_follow_up: when True the entry shares its parent's question_number
         so follow-up exchanges are not counted as separate questions in reports.
         """
-        # Duplicate-question detection — if Linda just repeated herself,
-        # inject a forceful SYSTEM correction so her NEXT question differs.
-        # Skip this for follow-ups (they legitimately target the same topic)
-        # and for very short / greeting-style turns.
-        if question and not is_follow_up and len(question.strip()) >= 20:
+        # Duplicate-question detection (conversational mode only) — if Linda
+        # just repeated herself, inject a forceful SYSTEM correction so her
+        # NEXT question differs. Timed mode is left untouched per user request.
+        if (
+            self.is_flexible
+            and question
+            and not is_follow_up
+            and len(question.strip()) >= 20
+        ):
             _dup = self._is_duplicate_question(question)
             if _dup:
                 self.add_system_message(

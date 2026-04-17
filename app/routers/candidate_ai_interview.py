@@ -970,28 +970,6 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 "details": data.details or {},
             }
 
-            # Increment counters
-            tab_switch_count = interview.tab_switch_count or 0
-            copy_paste_count = interview.copy_paste_count or 0
-            current_violations = interview.proctoring_violations or []
-
-            if event_type in ("tab_switch", "window_blur"):
-                tab_switch_count += 1
-                logger.info(f"[PROCTOR-EVENT] Tab switch count: {tab_switch_count} | Candidate: {candidate_name}")
-            elif event_type == "paste_attempt":
-                copy_paste_count += 1
-                logger.info(f"[PROCTOR-EVENT] Paste count: {copy_paste_count} | Candidate: {candidate_name}")
-
-            current_violations = list(current_violations) + [violation]
-
-            # Update ai_interview_sessions with the latest violation list +
-            # counters. This row is also locked by the main WS pipeline
-            # (handle_end_turn → _save_transcript_to_db, etc.), so we use
-            # `SKIP LOCKED` semantics via a short advisory-lock attempt.
-            # If the row is busy, we DON'T stall and DON'T error — the
-            # event is still persisted in `proctoring_events` below which
-            # has no contention. The session-row JSONB will be rebuilt from
-            # proctoring_events at completion time anyway.
             # Parse timestamp early (used by both session-row update and proctoring_events INSERT).
             from datetime import datetime as _dt
             _raw_ts = data.timestamp
@@ -1039,38 +1017,45 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             )
             await db.commit()
 
-            # Best-effort update of the session-row summary counters.
-            # Use a short lock timeout so we fail fast rather than block
-            # when the WS pipeline holds the row lock. The event is already
-            # persisted in proctoring_events above; session-row JSONB is
-            # rebuilt from proctoring_events at completion time anyway.
-            try:
-                await db.execute(text("SET LOCAL lock_timeout = '2s'"))
-                await db.execute(
-                    text(
-                        "UPDATE ai_interview_sessions "
-                        "SET tab_switch_count = :tab, copy_paste_count = :copy, "
-                        "proctoring_violations = CAST(:violations AS jsonb) "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "tab": tab_switch_count,
-                        "copy": copy_paste_count,
-                        "violations": json.dumps(current_violations),
-                        "id": str(interview.id),
-                    },
-                )
-                await db.commit()
-            except Exception as _update_err:
-                logger.warning(
-                    f"[PROCTOR-EVENT] Session-row update skipped (row locked): {_update_err}"
-                )
-                try:
-                    await db.rollback()
-                except Exception:
-                    pass
+            # Atomic UPDATE with JSONB append + counter increment. Avoids the
+            # O(n²) read-modify-write that rewrote the entire proctoring_violations
+            # array on every event (which grew unbounded and caused
+            # LockNotAvailableError under rapid-fire events). Same pattern as
+            # candidate.py for assessment_attempts.
+            if event_type in ("tab_switch", "window_blur"):
+                counter_sql = "tab_switch_count = COALESCE(tab_switch_count, 0) + 1,"
+            elif event_type == "paste_attempt":
+                counter_sql = "copy_paste_count = COALESCE(copy_paste_count, 0) + 1,"
+            else:
+                counter_sql = ""
 
-            violation_count = len(current_violations)
+            update_result = await db.execute(
+                text(
+                    f"UPDATE ai_interview_sessions "
+                    f"SET {counter_sql} "
+                    f"    proctoring_violations = COALESCE(proctoring_violations, '[]'::jsonb) "
+                    f"                           || CAST(:violation AS jsonb) "
+                    f"WHERE id = :id "
+                    f"RETURNING tab_switch_count, copy_paste_count, "
+                    f"          jsonb_array_length(proctoring_violations)"
+                ),
+                {
+                    "violation": json.dumps([violation]),
+                    "id": str(interview.id),
+                },
+            )
+            updated_row = update_result.fetchone()
+            await db.commit()
+
+            tab_switch_count = (updated_row[0] or 0) if updated_row else 0
+            copy_paste_count = (updated_row[1] or 0) if updated_row else 0
+            violation_count = (updated_row[2] or 0) if updated_row else 0
+
+            if event_type in ("tab_switch", "window_blur"):
+                logger.info(f"[PROCTOR-EVENT] Tab switch count: {tab_switch_count} | Candidate: {candidate_name}")
+            elif event_type == "paste_attempt":
+                logger.info(f"[PROCTOR-EVENT] Paste count: {copy_paste_count} | Candidate: {candidate_name}")
+
             warning_issued = severity in ("medium", "high")
 
             if warning_issued:

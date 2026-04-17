@@ -150,6 +150,34 @@ async def get_dashboard(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
+    """Dashboard endpoint — wraps the real implementation so lock-timeout errors
+    (e.g. when another worker is running tenant DDL) don't turn into 500s."""
+    try:
+        return await _get_dashboard_impl(current_user, db)
+    except Exception as exc:
+        # asyncpg raises LockNotAvailableError when statement_timeout/lock_timeout fires.
+        # SQLAlchemy wraps it in DBAPIError; match on the inner class name to stay
+        # tolerant of wrapper layers.
+        if "LockNotAvailableError" in repr(exc) or "lock timeout" in str(exc).lower():
+            print(f"[DASHBOARD] Lock timeout — returning empty response so UI renders: {exc}")
+            empty_stats = DashboardStats(
+                total_resumes=0,
+                resumes_this_week=0,
+                total_jds=0,
+                active_jds=0,
+                total_users=0,
+                active_users=0,
+                total_scorings=0,
+                total_assessments=0,
+            )
+            return DashboardResponse(stats=empty_stats, recent_activity=[])
+        raise
+
+
+async def _get_dashboard_impl(
+    current_user: CurrentUser,
+    db: AsyncSession,
+):
     """
     Get dashboard statistics and recent activity.
 

@@ -103,23 +103,37 @@ def _question_token_set(text: str) -> set[str]:
 
 
 def _is_duplicate_question(response: str, asked_questions: list[str]) -> tuple[bool, str]:
-    """Detect exact and near-exact repeats against recent question history."""
+    """Detect exact and near-exact repeats against ALL question history.
+
+    Tightened (issue 3): check the full history (not just last 8), lower the
+    near-repeat threshold from 0.82 to 0.70, and add an extra substring veto
+    so a verbatim copy embedded inside a longer response still trips.
+    """
     candidate = _normalize_question_text(response)
     if not candidate:
         return False, ""
 
-    for prior in reversed(asked_questions[-8:]):
+    full_candidate = (response or "").lower()
+
+    for prior in reversed(asked_questions):
         norm_prior = _normalize_question_text(prior)
         if not norm_prior:
             continue
         if candidate == norm_prior:
             return True, "exact_repeat"
 
+        # Substring veto — Linda sometimes prefixes the question with an ack
+        # ("Got it. <same question?>") which used to slip past the normalized
+        # equality check above because the ack changed primary-sentence
+        # extraction. Catch that here.
+        if len(norm_prior) >= 30 and norm_prior in full_candidate:
+            return True, "exact_repeat"
+
         cand_tokens = _question_token_set(candidate)
         prev_tokens = _question_token_set(norm_prior)
         if cand_tokens and prev_tokens:
             overlap = len(cand_tokens & prev_tokens) / max(1, len(cand_tokens | prev_tokens))
-            if overlap >= 0.82:
+            if overlap >= 0.70:
                 return True, "near_repeat"
     return False, ""
 
@@ -764,6 +778,13 @@ class MessageHandler:
         self._last_transcript_save_ts: float = 0.0
         self._TRANSCRIPT_SAVE_THROTTLE_SEC: float = 5.0
 
+        # Serializes writers to ai_interview_sessions.conversation_transcript from
+        # within this handler — periodic _save_transcript_to_db and the completion
+        # save both rewrite the whole JSONB and will collide on the row lock if
+        # they overlap in time. The lock is process-local; cross-process contention
+        # is handled by the existing lock_timeout + retry loop in the completion save.
+        self._transcript_save_lock: asyncio.Lock = asyncio.Lock()
+
     # ─────────────────────────────────────────────────────────────
     # LANGUAGE ENFORCEMENT
     # ─────────────────────────────────────────────────────────────
@@ -935,34 +956,35 @@ class MessageHandler:
                 if msg["role"] != "system"
             ]
 
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                session.db_name,
-                session.schema_name,
-                session.db_host,
-                session.db_port,
-                "SCHEMA" if session.schema_name else "DATABASE",
-            ) as db:
-                # Set a short lock timeout so we fail fast rather than block
-                # the event loop when another writer holds the row lock.
-                # Transcript save is retry-safe (content is idempotent).
-                try:
-                    await db.execute(sql_text("SET LOCAL lock_timeout = '2s'"))
-                except Exception:
-                    pass
-                await db.execute(
-                    sql_text(
-                        "UPDATE ai_interview_sessions "
-                        "SET conversation_transcript = :transcript, "
-                        "    updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id = :id"
-                    ),
-                    {
-                        "transcript": json.dumps(transcript),
-                        "id": session.interview_id,
-                    }
-                )
-                await db.commit()
-                self._last_transcript_save_ts = time.time()
+            async with self._transcript_save_lock:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    session.db_name,
+                    session.schema_name,
+                    session.db_host,
+                    session.db_port,
+                    "SCHEMA" if session.schema_name else "DATABASE",
+                ) as db:
+                    # Set a short lock timeout so we fail fast rather than block
+                    # the event loop when another writer holds the row lock.
+                    # Transcript save is retry-safe (content is idempotent).
+                    try:
+                        await db.execute(sql_text("SET LOCAL lock_timeout = '2s'"))
+                    except Exception:
+                        pass
+                    await db.execute(
+                        sql_text(
+                            "UPDATE ai_interview_sessions "
+                            "SET conversation_transcript = :transcript, "
+                            "    updated_at = CURRENT_TIMESTAMP "
+                            "WHERE id = :id"
+                        ),
+                        {
+                            "transcript": json.dumps(transcript),
+                            "id": session.interview_id,
+                        }
+                    )
+                    await db.commit()
+                    self._last_transcript_save_ts = time.time()
 
             logger.debug(f"[DB] Transcript saved: {len(transcript)} messages")
 
@@ -1544,7 +1566,12 @@ class MessageHandler:
             #   score 3-7  → follow-up on the same skill (weak/medium)
             #   score 1-2  → follow-up with a simpler angle
             # Score 0 or unknown keeps the evaluator's choice (usually refocus).
-            if (
+            # BUFFER MODE: never deep-dive or follow-up — always move to next
+            # uncovered skill to sweep remaining coverage.
+            if self.session.is_in_buffer:
+                _adaptive_action = "move_next_skill"
+                _adaptive_depth = "same"
+            elif (
                 self.session.is_flexible
                 and _cur_round_type in ("must_have_skills", "nice_to_have_skills")
                 and isinstance(score, (int, float))
@@ -1795,20 +1822,16 @@ class MessageHandler:
                     _current_topic_coverage = self.session._get_skill_level(topic)
                     _skip_followup = _current_topic_coverage == "covered"
 
-                    # Max 3 follow-ups per main question in flexible mode.
-                    # Exception: if the active skill is still at LOW coverage,
-                    # keep probing that same skill until it reaches at least
-                    # medium/covered, unless time/buffer logic suppresses it.
-                    _followup_limit_reached = (
-                        self.session.flexible_followup_count >= 3
-                        and _current_topic_coverage != "low"
-                    )
+                    # Strict rule: exactly ONE probe (follow-up OR deep-dive)
+                    # per main question. No second probing pass regardless of
+                    # coverage level — if the first probe didn't land, move on.
+                    _followup_limit_reached = self.session.flexible_followup_count >= 1
 
                     if _followup_limit_reached and not _skip_followup:
                         self.session.add_system_message(
                             build_flexible_followup_limit_message(topic)
                         )
-                        print(f"[FlexibleMode][FollowUp] Limit reached (3) for topic: {topic} — injecting move-on message")
+                        print(f"[FlexibleMode][FollowUp] Limit reached (1) for topic: {topic} — injecting move-on message")
                     elif not _skip_followup and _alignment <= 2:
                         # Misaligned response — candidate answered off-topic
                         _q_hint = topic if topic else ""
@@ -1891,13 +1914,18 @@ class MessageHandler:
                                 self.session.flexible_followup_count += 1
                                 print(f"[FlexibleMode][FollowUp] Low coverage → one follow-up: {_dd_matched} (followup_count={self.session.flexible_followup_count})")
 
-                            # Strong/high coverage may receive ONE validation deep dive when time allows,
-                            # but never repeated deep dives on the same skill.
-                            # Guard: skip if Step A1b already injected a follow-up hint this turn —
-                            # one decision per turn prevents Linda from receiving conflicting
-                            # INCOMPLETE + DEEP DIVE instructions for the same skill simultaneously.
+                            # Strong/high coverage → ALWAYS ask one deep-dive
+                            # (unless already dived or <3 min left). Previously
+                            # any pending follow-up hint suppressed this — now
+                            # we explicitly clear the follow-up so deep-dive
+                            # wins for strong answers.
                             elif _dd_coverage == "covered" and not _dd_already_dived:
-                                if _dd_remaining >= 6 and not self.session.flexible_followup_skill:
+                                if _dd_remaining >= 3:
+                                    # Clear any follow-up hint set earlier in Step A1b —
+                                    # strong answer outranks follow-up probing.
+                                    self.session.flexible_followup_skill = ""
+                                    self.session.flexible_followup_type = ""
+                                    self.session.flexible_followup_missing_aspects = ""
                                     _dd_intent = _derive_deep_dive_intent(
                                         _dd_matched,
                                         self.session.experience_level,
@@ -1910,13 +1938,14 @@ class MessageHandler:
                                     self.session._deep_dived_skills.add(_dd_matched)
                                     self.session.flexible_deepdive_skill = _dd_matched
                                     self.session.flexible_deepdive_old_coverage = _dd_coverage
-                                    self.session.flexible_followup_count += 1
+                                    # Count the deep-dive as the one allowed probe.
+                                    self.session.flexible_followup_count = 1
                                     if len((answer or "").strip()) >= 300:
                                         self.session.add_system_message(
                                             "[SYSTEM] The candidate already gave a long and sufficient answer. "
                                             "Before asking anything else, briefly say exactly: "
                                             "'Your response is good enough for the question, so let's move to the next question.' "
-                                            "Then ask the required deep-dive question."
+                                            "Then ask exactly ONE deep-dive question on this same skill."
                                         )
                                     self.session.add_system_message(
                                         _build_strict_deep_dive_message(
@@ -1927,14 +1956,13 @@ class MessageHandler:
                                     )
                                     print(
                                         f"[FlexibleMode][DeepDive] Triggered validation dive — skill: {_dd_matched}, "
-                                        f"intent: {_dd_intent}, coverage: {_dd_coverage}, "
-                                        f"followup_count={self.session.flexible_followup_count}"
+                                        f"intent: {_dd_intent}, coverage: {_dd_coverage}"
                                     )
                                 else:
                                     self.session._deep_dived_skills.add(_dd_matched)
                                     print(
-                                        f"[FlexibleMode][DeepDive] Skipped validation dive — insufficient time or conflicting follow-up: "
-                                        f"{_dd_matched} ({_dd_remaining:.1f} min left)"
+                                        f"[FlexibleMode][DeepDive] Skipped — <3 min left: "
+                                        f"{_dd_matched} ({_dd_remaining:.1f} min)"
                                     )
 
                             elif _dd_coverage == "medium" and not _dd_already_dived and not self.session.flexible_followup_skill:
@@ -2123,10 +2151,29 @@ class MessageHandler:
                     and _current_round_skills
                     and _adaptive_skill_final not in _current_round_skills
                 ):
+                    # Collect Must-Have skill names to detect a reverse-drift
+                    # (Linda trying to re-ask MHS after NHS started).
+                    _mhs_drift_names: list = []
+                    for _b in (self.session.round_budgets or []):
+                        if _b.get("type") == "must_have_skills":
+                            _mhs_drift_names.extend(
+                                (_b.get("jd_skills") or []) + (_b.get("custom_skills") or [])
+                            )
+                    _was_mhs_drift = _adaptive_skill_final in _mhs_drift_names
                     _current_open = self.session.get_uncovered_skills_for_current_round()
                     _adaptive_skill_final = _current_open[0] if _current_open else _current_round_skills[0]
                     _adaptive_action_final = "move_next_skill"
                     _adaptive_depth_final = "same"
+                    if _was_mhs_drift:
+                        self.session.add_system_message(
+                            "[SYSTEM] NICE-TO-HAVE LOCK: The Must-Have section is already finalized. "
+                            "Do NOT ask any more Must-Have questions under any circumstance, even if "
+                            "they were weak earlier. Stay strictly inside Nice-to-Have. "
+                            f"Next target: '{_adaptive_skill_final}'."
+                        )
+                        print(
+                            f"[FlexibleMode][NHS-Lock] Blocked reverse-drift to MHS — redirected to: {_adaptive_skill_final}"
+                        )
 
                 if (
                     _cur_round_type == "must_have_skills"
@@ -2257,13 +2304,13 @@ class MessageHandler:
                         f"low={len(_low_covered)}, uncovered={len(uncovered)}"
                     )
 
-                    # ── Non-repetition guard ─────────────────────────────────────────
+                    # ── Non-repetition guard (conversational mode only) ───────────────
                     # Injects every prior asked question so Linda never repeats
-                    # or rephrases a question. Fires from the 2nd question onward
-                    # in BOTH flexible and timed modes (user-requested: "the ai
-                    # should not ask repeated questions").
+                    # or rephrases one. Flexible/conversational mode only; timed
+                    # mode is left untouched per user request.
                     if (
-                        len(self.session.question_history) >= 1
+                        self.session.is_flexible
+                        and len(self.session.question_history) >= 1
                         and not self.session.closing_initiated
                     ):
                         _asked_qs = [
@@ -3108,12 +3155,16 @@ class MessageHandler:
 
         llm_intent = (llm_result.get("intent") or "answer").strip().lower()
 
-        # Regex fallback for clarification intent (issue 5):
-        # Short phrases like "come again", "repeat that", "say again", "pardon",
-        # "didn't get it", "what do you mean" are often misclassified as plain
-        # answers by the batch LLM. Detect them deterministically so Linda
-        # always rephrases the question instead of moving on.
-        if llm_intent != "clarification":
+        # Regex clarification fallback — ONLY for genuine standalone
+        # utterances (short batch AND candidate hasn't committed to a long
+        # answer yet). This prevents false positives like
+        # "i don't understand why this works in edge cases" being misread as
+        # a clarification request mid-answer.
+        _batch_len = len((text or "").strip())
+        _pre_total_chars = self.session.flexible_live_answer_total_chars - _batch_len
+        _standalone = _batch_len <= 80 and _pre_total_chars <= 120
+
+        if llm_intent != "clarification" and _standalone:
             _clar_pat = (
                 r"\b("
                 r"can you (please )?repeat( that| it)?|"
@@ -3133,7 +3184,7 @@ class MessageHandler:
             if _re_clar.search(_clar_pat, (text or "").lower()):
                 llm_intent = "clarification"
                 print(
-                    f"[FlexibleMode][LiveBatch] Clarification detected by regex fallback: "
+                    f"[FlexibleMode][LiveBatch] Clarification detected (standalone): "
                     f"'{(text or '')[:80]}'"
                 )
 
@@ -3160,10 +3211,16 @@ class MessageHandler:
             self.session.flexible_live_answer_off_topic_streak = 0
 
         clarification_type = ""
-        if llm_intent == "clarification":
+        # Clarification/question flags are ONLY set when this specific batch
+        # is a short standalone utterance — so a candidate embedding "i don't
+        # understand" inside a long, legitimate answer does NOT trigger an
+        # interrupt. The full-answer clarification detector
+        # (detect_clarification_intent) still runs post-answer for anything
+        # missed here.
+        if llm_intent == "clarification" and _standalone:
             clarification_type = "question_clarification"
             self.session.flexible_live_answer_has_clarification = True
-        elif llm_intent == "question":
+        elif llm_intent == "question" and _standalone:
             self.session.flexible_live_answer_has_question_to_interviewer = True
 
         batch_entry = {
@@ -3179,68 +3236,73 @@ class MessageHandler:
         self.session.flexible_live_answer_batches.append(batch_entry)
         self.session.flexible_long_answer_batch_results = list(self.session.flexible_live_answer_batches)
 
-        action = "continue"
-        reason = "awaiting_more_detail"
+        # ── Action decision ───────────────────────────────────────────────
+        # HARD RULE: the ONLY thing that may interrupt the candidate mid-answer
+        # is genuinely-strong coverage on the primary skill. Nothing else cuts
+        # them off. Clarification, question-to-interviewer, and off-topic flags
+        # are kept in state (so post-answer logic can react) but they do NOT
+        # trigger an intervene here. Let the candidate finish talking.
         primary_skill = self.session.flexible_live_answer_primary_skill
         primary_coverage = self.session._get_skill_level(primary_skill) if primary_skill else "not_started"
         covered_now = [
             s for s, level in self.session.flexible_live_answer_skill_accumulated.items()
             if level in ("medium", "covered")
         ]
+        _batch_count = len(self.session.flexible_live_answer_batches)
+        _total_chars = self.session.flexible_live_answer_total_chars
 
-        if self.session.flexible_live_answer_has_clarification:
+        action = "continue"
+        reason = "keep_listening_until_answer_complete"
+
+        # Mid-answer interrupt gates (ALL must be true):
+        #  • primary_skill is known for this answer
+        #  • coverage for that skill is STRONG (score ≥ 8 → "covered")
+        #  • at least 2 batches processed (answer is genuinely long)
+        #  • ≥ 400 characters spoken (genuinely long, not medium)
+        #  • NOT in buffer mode
+        #  • this skill hasn't already been deep-dived
+        #  • the candidate's answer is ON-TOPIC — no off-topic batches in a row.
+        #    A candidate rambling about other skills while coverage is "covered"
+        #    from earlier state could otherwise trigger a false interrupt; this
+        #    gate requires their current stream to still align.
+        _on_topic = self.session.flexible_live_answer_off_topic_streak == 0
+        _latest_intent = llm_intent  # intent of the current batch (answer / off_topic / question / clarification)
+        _latest_on_topic = _latest_intent == "answer"
+        if (
+            primary_skill
+            and primary_coverage == "covered"
+            and _batch_count >= 2
+            and _total_chars >= 400
+            and not self.session.is_in_buffer
+            and primary_skill not in self.session._deep_dived_skills
+            and _on_topic
+            and _latest_on_topic
+        ):
             action = "intervene"
-            reason = "clarification_detected"
-            # Anchor Linda to the current skill so she rephrases the SAME
-            # question instead of drifting to another skill after clarifying.
-            _anchor_skill = (
-                self.session.flexible_live_answer_primary_skill
-                or self.session.flexible_adaptive_target_skill
-                or ""
+            reason = "mid_answer_strong_coverage_deepdive"
+            self.session._deep_dived_skills.add(primary_skill)
+            _dd_intent = _derive_deep_dive_intent(
+                primary_skill,
+                self.session.experience_level,
+                self.session.position,
             )
-            if _anchor_skill:
-                self.session.pending_clarification_skill = _anchor_skill
             self.session.add_system_message(
-                build_flexible_clarification_hint(
-                    clarification_type="question_clarification",
-                    is_relevant=True,
-                    current_question=prev_question,
-                    clarification_count=self.session.flexible_clarification_count + 1,
-                    remaining_minutes=float(self.session.get_remaining_minutes()),
-                )
+                "[SYSTEM] MID-ANSWER INTERRUPT: The candidate's ongoing answer on "
+                f"'{primary_skill}' already demonstrates strong coverage. "
+                "Politely interrupt them now. Start by saying exactly: "
+                "\"Your response is good enough for the question, so let's move to the next question.\"\n"
+                f"Then, on a new line, ask exactly ONE deep-dive question on '{primary_skill}' "
+                f"(intent: {_dd_intent}). Do NOT move to a different skill yet."
             )
-            if _anchor_skill:
-                self.session.add_system_message(
-                    "[SYSTEM] CLARIFICATION ANCHOR: The candidate asked you to repeat or "
-                    f"clarify your question about '{_anchor_skill}'. Rephrase the SAME "
-                    "question in simpler, clearer words — keep the same topic and same "
-                    "question number. Do NOT move to a different skill until the "
-                    "candidate answers the rephrased question."
-                )
-        elif self.session.flexible_live_answer_has_question_to_interviewer:
-            action = "intervene"
-            reason = "question_to_interviewer"
-            self.session.add_system_message(
-                "[SYSTEM] LONG ANSWER — QUESTION TO INTERVIEWER: The candidate asked you "
-                "something mid-answer. Do NOT answer it. Say briefly: "
-                "'I'm not in a position to share that today — let's keep going.' "
-                "Then bring them back to the interview topic."
+            print(
+                f"[FlexibleMode][LiveBatch] MID-ANSWER INTERRUPT — strong coverage on "
+                f"'{primary_skill}' after {_batch_count} batches / {_total_chars} chars"
             )
-        elif self.session.flexible_live_answer_off_topic_streak >= 3:
-            # Do not cut the candidate off mid-answer based only on heuristic batch
-            # coverage gaps. Keep listening and decide after the candidate naturally
-            # finishes, otherwise strong long answers get interrupted prematurely.
-            action = "continue"
-            reason = "off_topic_suspected_keep_listening"
         else:
-            # Always keep listening until the candidate naturally finishes their
-            # answer. The "good enough / move on" interrupt must only fire after
-            # the full answer is in — see handle_long_answer_completion, which
-            # now requires covered coverage + ≥3 batches + ≥500 chars. Never
-            # interrupt mid-answer just because coverage reached medium/covered
-            # after 1–2 batches.
-            action = "continue"
-            reason = "keep_listening_until_answer_complete"
+            print(
+                f"[FlexibleMode][LiveBatch] Continuing — coverage={primary_coverage}, "
+                f"batches={_batch_count}, chars={_total_chars}, intent={llm_intent}"
+            )
 
         self.session.flexible_live_answer_decision = action
         self.session.flexible_live_answer_reason = reason
@@ -4154,13 +4216,18 @@ class MessageHandler:
                 language=self.session_language,
             )
             if self.session.is_flexible:
+                # Conversational mode: "I don't know" → MOVE ON to a DIFFERENT
+                # uncovered skill. Do NOT re-ask the same question.
                 self.session.add_system_message(
                     "[SYSTEM] The candidate said they don't know, aren't sure, or haven't worked on this. "
-                    "Start with ONE brief supportive phrase (e.g. 'That's okay.' or 'No worries.') "
-                    "then ask the SAME question again using simpler, clearer words — "
-                    "do NOT move to a new question. Do NOT use the word 'rephrase'."
+                    "Start with ONE brief supportive phrase (e.g. 'No problem.' or 'That's alright.') "
+                    "then IMMEDIATELY ask your next planned question on a DIFFERENT uncovered skill. "
+                    "Do NOT re-ask the same question. Do NOT rephrase or simplify the same question. "
+                    "Do NOT linger on this topic. Move forward."
                 )
             else:
+                # Timed mode: keep existing behaviour — re-ask the SAME question
+                # in simpler words (unchanged on this branch per user request).
                 self.session.add_system_message(
                     "[SYSTEM] The candidate said they don't know, aren't sure, or haven't worked on this. "
                     "Start with ONE brief phrase (e.g. 'No problem.' or 'That's alright.') "
@@ -4562,6 +4629,26 @@ class MessageHandler:
             # Coverage WS broadcast removed (batch model). In-memory state
             # already updated above for Linda's adaptive questioning.
 
+        # ── Mandatory non-repetition injection (conversational mode only) ──
+        # The evaluator-side injection runs only inside skill-round branches;
+        # this one always fires for flexible/conversational mode so HR and
+        # ambiguous flows also get the prior-question list. Timed mode is left
+        # untouched per user request.
+        if (
+            self.session.is_flexible
+            and self.session.question_history
+            and not self.session.closing_initiated
+            and not _is_clarification
+        ):
+            _asked_qs_ne = [
+                e["question"] for e in self.session.question_history
+                if e.get("question")
+            ]
+            if _asked_qs_ne:
+                self.session.add_system_message(
+                    build_non_repetition_injection(_asked_qs_ne)
+                )
+
         await self.send_json({"type": "processing", "user_text": final_transcript})
 
         # Keep full persona prompt; append closing instruction so the model
@@ -4586,13 +4673,34 @@ class MessageHandler:
                 _flex_round = self.session.round_budgets[_flex_cur_idx]
                 _flex_round_type = _flex_round.get("type", "")
                 if _flex_round_type in ("must_have_skills", "nice_to_have_skills"):
-                    self.session.add_system_message(_build_role_calibration_message(self.session))
-                    # Evaluator sets flexible_followup_skill / flexible_deepdive_skill
-                    # when it already has a specific action for Linda this turn.
-                    _has_specific_action = bool(
-                        self.session.flexible_followup_skill
-                        or self.session.flexible_deepdive_skill
-                    )
+                    # Buffer mode — force a short sweep question on the next
+                    # uncovered skill, regardless of whatever followup/deepdive
+                    # state might linger. Closing is handled when buffer ends.
+                    if self.session.is_in_buffer:
+                        _buf_uncovered = self.session.get_uncovered_skills_for_current_round()
+                        _buf_target = _buf_uncovered[0] if _buf_uncovered else ""
+                        if _buf_target:
+                            self.session.add_system_message(
+                                "[SYSTEM] BUFFER MODE: Ask ONE tight, one-sentence question about "
+                                f"'{_buf_target}'. Do NOT ask deep-dive or follow-up questions. "
+                                "Move immediately to the next uncovered skill afterwards."
+                            )
+                        else:
+                            self.session.add_system_message(
+                                "[SYSTEM] BUFFER MODE: All remaining skills in this section are covered. "
+                                "Wrap up the section with a brief closing acknowledgement, move to HR "
+                                "questions if any remain, else close the interview warmly now."
+                            )
+                        # Skip the rest of the adaptive block — buffer owns the decision.
+                        _has_specific_action = True
+                    else:
+                        self.session.add_system_message(_build_role_calibration_message(self.session))
+                        # Evaluator sets flexible_followup_skill / flexible_deepdive_skill
+                        # when it already has a specific action for Linda this turn.
+                        _has_specific_action = bool(
+                            self.session.flexible_followup_skill
+                            or self.session.flexible_deepdive_skill
+                        )
                     if not _has_specific_action:
                         _flex_uncovered = self.session.get_uncovered_skills_for_current_round()
                         _flex_cluster = _flex_round.get("display_name", "current topic")
@@ -4618,14 +4726,35 @@ class MessageHandler:
                                 "move_next_skill": "Move to the next uncovered skill naturally.",
                             }.get(_adaptive_action, "Move to the next uncovered skill naturally.")
                             if _long_answer_move_on_skill:
-                                _flex_next_msg = (
-                                    f"[SYSTEM] The candidate's long answer on '{_long_answer_move_on_skill}' was good enough. "
-                                    f"Before asking anything else, briefly say: "
-                                    f"'Your response is good enough for the question, so let's move to the next question.' "
-                                    f"Then ask exactly ONE question targeting '{_flex_next_skill}' "
-                                    f"({_flex_cluster} section). {_action_clause} {_depth_clause} "
-                                    f"Keep it natural and {_role_band}-level."
-                                )
+                                # User rule: after "good enough", Linda must
+                                # ask ONE deep-dive on the SAME skill (not
+                                # move to next), unless the skill already had
+                                # its deep-dive.
+                                _dd_done = _long_answer_move_on_skill in self.session._deep_dived_skills
+                                if not _dd_done:
+                                    self.session._deep_dived_skills.add(_long_answer_move_on_skill)
+                                    _dd_intent = _derive_deep_dive_intent(
+                                        _long_answer_move_on_skill,
+                                        self.session.experience_level,
+                                        self.session.position,
+                                    )
+                                    _flex_next_msg = (
+                                        f"[SYSTEM] The candidate's long answer on '{_long_answer_move_on_skill}' was good enough. "
+                                        f"Start by saying exactly: "
+                                        f"\"Your response is good enough for the question, so let's move to the next question.\"\n"
+                                        f"Then, on a new line, ask exactly ONE deep-dive question on the SAME skill "
+                                        f"'{_long_answer_move_on_skill}'. Intent: {_dd_intent}. "
+                                        f"Do NOT move to a different skill yet — the deep-dive validates the strong answer."
+                                    )
+                                else:
+                                    _flex_next_msg = (
+                                        f"[SYSTEM] The candidate's long answer on '{_long_answer_move_on_skill}' was good enough. "
+                                        f"Briefly say: "
+                                        f"'Your response is good enough for the question, so let's move to the next question.' "
+                                        f"Then ask exactly ONE question targeting '{_flex_next_skill}' "
+                                        f"({_flex_cluster} section). {_action_clause} {_depth_clause} "
+                                        f"Keep it natural and {_role_band}-level."
+                                    )
                                 self.session.flexible_long_answer_move_on_skill = ""
                             else:
                                 _flex_next_msg = (
@@ -5184,13 +5313,17 @@ class MessageHandler:
             _MAX_SAVE_RETRIES = 3
             for _save_attempt in range(1, _MAX_SAVE_RETRIES + 1):
               try:
-                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                # Serialize with the periodic _save_transcript_to_db from this
+                # handler so the two paths don't race for the row lock. Cross-
+                # process contention is still covered by lock_timeout + retry.
+                async with self._transcript_save_lock:
+                  async with TenantDatabaseManager.get_tenant_session_with_schema(
                     session.db_name,
                     session.schema_name,
                     session.db_host,
                     session.db_port,
                     "SCHEMA" if session.schema_name else "DATABASE",
-                ) as db:
+                  ) as db:
                     # Short lock_timeout — fail fast and retry rather than
                     # blocking the event loop behind a concurrent transcript write.
                     try:

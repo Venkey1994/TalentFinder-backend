@@ -110,6 +110,26 @@ class AIInterviewService:
             # Re-check after acquiring lock (another coroutine may have finished)
             if schema_key in _tables_ensured:
                 return
+            # Warm-schema probe: if the AI interview tables already exist, skip DDL.
+            # Without this, every uvicorn worker runs CREATE TABLE + many ALTER TABLE on
+            # first access, and concurrent workers serialize on AccessExclusiveLock →
+            # LockNotAvailableError visible in journalctl as
+            # "AI Interview table auto-create: ... canceling statement due to lock timeout".
+            try:
+                probe = await self.db.execute(text("""
+                    SELECT
+                        to_regclass('ai_interview_sessions') IS NOT NULL AS a,
+                        to_regclass('ai_interview_invitations') IS NOT NULL AS b,
+                        to_regclass('ai_interview_settings') IS NOT NULL AS c,
+                        to_regclass('ai_interview_version_history') IS NOT NULL AS d
+                """))
+                row = probe.first()
+                if row and row.a and row.b and row.c and row.d:
+                    _tables_ensured.add(schema_key)
+                    return
+            except Exception as probe_err:
+                logger.warning(f"AI Interview warm-schema probe failed ({schema_key}): {probe_err}")
+
             try:
                 # Run DDL only once per schema per server lifetime
                 await self.db.execute(text(

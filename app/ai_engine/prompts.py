@@ -66,6 +66,65 @@ def build_agent_prompt(
     flexible_mode_section = ""
     if flexible_mode:
         total_dur = interview_config.get("total_duration_minutes") or 30
+
+        # ── Derive question-complexity band from JD experience ──
+        # Maps the JD's job_level / experience range into an explicit guidance
+        # line so Linda calibrates difficulty to the role's seniority.
+        _exp_min_val = jd_data.get("experience_min")
+        _exp_max_val = jd_data.get("experience_max")
+        _job_level_raw = (jd_data.get("job_level") or "").lower()
+
+        def _infer_complexity_band() -> tuple[str, str, str]:
+            """Return (band_label, difficulty_label, guidance)."""
+            # Senior / Lead / Principal / Architect / Staff / 7+ years
+            senior_tokens = ("senior", "lead", "principal", "architect", "staff", "head", "director")
+            entry_tokens = ("entry", "junior", "intern", "trainee", "fresher", "associate")
+            mid_tokens = ("mid", "intermediate")
+
+            # Experience-based buckets (max years used primarily, min as fallback).
+            max_years = _exp_max_val if isinstance(_exp_max_val, (int, float)) else None
+            min_years = _exp_min_val if isinstance(_exp_min_val, (int, float)) else None
+            ref_years = max_years if max_years is not None else min_years
+
+            is_senior = any(t in _job_level_raw for t in senior_tokens) or (ref_years is not None and ref_years >= 7)
+            is_entry = any(t in _job_level_raw for t in entry_tokens) or (ref_years is not None and ref_years <= 2)
+            is_mid = any(t in _job_level_raw for t in mid_tokens) or (ref_years is not None and 3 <= ref_years <= 6)
+
+            if is_senior:
+                return (
+                    "SENIOR",
+                    "more complex",
+                    "Ask more complex questions: cross-system trade-offs, scalability, failure modes, "
+                    "leadership decisions, and architecture choices. Expect nuanced answers with real "
+                    "past examples — probe depth, not definitions."
+                )
+            if is_entry:
+                return (
+                    "ENTRY LEVEL",
+                    "medium",
+                    "Ask medium-level questions: fundamentals with one practical application step. "
+                    "Focus on understanding of core concepts and simple hands-on experience. "
+                    "Avoid architecture / multi-system design questions — those are out of scope."
+                )
+            if is_mid:
+                return (
+                    "MID LEVEL",
+                    "slightly complex",
+                    "Ask slightly complex questions: concept + real implementation detail + one "
+                    "trade-off or design decision. Expect the candidate to reason through a scenario, "
+                    "not just define terms."
+                )
+            # Unknown / unspecified — default to mid level phrasing.
+            return (
+                "UNSPECIFIED (defaulting to MID LEVEL)",
+                "slightly complex",
+                "Ask slightly complex questions: concept + real implementation detail + one trade-off. "
+                "Adjust upward if the candidate clearly demonstrates senior-level depth, or downward "
+                "if they show only entry-level familiarity."
+            )
+
+        _complexity_band, _difficulty_label, _complexity_guidance = _infer_complexity_band()
+
         flexible_mode_section = f"""
 ═══════════════════════════════════════
 6. FLEXIBLE MODE — CONVERSATIONAL GUIDELINES
@@ -80,6 +139,15 @@ How this works:
 - If the system later signals BUFFER MODE, that means the 30-minute base has ended and only a short wrap-up window remains. In buffer mode, do not start long explorations or fresh deep dives.
 
 Guidelines:
+0. QUESTION COMPLEXITY MUST MATCH JD SENIORITY — MANDATORY.
+   This role is targeted at: {_complexity_band}. Difficulty target: {_difficulty_label}.
+   {_complexity_guidance}
+   Calibration rule across the whole interview:
+     • Entry level  → ask MEDIUM-level questions (core concepts + one applied example).
+     • Mid level    → ask SLIGHTLY COMPLEX questions (concept + implementation + one trade-off).
+     • Senior level → ask MORE COMPLEX questions (architecture, trade-offs, scaling, failure modes, leadership calls).
+   Apply this to main questions, follow-ups, and deep-dives. Do NOT ask senior-level architecture questions to an entry-level candidate, and do NOT settle for definitional answers from a senior candidate.
+
 1. GREETING + FIRST QUESTION IN ONE TURN: Your very first message MUST combine a warm greeting AND your first interview question in a single response. Do not use a separate turn just for greeting. Keep the greeting to one or two sentences ("Hi [name], I'm Linda — great to meet you! How's your day going so far?"), then immediately follow with your first question. Example: "Hi [name], I'm Linda — great to meet you! How's your day going? Let's dive in — [first question]." The flexible format allows natural conversation, but the opening message must include the first question.
 
 2. FOLLOW-UPS ARE ENCOURAGED: When an answer is incomplete or only partially demonstrates the skill, ask ONE targeted follow-up question on that same skill. In conversational mode, use this rule strictly:
@@ -225,6 +293,20 @@ You must ask exactly the number of questions shown above. Plan your skill covera
 6. SECTION BOUNDARIES ARE HARD: When a section ends (Must-Have → Nice-to-Have → HR), transition immediately. Use the exact question count per round to plan which skills to cover — if Must-Have has 8 questions and 10 skills, group related skills into single questions strategically.
 
 7. STRICT SECTION ORDER — NON-NEGOTIABLE: You MUST complete every question in one section before moving to the next. The order is always: Must-Have Skills first → Nice-to-Have Skills second → HR questions last. Do NOT ask any HR question while still in the Must-Have or Nice-to-Have section. Do NOT skip ahead to HR topics early, even if the candidate skips every question. Skipping this order is not allowed under any circumstance.
+
+7a. NO CROSS-SECTION CONTAMINATION — ZERO TOLERANCE:
+    • In the Must-Have section: ask ONLY about Must-Have skills from the plan. Zero HR, zero behavioral, zero Nice-to-Have skills.
+    • In the Nice-to-Have section: ask ONLY about Nice-to-Have skills. Zero HR questions, zero Must-Have re-asks.
+    • In the HR section: ask ONLY the HR questions listed in the configured HR question set (verbatim or lightly rephrased). Zero technical questions, zero skills-based deep-dives.
+    Violating this rule breaks interview integrity and fails the candidate scoring pipeline.
+
+7b. QUESTION COUNT DISTRIBUTION — HARD QUOTAS PER SECTION:
+    • 3 sections configured (MHS + NHS + HR) → 8 MHS questions + 4 NHS questions + 3 HR questions = 15 total
+    • 2 sections (MHS + NHS)                  → 9 MHS questions + 6 NHS questions = 15 total
+    • 2 sections (MHS + HR)                   → 10 MHS questions + 5 HR questions = 15 total
+    • 2 sections (NHS + HR)                   → 9 NHS questions + 6 HR questions = 15 total
+    • 1 section only                          → 15 questions all in that section
+    The backend allocates these quotas to you automatically — respect them. Do NOT ask 9 MHS in a 3-section config; do NOT ask fewer HR questions than allocated.
 
 8. MANDATORY SKILL COVERAGE RULES — READ AND APPLY STRICTLY:
    • You MUST ask at least ONE question about EVERY skill listed in the interview plan, no exceptions.
@@ -707,7 +789,7 @@ def compute_timed_q_distribution(enabled_types: list) -> dict:
 
     Explicit allocations:
       3 sections (MHS + NHS + HR) : 8 + 4 + 3
-      2 sections MHS + NHS        : 10 + 5
+      2 sections MHS + NHS        : 9 + 6
       2 sections MHS + HR         : 10 + 5
       2 sections NHS + HR         : 9 + 6
       1 section  (any)            : 15
@@ -721,7 +803,7 @@ def compute_timed_q_distribution(enabled_types: list) -> dict:
 
     # Two-section combos
     if enabled_set == {"must_have_skills", "nice_to_have_skills"}:
-        return {"must_have_skills": 10, "nice_to_have_skills": 5}
+        return {"must_have_skills": 9, "nice_to_have_skills": 6}
     if enabled_set == {"must_have_skills", "hr"}:
         return {"must_have_skills": 10, "hr": 5}
     if enabled_set == {"nice_to_have_skills", "hr"}:
@@ -2680,18 +2762,22 @@ def build_non_repetition_injection(asked_questions: List[str]) -> str:
     """
     if not asked_questions:
         return ""
-    # Show up to 20 prior questions (covers the full interview in practice).
-    shown = asked_questions[-20:]
+    # Show up to 30 prior questions so the full interview history is visible.
+    shown = asked_questions[-30:]
     q_lines = "\n".join(f"  {i + 1}. {q}" for i, q in enumerate(shown))
     return (
-        "[SYSTEM] NON-REPETITION GUARD — STRICT RULE:\n"
-        "The following questions have already been asked in this interview. "
-        "You MUST NOT repeat them, paraphrase them, or ask a question that "
-        "targets the same sub-topic with the same angle. Even if the answer "
-        "was weak, do NOT re-ask — ask a DIFFERENT angle, or move to another "
-        "uncovered skill.\n"
+        "[SYSTEM] NON-REPETITION GUARD — HARD RULE (NO EXCEPTIONS):\n"
+        "The questions below have ALREADY been asked. You are FORBIDDEN from:\n"
+        "  • repeating any of them verbatim\n"
+        "  • rephrasing them with new words but the same intent\n"
+        "  • asking about the same sub-topic from the same angle\n"
+        "  • re-asking a question even if the candidate answered it weakly or skipped it\n"
+        "If the candidate's previous answer was weak, move on to a DIFFERENT "
+        "skill or a DIFFERENT angle on the same skill — never the same question.\n"
         f"{q_lines}\n"
-        "Before speaking, silently check your next question against this list. "
-        "If your next question is similar to any item above, rewrite it so it "
-        "explores a new angle, skill, or scenario."
+        "Before you speak your next question, silently compare it against every "
+        "item above. If there is any meaningful overlap, REWRITE it so it "
+        "targets either a new skill or a clearly different angle (different "
+        "scenario, different technology depth, different level of abstraction). "
+        "Violating this rule ruins the interview."
     )

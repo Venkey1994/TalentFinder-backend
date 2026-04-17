@@ -47,15 +47,15 @@ For EACH Q&A pair, determine:
 - "question_number": sequential number starting from 1
 - "question": the interviewer's question (abbreviated if long, max 200 chars)
 - "response": the candidate's answer (abbreviated if long, max 200 chars)
-- "topic": which skill from the assessed skills list this question tests. Use EXACT skill names from the list above. If the question covers a skill not in the list, use the closest matching skill.
+- "topic": MUST be one of the skills listed above, copied VERBATIM (character-for-character, including any typos or unusual spellings). The JSON schema enforces this as an enum — returning a different string will fail validation. Pick the closest skill from the list even if the question covers something slightly different.
 - "score": 0-10 decimal score:
-  0: not addressed at all
-  1-4 (Low): weak or surface-level understanding
+  0: not addressed at all (no response / candidate didn't answer at all)
+  1-4 (Low): weak or surface-level understanding — ALSO USE THIS for skipped questions and "I don't know" responses (score 2)
   5-7 (Medium): reasonable knowledge, main concepts addressed
   8-10 (High): strong understanding with depth and real-world experience
 - "strength": "strong" (score >= 8), "average" (score 5-7), or "weak" (score < 5)
 - "one_line_note": one sentence explaining the score
-- "response_type": "answered" if candidate gave a substantive response, "skipped" if they said skip/pass, "idk" if they said I don't know
+- "response_type": "answered" if candidate gave a substantive response, "skipped" if they said skip/pass or skipped the question, "idk" if they said "I don't know" or similar ("not sure", "no idea", "I'm not familiar with this")
 - "question_intent": classify the PURPOSE of each question:
   * "explore" — a main/initial question introducing a NEW skill topic for the first time
   * "follow_up" — a follow-up on the SAME skill, asking for more detail, clarification, or a related aspect. Detected by references like "you mentioned", "earlier you said", "going back to", "building on that", or continuing the same topic
@@ -68,6 +68,12 @@ Question Intent Rules (Conversational Mode):
 3. When the topic CHANGES to a different skill, it becomes "explore" again
 4. A skill can have this typical progression: explore → follow_up → probe → deep_dive
 5. Multiple follow-ups and probes are common in conversational mode
+
+SKIP / I-DON'T-KNOW SCORING RULES (IMPORTANT — applies to ALL experience levels):
+- If the candidate said "skip", "pass", "next question", "move on" → set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4.
+- If the candidate said "I don't know", "not sure", "no idea", "never used", "I'm not familiar" → set response_type="idk", score in 1-3 range (Low band). NEVER score > 4.
+- These responses mean the candidate could NOT demonstrate the skill → coverage for that skill is LOW, not "not_started" (they were asked, they just couldn't answer).
+- Only use score=0 if the candidate gave NO response at all (silence, disconnected, no transcript entry).
 
 Calibration for {experience_level} level:
 - Junior/Entry: Score generously for correct direction. 7+ for solid fundamental understanding.
@@ -98,15 +104,15 @@ For EACH Q&A pair, determine:
 - "question_number": sequential number starting from 1
 - "question": the interviewer's question (abbreviated if long, max 200 chars)
 - "response": the candidate's answer (abbreviated if long, max 200 chars)
-- "topic": which skill from the assessed skills list this question tests. Use EXACT skill names from the list above. If the question covers a skill not in the list, use the closest matching skill.
+- "topic": MUST be one of the skills listed above, copied VERBATIM (character-for-character, including any typos or unusual spellings). The JSON schema enforces this as an enum — returning a different string will fail validation. Pick the closest skill from the list even if the question covers something slightly different.
 - "score": 0-10 decimal score:
-  0: not addressed at all
-  1-4 (Low): weak or surface-level understanding
+  0: not addressed at all (no response / candidate didn't answer at all)
+  1-4 (Low): weak or surface-level understanding — ALSO USE THIS for skipped questions and "I don't know" responses (score 2)
   5-7 (Medium): reasonable knowledge, main concepts addressed
   8-10 (High): strong understanding with depth and real-world experience
 - "strength": "strong" (score >= 8), "average" (score 5-7), or "weak" (score < 5)
 - "one_line_note": one sentence explaining the score
-- "response_type": "answered" if candidate gave a substantive response, "skipped" if they said skip/pass, "idk" if they said I don't know
+- "response_type": "answered" if candidate gave a substantive response, "skipped" if they said skip/pass or skipped the question, "idk" if they said "I don't know" or similar ("not sure", "no idea", "I'm not familiar with this")
 - "question_intent": classify the PURPOSE of each question:
   * "main_question" — an independent question testing a specific skill. In timed mode, most questions are main questions targeting different skills across rounds.
   * "follow_up" — a brief follow-up on the SAME skill immediately after a main question. In timed mode, follow-ups only occur when the candidate's initial answer was weak (score <= 3) or incomplete. There is at most ONE follow-up per main question. Detected by: same skill as previous question AND references to the previous answer.
@@ -117,6 +123,12 @@ Question Intent Rules (Timed Mode):
 3. There is NEVER more than 1 follow-up per main question
 4. There are NO "probe" or "deep_dive" questions in timed mode
 5. When the topic changes, it is always a new "main_question"
+
+SKIP / I-DON'T-KNOW SCORING RULES (IMPORTANT — applies to ALL experience levels):
+- If the candidate said "skip", "pass", "next question", "move on" → set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4.
+- If the candidate said "I don't know", "not sure", "no idea", "never used", "I'm not familiar" → set response_type="idk", score in 1-3 range (Low band). NEVER score > 4.
+- These responses mean the candidate could NOT demonstrate the skill → coverage for that skill is LOW, not "not_started" (they were asked, they just couldn't answer).
+- Only use score=0 if the candidate gave NO response at all (silence, disconnected, no transcript entry).
 
 Calibration for {experience_level} level:
 - Junior/Entry: Score generously for correct direction. 7+ for solid fundamental understanding.
@@ -195,6 +207,64 @@ Return ONLY valid JSON:
   "key_concerns": ["concern1", "concern2"],
   "narrative_insight": "2-3 sentence summary"
 }}"""
+
+
+VERIFICATION_PROMPT = """You are a senior QA auditor re-verifying an AI-generated interview evaluation against the raw transcript.
+
+Your job: detect errors in scoring, skill attribution, coverage, and summary. If you find discrepancies, return corrections. If everything looks right, return empty corrections.
+
+=== RAW TRANSCRIPT ===
+{transcript_text}
+
+=== CURRENT EVALUATION ===
+Skills being assessed: {skills_list}
+Overall Capability Score: {capability_score}/100
+Hiring Recommendation: {hiring_recommendation}
+
+Per-skill scores (0-10):
+{skill_scores_text}
+
+Per-question evaluations:
+{evaluations_text}
+
+Cluster insights:
+{cluster_insights_text}
+
+=== VERIFICATION CRITERIA ===
+1. **Score accuracy**: Are the per-question scores consistent with the quality of the responses shown in the transcript? A vague one-liner should not get 8+; a detailed, accurate, demonstrated-experience answer should not get <4.
+2. **Skill attribution**: Is each Q&A correctly attributed to the skill it actually tests? (e.g., a REST API question should not be tagged as "Python framework")
+3. **Coverage accuracy**: Apply these rules STRICTLY:
+   - If the candidate gave a substantive answer demonstrating the skill → coverage is "covered" (high), "medium", or "low" depending on depth
+   - If the candidate SKIPPED the question (said "skip", "pass", "next") → coverage is "low" (NOT "not_started"). They were asked, they declined.
+   - If the candidate said "I don't know" / "not sure" / "never used" / "I'm not familiar" → coverage is "low" (NOT "not_started"). They were asked, they couldn't answer.
+   - Only mark "not_started" if the skill was NEVER asked about in the transcript.
+   - A skill never shown in the transcript but in the config → "not_started".
+4. **Skip/IDK score ceiling**: A skipped question or "I don't know" response must have score ≤ 3. If the initial evaluator scored it higher, flag it as an error.
+5. **Capability score**: Does the final capability score match the weighted average of clusters? If skills were discussed and scored but the cluster shows 0, there is a matching bug and the capability score is wrong.
+6. **Hiring recommendation**: Does it align with the actual evidence? (STRONG_YES ≥80, YES ≥65, MAYBE ≥50, NO <50)
+7. **Summary/strengths/concerns**: Are they fact-based from the transcript, not hallucinated? Do NOT list a skill as a strength if the candidate skipped or said "I don't know" for it.
+
+Return ONLY valid JSON with this structure. Include keys ONLY if you found errors to correct:
+
+{{
+  "verified": true | false,
+  "issues_found": ["short description of each issue, or empty if none"],
+  "corrections": {{
+    "capability_score": <number 0-100 if incorrect>,
+    "capability_score_reasoning": "<corrected reasoning if changed>",
+    "hiring_recommendation": "STRONG_YES|YES|MAYBE|NO if incorrect",
+    "skill_score_overrides": {{ "<skill name>": <0-10 corrected score>, ... }},
+    "coverage_overrides": {{ "<skill name>": "covered|medium|low|not_started", ... }},
+    "cluster_score_overrides": {{ "<cluster name>": <0-100 corrected band_score>, ... }},
+    "key_strengths_override": ["corrected strength 1", ...],
+    "key_concerns_override": ["corrected concern 1", ...],
+    "summary_override": "corrected narrative summary if needed"
+  }},
+  "notes": "brief explanation of what was corrected and why"
+}}
+
+If verification passes with no errors, return: {{ "verified": true, "issues_found": [], "corrections": {{}}, "notes": "Evaluation is accurate." }}
+"""
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -623,6 +693,36 @@ class TranscriptEvaluationService:
             f"questions={len(qa_pairs)}"
         )
 
+        # ─── Agent 4: Post-evaluation verification (cross-check vs transcript) ───
+        # A dedicated LLM auditor re-reads the raw transcript alongside our
+        # scored evaluation and flags scoring/attribution/coverage errors. If
+        # discrepancies are found, its corrections are merged on top of the
+        # evaluation before we ship. This is a REQUIRED step — if it fails,
+        # the whole evaluation fails (no silent degradation).
+        verification = await self._agent_verify_evaluation(
+            transcript_text=transcript_text,
+            skills_list=jd_skills,
+            ai_evaluation=ai_evaluation,
+        )
+        if verification.get("corrections"):
+            self._apply_verification_corrections(ai_evaluation, verification)
+            # Refresh avg_score if capability_score was corrected
+            new_cs = ai_evaluation.get("capability_score")
+            if isinstance(new_cs, (int, float)):
+                avg_score = float(new_cs)
+            logger.info(
+                f"[TranscriptEval] Verification applied corrections: "
+                f"new capability_score={avg_score}"
+            )
+        else:
+            # No corrections — record that verification ran and passed
+            ai_evaluation["verification_audit"] = {
+                "verified": verification.get("verified", True),
+                "issues_found": verification.get("issues_found", []),
+                "notes": verification.get("notes", "Evaluation is accurate."),
+                "corrections_applied": [],
+            }
+
         return ai_evaluation, avg_score
 
     # ═══════════════════════════════════════════════════════════════════
@@ -640,9 +740,11 @@ class TranscriptEvaluationService:
     ) -> Dict:
         """Agent 1: Evaluate all Q&A pairs from the transcript.
 
-        Uses mode-specific prompts:
-        - Flexible/Conversational: explore → follow_up → probe → deep_dive progression
-        - Timed/Fixed: main_question → optional 1 follow_up (independent questions)
+        Uses OpenAI structured output (json_schema + strict mode) with an `enum`
+        constraint on the `topic` field. This FORCES the LLM to pick each
+        evaluation's topic from the exact cluster-config skill names — no fuzzy
+        matching needed downstream. Config typos (e.g. "selinieum") are
+        preserved verbatim so the cluster aggregator's exact-match lookup works.
         """
         prompt_template = BATCH_EVALUATION_PROMPT_FLEXIBLE if is_flexible else BATCH_EVALUATION_PROMPT_TIMED
         prompt = prompt_template.format(
@@ -655,19 +757,72 @@ class TranscriptEvaluationService:
         # Scale max_tokens based on number of questions
         max_tokens = min(4096, max(800, num_pairs * 150))
 
+        # Build strict JSON schema with enum-constrained topic. The LLM cannot
+        # invent topic values — it must pick from the exact config skills.
+        intent_enum = (
+            ["explore", "follow_up", "probe", "deep_dive"] if is_flexible
+            else ["main_question", "follow_up"]
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "evaluations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question_number": {"type": "integer"},
+                            "question": {"type": "string"},
+                            "response": {"type": "string"},
+                            "topic": (
+                                {"type": "string", "enum": skills_list}
+                                if skills_list else {"type": "string"}
+                            ),
+                            "score": {"type": "number", "minimum": 0, "maximum": 10},
+                            "strength": {"type": "string", "enum": ["strong", "average", "weak"]},
+                            "one_line_note": {"type": "string"},
+                            "response_type": {"type": "string", "enum": ["answered", "skipped", "idk"]},
+                            "question_intent": {"type": "string", "enum": intent_enum},
+                        },
+                        "required": [
+                            "question_number", "question", "response", "topic",
+                            "score", "strength", "one_line_note",
+                            "response_type", "question_intent",
+                        ],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["evaluations"],
+            "additionalProperties": False,
+        }
+
         try:
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
                 max_tokens=max_tokens,
-                response_format={"type": "json_object"},
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "interview_evaluation",
+                        "schema": schema,
+                        "strict": True,
+                    },
+                },
             )
             result = json.loads(response.choices[0].message.content)
-            logger.info(f"[TranscriptEval:Eval] Scored {len(result.get('evaluations', []))} Q&A pairs")
+            logger.info(
+                f"[TranscriptEval:Eval] Scored {len(result.get('evaluations', []))} Q&A pairs "
+                f"(topic constrained to {len(skills_list)} config skills)"
+            )
             return result
         except Exception as e:
-            logger.error(f"[TranscriptEval:Eval] Failed: {e}")
+            # Strict schema is the ONLY path. If it fails, raise — we fix the
+            # root cause (model choice, schema definition, or skill list) rather
+            # than silently degrading to loose JSON that breaks downstream binding.
+            logger.error(f"[TranscriptEval:Eval] Strict schema failed: {e}")
             raise
 
     async def _agent_analyze_sentiment(
@@ -675,12 +830,52 @@ class TranscriptEvaluationService:
         transcript_text: str,
         num_pairs: int,
     ) -> Dict:
-        """Agent 2: Analyze sentiment for all candidate responses."""
+        """Agent 2: Analyze sentiment for all candidate responses — strict schema."""
         prompt = BATCH_SENTIMENT_PROMPT.format(
             transcript_text=transcript_text,
         )
 
         max_tokens = min(4096, max(600, num_pairs * 100))
+
+        # Strict schema: turn#, 0-5 scores, dominant_emotion enum
+        EMOTION_ENUM = [
+            "confident", "engaged", "neutral", "nervous", "uncertain",
+            "disengaged", "frustrated", "calm", "excited",
+        ]
+        schema = {
+            "type": "object",
+            "properties": {
+                "sentiment_timeline": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "turn": {"type": "integer", "minimum": 1},
+                            "confidence": {"type": "number", "minimum": 0, "maximum": 5},
+                            "nervousness": {"type": "number", "minimum": 0, "maximum": 5},
+                            "engagement": {"type": "number", "minimum": 0, "maximum": 5},
+                            "dominant_emotion": {"type": "string", "enum": EMOTION_ENUM},
+                            "brief_note": {"type": "string"},
+                        },
+                        "required": ["turn", "confidence", "nervousness", "engagement", "dominant_emotion", "brief_note"],
+                        "additionalProperties": False,
+                    },
+                },
+                "sentiment_summary": {
+                    "type": "object",
+                    "properties": {
+                        "avg_confidence": {"type": "number", "minimum": 0, "maximum": 5},
+                        "avg_nervousness": {"type": "number", "minimum": 0, "maximum": 5},
+                        "avg_engagement": {"type": "number", "minimum": 0, "maximum": 5},
+                        "total_turns_analyzed": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["avg_confidence", "avg_nervousness", "avg_engagement", "total_turns_analyzed"],
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["sentiment_timeline", "sentiment_summary"],
+            "additionalProperties": False,
+        }
 
         try:
             response = await self.client.chat.completions.create(
@@ -688,15 +883,16 @@ class TranscriptEvaluationService:
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
                 max_tokens=max_tokens,
-                response_format={"type": "json_object"},
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "sentiment_analysis", "schema": schema, "strict": True},
+                },
             )
             result = json.loads(response.choices[0].message.content)
-            logger.info(
-                f"[TranscriptEval:Sentiment] Analyzed {len(result.get('sentiment_timeline', []))} turns"
-            )
+            logger.info(f"[TranscriptEval:Sentiment] Analyzed {len(result.get('sentiment_timeline', []))} turns")
             return result
         except Exception as e:
-            logger.error(f"[TranscriptEval:Sentiment] Failed: {e}")
+            logger.error(f"[TranscriptEval:Sentiment] Strict schema failed: {e}")
             raise
 
     async def _agent_generate_summary(
@@ -707,8 +903,8 @@ class TranscriptEvaluationService:
         total_questions: int,
         skill_scores_text: str,
         overall_score: float,
-    ) -> Optional[Dict]:
-        """Agent 3: Generate interview summary and recommendation."""
+    ) -> Dict:
+        """Agent 3: Generate interview summary and recommendation — strict schema only."""
         prompt = INTERVIEW_SUMMARY_PROMPT.format(
             position=position or "General",
             experience_level=experience_level or "Mid-level",
@@ -718,22 +914,260 @@ class TranscriptEvaluationService:
             overall_score=round(overall_score, 1),
         )
 
+        # Strict schema: hiring_recommendation enum, strengths/concerns arrays
+        schema = {
+            "type": "object",
+            "properties": {
+                "hiring_recommendation": {
+                    "type": "string",
+                    "enum": ["STRONG_YES", "YES", "MAYBE", "NO"],
+                },
+                "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                "summary": {"type": "string"},
+                "key_strengths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "key_concerns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "narrative_insight": {"type": "string"},
+            },
+            "required": ["hiring_recommendation", "confidence", "summary", "key_strengths", "key_concerns", "narrative_insight"],
+            "additionalProperties": False,
+        }
+
         try:
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
                 max_tokens=800,
-                response_format={"type": "json_object"},
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "interview_summary", "schema": schema, "strict": True},
+                },
             )
             result = json.loads(response.choices[0].message.content)
-            logger.info(
-                f"[TranscriptEval:Summary] recommendation={result.get('hiring_recommendation', 'N/A')}"
-            )
+            logger.info(f"[TranscriptEval:Summary] recommendation={result.get('hiring_recommendation')}")
             return result
         except Exception as e:
-            logger.error(f"[TranscriptEval:Summary] Failed: {e}")
-            return None
+            logger.error(f"[TranscriptEval:Summary] Strict schema failed: {e}")
+            raise
+
+    async def _agent_verify_evaluation(
+        self,
+        transcript_text: str,
+        skills_list: List[str],
+        ai_evaluation: Dict,
+    ) -> Dict:
+        """Agent 4: Cross-verify the generated evaluation against the raw transcript.
+
+        Detects scoring inaccuracies, skill-attribution errors, coverage mismatches,
+        and hallucinated strengths/concerns. Returns corrections that the caller
+        applies on top of the existing evaluation.
+
+        Strict schema only — raises on failure. The caller is expected to let
+        this propagate so issues surface immediately.
+        """
+        # Build compact per-skill score summary
+        cluster_insights = ai_evaluation.get("cluster_insights") or []
+        skill_scores_text_lines = []
+        for ci in cluster_insights:
+            cname = ci.get("cluster_name", "?")
+            for ss in (ci.get("skill_scores") or []):
+                skill_scores_text_lines.append(
+                    f"  - [{cname}] {ss.get('skill')}: {ss.get('score')}/100 ({ss.get('band')})"
+                )
+        skill_scores_text = "\n".join(skill_scores_text_lines) or "  (none)"
+
+        # Build compact evaluations list
+        evaluations = ai_evaluation.get("evaluations") or []
+        eval_lines = []
+        for i, ev in enumerate(evaluations[:20], 1):  # cap for prompt size
+            q = (ev.get("question") or "")[:140]
+            r = (ev.get("response") or "")[:140]
+            sc = ev.get("evaluation", {}).get("overall", "?")
+            tp = ev.get("evaluation", {}).get("topic", "?")
+            eval_lines.append(f"  Q{i} [{tp}] score={sc}: {q!r} → {r!r}")
+        evaluations_text = "\n".join(eval_lines) or "  (none)"
+
+        # Build compact cluster insights
+        ci_lines = []
+        for ci in cluster_insights:
+            ci_lines.append(
+                f"  - {ci.get('cluster_name','?')} [{ci.get('category','?')}]: "
+                f"band_score={ci.get('band_score')}, band={ci.get('band')}, "
+                f"evaluated={ci.get('evaluated')}/{ci.get('total')}"
+            )
+        cluster_insights_text = "\n".join(ci_lines) or "  (none)"
+
+        prompt = VERIFICATION_PROMPT.format(
+            transcript_text=transcript_text,
+            skills_list=", ".join(f'"{s}"' for s in skills_list) if skills_list else "General topics",
+            capability_score=ai_evaluation.get("capability_score"),
+            hiring_recommendation=(ai_evaluation.get("interview_summary") or {}).get("hiring_recommendation", "?"),
+            skill_scores_text=skill_scores_text,
+            evaluations_text=evaluations_text,
+            cluster_insights_text=cluster_insights_text,
+        )
+
+        # Strict schema: enum-constrained overrides prevent invalid skill names / bands
+        COVERAGE_ENUM = ["covered", "medium", "low", "not_started"]
+        HIRING_ENUM = ["STRONG_YES", "YES", "MAYBE", "NO"]
+        skill_enum = skills_list if skills_list else None
+
+        # Per-skill override properties — one entry per config skill.
+        # Values are nullable so the model can opt out of overriding individual
+        # skills — required under OpenAI strict mode, since strict requires every
+        # property in `properties` to also be listed in `required`.
+        skill_override_props: Dict[str, Any] = {}
+        coverage_override_props: Dict[str, Any] = {}
+        if skill_enum:
+            for s in skill_enum:
+                skill_override_props[s] = {"type": ["number", "null"], "minimum": 0, "maximum": 10}
+                coverage_override_props[s] = {"type": ["string", "null"], "enum": COVERAGE_ENUM + [None]}
+
+        # Per-cluster override properties — one entry per config cluster
+        cluster_names = list({(ci.get("cluster_name") or "").strip() for ci in cluster_insights if ci.get("cluster_name")})
+        cluster_override_props: Dict[str, Any] = {
+            cn: {"type": ["number", "null"], "minimum": 0, "maximum": 100} for cn in cluster_names
+        }
+
+        def _strict_object(props: Dict[str, Any]) -> Dict[str, Any]:
+            # Strict JSON-schema mode requires `required` to list every key in `properties`.
+            return {
+                "type": "object",
+                "properties": props,
+                "required": list(props.keys()),
+                "additionalProperties": False,
+            }
+
+        corrections_props: Dict[str, Any] = {
+            "capability_score": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+            "capability_score_reasoning": {"type": ["string", "null"]},
+            "hiring_recommendation": {"type": ["string", "null"], "enum": HIRING_ENUM + [None]},
+            "skill_score_overrides": _strict_object(skill_override_props),
+            "coverage_overrides": _strict_object(coverage_override_props),
+            "cluster_score_overrides": _strict_object(cluster_override_props),
+            "key_strengths_override": {"type": "array", "items": {"type": "string"}},
+            "key_concerns_override": {"type": "array", "items": {"type": "string"}},
+            "summary_override": {"type": ["string", "null"]},
+        }
+        corrections_schema = _strict_object(corrections_props)
+        schema = {
+            "type": "object",
+            "properties": {
+                "verified": {"type": "boolean"},
+                "issues_found": {"type": "array", "items": {"type": "string"}},
+                "corrections": corrections_schema,
+                "notes": {"type": "string"},
+            },
+            "required": ["verified", "issues_found", "corrections", "notes"],
+            "additionalProperties": False,
+        }
+
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,  # low temp — auditor should be deterministic
+                max_tokens=2000,
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "verification", "schema": schema, "strict": True},
+                },
+            )
+            result = json.loads(response.choices[0].message.content)
+            issues = result.get("issues_found", []) or []
+            logger.info(
+                f"[TranscriptEval:Verify] verified={result.get('verified')}, "
+                f"issues={len(issues)}, has_corrections={bool(result.get('corrections'))}"
+            )
+            if issues:
+                for i in issues[:5]:
+                    logger.info(f"[TranscriptEval:Verify] issue: {i}")
+            return result
+        except Exception as e:
+            logger.error(f"[TranscriptEval:Verify] Strict schema failed: {e}")
+            raise
+
+    def _apply_verification_corrections(
+        self,
+        ai_evaluation: Dict,
+        verification: Dict,
+    ) -> Dict:
+        """Apply the verifier's corrections on top of the evaluation, in place.
+
+        Only non-null correction fields override — unchanged values remain.
+        Returns the updated ai_evaluation (same dict).
+        """
+        corrections = (verification or {}).get("corrections") or {}
+        if not corrections:
+            return ai_evaluation
+
+        # 1. Capability score + reasoning
+        if isinstance(corrections.get("capability_score"), (int, float)):
+            ai_evaluation["capability_score"] = round(float(corrections["capability_score"]), 1)
+        if corrections.get("capability_score_reasoning"):
+            ai_evaluation["capability_score_reasoning"] = corrections["capability_score_reasoning"]
+
+        # 2. Hiring recommendation
+        if corrections.get("hiring_recommendation"):
+            summary = ai_evaluation.get("interview_summary") or {}
+            summary["hiring_recommendation"] = corrections["hiring_recommendation"]
+            ai_evaluation["interview_summary"] = summary
+
+        # 3. Per-skill coverage overrides
+        cov_overrides = corrections.get("coverage_overrides") or {}
+        if cov_overrides:
+            cov_map = dict(ai_evaluation.get("skill_coverage_map") or {})
+            for sk, lvl in cov_overrides.items():
+                if lvl in ("covered", "medium", "low", "not_started"):
+                    cov_map[sk] = lvl
+            ai_evaluation["skill_coverage_map"] = cov_map
+
+        # 4. Per-cluster band_score overrides — also recompute band label
+        cluster_overrides = corrections.get("cluster_score_overrides") or {}
+        if cluster_overrides:
+            for ci in (ai_evaluation.get("cluster_insights") or []):
+                cname = ci.get("cluster_name")
+                if cname in cluster_overrides:
+                    new_score = float(cluster_overrides[cname])
+                    ci["band_score"] = round(new_score, 1)
+                    ci["band"] = (
+                        "High" if new_score >= 70 else
+                        "Medium" if new_score >= 40 else
+                        "Low" if new_score > 0 else
+                        "Not Covered"
+                    )
+
+        # 5. Strengths / concerns / narrative overrides
+        if isinstance(corrections.get("key_strengths_override"), list):
+            summary = ai_evaluation.get("interview_summary") or {}
+            summary["key_strengths"] = corrections["key_strengths_override"]
+            ai_evaluation["interview_summary"] = summary
+            ai_evaluation["strengths"] = corrections["key_strengths_override"]
+        if isinstance(corrections.get("key_concerns_override"), list):
+            summary = ai_evaluation.get("interview_summary") or {}
+            summary["key_concerns"] = corrections["key_concerns_override"]
+            ai_evaluation["interview_summary"] = summary
+            ai_evaluation["weaknesses"] = corrections["key_concerns_override"]
+        if corrections.get("summary_override"):
+            summary = ai_evaluation.get("interview_summary") or {}
+            summary["summary"] = corrections["summary_override"]
+            ai_evaluation["interview_summary"] = summary
+            ai_evaluation["narrative_insight"] = corrections["summary_override"]
+
+        # Flag that this evaluation was audited
+        ai_evaluation["verification_audit"] = {
+            "verified": verification.get("verified", False),
+            "issues_found": verification.get("issues_found", []),
+            "notes": verification.get("notes", ""),
+            "corrections_applied": list(corrections.keys()),
+        }
+        return ai_evaluation
 
     # ═══════════════════════════════════════════════════════════════════
     # DETERMINISTIC SCORING
@@ -883,7 +1317,14 @@ class TranscriptEvaluationService:
         skill_scores_010: Dict[str, float],
         is_flexible: bool = True,
     ) -> Optional[float]:
-        """Look up a skill's 0-10 score with fuzzy matching."""
+        """Look up a skill's 0-10 score with fuzzy + typo-tolerant matching.
+
+        Matching layers (first hit wins):
+          1. Exact case-insensitive match
+          2. Substring match (either direction)
+          3. Token-overlap match (catches 'selenium' vs 'Selenium Testing Expertise')
+          4. Difflib close-match (catches typos like 'selinieum' vs 'selenium')
+        """
         sl = skill.lower().strip()
         scores_lower = {k.lower().strip(): v for k, v in skill_scores_010.items()}
 
@@ -893,19 +1334,56 @@ class TranscriptEvaluationService:
             if sl in kl or kl in sl:
                 return v
 
+        # Token-overlap: catches multi-word skills that share a core token.
+        sl_tokens = set(t for t in sl.replace("(", " ").replace(")", " ").split() if len(t) > 2)
+        if sl_tokens:
+            for kl, v in scores_lower.items():
+                kl_tokens = set(t for t in kl.replace("(", " ").replace(")", " ").split() if len(t) > 2)
+                if sl_tokens & kl_tokens:
+                    return v
+
+        # Difflib typo tolerance — cutoff 0.75 catches 'selinieum' → 'selenium'.
+        try:
+            import difflib
+            matches = difflib.get_close_matches(sl, list(scores_lower.keys()), n=1, cutoff=0.75)
+            if matches:
+                return scores_lower[matches[0]]
+        except Exception:
+            pass
+
         # Flexible mode: unevaluated skills get 0.0
         if is_flexible:
             return 0.0
         return None
 
     def _find_best_note(self, skill: str, evaluations: List[Dict]) -> str:
-        """Find the evaluator note from the highest-scoring evaluation for a skill."""
+        """Find the evaluator note from the highest-scoring evaluation for a skill.
+
+        Matches via exact / substring / token-overlap / difflib fuzzy so that
+        misspelled config skills (e.g. 'selinieum') still pick up the correct
+        evaluator topic ('Selenium').
+        """
         sl = skill.lower().strip()
+        sl_tokens = set(t for t in sl.replace("(", " ").replace(")", " ").split() if len(t) > 2)
         best_score = -1
         best_note = ""
-        for ev in evaluations:
-            topic = (ev.get("topic") or "").strip().lower()
-            if topic == sl or sl in topic or topic in sl:
+        # Pre-compute all lowered topics for difflib fallback
+        topic_list = [(ev, (ev.get("topic") or "").strip().lower()) for ev in evaluations]
+        for ev, topic in topic_list:
+            if not topic:
+                continue
+            matched = (topic == sl or sl in topic or topic in sl)
+            if not matched and sl_tokens:
+                t_tokens = set(t for t in topic.replace("(", " ").replace(")", " ").split() if len(t) > 2)
+                matched = bool(sl_tokens & t_tokens)
+            if not matched:
+                try:
+                    import difflib
+                    if difflib.get_close_matches(sl, [topic], n=1, cutoff=0.75):
+                        matched = True
+                except Exception:
+                    pass
+            if matched:
                 score = ev.get("score", 0)
                 if isinstance(score, (int, float)) and score > best_score:
                     best_score = score
@@ -1153,17 +1631,24 @@ class TranscriptEvaluationService:
     ) -> List[Dict]:
         """Build question history from fresh evaluation results.
 
-        Includes question_intent (explore/follow_up/probe/deep_dive) and
-        is_follow_up flag for frontend rendering and question grouping.
+        Shape uses `question` / `answer` keys (not `question_text` /
+        `response_text`) to match the live connection-manager shape and
+        what the frontend's Q/A tab + transcript views read. The raw
+        qa_pair text is preferred over the LLM-returned field because
+        the LLM often abbreviates — the transcript-tab follow-up detector
+        fuzzy-matches assistant messages against this text, so storing
+        the full utterance keeps that match reliable.
         """
         history = []
         for i, ev in enumerate(evaluations):
             intent = ev.get("question_intent", "explore")
+            qa_question = qa_pairs[i]["question"] if i < len(qa_pairs) else ""
+            qa_response = qa_pairs[i]["response"] if i < len(qa_pairs) else ""
             qh = {
                 "question_number": ev.get("question_number", i + 1),
-                "question_text": ev.get("question", qa_pairs[i]["question"] if i < len(qa_pairs) else ""),
+                "question": qa_question or ev.get("question", ""),
+                "answer": qa_response or ev.get("response", ""),
                 "response_type": ev.get("response_type", "answered"),
-                "response_text": ev.get("response", qa_pairs[i]["response"] if i < len(qa_pairs) else ""),
                 "topic": ev.get("topic", ""),
                 "score": ev.get("score", None),
                 "question_intent": intent,
@@ -1231,8 +1716,8 @@ class TranscriptEvaluationService:
                 if parent_topic == topic or parent_topic in topic or topic in parent_topic:
                     current_group["follow_ups"].append({
                         "q_num": qh.get("question_number", 0),
-                        "question": qh.get("question_text", ""),
-                        "answer": qh.get("response_text", ""),
+                        "question": qh.get("question") or qh.get("question_text", ""),
+                        "answer": qh.get("answer") or qh.get("response_text", ""),
                         "score": qh.get("score"),
                         "question_intent": intent,
                         "response_type": qh.get("response_type", "answered"),
@@ -1243,8 +1728,8 @@ class TranscriptEvaluationService:
             current_group = {
                 "q_num": qh.get("question_number", 0),
                 "skill": qh.get("topic", ""),
-                "question": qh.get("question_text", ""),
-                "answer": qh.get("response_text", ""),
+                "question": qh.get("question") or qh.get("question_text", ""),
+                "answer": qh.get("answer") or qh.get("response_text", ""),
                 "score": qh.get("score"),
                 "response_type": qh.get("response_type", "answered"),
                 "question_intent": intent,

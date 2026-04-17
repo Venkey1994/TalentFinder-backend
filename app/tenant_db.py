@@ -1638,6 +1638,33 @@ class TenantDatabaseManager:
         if cache_key in cls._migrated_databases:
             return True
 
+        # Warm-schema probe: if the critical tables already exist, skip DDL entirely.
+        # Without this, every uvicorn worker runs 35 CREATE TABLE IF NOT EXISTS on the
+        # first request per tenant on cold start — even though the tables are already
+        # there. Those CREATE TABLE statements take AccessExclusiveLock, so concurrent
+        # workers serialize on DDL and other queries hit `lock_timeout` (observed as
+        # LockNotAvailableError on /api/v1/dashboard after a server restart).
+        try:
+            _engine = await cls.get_engine(database_name, database_host, database_port)
+            async with _engine.connect() as _probe_conn:
+                _probe = await _probe_conn.execute(text(f"""
+                    SELECT
+                        EXISTS (SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'audit_logs') AS a,
+                        EXISTS (SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'unit_consumption_logs') AS b,
+                        EXISTS (SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'tenant_unit_pools') AS c
+                """))
+                _row = _probe.first()
+                if _row and _row.a and _row.b and _row.c:
+                    cls._migrated_databases.add(cache_key)
+                    return True
+        except Exception as _probe_err:
+            # Probe failed (schema missing, network blip, etc.) — fall through to the
+            # full migration path, which handles schema creation itself.
+            print(f"[AUTO-MIGRATION] Warm-schema probe failed for {schema_name}: {_probe_err}")
+
         # Skip if another request is already running migration for this schema
         # This prevents deadlocks from concurrent CREATE TABLE statements
         if cache_key in cls._migrations_in_progress:

@@ -542,6 +542,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
     # Set timed_mode BEFORE initialize_round_budgets — the function uses it
     # to pick the correct question distribution (compute_timed_q_distribution).
     session.timed_mode = not is_flexible
+    # Pin the session's duration anchor to the DB interview.started_at so
+    # reconnects don't reset the 30-min cutoff clock.
+    if getattr(interview, "started_at", None):
+        session.interview_started_at = interview.started_at
     # Buffer enabled only applies to flexible/conversational mode
     if is_flexible:
         session.buffer_enabled = _buffer_enabled
@@ -1000,19 +1004,26 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
         async def _flexible_silence_watch():
             """Flexible-mode silence watcher: 5s → "Are you there?" → 5s → skip.
 
-            Fires after Linda asks a fresh main question. If the candidate
-            doesn't speak within 5 s we prompt "Are you there?". If they're
-            still silent 5 s after that prompt we call handle_skip_question
-            with source='silence_skip', which increments consecutive_skips.
-            Three such strikes in a row ends the interview via the existing
-            `consecutive_silence` cutoff in check_closing_conditions.
+            Fires after Linda finishes speaking ANY question (main, follow-up,
+            deep-dive, or clarification). If the candidate doesn't start
+            speaking within 5 s we prompt "Are you there?". If they're still
+            silent 5 s after that prompt, call handle_skip_question with
+            source='silence_skip'. Three consecutive silence-skips → interview
+            ends via the check_closing_conditions `consecutive_silence` cutoff.
             """
+            print(f"[Flex][Silence] Watcher armed, session {session_id}")
+            # Wait (bounded) for frontend playback_complete. Timeout short so
+            # we proceed even if the event is lost / not sent.
             try:
-                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=30.0)
+                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=8.0)
+                print(f"[Flex][Silence] playback_complete received, session {session_id}")
             except asyncio.TimeoutError:
-                print(f"[Flex][Silence] playback_complete timeout — proceeding anyway, session {session_id}")
+                print(f"[Flex][Silence] playback_complete timeout (8s) — proceeding, session {session_id}")
+            # mic_listening is optional grace — 500ms window. Don't block silence
+            # clock on it (matches timed-mode behavior; unblocks muted-mic testers
+            # and candidates on slow Bluetooth headsets).
             try:
-                await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=3.0)
+                await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=0.5)
             except asyncio.TimeoutError:
                 pass
 
@@ -1020,39 +1031,46 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
             await asyncio.sleep(SILENCE_WAIT_1)
             if (session.closing_initiated or session.question_candidate_responded
                     or session.session_paused or session.is_user_speaking):
+                print(f"[Flex][Silence] Cancelled after {SILENCE_WAIT_1}s — candidate responding / closing, session {session_id}")
                 return
-            print(f"[Flex][Silence] {SILENCE_WAIT_1}s silence — asking 'Are you there?', session {session_id}")
-            await handler.send_json(
-                SilenceDetectedMessage(seconds_elapsed=SILENCE_WAIT_1).model_dump()
-            )
+            print(f"[Flex][Silence] {SILENCE_WAIT_1}s of silence — sending 'Are you there?', session {session_id}")
+            try:
+                await handler.send_json(
+                    SilenceDetectedMessage(seconds_elapsed=SILENCE_WAIT_1).model_dump()
+                )
+            except Exception as _se:
+                print(f"[Flex][Silence] send_json failed for SilenceDetected: {_se}")
             playback_done_event.clear()
             silence_prompt_text = (
                 "Are you there? Take your time — share whatever comes to mind, "
                 "or say 'skip' to move on to the next question."
             )
-            await handler.send_json({
-                "type": "interstitial_prompt",
-                "text": silence_prompt_text,
-                "kind": "silence_nudge",
-            })
+            try:
+                await handler.send_json({
+                    "type": "interstitial_prompt",
+                    "text": silence_prompt_text,
+                    "kind": "silence_nudge",
+                })
+            except Exception as _se2:
+                print(f"[Flex][Silence] send_json failed for interstitial_prompt: {_se2}")
             session.add_interstitial_assistant_message(silence_prompt_text, kind="silence_nudge")
-            await handler._speak(silence_prompt_text)
+            try:
+                await handler._speak(silence_prompt_text)
+            except Exception as _se3:
+                print(f"[Flex][Silence] _speak failed: {_se3}")
 
             SILENCE_WAIT_2 = 5
             try:
-                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=15.0)
+                await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=10.0)
             except asyncio.TimeoutError:
                 pass
             await asyncio.sleep(SILENCE_WAIT_2)
             if (session.closing_initiated or session.question_candidate_responded
-                    or session.session_paused):
+                    or session.session_paused or session.is_user_speaking):
+                print(f"[Flex][Silence] Cancelled after 'Are you there?' — candidate responding, session {session_id}")
                 return
-            if session.is_user_speaking:
-                await asyncio.sleep(5)
-                if session.closing_initiated or session.is_user_speaking:
-                    return
 
-            print(f"[Flex][Silence] Still silent after 'Are you there?' — skipping question, "
+            print(f"[Flex][Silence] Still silent after 'Are you there?' + {SILENCE_WAIT_2}s — skipping, "
                   f"consecutive_skips will be {session.consecutive_skips + 1}, session {session_id}")
             if session.closing_initiated:
                 return
@@ -1070,12 +1088,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
 
             # Flexible/conversational mode: no per-question timer — global clock only.
             # However, we DO run a silence watcher (5s → "Are you there?" → 5s →
-            # auto-skip) so the interview moves on if the candidate is unresponsive.
+            # auto-skip) after EVERY Linda speech so the interview moves on if
+            # the candidate is unresponsive. This includes main questions,
+            # follow-ups, deep-dives, and clarifications.
             if not session.timed_mode:
-                # Don't start a watcher for follow-ups / acks / clarifications;
-                # only fresh main questions should arm silence detection.
-                if session.question_exchange_count > 1:
-                    return
                 # Cancel any prior watcher before arming a new one.
                 if question_timer_task and not question_timer_task.done():
                     question_timer_task.cancel()
@@ -1221,19 +1237,20 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 # speaking on the client. 30s safety-timeout in case the message is lost.
                 try:
                     await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=30.0)
-                    print(f"[Timed] playback_complete received — waiting for mic_listening, session {session_id}")
+                    print(f"[Timed] playback_complete received — starting silence clock, session {session_id}")
                 except asyncio.TimeoutError:
                     print(f"[Timed] playback_complete timeout — proceeding anyway, session {session_id}")
-                # ALSO wait for the client to report its mic is past VAD warmup. Bounded
-                # at 3 s so a buggy client can't stall the silence clock indefinitely —
-                # that's enough slack for the 0.8 s mic-open delay + 0.6 s warmup plus
-                # network round-trip, but short enough to not perturb the user-visible
-                # "~8 s" guarantee by more than a second on worst-case links.
+                # mic_listening is an optional grace signal — use it if it arrives
+                # within 500ms, but don't block the silence clock on it. This is
+                # what unblocks muted-mic testers AND real candidates on slow
+                # Bluetooth headsets where the mic takes longer than 3s to warm up.
+                # The worst-case impact is the 5s silence nudge firing ~500ms
+                # early, which is imperceptible to candidates.
                 try:
-                    await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=3.0)
-                    print(f"[Timed] mic_listening received — starting 8s silence clock, session {session_id}")
+                    await asyncio.wait_for(asyncio.shield(mic_listening_event.wait()), timeout=0.5)
+                    print(f"[Timed] mic_listening received — starting silence clock, session {session_id}")
                 except asyncio.TimeoutError:
-                    print(f"[Timed] mic_listening timeout — starting 8s silence clock anyway, session {session_id}")
+                    print(f"[Timed] mic_listening not received in 500ms — starting silence clock anyway (mute/slow-mic safe), session {session_id}")
 
                 # Phase 1 — 5s silence → Linda asks "Are you there?"
                 SILENCE_WAIT_1 = 5
@@ -1265,10 +1282,10 @@ async def ai_interview_websocket(websocket: WebSocket, token: str):
                 await handler._speak(silence_prompt_text)
 
                 # Phase 2 — wait for Linda's audio to FINISH PLAYING on the frontend,
-                # then give the candidate 5s of silence before moving on.
+                # then give the candidate 8s of silence before moving on.
                 # Using playback_done_event (set by frontend's playback_complete) instead
-                # of a fixed LINDA_EST so the 5s window starts from the correct moment.
-                SILENCE_WAIT_2 = 5
+                # of a fixed LINDA_EST so the window starts from the correct moment.
+                SILENCE_WAIT_2 = 8
                 try:
                     await asyncio.wait_for(asyncio.shield(playback_done_event.wait()), timeout=15.0)
                     print(f"[Timed] 'Are you there?' playback done — starting {SILENCE_WAIT_2}s silence window, session {session_id}")

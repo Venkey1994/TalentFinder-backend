@@ -104,7 +104,11 @@ class Settings(BaseSettings):
     AI_TTS_CHUNK_MS: int = 250                            # Audio chunk duration for streaming
 
     # Voice Activity Detection (sent to frontend microphone)
-    AI_SILENCE_THRESHOLD: float = 0.005                   # Min audio level to count as speech
+    # 0.005 was too sensitive — ambient room noise (fan, breathing, keyboard)
+    # registered as "speech" at ~0.008-0.05, which kept the backend silence
+    # clock from ever reaching the 5s mark so "Are you there?" never fired.
+    # 0.025 lets in clear speech but filters out typical background noise.
+    AI_SILENCE_THRESHOLD: float = 0.025                   # Min audio level to count as speech
     AI_SILENCE_DURATION_MS: int = 2000                    # Silence ms before auto end-turn (natural pause ≈ 2s)
 
     # LLM → TTS Sentence Batching
