@@ -70,6 +70,7 @@ Question Intent Rules (Conversational Mode):
 5. Multiple follow-ups and probes are common in conversational mode
 
 SKIP / I-DON'T-KNOW SCORING RULES (IMPORTANT — applies to ALL experience levels):
+- If the candidate's response is the literal marker "[SKIPPED]" → they clicked "Next Q" / skipped without speaking. Set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4. NEVER score 0 — "[SKIPPED]" is always Low, not Not-Covered.
 - If the candidate said "skip", "pass", "next question", "move on" → set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4.
 - If the candidate said "I don't know", "not sure", "no idea", "never used", "I'm not familiar" → set response_type="idk", score in 1-3 range (Low band). NEVER score > 4.
 - These responses mean the candidate could NOT demonstrate the skill → coverage for that skill is LOW, not "not_started" (they were asked, they just couldn't answer).
@@ -125,6 +126,7 @@ Question Intent Rules (Timed Mode):
 5. When the topic changes, it is always a new "main_question"
 
 SKIP / I-DON'T-KNOW SCORING RULES (IMPORTANT — applies to ALL experience levels):
+- If the candidate's response is the literal marker "[SKIPPED]" → they clicked "Next Q" / skipped without speaking. Set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4. NEVER score 0 — "[SKIPPED]" is always Low, not Not-Covered.
 - If the candidate said "skip", "pass", "next question", "move on" → set response_type="skipped", score in 1-3 range (Low band). NEVER score > 4.
 - If the candidate said "I don't know", "not sure", "no idea", "never used", "I'm not familiar" → set response_type="idk", score in 1-3 range (Low band). NEVER score > 4.
 - These responses mean the candidate could NOT demonstrate the skill → coverage for that skill is LOW, not "not_started" (they were asked, they just couldn't answer).
@@ -271,8 +273,38 @@ If verification passes with no errors, return: {{ "verified": true, "issues_foun
 # HELPERS
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _is_silence_or_closing_prompt(content: str) -> bool:
+    """Non-question assistant utterances: silence prompts and closing
+    thank-yous. These are emitted by Linda as meta-messages and must NOT
+    be treated as questions by the evaluator."""
+    c = (content or "").lower().strip()
+    if not c:
+        return True
+    if c.startswith("are you there"):
+        return True
+    if c.startswith("thank you for taking the time") or c.startswith("thanks for taking the time"):
+        return True
+    # Closing wrap-up variants
+    if c.startswith("thank you for speaking") or c.startswith("it was great chatting"):
+        return True
+    return False
+
+
 def _extract_qa_pairs(transcript: List[Dict]) -> List[Dict]:
-    """Extract sequential Q&A pairs from raw transcript."""
+    """Extract sequential Q&A pairs from raw transcript.
+
+    When a candidate clicks "Next Q" / skip, no user message is written to
+    the transcript — just the next assistant question. Previously this
+    caused skipped questions to be silently dropped from evaluation, so
+    the corresponding skills were reported as "not_started" (Not Covered)
+    instead of "low" (Low coverage — asked but not answered).
+
+    Fix: whenever an assistant question is followed by another assistant
+    question (with only meta-messages like "Are you there?" in between),
+    emit a synthetic pair with response "[SKIPPED]". The LLM evaluation
+    prompt recognizes "[SKIPPED]" as a skip signal and scores it in the
+    1-3 (Low) band per SKIP SCORING RULES.
+    """
     pairs = []
     current_question = None
     current_topic = None
@@ -280,12 +312,25 @@ def _extract_qa_pairs(transcript: List[Dict]) -> List[Dict]:
     for entry in transcript:
         role = entry.get("role", "")
         speaker = entry.get("speaker", "")
+        content = entry.get("content", entry.get("text", ""))
 
         if role == "assistant" or speaker == "AI":
-            current_question = entry.get("content", entry.get("text", ""))
+            # Silence prompts and closing thank-yous aren't real questions —
+            # don't rotate current_question on them (otherwise a genuine
+            # question would lose its chance to be marked skipped).
+            if _is_silence_or_closing_prompt(content):
+                continue
+            # If we still have an unanswered question pending, it was skipped.
+            if current_question is not None:
+                pairs.append({
+                    "question": current_question,
+                    "response": "[SKIPPED]",
+                    "topic_hint": current_topic,
+                })
+            current_question = content
             current_topic = entry.get("topic", None)
         elif role == "user" or speaker == "CANDIDATE":
-            response = entry.get("content", entry.get("text", ""))
+            response = content
             if current_question and response:
                 pairs.append({
                     "question": current_question,
@@ -294,6 +339,14 @@ def _extract_qa_pairs(transcript: List[Dict]) -> List[Dict]:
                 })
             current_question = None
             current_topic = None
+
+    # Trailing unanswered question at end of transcript → skipped.
+    if current_question is not None:
+        pairs.append({
+            "question": current_question,
+            "response": "[SKIPPED]",
+            "topic_hint": current_topic,
+        })
 
     return pairs
 
