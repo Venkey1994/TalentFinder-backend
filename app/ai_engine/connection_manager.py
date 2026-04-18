@@ -1131,7 +1131,7 @@ class InterviewSession:
             areas=budget.get("topics") or [],
             jd_skills=budget.get("jd_skills") or [],
             custom_skills=budget.get("custom_skills") or [],
-            forbidden_skills=_start_forbidden[:10] or None,
+            forbidden_skills=_start_forbidden or None,
         )
         print(f"[Rounds] Started round 0: {budget['display_name']}")
         return msg

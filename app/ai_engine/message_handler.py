@@ -329,6 +329,245 @@ def _build_role_appropriate_fallback_question(session) -> str:
     return f"Can you explain what {target} is and where you have used it in a project?"
 
 
+# ── Section-boundary classification (Flow-Order enforcement) ──────────────
+# These helpers enforce strict separation between Must-Have Skills (MHS),
+# Nice-to-Have Skills (NHS), and HR sections at code level so the LLM cannot
+# leak a question into the wrong section even if the prompt is partially
+# ignored. Runs for BOTH timed and flexible modes.
+
+_HR_SECTION_KEYWORDS = (
+    "tell me about yourself", "about yourself", "your background",
+    "strength", "weakness", "why this role", "why do you want",
+    "why are you", "motivat", "what drew you", "culture fit",
+    "team fit", "work style", "relocat", "notice period",
+    "salary expectation", "career goal", "long term", "long-term",
+    "availability", "start date", "hobbi", "outside of work",
+    "proud of", "recent achievement", "biggest challenge",
+    "conflict with", "disagreement", "feedback you",
+)
+
+
+def _section_skill_token_match(text: str, skills: list[str]) -> Optional[str]:
+    """Return the first skill whose tokens appear in `text`."""
+    for s in skills:
+        if not s:
+            continue
+        toks = [t for t in re.findall(r"[a-z0-9#+._-]+", s.lower()) if len(t) >= 3]
+        if toks and any(t in text for t in toks):
+            return s
+    return None
+
+
+def _jaccard_similarity(a: str, b: str) -> float:
+    ta = _question_token_set(a)
+    tb = _question_token_set(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(1, len(ta | tb))
+
+
+def _get_hr_bank_texts(session) -> list[str]:
+    """Return configured HR question-bank texts for this session (verbatim strings).
+
+    Anything asked during the HR section MUST come from this bank.
+    """
+    out: list[str] = []
+    for b in (session.round_budgets or []):
+        if b.get("type") != "hr":
+            continue
+        for q in (b.get("hr_questions") or []):
+            if isinstance(q, dict):
+                qt = (q.get("question_text") or "").strip()
+            else:
+                qt = str(q).strip()
+            if qt:
+                out.append(qt)
+    return out
+
+
+def _classify_question_section(text: str, session) -> str:
+    """Classify an outgoing AI question as 'must_have' | 'nice_to_have' | 'hr' | 'ambiguous'.
+
+    'ambiguous' means we don't have strong enough evidence to flag a
+    cross-section violation — only flag when evidence is clear.
+    """
+    normalized = _normalize_question_text(text)
+    if not normalized:
+        return "ambiguous"
+
+    mhs_skills: list[str] = []
+    nhs_skills: list[str] = []
+    for b in (session.round_budgets or []):
+        rtype = b.get("type", "")
+        skills = [
+            s for s in ((b.get("jd_skills") or []) + (b.get("custom_skills") or []))
+            if s
+        ]
+        if rtype == "must_have_skills":
+            mhs_skills.extend(skills)
+        elif rtype == "nice_to_have_skills":
+            nhs_skills.extend(skills)
+
+    hr_bank = _get_hr_bank_texts(session)
+    hr_bank_match = any(
+        _jaccard_similarity(normalized, _normalize_question_text(q)) >= 0.45
+        for q in hr_bank
+    )
+    hr_keyword_hit = any(k in normalized for k in _HR_SECTION_KEYWORDS)
+
+    mhs_hit = _section_skill_token_match(normalized, mhs_skills)
+    nhs_hit = _section_skill_token_match(normalized, nhs_skills)
+
+    if hr_bank_match:
+        return "hr"
+    if hr_keyword_hit and not mhs_hit and not nhs_hit:
+        return "hr"
+    if mhs_hit and not nhs_hit:
+        return "must_have"
+    if nhs_hit and not mhs_hit:
+        return "nice_to_have"
+    if mhs_hit and nhs_hit:
+        # Same skill appears in both lists — treat as MHS (safer).
+        return "must_have"
+    return "ambiguous"
+
+
+def _current_round_type(session) -> str:
+    if session.current_round_index < 0 or not session.round_budgets:
+        return ""
+    if session.current_round_index >= len(session.round_budgets):
+        return ""
+    return session.round_budgets[session.current_round_index].get("type", "")
+
+
+_ROUND_TO_SECTION_CLASS = {
+    "must_have_skills": "must_have",
+    "nice_to_have_skills": "nice_to_have",
+    "hr": "hr",
+}
+
+
+def _validate_section_boundary(response: str, session) -> Optional[str]:
+    """Return a failure tag when the outgoing question belongs to a different
+    section than the current round; otherwise None. Runs in all modes.
+
+    Extra HR rule: during the HR round, when an HR question bank is configured,
+    the outgoing question must match a bank entry. Any non-bank question (even
+    a "generic HR-sounding" one) is treated as a violation so Linda only asks
+    what the recruiter configured.
+    """
+    round_type = _current_round_type(session)
+    expected = _ROUND_TO_SECTION_CLASS.get(round_type)
+    if not expected:
+        return None
+    qclass = _classify_question_section(response, session)
+
+    if round_type == "hr":
+        bank = _get_hr_bank_texts(session)
+        if bank:
+            normalized = _normalize_question_text(response)
+            bank_hit = any(
+                _jaccard_similarity(normalized, _normalize_question_text(q)) >= 0.45
+                for q in bank
+            )
+            if not bank_hit:
+                return f"wrong_section_{qclass or 'non_bank'}_in_hr"
+            return None
+        # Bank not configured — fall through to generic HR-section check.
+        if qclass == "hr" or qclass == "ambiguous":
+            return None
+        return f"wrong_section_{qclass}_in_hr"
+
+    if qclass == "ambiguous" or qclass == expected:
+        return None
+    return f"wrong_section_{qclass}_in_{round_type}"
+
+
+def _already_asked_bank_questions(session, bank: list[str]) -> set[str]:
+    """Normalized HR-bank texts that have already been asked this session."""
+    asked: set[str] = set()
+    if not bank:
+        return asked
+    norm_bank = [(q, _normalize_question_text(q)) for q in bank]
+    for entry in (session.question_history or []):
+        qn = _normalize_question_text(entry.get("question", ""))
+        if not qn:
+            continue
+        for _q, nb in norm_bank:
+            if nb and (qn == nb or _jaccard_similarity(qn, nb) >= 0.6):
+                asked.add(nb)
+    return asked
+
+
+def _next_unused_hr_bank_question(session) -> str:
+    """Return the next HR-bank question that has not been asked yet (in order)."""
+    bank = _get_hr_bank_texts(session)
+    if not bank:
+        return ""
+    asked = _already_asked_bank_questions(session, bank)
+    for q in bank:
+        if _normalize_question_text(q) not in asked:
+            return q
+    return bank[0]
+
+
+def _build_section_correction_prompt(session, wrong_class: str) -> str:
+    """System message that forces the LLM to re-ask within the current section."""
+    round_type = _current_round_type(session)
+    current = (
+        session.round_budgets[session.current_round_index]
+        if session.current_round_index >= 0 and session.round_budgets
+        else {}
+    )
+    display = current.get("display_name") or round_type
+
+    if round_type == "must_have_skills":
+        uncovered = session.get_uncovered_skills_for_current_round()
+        skill_hint = ", ".join(uncovered[:5]) if uncovered else "the configured Must-Have skills"
+        return (
+            f"[SYSTEM] SECTION VIOLATION: Your previous question belongs to '{wrong_class}', "
+            f"but we are currently in the Must-Have Skills section ({display}). "
+            f"Ask exactly ONE question about a Must-Have skill: {skill_hint}. "
+            f"Do NOT ask about Nice-to-Have skills or HR topics (background, motivation, "
+            f"strengths, weaknesses, culture, career goals). Stay strictly in Must-Have."
+        )
+    if round_type == "nice_to_have_skills":
+        uncovered = session.get_uncovered_skills_for_current_round()
+        skill_hint = ", ".join(uncovered[:5]) if uncovered else "the configured Nice-to-Have skills"
+        return (
+            f"[SYSTEM] SECTION VIOLATION: Your previous question belongs to '{wrong_class}', "
+            f"but we are currently in the Nice-to-Have Skills section ({display}). "
+            f"Ask exactly ONE question about a Nice-to-Have skill: {skill_hint}. "
+            f"Do NOT re-ask Must-Have skills and do NOT ask HR questions. "
+            f"Stay strictly in Nice-to-Have."
+        )
+    if round_type == "hr":
+        next_q = _next_unused_hr_bank_question(session)
+        if next_q:
+            return (
+                f"[SYSTEM] SECTION VIOLATION: Your previous question was not from the configured "
+                f"HR question bank. In the HR section you may ONLY ask questions from the HR bank. "
+                f"Ask this HR question next (verbatim or lightly rephrased): \"{next_q}\". "
+                f"Do NOT ask technical, skill-based, or scenario questions in the HR section."
+            )
+        return (
+            f"[SYSTEM] SECTION VIOLATION: HR section only. Do NOT ask technical or skill questions. "
+            f"Ask a standard HR screening question (background, motivation, strengths/weaknesses, availability)."
+        )
+    return ""
+
+
+def _build_section_fallback_question(session) -> str:
+    """Deterministic canned question guaranteed to match the current section."""
+    round_type = _current_round_type(session)
+    if round_type == "hr":
+        nxt = _next_unused_hr_bank_question(session)
+        if nxt:
+            return nxt
+        return "Could you briefly share your background and what drew you to this role?"
+    return _build_role_appropriate_fallback_question(session)
+
+
 def _validate_flexible_question(response: str, session) -> list[str]:
     """Return validation failure reasons for a generated flexible-mode question."""
     failures: list[str] = []
@@ -2663,13 +2902,19 @@ class MessageHandler:
                     ] if self.session.timed_mode else []
                     _low_for_injection = _skipped_low if (self.session.timed_mode and not uncovered) else []
                     # Collect skills from OTHER rounds so we can name them as forbidden.
-                    # This prevents Linda from drifting to NHS topics during MHS, or asking
-                    # HR questions during NHS. Only meaningful in timed mode where sections
-                    # are strict. We cap at 10 to keep the message concise.
+                    # Covers BOTH MHS and NHS rounds now — previously only MHS was fenced.
+                    # MHS round → forbid NHS skills (prevents early NHS drift)
+                    # NHS round → forbid MHS skills (prevents re-asking MHS during NHS)
+                    # Runs in both timed and flexible modes so section boundaries hold.
                     _forbidden_skills: list = []
-                    if self.session.timed_mode and round_type == "must_have_skills":
+                    _off_round_types: tuple = ()
+                    if round_type == "must_have_skills":
+                        _off_round_types = ("nice_to_have_skills",)
+                    elif round_type == "nice_to_have_skills":
+                        _off_round_types = ("must_have_skills",)
+                    if _off_round_types:
                         for _ob in self.session.round_budgets:
-                            if _ob.get("type") == "nice_to_have_skills":
+                            if _ob.get("type") in _off_round_types:
                                 _forbidden_skills.extend(
                                     s for s in (_ob.get("jd_skills") or []) + (_ob.get("custom_skills") or [])
                                     if s not in _forbidden_skills
@@ -2697,7 +2942,7 @@ class MessageHandler:
                         nice_to_have_skills=nice_to_have,
                         medium_covered_skills=coverage.get("medium_covered", []),
                         low_covered_skills=_low_for_injection if self.session.timed_mode else coverage.get("low_covered", []),
-                        forbidden_skills=_forbidden_skills[:10] or None,
+                        forbidden_skills=_forbidden_skills or None,
                         skill_scores=_skill_scores_timed or None,
                     )
                     self.session.add_system_message(coverage_msg)
@@ -4890,6 +5135,50 @@ class MessageHandler:
             if _failures:
                 full_response = _build_role_appropriate_fallback_question(self.session)
                 print(f"[FlexibleMode] Using deterministic fallback question due to validation failures: {_failures}")
+
+        # ── Section-boundary enforcement (timed AND flexible modes) ───────────
+        # Hard block: even if the per-mode validation above passed, make sure
+        # the outgoing question belongs to the CURRENT round. MHS section →
+        # MHS question only. NHS section → NHS question only. HR section →
+        # HR-bank question only. Prevents the LLM from drifting across the
+        # configured flow order (8/4/3, 9/6, 10/5, 15).
+        if (
+            full_response.strip()
+            and not self.session.closing_initiated
+            and not _is_clarification
+        ):
+            _sec_failure = _validate_section_boundary(full_response, self.session)
+            if _sec_failure:
+                _wrong_class = _classify_question_section(full_response, self.session)
+                print(f"[SectionLock] Violation: {_sec_failure} — regenerating")
+                for _sec_attempt in range(2):
+                    _correction = _build_section_correction_prompt(self.session, _wrong_class)
+                    if _correction:
+                        self.session.add_system_message(_correction)
+                    try:
+                        _sec_retry = await self.llm.get_response(
+                            self.session.get_messages_for_llm(),
+                            system_prompt=active_prompt,
+                        )
+                    except Exception as _sec_err:
+                        print(f"[SectionLock] Retry {_sec_attempt + 1} failed: {_sec_err}")
+                        break
+                    if _sec_retry and _sec_retry.strip():
+                        full_response = _sec_retry
+                        _sec_failure = _validate_section_boundary(full_response, self.session)
+                        if not _sec_failure:
+                            print(f"[SectionLock] Retry {_sec_attempt + 1} produced in-section question")
+                            break
+                        _wrong_class = _classify_question_section(full_response, self.session)
+                        print(f"[SectionLock] Retry {_sec_attempt + 1} still off-section: {_sec_failure}")
+                    else:
+                        break
+                if _sec_failure:
+                    full_response = _build_section_fallback_question(self.session)
+                    print(
+                        f"[SectionLock] Using deterministic section fallback "
+                        f"({_current_round_type(self.session)}): '{full_response[:80]}'"
+                    )
 
         # If validation replaced the streamed response, tell the frontend to swap
         # what's displayed — otherwise audio and text are out of sync.

@@ -1146,9 +1146,11 @@ def build_round_start_message(
         f"Budget: {int(budget_minutes)} min | Target: ~{planned_questions} questions.",
     ]
     if _is_mhs:
+        # Full forbidden list — no truncation. Previously [:10] dropped skills
+        # when the NHS pool was large, letting the LLM probe them during MHS.
         _forbidden_clause = (
             f" FORBIDDEN skills (Nice-to-Have — ask only AFTER system transitions you): "
-            f"{', '.join(forbidden_skills[:10])}."
+            f"{', '.join(forbidden_skills)}."
             if forbidden_skills else ""
         )
         parts.append(
@@ -2607,11 +2609,12 @@ def build_skill_coverage_injection(
     forbidden_skills = forbidden_skills or []
     parts = [f"[SYSTEM] SKILL COVERAGE: {round_name}:"]
 
-    # Section boundary lock — named forbidden skills prevent cross-section drift
+    # Section boundary lock — named forbidden skills prevent cross-section drift.
+    # Full list (no truncation) so the LLM sees every off-section skill.
     if forbidden_skills:
         parts.append(
             f"SECTION LOCK — Do NOT ask about these (they belong to a DIFFERENT section): "
-            f"{', '.join(forbidden_skills[:10])}."
+            f"{', '.join(forbidden_skills)}."
         )
 
     if uncovered_skills:
